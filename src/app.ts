@@ -1,0 +1,162 @@
+import './config/env';
+import express, { type Request, type Response } from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import mongoSanitize from 'express-mongo-sanitize';
+import hpp from 'hpp';
+import xss from 'xss-clean';
+import compression from 'compression';
+import rateLimit from 'express-rate-limit';
+import swaggerUi from 'swagger-ui-express';
+import mongoose from 'mongoose';
+import { randomUUID } from 'crypto';
+
+import { appConfig } from './config/env';
+import { createCorsOriginHandler, isAllowedOrigin } from './config/cors';
+import { swaggerSpec } from './config/swagger';
+import { logger } from './utils/logger';
+import { ResponseFormatter } from './utils/response';
+import { apiEnvelopeMiddleware, errorHandlerMiddleware, notFoundMiddleware } from './middleware/error.middleware';
+import { getConnectionPoolHealth } from './database/mongoose';
+
+import authRoutes from './modules/auth/auth.routes';
+import legalRoutes, { adminRouter as legalAdminRoutes } from './modules/legal/legal.routes';
+import faqRoutes, { adminRouter as faqAdminRoutes } from './modules/faq/faq.routes';
+import bannersRoutes from './modules/banners/banners.routes';
+import onboardingRoutes, { adminRouter as onboardingAdminRoutes } from './modules/onboarding/onboarding.routes';
+import userRoutes from './modules/user/user.routes';
+import addressesRoutes from './modules/addresses/addresses.routes';
+import notificationsRoutes from './modules/notifications/notifications.routes';
+import productsRoutes from './modules/products/products.routes';
+import categoriesRoutes from './modules/categories/categories.routes';
+
+export function createApp() {
+  const app = express();
+
+  if (appConfig.isProduction) {
+    app.set('trust proxy', 1);
+  }
+
+  // Request ID — first, so every downstream log/response can correlate.
+  app.use((req, res, next) => {
+    const requestId = (req.headers['x-request-id'] as string) || randomUUID();
+    req.id = requestId;
+    res.setHeader('X-Request-ID', requestId);
+    next();
+  });
+
+  // Request logging.
+  app.use((req, res, next) => {
+    const startTime = Date.now();
+    logger.info('Incoming request', { requestId: req.id, method: req.method, path: req.path });
+    res.on('finish', () => {
+      logger.logRequest(req, res, Date.now() - startTime);
+    });
+    next();
+  });
+
+  // Health checks — before CORS/auth, no auth required.
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json(
+      ResponseFormatter.success({
+        status: 'healthy',
+        uptime: process.uptime(),
+        service: 'selorg-service',
+        version: appConfig.apiVersion,
+      }),
+    );
+  });
+  app.get('/healthz', (_req: Request, res: Response) => res.status(200).json({ ok: true }));
+  app.get('/health/db', (_req: Request, res: Response) => {
+    const health = getConnectionPoolHealth();
+    res.status(health.status === 'healthy' ? 200 : 503).json(ResponseFormatter.success(health));
+  });
+  app.get('/health/ready', (_req: Request, res: Response) => {
+    const dbReady = mongoose.connection.readyState === 1;
+    const status = dbReady ? 'ready' : 'not_ready';
+    res
+      .status(dbReady ? 200 : 503)
+      .json(ResponseFormatter.success({ status, checks: { database: { status: dbReady ? 'healthy' : 'unhealthy' } } }));
+  });
+
+  // CORS before helmet/body parsers so OPTIONS preflight succeeds.
+  app.use((req, res, next) => {
+    if (req.method !== 'OPTIONS') return next();
+    const origin = req.headers.origin;
+    if (!origin || !isAllowedOrigin(origin)) return next();
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Access-Control-Allow-Credentials', 'true');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-ID, Idempotency-Key, Accept, Origin');
+    res.header('Vary', 'Origin');
+    res.sendStatus(204);
+  });
+  app.use(
+    cors({
+      credentials: true,
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'Idempotency-Key', 'Accept', 'Origin'],
+      exposedHeaders: ['X-Request-ID', 'Retry-After'],
+      maxAge: 86400,
+      origin: createCorsOriginHandler((origin, allowed) => logger.warn('CORS blocked origin', { origin, allowed })),
+    }),
+  );
+
+  // Security middleware.
+  app.use(
+    helmet({
+      contentSecurityPolicy: false, // API returns JSON; CSP is for HTML documents.
+      crossOriginEmbedderPolicy: false,
+      crossOriginResourcePolicy: false,
+    }),
+  );
+  app.use(mongoSanitize());
+  app.use(hpp());
+  app.use(xss());
+  app.use(compression({ threshold: 1024, level: 6 }));
+
+  app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+  // Normalizes any raw `res.json({...})` call to the standard success/error envelope.
+  app.use(apiEnvelopeMiddleware);
+
+  // General API rate limit (per IP) for all /api/v1 routes.
+  app.use(
+    '/api/v1',
+    rateLimit({
+      windowMs: appConfig.rateLimit.windowMs,
+      max: appConfig.rateLimit.maxRequests,
+      standardHeaders: true,
+      legacyHeaders: false,
+    }),
+  );
+
+  // --- Module routes ---------------------------------------------------------
+  app.use('/api/v1/customer/auth', authRoutes);
+  app.use('/api/v1/customer/legal', legalRoutes);
+  app.use('/api/v1/customer/admin/legal', legalAdminRoutes);
+  app.use('/api/v1/customer/faq', faqRoutes);
+  app.use('/api/v1/customer/admin/faq', faqAdminRoutes);
+  app.use('/api/v1/customer/banners', bannersRoutes);
+  app.use('/api/v1/customer/onboarding', onboardingRoutes);
+  app.use('/api/v1/customer/admin/onboarding-pages', onboardingAdminRoutes);
+  app.use('/api/v1/customer/user', userRoutes);
+  app.use('/api/v1/customer/addresses', addressesRoutes);
+  app.use('/api/v1/customer/notifications', notificationsRoutes);
+  app.use('/api/v1/customer/products', productsRoutes);
+  app.use('/api/v1/customer/categories', categoriesRoutes);
+
+  // API Documentation (Swagger).
+  if (!appConfig.isProduction || process.env.ENABLE_SWAGGER === 'true') {
+    app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, { customSiteTitle: 'Selorg API Documentation' }));
+    logger.info('Swagger documentation available at /api-docs');
+  }
+
+  app.use(notFoundMiddleware);
+  app.use(errorHandlerMiddleware);
+
+  return app;
+}
+
+export default createApp;

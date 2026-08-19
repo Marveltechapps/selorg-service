@@ -1,0 +1,221 @@
+import type { NextFunction, Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
+import { getAdminJwtSecret, getCustomerJwtSecret, tokenBlocklist } from '../utils/auth';
+import { getDefaultPermissionsForRole, userHasAllPermissions } from '../config/permissions';
+import { logger } from '../utils/logger';
+import { CustomerUser } from '../modules/auth/auth.model';
+import type { AdminAuthUser } from '../types/express';
+
+/** Throws on startup if JWT_SECRET is missing or too weak. Call once during bootstrap. */
+export function validateJWTSecret(): void {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error('JWT_SECRET environment variable is required. Generate one: openssl rand -base64 32');
+  }
+  if (secret.length < 32) {
+    throw new Error(
+      `JWT_SECRET must be at least 32 characters long. Current length: ${secret.length}. Generate one: openssl rand -base64 32`,
+    );
+  }
+}
+
+function sendAuthError(res: Response, req: Request, status: number, code: string, message: string) {
+  res.status(status).json({
+    success: false,
+    error: { code, message },
+    meta: { requestId: req.id, timestamp: new Date().toISOString() },
+  });
+}
+
+/**
+ * Dashboard/admin JWT auth. Verifies the Bearer token, checks the revocation
+ * list, and attaches `req.user` (roles + RBAC permissions).
+ */
+export function authenticateAdmin(req: Request, res: Response, next: NextFunction): void {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      sendAuthError(res, req, 401, 'AUTH_TOKEN_REQUIRED', 'Access token required. Please provide a valid Bearer token.');
+      return;
+    }
+
+    const token = authHeader.split(' ')[1];
+    let decoded: jwt.JwtPayload;
+    try {
+      decoded = jwt.verify(token, getAdminJwtSecret()) as jwt.JwtPayload;
+    } catch (jwtError) {
+      logger.warn('JWT verification failed', { error: (jwtError as Error).message, requestId: req.id, path: req.path });
+      const message =
+        (jwtError as Error).name === 'TokenExpiredError'
+          ? 'Token has expired. Please refresh your token.'
+          : 'Invalid or malformed token. Please provide a valid token.';
+      sendAuthError(res, req, 403, 'AUTH_TOKEN_INVALID', message);
+      return;
+    }
+
+    if (tokenBlocklist.has(token)) {
+      sendAuthError(res, req, 403, 'AUTH_TOKEN_REVOKED', 'Token has been revoked. Please log in again.');
+      return;
+    }
+
+    const assignedStores: string[] = Array.isArray(decoded.assignedStores) ? decoded.assignedStores : [];
+    const primaryStoreId = decoded.primaryStoreId || '';
+    const defaultWarehouseKey =
+      String(process.env.DASHBOARD_WAREHOUSE_KEY || '').trim() ||
+      String(process.env.DASHBOARD_HUB_KEY || '').trim() ||
+      'chennai-hub';
+    const warehouseKey =
+      String(decoded.warehouseKey || '').trim() ||
+      String(decoded.hubKey || '').trim() ||
+      String(primaryStoreId || '').trim() ||
+      String(assignedStores[0] || '').trim() ||
+      defaultWarehouseKey;
+    const hubKey =
+      String(decoded.hubKey || '').trim() ||
+      String(primaryStoreId || '').trim() ||
+      String(assignedStores[0] || '').trim() ||
+      '';
+
+    let permissions: string[] = Array.isArray(decoded.permissions) ? [...decoded.permissions] : [];
+    if (permissions.length === 0) {
+      permissions = getDefaultPermissionsForRole(decoded.role || decoded.roleId);
+    }
+
+    const user: AdminAuthUser = {
+      userId: decoded.userId || decoded.id || '',
+      email: decoded.email,
+      roleId: decoded.roleId || decoded.role,
+      role: decoded.role,
+      name: decoded.name || '',
+      permissions,
+      assignedStores,
+      primaryStoreId,
+      warehouseKey,
+      hubKey,
+    };
+    req.user = user;
+    next();
+  } catch (error) {
+    logger.error('Authentication error', { error: (error as Error).message, requestId: req.id, path: req.path });
+    sendAuthError(res, req, 500, 'AUTH_ERROR', 'Authentication service error');
+  }
+}
+
+/** Must run after authenticateAdmin. `requireRole('admin', 'super_admin')`. */
+export function requireRole(...allowedRoles: string[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      sendAuthError(res, req, 401, 'AUTH_REQUIRED', 'Authentication required');
+      return;
+    }
+    const userRole = req.user.role || req.user.roleId;
+    const hasAccess = allowedRoles.includes(userRole || '') || allowedRoles.includes('*') || req.user.role === 'super_admin';
+    if (!hasAccess) {
+      logger.warn('Access denied', { userId: req.user.userId, userRole, requiredRoles: allowedRoles, path: req.path });
+      sendAuthError(res, req, 403, 'ACCESS_DENIED', `Access denied. Required role: ${allowedRoles.join(' or ')}`);
+      return;
+    }
+    next();
+  };
+}
+
+/** Must run after authenticateAdmin. `requirePermission('orders.refund')`. */
+export function requirePermission(...requiredPermissions: string[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      sendAuthError(res, req, 401, 'AUTH_REQUIRED', 'Authentication required');
+      return;
+    }
+    const hasPermission = userHasAllPermissions(req.user.permissions || [], requiredPermissions);
+    if (!hasPermission) {
+      logger.warn('Permission denied', { userId: req.user.userId, requiredPermissions, path: req.path });
+      sendAuthError(res, req, 403, 'PERMISSION_DENIED', `Permission denied. Required: ${requiredPermissions.join(', ')}`);
+      return;
+    }
+    next();
+  };
+}
+
+// --- Customer (storefront) auth --------------------------------------------
+
+async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked'> {
+  const payload = jwt.verify(token, getCustomerJwtSecret()) as jwt.JwtPayload;
+  if (!payload?.sub || !mongoose.Types.ObjectId.isValid(String(payload.sub))) return null;
+
+  const result: { _id: string; profile?: Record<string, unknown> } = { _id: String(payload.sub) };
+  const profile = await CustomerUser.findById(payload.sub).lean();
+  if (profile) {
+    if (profile.status === 'blocked') return 'blocked';
+    result.profile = profile as unknown as Record<string, unknown>;
+  }
+  return result;
+}
+
+/** Required customer auth: verifies the Bearer JWT and attaches `req.customer`. */
+export async function authenticateCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) {
+      res.status(401).json({ success: false, message: 'Authorization required' });
+      return;
+    }
+    const parts = authHeader.split(' ');
+    if (parts.length !== 2 || parts[0] !== 'Bearer') {
+      res.status(401).json({ success: false, message: 'Invalid authorization format' });
+      return;
+    }
+    const token = parts[1];
+
+    let resolved;
+    try {
+      resolved = await resolveCustomerFromToken(token);
+    } catch {
+      res.status(401).json({ success: false, message: 'Invalid token' });
+      return;
+    }
+    if (tokenBlocklist.has(token)) {
+      res.status(401).json({ success: false, message: 'Token has been revoked. Please log in again.' });
+      return;
+    }
+    if (resolved === 'blocked') {
+      res.status(403).json({ success: false, message: 'Your account has been blocked. Please contact support.' });
+      return;
+    }
+    if (!resolved) {
+      res.status(401).json({ success: false, message: 'Invalid token payload' });
+      return;
+    }
+    req.customer = resolved;
+    next();
+  } catch (err) {
+    logger.error('Customer auth middleware error', { error: (err as Error).message });
+    res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+}
+
+/** Attaches `req.customer` when a valid customer JWT is present; never blocks the request. */
+export async function optionalCustomerAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  req.customer = undefined;
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) return next();
+    const parts = String(authHeader).split(' ');
+    if (parts.length !== 2 || parts[0] !== 'Bearer' || !parts[1]) return next();
+    const token = parts[1];
+
+    let resolved;
+    try {
+      resolved = await resolveCustomerFromToken(token);
+    } catch {
+      return next();
+    }
+    if (tokenBlocklist.has(token) || resolved === 'blocked' || !resolved) return next();
+    req.customer = resolved;
+    next();
+  } catch (err) {
+    logger.warn('optionalCustomerAuth error', { error: (err as Error).message });
+    req.customer = undefined;
+    next();
+  }
+}
