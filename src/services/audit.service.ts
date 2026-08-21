@@ -21,7 +21,8 @@ auditLogSchema.index({ userId: 1 });
 auditLogSchema.index({ createdAt: -1 });
 auditLogSchema.index({ severity: 1 });
 
-const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLog', auditLogSchema);
+export const AuditLogModel =
+  (mongoose.models.AuditLog as mongoose.Model<mongoose.Document>) || mongoose.model('AuditLog', auditLogSchema);
 
 export interface AuditLogEntry {
   module: string;

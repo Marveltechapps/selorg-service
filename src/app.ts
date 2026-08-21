@@ -28,7 +28,16 @@ import userRoutes from './modules/user/user.routes';
 import addressesRoutes from './modules/addresses/addresses.routes';
 import notificationsRoutes from './modules/notifications/notifications.routes';
 import productsRoutes from './modules/products/products.routes';
+import couponsRoutes, { adminRouter as couponsAdminRoutes } from './modules/coupons/coupons.routes';
 import categoriesRoutes from './modules/categories/categories.routes';
+import cartRoutes from './modules/cart/cart.routes';
+import orderRoutes from './modules/orders/order.routes';
+import paymentsRoutes from './modules/payments/payments.routes';
+import walletRoutes from './modules/wallet/wallet.routes';
+import refundsRoutes from './modules/refunds/refunds.routes';
+import invoiceRoutes from './modules/invoice/invoice.routes';
+import supportRoutes, { publicRouter as publicSupportRoutes } from './modules/support/support.routes';
+import adminRoutes from './modules/admin/admin.routes';
 
 export function createApp() {
   const app = express();
@@ -146,6 +155,17 @@ export function createApp() {
   app.use('/api/v1/customer/notifications', notificationsRoutes);
   app.use('/api/v1/customer/products', productsRoutes);
   app.use('/api/v1/customer/categories', categoriesRoutes);
+  app.use('/api/v1/customer/cart', cartRoutes);
+  app.use('/api/v1/customer/orders', orderRoutes);
+  app.use('/api/v1/customer/orders', invoiceRoutes);
+  app.use('/api/v1/customer/payments', paymentsRoutes);
+  app.use('/api/v1/customer/wallet', walletRoutes);
+  app.use('/api/v1/customer/coupons', couponsRoutes);
+  app.use('/api/v1/customer/admin/coupons', couponsAdminRoutes);
+  app.use('/api/v1/customer/refunds', refundsRoutes);
+  app.use('/api/v1/customer/support', supportRoutes);
+  app.use('/api/v1/support', publicSupportRoutes);
+  app.use('/api/v1/admin', adminRoutes);
 
   // API Documentation (Swagger).
   if (!appConfig.isProduction || process.env.ENABLE_SWAGGER === 'true') {

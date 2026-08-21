@@ -33,24 +33,32 @@ src/
 
 - **Scaffold**: config, database (Mongoose + optional Redis), middleware, cross-cutting
   services, app/server bootstrap.
-- **modules/**: `auth` (OTP login/resend/logout/phone-link), `legal` (docs + config +
-  admin CRUD), `faq` (list/feedback + admin CRUD), `banners` (banner-by-id with nested
-  product resolution), `onboarding` (pages/status + admin CRUD/reorder/upload), `user`
-  (profile/avatar/password), `addresses` (CRUD + geocoding enrichment), `notifications`
-  (inbox + preferences + push tokens — absorbed 3 legacy controllers mounted under one
-  legacy route). All 10 verified end-to-end against a throwaway local MongoDB.
-- **modules/products`, `modules/categories`**: **schema only** — Mongoose models ported
-  faithfully, but service/controller/routes are deliberately deferred (see below).
+- **Entire customer-backend sub-app** (all of legacy's `src/customer-backend/`): auth, legal,
+  faq, banners, onboarding, user, addresses, notifications, products, categories, cart,
+  orders, payments, coupons, wallet, refunds, invoice, support — all wired into `app.ts`
+  under `/api/v1/customer/*`, tsc-clean, smoke-tested against a throwaway local MongoDB.
+  See [[project_selorg_service_migration]] memory for the full per-module changelog and
+  deliberate deviations from legacy.
+- **admin sub-app, partial** (mounted at `/api/v1/admin/*`): auth/RBAC core (login/logout +
+  login lockout + audit trail, user directory CRUD + email-OTP-verified creation, roles CRUD
+  + templates + import/export + permission-matrix editor, permissions CRUD + matrix view),
+  plus master data (cities/zones/vehicle-types/sku-units CRUD) and store/warehouse config
+  (stores/warehouses CRUD, stats), integrations manager (integration CRUD-lite + webhooks +
+  API keys + request logs + stats, with 7 default integrations auto-seeded on first read),
+  and activity-log viewers (sessions, access-logs, audit-logs — all thin views over the
+  shared AuditLog collection). Staff CRUD and rider master-data are deliberately deferred to
+  the future warehouse/rider sub-app phases (depend on models that don't exist yet). tsc-clean, smoke-tested.
 
 ## Not yet ported
 
-- **Catalog business logic** (`products`/`categories` controllers, ~1300 lines of taxonomy/
-  media-enrichment/dedup utilities in the legacy code) — deferred to its own focused session,
-  see project memory for why.
-- Everything downstream of catalog: cart, orders, payments, coupons, wallet, refunds, search,
-  home/bootstrap/sections/collections/pages, support, delivery, locations, store.
-- Every other legacy sub-app: admin, darkstore, picker, rider, warehouse, finance, logistics,
-  merch, production, vendor, staff, support-chat, hhd.
+- **Rest of admin sub-app**: compliance, fraud, notification campaigns, picker approvals/ops
+  (deferred to picker phase), analytics, admin support-center, system tools/config,
+  applications, app-settings, training-video admin, warehouse Staff CRUD (deferred to
+  warehouse phase), rider master-data (deferred to rider_v2 phase).
+- Customer-backend gaps: paymentRetry, search (~1150 lines), home/bootstrap/sections/pages,
+  support-chat (Socket.IO).
+- Every other legacy sub-app: darkstore, picker, rider, rider_v2_backend, warehouse, finance,
+  logistics, merch, production, vendor, staff, hhd.
 
 ## Notable deliberate differences from the legacy backend
 
