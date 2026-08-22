@@ -10,6 +10,13 @@ import * as masterDataController from './master-data.controller';
 import masterDataRoutes from './master-data.routes';
 import storeWarehouseRoutes from './store-warehouse.routes';
 import integrationRoutes from './integration.routes';
+import platformConfigRoutes from './platform-config.routes';
+import appSettingsRoutes from './app-settings.routes';
+import systemConfigRoutes from './system-config.routes';
+import complianceRoutes from './compliance.routes';
+import fraudRoutes from './fraud.routes';
+import notificationCampaignRoutes from './notification-campaign.routes';
+import analyticsRoutes from './analytics.routes';
 import { sessionsRouter, accessLogsRouter, auditLogsRouter } from './activity-logs.routes';
 import {
   adminLoginSchema,
@@ -100,6 +107,13 @@ protectedRouter.use('/integrations', integrationRoutes);
 protectedRouter.use('/sessions', sessionsRouter);
 protectedRouter.use('/access-logs', accessLogsRouter);
 protectedRouter.use('/audit', auditLogsRouter);
+protectedRouter.use('/platform-config', platformConfigRoutes);
+protectedRouter.use('/app-settings', appSettingsRoutes);
+protectedRouter.use('/system', systemConfigRoutes);
+protectedRouter.use('/compliance', complianceRoutes);
+protectedRouter.use('/fraud', fraudRoutes);
+protectedRouter.use('/notifications', notificationCampaignRoutes);
+protectedRouter.use('/analytics', analyticsRoutes);
 router.use(protectedRouter);
 
 export default router;

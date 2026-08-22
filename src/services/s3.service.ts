@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { randomUUID } from 'crypto';
 
 // Falls back to the default AWS credential provider chain (IAM role, shared config, etc.)
@@ -83,4 +83,14 @@ export function uploadCustomerAvatarImage(userId: string, base64Data: string) {
 
 export function uploadCmsIllustrationImage(base64Data: string, folder = 'cms-images') {
   return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images', folder);
+}
+
+/** Best-effort delete by public bucket URL — silently no-ops if the URL isn't a recognized S3 URL for `bucket`. */
+export async function deleteObjectFromS3ByUrl(url: string | null | undefined, bucket: string): Promise<void> {
+  if (!url) return;
+  const marker = '.amazonaws.com/';
+  const idx = url.indexOf(marker);
+  if (!url.includes(`https://${bucket}.s3`) || idx === -1) return;
+  const key = url.slice(idx + marker.length);
+  await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
 }

@@ -51,6 +51,15 @@ export const PERMISSIONS = Object.freeze({
   RIDER_OPS_CASH_VIEW: 'rider_ops.cash.view',
 
   COMPLIANCE_AUDIT_READ: 'compliance.audit.read',
+
+  COMPLIANCE_READ: 'compliance.read',
+  COMPLIANCE_WRITE: 'compliance.write',
+
+  FRAUD_READ: 'fraud.read',
+  FRAUD_WRITE: 'fraud.write',
+
+  NOTIFICATION_CAMPAIGNS_READ: 'notification_campaigns.read',
+  NOTIFICATION_CAMPAIGNS_WRITE: 'notification_campaigns.write',
 });
 
 /** Default permissions when a JWT has no `permissions` array (legacy tokens). */
