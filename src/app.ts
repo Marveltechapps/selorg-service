@@ -38,6 +38,11 @@ import refundsRoutes from './modules/refunds/refunds.routes';
 import invoiceRoutes from './modules/invoice/invoice.routes';
 import supportRoutes, { publicRouter as publicSupportRoutes } from './modules/support/support.routes';
 import adminRoutes from './modules/admin/admin.routes';
+import riderRoutes from './modules/rider/rider.routes';
+import pickerRoutes, { pickerAdminRouter } from './modules/picker/picker.routes';
+import darkstoreRoutes from './modules/darkstore/darkstore.routes';
+import vendorRoutes from './modules/vendor/vendor.routes';
+import financeRoutes from './modules/finance/finance.routes';
 
 export function createApp() {
   const app = express();
@@ -166,6 +171,12 @@ export function createApp() {
   app.use('/api/v1/customer/support', supportRoutes);
   app.use('/api/v1/support', publicSupportRoutes);
   app.use('/api/v1/admin', adminRoutes);
+  app.use('/api/v1/rider', riderRoutes);
+  app.use('/api/v1/picker', pickerRoutes);
+  app.use('/api/v1/admin/picker', pickerAdminRouter);
+  app.use('/api/v1/darkstore', darkstoreRoutes);
+  app.use('/api/v1/admin/vendor', vendorRoutes);
+  app.use('/api/v1/admin/finance', financeRoutes);
 
   // API Documentation (Swagger).
   if (!appConfig.isProduction || process.env.ENABLE_SWAGGER === 'true') {
