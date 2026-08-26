@@ -22,14 +22,14 @@ import { getConnectionPoolHealth } from './database/mongoose';
 import authRoutes from './modules/auth/auth.routes';
 import legalRoutes, { adminRouter as legalAdminRoutes } from './modules/legal/legal.routes';
 import faqRoutes, { adminRouter as faqAdminRoutes } from './modules/faq/faq.routes';
-import bannersRoutes from './modules/banners/banners.routes';
+import bannersRoutes, { adminRouter as bannersAdminRoutes } from './modules/banners/banners.routes';
 import onboardingRoutes, { adminRouter as onboardingAdminRoutes } from './modules/onboarding/onboarding.routes';
 import userRoutes from './modules/user/user.routes';
 import addressesRoutes from './modules/addresses/addresses.routes';
-import notificationsRoutes from './modules/notifications/notifications.routes';
+import notificationsRoutes, { adminRouter as notificationsAdminRoutes } from './modules/notifications/notifications.routes';
 import productsRoutes from './modules/products/products.routes';
 import couponsRoutes, { adminRouter as couponsAdminRoutes } from './modules/coupons/coupons.routes';
-import categoriesRoutes from './modules/categories/categories.routes';
+import categoriesRoutes, { adminRouter as categoriesAdminRoutes } from './modules/categories/categories.routes';
 import cartRoutes from './modules/cart/cart.routes';
 import orderRoutes from './modules/orders/order.routes';
 import paymentsRoutes from './modules/payments/payments.routes';
@@ -43,6 +43,27 @@ import pickerRoutes, { pickerAdminRouter } from './modules/picker/picker.routes'
 import darkstoreRoutes from './modules/darkstore/darkstore.routes';
 import vendorRoutes from './modules/vendor/vendor.routes';
 import financeRoutes from './modules/finance/finance.routes';
+import homeRoutes, { adminRouter as homeAdminRoutes } from './modules/home/home.routes';
+import sectionsRoutes from './modules/home/sections.routes';
+import staffRoutes from './modules/staff/staff.routes';
+import { riderRouter as supportChatRiderRoutes, adminRouter as supportChatAdminRoutes } from './modules/support-chat/support-chat.routes';
+import hhdRoutes from './modules/hhd/hhd.routes';
+import logisticsRoutes from './modules/logistics/logistics.routes';
+import bootstrapRoutes from './modules/bootstrap/bootstrap.routes';
+import deliveryRoutes from './modules/delivery/delivery.routes';
+import locationsRoutes from './modules/locations/locations.routes';
+import collectionsRoutes, { adminRouter as collectionsAdminRoutes } from './modules/collections/collections.routes';
+import pagesRoutes, { adminRouter as pagesAdminRoutes } from './modules/pages/pages.routes';
+import cmsAdminRoutes from './modules/pages/cms.admin.routes';
+import customerStoreRoutes, { merchAdminRouter as customerMerchAdminRoutes } from './modules/store/store.routes';
+import searchRoutes from './modules/products/search.routes';
+import sharedRoutes from './modules/shared/shared.routes';
+import appConfigRoutes, { adminRouter as appConfigAdminRoutes, cancellationPolicyAdminRouter } from './modules/app-config/app-config.routes';
+import warehouseRoutes from './modules/warehouse/warehouse.routes';
+import paymentApiRoutes from './modules/payments/payment-api.routes';
+import merchRoutes from './modules/merch/merch.routes';
+import productionRoutes from './modules/production/production.routes';
+import { registerEventListeners } from './events/registerListeners';
 
 export function createApp() {
   const app = express();
@@ -153,13 +174,17 @@ export function createApp() {
   app.use('/api/v1/customer/faq', faqRoutes);
   app.use('/api/v1/customer/admin/faq', faqAdminRoutes);
   app.use('/api/v1/customer/banners', bannersRoutes);
+  app.use('/api/v1/customer/admin/banners', bannersAdminRoutes);
   app.use('/api/v1/customer/onboarding', onboardingRoutes);
   app.use('/api/v1/customer/admin/onboarding-pages', onboardingAdminRoutes);
   app.use('/api/v1/customer/user', userRoutes);
   app.use('/api/v1/customer/addresses', addressesRoutes);
   app.use('/api/v1/customer/notifications', notificationsRoutes);
+  app.use('/api/v1/customer/admin/notifications', notificationsAdminRoutes);
+  app.use('/api/v1/customer/sections', sectionsRoutes);
   app.use('/api/v1/customer/products', productsRoutes);
   app.use('/api/v1/customer/categories', categoriesRoutes);
+  app.use('/api/v1/customer/admin/categories', categoriesAdminRoutes);
   app.use('/api/v1/customer/cart', cartRoutes);
   app.use('/api/v1/customer/orders', orderRoutes);
   app.use('/api/v1/customer/orders', invoiceRoutes);
@@ -177,6 +202,37 @@ export function createApp() {
   app.use('/api/v1/darkstore', darkstoreRoutes);
   app.use('/api/v1/admin/vendor', vendorRoutes);
   app.use('/api/v1/admin/finance', financeRoutes);
+
+  // New modules from migration
+  app.use('/api/v1/customer/home', homeRoutes);
+  app.use('/api/v1/customer/admin/home', homeAdminRoutes);
+  app.use('/api/v1/admin/staff', staffRoutes);
+  app.use('/api/v1/rider/support-chat', supportChatRiderRoutes);
+  app.use('/api/v1/admin/support-chat', supportChatAdminRoutes);
+  app.use('/api/v1/hhd', hhdRoutes);
+  app.use('/api/v1/logistics', logisticsRoutes);
+  app.use('/api/v1/customer/bootstrap', bootstrapRoutes);
+  app.use('/api/v1/customer/delivery', deliveryRoutes);
+  app.use('/api/v1/customer/locations', locationsRoutes);
+  app.use('/api/v1/customer/collections', collectionsRoutes);
+  app.use('/api/v1/customer/admin/collections', collectionsAdminRoutes);
+  app.use('/api/v1/customer/pages', pagesRoutes);
+  app.use('/api/v1/customer/admin/pages', pagesAdminRoutes);
+  app.use('/api/v1/customer/admin/cms', cmsAdminRoutes);
+  app.use('/api/v1/customer/store', customerStoreRoutes);
+  app.use('/api/v1/customer/admin/merch', customerMerchAdminRoutes);
+  app.use('/api/v1/customer/admin/cancellation-policies', cancellationPolicyAdminRouter);
+  app.use('/api/v1/customer/search', searchRoutes);
+  app.use('/api/v1/shared', sharedRoutes);
+  app.use('/api/v1/customer/app-config', appConfigRoutes);
+  app.use('/api/v1/customer/admin/app-config', appConfigAdminRoutes);
+  app.use('/api/v1/warehouse', warehouseRoutes);
+  app.use('/api/payment', paymentApiRoutes);
+  app.use('/api/v1/merch', merchRoutes);
+  app.use('/api/v1/production', productionRoutes);
+
+  // Wire domain event listeners
+  registerEventListeners();
 
   // API Documentation (Swagger).
   if (!appConfig.isProduction || process.env.ENABLE_SWAGGER === 'true') {

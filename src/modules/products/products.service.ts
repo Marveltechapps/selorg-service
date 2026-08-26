@@ -59,3 +59,33 @@ export async function getProductDetail(id: string, storeId?: string | null) {
 
   return { product: enrichedProduct, variants, relatedProducts: relatedWithStock };
 }
+
+export async function searchProducts(query: string, options: { page: number; limit: number; category?: string; storeId?: string }) {
+  const { page, limit, category, storeId } = options;
+  const skip = (page - 1) * limit;
+  const filter: Record<string, unknown> = { isActive: true, isSaleable: true, classification: 'Style' };
+  if (category) filter.categoryId = category;
+  if (storeId) {
+    const { StoreInventory } = await import('./store-inventory.model');
+    const available = await StoreInventory.find({ storeId, isAvailable: true, quantity: { $gt: 0 } }).select('productId').lean();
+    filter._id = { $in: available.map((i: any) => i.productId) };
+  }
+  const { rawProducts, total } = await productsRepo.searchProducts(query, filter, skip, limit);
+  const products = await enrichProductsWithVariants(rawProducts as any[], { dedupeProductLines: false });
+  const withStock = await attachLiveSellableStock(products, { storeId: storeId || null });
+  return { products: withStock, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } };
+}
+
+export async function searchSuggestions(query: string) {
+  return productsRepo.searchSuggestions(query, 5);
+}
+
+export async function getTrendingSearches(): Promise<string[]> {
+  try {
+    const { HomeConfig } = await import('../home/home.models');
+    const cfg = await HomeConfig.findOne({ key: 'main' }).select('trendingSearches').lean() as any;
+    return Array.isArray(cfg?.trendingSearches) ? cfg.trendingSearches : [];
+  } catch {
+    return [];
+  }
+}

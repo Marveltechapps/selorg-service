@@ -19,8 +19,11 @@ router.post('/warehouses', storeWarehouseController.createWarehouse);
 router.put('/warehouses/:id', storeWarehouseController.updateWarehouse);
 router.delete('/warehouses/:id', storeWarehouseController.deleteWarehouse);
 
-// Staff CRUD is deliberately NOT ported here — it belongs to the warehouse sub-app
-// (legacy `warehouse/models/Staff` + `warehouse/constants/warehouseScope`), which doesn't
-// exist in selorg-service yet. See project_selorg_service_migration memory.
+// Staff (WarehouseStaff)
+router.get('/staff', storeWarehouseController.listStaff);
+router.get('/staff/:id', storeWarehouseController.getStaff);
+router.post('/staff', storeWarehouseController.createStaff);
+router.put('/staff/:id', storeWarehouseController.updateStaff);
+router.delete('/staff/:id', storeWarehouseController.deleteStaff);
 
 export default router;

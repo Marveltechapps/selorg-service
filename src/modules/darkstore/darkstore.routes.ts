@@ -23,6 +23,8 @@ router.get('/dashboard/refresh', (_req, res) => res.json({ success: true, refres
 router.get('/orders', ctrl.getOrders);
 router.get('/orders/:orderId/action-logs', ctrl.getAlertHistory);
 router.get('/orders/:orderId', ctrl.getOrderById);
+router.get('/orders/:orderId/call-customer', ctrl.getCallCustomerLog);
+router.get('/orders/:orderId/mark-rto', ctrl.getMarkRTOStatus);
 router.post('/orders/:orderId/call-customer', ctrl.callCustomer);
 router.post('/orders/:orderId/mark-rto', ctrl.markRTO);
 router.patch('/orders/:orderId', ctrl.updateOrder);
@@ -51,6 +53,7 @@ router.post('/inventory/bulk-import', ctrl.bulkImportInventory);
 router.get('/inventory/cycle-count', ctrl.getCycleCount);
 router.get('/inventory/cycle-count/report', ctrl.downloadCycleCountReport);
 router.post('/inventory/scan', ctrl.scanItem);
+router.get('/inventory/restock', ctrl.listRestocks);
 router.post('/inventory/restock', ctrl.createRestock);
 router.get('/inventory/audit-log', ctrl.getAuditLog);
 router.post('/inventory/restock-task', ctrl.createRestockTask);
@@ -106,6 +109,7 @@ router.get('/outbound/transfers/:requestId/fulfillment', ctrl.getTransferFulfill
 router.get('/alerts', ctrl.getAlerts);
 router.delete('/alerts/resolved', ctrl.clearResolvedAlerts);
 router.post('/alerts/resolved/clear', ctrl.clearResolvedAlerts);
+router.get('/alerts/debug/ids', ctrl.getAlertsDebugIds);
 router.get('/alerts/:alertId', ctrl.getAlertById);
 router.post('/alerts/:alertId/action', ctrl.performAlertAction);
 

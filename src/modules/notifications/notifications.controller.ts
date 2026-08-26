@@ -142,3 +142,67 @@ export async function removeAllTokens(req: Request, res: Response, next: NextFun
     next(err);
   }
 }
+
+// ── Admin ─────────────────────────────────────────────────────────────────────
+
+export async function adminList(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { Notification } = await import('./notifications.model');
+    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+    const limit = Math.min(100, parseInt(req.query.limit as string, 10) || 20);
+    const { userId, channel, type, read } = req.query as Record<string, string>;
+    const query: Record<string, unknown> = {};
+    if (userId) query.userId = userId;
+    if (channel) query.channel = channel;
+    if (type) query.type = type;
+    if (read !== undefined) query.read = read === 'true';
+    const [items, total] = await Promise.all([
+      Notification.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Notification.countDocuments(query),
+    ]);
+    res.status(200).json({ success: true, data: items, total, page, limit });
+  } catch (err) { next(err); }
+}
+
+export async function adminStats(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { Notification } = await import('./notifications.model');
+    const [total, unread, byChannel] = await Promise.all([
+      Notification.countDocuments(),
+      Notification.countDocuments({ read: false }),
+      Notification.aggregate([{ $group: { _id: '$channel', count: { $sum: 1 } } }]),
+    ]);
+    res.status(200).json({ success: true, data: { total, unread, byChannel } });
+  } catch (err) { next(err); }
+}
+
+export async function adminSend(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { Notification } = await import('./notifications.model');
+    const { userIds, title, body, channel, type, data } = req.body as {
+      userIds: string[]; title: string; body: string; channel?: string; type?: string; data?: unknown;
+    };
+    if (!Array.isArray(userIds) || userIds.length === 0) {
+      throw AppError.badRequest('userIds array is required');
+    }
+    const docs = userIds.map((uid) => ({
+      userId: uid,
+      title,
+      body,
+      channel: channel || 'in_app',
+      type: type || 'generic',
+      data: data || {},
+      read: false,
+    }));
+    const created = await Notification.insertMany(docs);
+    res.status(201).json({ success: true, data: { count: created.length } });
+  } catch (err) { next(err); }
+}
+
+export async function adminRemove(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { Notification } = await import('./notifications.model');
+    await Notification.findByIdAndDelete(req.params.id);
+    res.status(200).json({ success: true, message: 'Notification deleted' });
+  } catch (err) { next(err); }
+}

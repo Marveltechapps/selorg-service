@@ -1218,3 +1218,196 @@ export async function resolvePaymentContextFromGatewayResponse(userId: string, r
   if (!payment) return { error: 'Payment session not found for txnId' };
   return { orderId: String(payment.orderId), txnId };
 }
+
+// ─── Standalone payment (no customer_orders row) ──────────────────────────────
+
+function standaloneInitiateEnabled(): boolean {
+  const flag = String(process.env.PAYMENT_STANDALONE_INITIATE || '').trim().toLowerCase();
+  return flag === 'true' || flag === '1' || process.env.NODE_ENV !== 'production';
+}
+
+type CreateStandaloneSessionInput = {
+  externalOrderRef: string;
+  amountInr: number;
+  consumerEmailId?: string;
+  consumerMobileNo?: string;
+  platform?: string;
+  algo?: string;
+  paymentMode?: string;
+};
+
+/** Create a Worldline payment session that is not tied to a customer_orders row.
+ *  Enabled only when PAYMENT_STANDALONE_INITIATE=true or NODE_ENV !== production. */
+export async function createStandalonePaymentSession(
+  userId: string,
+  { externalOrderRef, amountInr, consumerEmailId, consumerMobileNo, platform = 'android', algo, paymentMode }: CreateStandaloneSessionInput,
+): Promise<{ error: string } | { data: Record<string, unknown> }> {
+  if (!isEnabled()) return { error: 'Worldline payment is not enabled' };
+  warnWorldlineMerchantEnvMismatchOnce();
+  if (!standaloneInitiateEnabled()) {
+    return { error: 'Standalone payment initiate is disabled. Set PAYMENT_STANDALONE_INITIATE=true or run with NODE_ENV!=production' };
+  }
+
+  const ref = String(externalOrderRef || '').trim();
+  if (!ref) return { error: 'orderId (client reference) is required' };
+
+  const uidRaw = userId != null ? String(userId).trim() : '';
+  if (!uidRaw || !mongoose.Types.ObjectId.isValid(uidRaw)) return { error: 'Authenticated user id is required' };
+  const userOid = new mongoose.Types.ObjectId(uidRaw);
+
+  const normalizedPlatform = normalizePlatform(platform);
+  if (!normalizedPlatform) return { error: 'platform must be android, ios, or web' };
+
+  const deviceId = deviceIdForPlatform(normalizedPlatform, algo);
+  if (!deviceId) return { error: 'Unable to determine deviceId for platform' };
+
+  const merchantId = trimEnv(process.env.WORLDLINE_MERCHANT_ID || process.env.WORLDLINE_MERCHANT_CODE);
+  const schemeCode = trimEnv(process.env.WORLDLINE_SCHEME_CODE) || 'FIRST';
+  const salt = trimEnv(process.env.WORLDLINE_SALT);
+  const returnUrl = resolveReturnUrlForPlatform(normalizedPlatform, logger);
+  if (!merchantId || !salt || !returnUrl) return { error: 'Worldline configuration incomplete' };
+
+  const amount = Number(amountInr);
+  const { min, max } = getAmountLimits();
+  if (!(amount >= min && amount <= max)) return { error: worldlineAmountRangeError(amount, min, max) };
+
+  const amountStr = formatWorldlineTxnAmount(amount);
+  const syntheticOrderId = syntheticOrderObjectIdForExternalRef(ref, uidRaw);
+
+  const latestAttempt = await WorldlinePayment.findOne({
+    standaloneCheckout: true,
+    externalOrderRef: ref,
+    userId: userOid,
+    platform: normalizedPlatform,
+  }).sort({ attemptNo: -1 });
+
+  let attemptNo = 1;
+  let txnId = '';
+  let shouldCreateNew = true;
+
+  if (latestAttempt) {
+    const isExpired = latestAttempt.sessionExpiresAt && new Date() > (latestAttempt.sessionExpiresAt as unknown as Date);
+    if (!isTerminal(latestAttempt.status) && !isExpired) {
+      txnId = latestAttempt.txnId;
+      attemptNo = latestAttempt.attemptNo;
+      shouldCreateNew = false;
+    } else {
+      attemptNo = latestAttempt.attemptNo + 1;
+    }
+  }
+
+  if (shouldCreateNew) {
+    txnId = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${attemptNo}`;
+  }
+
+  const consumerId = uidRaw.slice(-20);
+  const mobileForHash = consumerMobileNo ? String(consumerMobileNo).trim() : '';
+  const emailForHash = consumerEmailId ? String(consumerEmailId).trim() : '';
+
+  const token = computeToken({ merchantId, txnId, totalAmount: amountStr, consumerId, consumerMobileNo: mobileForHash, consumerEmailId: emailForHash, salt, deviceId });
+  const resolvedPaymentMode = canonicalizePaynimoPaymentMode(paymentMode);
+  const idempotencyKey = `worldline:standalone:${uidRaw}:${ref}:${normalizedPlatform}:${attemptNo}`;
+
+  const sessionPayload = {
+    features: { enableAbortResponse: true, enableExpressPay: true, enableInstrumentDeRegistration: true, enableMerTxnDetails: true },
+    consumerData: {
+      deviceId, token, returnUrl, paymentMode: resolvedPaymentMode, merchantId, currency: 'INR',
+      consumerId, consumerMobileNo: mobileForHash, consumerEmailId: emailForHash, txnId, totalAmount: amountStr,
+      items: [{ itemId: schemeCode, amount: amountStr, comAmt: '0.00' }],
+      customStyle: { PRIMARY_COLOR_CODE: '#034703', SECONDARY_COLOR_CODE: '#FFFFFF', BUTTON_COLOR_CODE_1: '#034703', BUTTON_COLOR_CODE_2: '#FFFFFF' },
+    },
+  };
+
+  const sessionExpiresAt = new Date(Date.now() + 30 * 60 * 1000);
+
+  const doc = await WorldlinePayment.findOneAndUpdate(
+    { orderId: syntheticOrderId, attemptNo },
+    {
+      $set: { token, txnId, deviceId, amountInr: amount, status: 'created', sessionExpiresAt, rawSessionRequest: sessionPayload, standaloneCheckout: true, externalOrderRef: ref },
+      $setOnInsert: { userId: userOid, orderId: syntheticOrderId, idempotencyKey, merchantId, schemeCode, platform: normalizedPlatform, attemptNo },
+    },
+    { upsert: true, new: true },
+  ).lean();
+
+  logger.info('Worldline standalone session', { externalOrderRef: ref, internalOrderId: String(syntheticOrderId), txnId: doc!.txnId, attemptNo: doc!.attemptNo });
+
+  return {
+    data: {
+      paymentId: String(doc!._id),
+      clientOrderRef: ref,
+      orderId: String(syntheticOrderId),
+      txnId: doc!.txnId,
+      attemptNo: doc!.attemptNo,
+      hashAlgo: resolveWorldlineHashAlgo(algo),
+      sessionPayload,
+    },
+  };
+}
+
+/** Get standalone payment status by external order reference (client-side orderId). */
+export async function getStandalonePaymentStatus(
+  externalOrderRef: string,
+  userId: string,
+): Promise<{ error: string } | { data: Record<string, unknown> }> {
+  const ref = String(externalOrderRef || '').trim();
+  if (!ref) return { error: 'orderId is required' };
+
+  const uidRaw = userId != null ? String(userId).trim() : '';
+  if (!uidRaw || !mongoose.Types.ObjectId.isValid(uidRaw)) return { error: 'Authenticated user id is required' };
+  const userOid = new mongoose.Types.ObjectId(uidRaw);
+
+  const payments = (await WorldlinePayment.find({ standaloneCheckout: true, externalOrderRef: ref, userId: userOid }).sort({ attemptNo: -1 })) as unknown as PaymentDoc[];
+  const payment = payments[0];
+
+  let uiState = 'WAITING_FOR_PAYMENT';
+  let recommendedAction = 'CREATE_SESSION';
+
+  if (payment) {
+    const isExpired = payment.sessionExpiresAt && new Date() > (payment.sessionExpiresAt as unknown as Date);
+    if (payment.status === 'success' && payment.verificationError === 'none') {
+      uiState = 'PAID'; recommendedAction = 'NONE';
+    } else if (payment.status === 'pending') {
+      uiState = 'PENDING_VERIFICATION'; recommendedAction = 'POLL_STATUS';
+    } else if (payment.status === 'unknown') {
+      uiState = 'UNKNOWN'; recommendedAction = 'CONTACT_SUPPORT';
+    } else if (isTerminal(payment.status) || isExpired) {
+      uiState = 'RETRY_AVAILABLE'; recommendedAction = 'RETRY_PAYMENT';
+    } else if (payment.status === 'created' || payment.status === 'initiated') {
+      uiState = 'WAITING_FOR_PAYMENT'; recommendedAction = 'OPEN_GATEWAY';
+    } else if (payment.status === 'failed') {
+      uiState = 'FAILED'; recommendedAction = 'RETRY_PAYMENT';
+    } else if (payment.status === 'cancelled') {
+      uiState = 'RETRY_AVAILABLE'; recommendedAction = 'RETRY_PAYMENT';
+    }
+  }
+
+  return {
+    data: {
+      clientOrderRef: ref,
+      orderId: payment ? String(payment.orderId) : null,
+      uiState,
+      recommendedAction,
+      paymentOutcome: resolvePaymentOutcome(payment),
+      latestPayment: payment
+        ? {
+            txnId: payment.txnId,
+            attemptNo: (payment as unknown as { attemptNo: number }).attemptNo,
+            status: payment.status,
+            statusCode: payment.statusCode,
+            statusMessage: payment.statusMessage,
+            verificationError: payment.verificationError,
+            isExpired: !!(payment.sessionExpiresAt && new Date() > (payment.sessionExpiresAt as unknown as Date)),
+            updatedAt: (payment as unknown as { updatedAt: Date }).updatedAt,
+          }
+        : null,
+      allAttempts: payments.map((p) => ({
+        txnId: p.txnId,
+        attemptNo: (p as unknown as { attemptNo: number }).attemptNo,
+        status: p.status,
+        statusCode: p.statusCode,
+        verificationError: p.verificationError,
+        createdAt: (p as unknown as { createdAt: Date }).createdAt,
+      })),
+    },
+  };
+}

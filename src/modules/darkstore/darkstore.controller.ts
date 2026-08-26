@@ -859,3 +859,19 @@ export async function getLogisticsOrderTracking(req: Request, res: Response, nex
 export async function getLogisticsEstimate(req: Request, res: Response, next: NextFunction): Promise<void> {
   try { res.json(ResponseFormatter.success({ estimate: null, storeId: storeId(req) })); } catch (err) { next(err); }
 }
+
+export async function getCallCustomerLog(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try { res.json(ResponseFormatter.success({ orderId: req.params.orderId, logs: [] })); } catch (err) { next(err); }
+}
+
+export async function getMarkRTOStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try { res.json(ResponseFormatter.success({ orderId: req.params.orderId, rto: false })); } catch (err) { next(err); }
+}
+
+export async function listRestocks(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try { res.json(ResponseFormatter.success([])); } catch (err) { next(err); }
+}
+
+export async function getAlertsDebugIds(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try { res.json(ResponseFormatter.success({ alertIds: [] })); } catch (err) { next(err); }
+}

@@ -18,6 +18,12 @@ export interface CustomerAuthUser {
   profile?: Record<string, unknown>;
 }
 
+export interface HHDAuthUser {
+  id: string;
+  mobile: string;
+  role: string;
+}
+
 declare global {
   namespace Express {
     interface Request {
@@ -26,6 +32,8 @@ declare global {
       user?: AdminAuthUser;
       /** Set by middleware/auth.middleware.ts `authenticateCustomer` / `optionalCustomerAuth`. */
       customer?: CustomerAuthUser;
+      /** Set by hhd.auth.middleware.ts `protect` (HHD device JWT). */
+      hhdUser?: HHDAuthUser;
       rawBody?: Buffer;
     }
   }
