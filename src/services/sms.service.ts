@@ -455,24 +455,34 @@ export async function sendOtpSms(phone: string, otp: string, otpExpiryMinutes = 
   lastSmsResult = null;
 
   try {
+    let attempted: SmsResult | null = null;
+
     const cfg = loadOtpConfig();
     if (cfg.smsVendorUrl) {
       const r = await sendViaConfigSms(trimmed, otp);
       if (r.sent) return r;
+      attempted = r;
     }
     if (getMsg91Config().authKey) {
       const r = await sendViaMsg91(trimmed, otp, otpExpiryMinutes);
       if (r.sent) return r;
+      attempted = r;
     }
     if (getFast2SmsConfig().apiKey) {
       const r = await sendViaFast2SMS(trimmed, otp);
       if (r.sent) return r;
+      attempted = r;
     }
     const twilioCfg = getTwilioConfig();
     if (twilioCfg.accountSid && twilioCfg.authToken && twilioCfg.phoneNumber) {
       const r = await sendViaTwilio(trimmed, otp);
       if (r.sent) return r;
+      attempted = r;
     }
+    // A provider was configured and actually tried — surface its real failure reason
+    // instead of the misleading "not configured" message below.
+    if (attempted) return attempted;
+
     logger.info(`[SMS] No provider configured — OTP for ${trimmed}: ${otp}`);
     return {
       sent: false,

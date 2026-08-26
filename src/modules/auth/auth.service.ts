@@ -112,6 +112,14 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
 
     const otp = generateOtp(4);
     logger.info(`[sendOtp] Generated email OTP for ${normalizedEmail}`);
+    // Resend/SMTP reporting "sent" only means the provider accepted the message — it can
+    // still land in spam or bounce from an unverified sender domain with no error surfaced
+    // here. Print the code in non-production so local testing never depends on that actually
+    // reaching the inbox (mirrors the phone path).
+    const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
+    if (devFallback) {
+      logger.info(`[DEV] ${appConfig.customerAppName} OTP for ${normalizedEmail} (email): ${otp}`);
+    }
     const sessionId = await authRepo.createOtpSession({
       email: normalizedEmail,
       otp,
@@ -120,8 +128,11 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     });
 
     const providerResult = await deliverOtpToEmail(normalizedEmail, otp);
-    if (!providerResult.sent) {
+    if (!providerResult.sent && !devFallback) {
       throw new AppError(providerResult.message || 'Failed to send OTP email. Please try again.', 500, 'EMAIL_PROVIDER_ERROR');
+    }
+    if (!providerResult.sent) {
+      logger.warn(`[DEV] Email OTP delivery failed for ${normalizedEmail} — proceeding anyway: ${providerResult.message || 'unknown error'}`);
     }
     return { sessionId, channel: providerResult.channel || 'email', resendCooldownSeconds: appConfig.otp.resendCooldownSeconds };
   }
@@ -132,10 +143,24 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
 
   const otp = pickTestOtp(digits) || generateOtp(4);
   logger.info(`[sendOtp] Generated OTP for ${digits}`);
+  // Twilio's API only confirms the message was *queued*, not delivered — a WhatsApp
+  // sandbox number that hasn't opted in (sent "join <code>") silently never receives
+  // it, with no error surfaced here. Print the code in non-production so local/dev
+  // testing doesn't depend on that delivery actually working, mirroring the email path.
+  if (appConfig.otp.devMode || !appConfig.isProduction) {
+    logger.info(`[DEV] ${appConfig.customerAppName} OTP for ${digits} (${channel}): ${otp}`);
+  }
 
   const providerResult = await deliverOtpToPhone(digits, otp, channel);
+  const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
   if (!providerResult.sent) {
-    throw new AppError(providerResult.message || 'Failed to send OTP', 500, 'OTP_PROVIDER_ERROR');
+    if (!devFallback) {
+      throw new AppError(providerResult.message || 'Failed to send OTP', 500, 'OTP_PROVIDER_ERROR');
+    }
+    // Non-production: an unconfigured/misconfigured SMS/WhatsApp gateway (missing Twilio geo
+    // permissions, unjoined WhatsApp sandbox, etc.) shouldn't block local testing — the code
+    // was already printed above, so create the session anyway instead of hard-failing.
+    logger.warn(`[DEV] OTP delivery failed for ${digits} (${channel}) — proceeding anyway: ${providerResult.message || 'unknown error'}`);
   }
 
   const deliveredChannel = providerResult.channel || (channel === 'whatsapp' ? 'whatsapp' : 'sms');
