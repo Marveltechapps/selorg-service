@@ -35,12 +35,41 @@ export class ResponseFormatter {
     return { success: true, message, data: items, error: null, pagination, timestamp: new Date().toISOString() };
   }
 
-  static error(message: string, statusCode = 500, details?: unknown): ApiErrorResponse {
+  /** Broad category per HTTP status — the `title` field of the error object. */
+  static readonly STATUS_TITLES: Record<number, string> = {
+    400: 'Bad Request',
+    401: 'Unauthorized',
+    403: 'Forbidden',
+    404: 'Not Found',
+    409: 'Conflict',
+    422: 'Validation Error',
+    429: 'Too Many Requests',
+    500: 'An unexpected error occurred',
+    502: 'An error occurred while communicating with an upstream service',
+    503: 'Service Unavailable',
+  };
+
+  static error(
+    message: string,
+    statusCode = 500,
+    details?: unknown,
+    opts: { appCode?: string; title?: string } = {},
+  ): ApiErrorResponse {
+    const title = opts.title || ResponseFormatter.STATUS_TITLES[statusCode] || 'Error';
+    // 5xx `message` may leak internals — never expose it as `detail`.
+    const detail = statusCode >= 500 ? undefined : message;
     return {
       success: false,
       message,
       data: null,
-      error: { code: statusCode, message, details: details ?? null },
+      error: {
+        code: statusCode,
+        ...(opts.appCode ? { appCode: opts.appCode } : {}),
+        title,
+        message,
+        ...(detail ? { detail } : {}),
+        details: details ?? null,
+      },
       pagination: null,
       timestamp: new Date().toISOString(),
     };
@@ -54,7 +83,14 @@ export class ResponseFormatter {
       success: false,
       message,
       data: null,
-      error: { code: 422, message: 'Validation Error', details: validationErrors },
+      error: {
+        code: 422,
+        appCode: 'VALIDATION_ERROR',
+        title: 'Validation Error',
+        message,
+        detail: message,
+        details: validationErrors,
+      },
       pagination: null,
       timestamp: new Date().toISOString(),
     };

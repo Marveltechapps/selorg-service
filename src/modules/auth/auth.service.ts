@@ -77,7 +77,15 @@ async function deliverOtpToPhone(digits: string, otp: string, channel: string): 
 async function deliverOtpToEmail(email: string, otp: string): Promise<OtpDeliveryResult> {
   const expireMinutes = Math.max(1, Math.floor(appConfig.otp.ttlSeconds / 60));
   if (isEmailConfigured()) {
-    const result = await sendOtpEmail({ to: email, otp, expiresInMinutes: expireMinutes, appName: appConfig.customerAppName });
+    const result = await sendOtpEmail({
+      to: email,
+      otp,
+      expiresInMinutes: expireMinutes,
+      appName: appConfig.customerAppName,
+      // Resend rewrites this to the account's verified sender; the display name
+      // is preserved. `CUSTOMER_EMAIL_FROM` keeps it as "Selorg" not "Selorg Admin".
+      from: process.env.CUSTOMER_EMAIL_FROM || process.env.EMAIL_FROM,
+    });
     return { sent: result.sent, channel: result.channel || 'email', provider: result.provider, message: result.userMessage || result.internalError };
   }
   if (appConfig.otp.devMode || !appConfig.isProduction) {
@@ -92,6 +100,58 @@ export interface SendOtpParams {
   email?: string;
   channel?: string;
   preferredChannel?: string;
+  /**
+   * 'login'  -> reject if no customer exists for this phone/email (USER_NOT_FOUND).
+   * 'signup' -> proceed; the account is created on verify.
+   * undefined -> legacy auto-upsert behaviour.
+   */
+  intent?: 'login' | 'signup';
+}
+
+const NO_ACCOUNT_MESSAGE = 'No account found. Please sign up first.';
+
+// How long the API waits for the OTP provider before responding anyway. If the
+// gateway answers within this window with a hard failure we surface it; otherwise
+// the response returns immediately and delivery finishes in the background. This
+// is what stops the app sitting on a spinner for 1-2 minutes when a gateway is slow.
+const OTP_DELIVERY_WAIT_MS = Math.max(
+  1000,
+  Math.min(8000, parseInt(process.env.OTP_DELIVERY_WAIT_MS || '3500', 10)),
+);
+
+interface RacedDelivery {
+  /** true only when the provider settled within OTP_DELIVERY_WAIT_MS. */
+  settled: boolean;
+  result?: OtpDeliveryResult;
+}
+
+/**
+ * Starts OTP delivery, races it against OTP_DELIVERY_WAIT_MS, and always keeps the
+ * delivery promise alive in the background (with logging) regardless of the race.
+ */
+function raceOtpDelivery(
+  label: string,
+  target: string,
+  start: () => Promise<OtpDeliveryResult>,
+): Promise<RacedDelivery> {
+  const delivery = start();
+  // Background completion + logging — never throws out of here.
+  void delivery
+    .then((r) => {
+      if (r.sent) {
+        logger.info(`[OTP] ${label} delivered to ${target} via ${r.provider || r.channel || 'provider'}`);
+      } else {
+        logger.warn(`[OTP] ${label} delivery to ${target} failed: ${r.message || 'unknown error'}`);
+      }
+    })
+    .catch((e) => logger.error(`[OTP] ${label} delivery to ${target} threw: ${(e as Error)?.message}`));
+
+  return Promise.race<RacedDelivery>([
+    delivery.then((result) => ({ settled: true, result })),
+    new Promise<RacedDelivery>((resolve) =>
+      setTimeout(() => resolve({ settled: false }), OTP_DELIVERY_WAIT_MS),
+    ),
+  ]);
 }
 export interface SendOtpResult {
   sessionId: string;
@@ -106,6 +166,21 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
   if (params.email || channel === 'email') {
     const normalizedEmail = normalizeEmail(params.email || '');
     if (!normalizedEmail) throw AppError.badRequest('Valid email address required');
+
+    if (params.intent === 'login' || params.intent === 'signup') {
+      const existing = await authRepo.findCustomerByEmail(normalizedEmail);
+      if (params.intent === 'login' && !existing) {
+        throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
+      }
+      if (params.intent === 'signup' && existing) {
+        throw new AppError(
+          'An account with this email already exists. Please log in.',
+          409,
+          'EMAIL_EXISTS',
+        );
+      }
+    }
+
     if (!isEmailConfigured() && !(appConfig.otp.devMode || !appConfig.isProduction)) {
       throw new AppError('Email OTP is not configured on the server. Please use Mobile or WhatsApp login.', 503, 'EMAIL_NOT_CONFIGURED');
     }
@@ -124,22 +199,40 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
       email: normalizedEmail,
       otp,
       channel: 'email',
+      intent: params.intent,
       ttlSeconds: appConfig.otp.ttlSeconds,
     });
 
-    const providerResult = await deliverOtpToEmail(normalizedEmail, otp);
-    if (!providerResult.sent && !devFallback) {
-      throw new AppError(providerResult.message || 'Failed to send OTP email. Please try again.', 500, 'EMAIL_PROVIDER_ERROR');
+    // Don't block the response on SMTP/Resend — deliver in the background and only
+    // surface an error if the provider fails *fast* (within OTP_DELIVERY_WAIT_MS).
+    const raced = await raceOtpDelivery('Email OTP', normalizedEmail, () => deliverOtpToEmail(normalizedEmail, otp));
+    if (raced.settled && !raced.result?.sent && !devFallback) {
+      throw new AppError(raced.result?.message || 'Failed to send OTP email. Please try again.', 502, 'EMAIL_PROVIDER_ERROR');
     }
-    if (!providerResult.sent) {
-      logger.warn(`[DEV] Email OTP delivery failed for ${normalizedEmail} — proceeding anyway: ${providerResult.message || 'unknown error'}`);
-    }
-    return { sessionId, channel: providerResult.channel || 'email', resendCooldownSeconds: appConfig.otp.resendCooldownSeconds };
+    return {
+      sessionId,
+      channel: raced.result?.channel || 'email',
+      resendCooldownSeconds: appConfig.otp.resendCooldownSeconds,
+    };
   }
 
   if (!params.phoneNumber) throw AppError.badRequest('phoneNumber or email required');
   const digits = normalizePhone(params.phoneNumber);
   if (digits.length !== 10 || /^0+$/.test(digits)) throw AppError.badRequest('phoneNumber must be exactly 10 digits');
+
+  if (params.intent === 'login' || params.intent === 'signup') {
+    const existing = await authRepo.findCustomerByPhone(digits);
+    if (params.intent === 'login' && !existing) {
+      throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
+    }
+    if (params.intent === 'signup' && existing) {
+      throw new AppError(
+        'An account with this phone number already exists. Please log in.',
+        409,
+        'PHONE_EXISTS',
+      );
+    }
+  }
 
   const otp = pickTestOtp(digits) || generateOtp(4);
   logger.info(`[sendOtp] Generated OTP for ${digits}`);
@@ -151,28 +244,34 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     logger.info(`[DEV] ${appConfig.customerAppName} OTP for ${digits} (${channel}): ${otp}`);
   }
 
-  const providerResult = await deliverOtpToPhone(digits, otp, channel);
   const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
-  if (!providerResult.sent) {
-    if (!devFallback) {
-      throw new AppError(providerResult.message || 'Failed to send OTP', 500, 'OTP_PROVIDER_ERROR');
-    }
-    // Non-production: an unconfigured/misconfigured SMS/WhatsApp gateway (missing Twilio geo
-    // permissions, unjoined WhatsApp sandbox, etc.) shouldn't block local testing — the code
-    // was already printed above, so create the session anyway instead of hard-failing.
-    logger.warn(`[DEV] OTP delivery failed for ${digits} (${channel}) — proceeding anyway: ${providerResult.message || 'unknown error'}`);
-  }
+  const deliveredChannel = channel === 'whatsapp' ? 'whatsapp' : 'sms';
 
-  const deliveredChannel = providerResult.channel || (channel === 'whatsapp' ? 'whatsapp' : 'sms');
+  // Create the session first so the client gets a sessionId back straight away,
+  // then deliver the code in the background. A slow SMS gateway no longer keeps
+  // the app waiting on a spinner for a minute or two.
   const sessionId = await authRepo.createOtpSession({
     phoneNumber: digits,
     otp,
     channel: deliveredChannel,
-    providerResponseId: providerResult.provider,
+    intent: params.intent,
     ttlSeconds: appConfig.otp.ttlSeconds,
   });
 
-  return { sessionId, channel: deliveredChannel, resendCooldownSeconds: appConfig.otp.resendCooldownSeconds };
+  const raced = await raceOtpDelivery(
+    `${deliveredChannel.toUpperCase()} OTP`,
+    digits,
+    () => deliverOtpToPhone(digits, otp, channel),
+  );
+  if (raced.settled && !raced.result?.sent && !devFallback) {
+    throw new AppError(raced.result?.message || 'Failed to send OTP', 502, 'OTP_PROVIDER_ERROR');
+  }
+
+  return {
+    sessionId,
+    channel: raced.result?.channel || deliveredChannel,
+    resendCooldownSeconds: appConfig.otp.resendCooldownSeconds,
+  };
 }
 
 export interface VerifyOtpResult {
@@ -194,6 +293,25 @@ export async function verifyOtp(
   }
   if (session.verified) throw AppError.badRequest('OTP already used');
   if (session.otpExpiresAt && session.otpExpiresAt < new Date()) throw AppError.badRequest('OTP expired');
+
+  // Enforce the session's intent against current DB state.
+  if (session.intent === 'login' || session.intent === 'signup') {
+    const existing = session.email
+      ? await authRepo.findCustomerByEmail(session.email)
+      : session.phoneNumber
+      ? await authRepo.findCustomerByPhone(session.phoneNumber)
+      : null;
+    if (session.intent === 'login' && !existing) {
+      throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
+    }
+    if (session.intent === 'signup' && existing) {
+      throw new AppError(
+        `An account with this ${session.email ? 'email' : 'phone number'} already exists. Please log in.`,
+        409,
+        session.email ? 'EMAIL_EXISTS' : 'PHONE_EXISTS',
+      );
+    }
+  }
 
   await checkOtpAttempt(session, otp);
 
@@ -278,21 +396,30 @@ export async function resendOtp(sessionId: string, requesterId?: string): Promis
       ? (pickTestOtp(normalizePhone(session.phoneNumber)) as string)
       : generateOtp(4);
 
-  const providerResult =
-    channel === 'email' && session.email
-      ? await deliverOtpToEmail(session.email, otp)
-      : await deliverOtpToPhone(normalizePhone(session.phoneNumber || ''), otp, channel);
+  const isEmail = channel === 'email' && !!session.email;
+  const target = isEmail ? session.email! : normalizePhone(session.phoneNumber || '');
+  const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
 
-  if (!providerResult.sent) {
-    throw new AppError(providerResult.message || 'Failed to resend OTP', 500, 'OTP_PROVIDER_ERROR');
-  }
-
+  // Persist the new code first, then deliver in the background (same as sendOtp)
+  // so a slow gateway can't hang the resend request.
   session.otpHash = hashOtp(otp);
   session.otpSentAt = new Date();
   session.otpExpiresAt = getOtpExpiryDate(appConfig.otp.ttlSeconds);
   session.resendCount = (session.resendCount || 0) + 1;
-  if (providerResult.channel) session.channel = providerResult.channel;
   await session.save();
+
+  const raced = await raceOtpDelivery(
+    isEmail ? 'Email OTP (resend)' : 'SMS OTP (resend)',
+    target,
+    () => (isEmail ? deliverOtpToEmail(session.email!, otp) : deliverOtpToPhone(target, otp, channel)),
+  );
+  if (raced.settled && !raced.result?.sent && !devFallback) {
+    throw new AppError(raced.result?.message || 'Failed to resend OTP', 502, 'OTP_PROVIDER_ERROR');
+  }
+  if (raced.result?.channel && raced.result.channel !== session.channel) {
+    session.channel = raced.result.channel;
+    await session.save();
+  }
 
   return { channel: session.channel, resendCooldownSeconds: appConfig.otp.resendCooldownSeconds };
 }
@@ -323,23 +450,30 @@ export async function sendLinkPhoneOtp(
   if (taken) throw new AppError('This phone number is already linked to another account', 409, 'PHONE_IN_USE');
 
   const otp = pickTestOtp(digits) || generateOtp(4);
-  const providerResult = await deliverOtpToPhone(digits, otp, channel);
-  if (!providerResult.sent) {
-    throw new AppError(providerResult.message || 'Failed to send OTP', 500, 'OTP_PROVIDER_ERROR');
-  }
+  const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
+  const deliveredChannel = channel === 'whatsapp' ? 'whatsapp' : 'sms';
 
-  const deliveredChannel = providerResult.channel || (channel === 'whatsapp' ? 'whatsapp' : 'sms');
   const sessionId = await authRepo.createOtpSession({
     phoneNumber: digits,
     otp,
     channel: deliveredChannel,
-    providerResponseId: providerResult.provider,
     purpose: 'link_phone',
     userId: customerId,
     ttlSeconds: appConfig.otp.ttlSeconds,
   });
 
-  return { sessionId, channel: deliveredChannel, resendCooldownSeconds: appConfig.otp.resendCooldownSeconds };
+  const raced = await raceOtpDelivery(`${deliveredChannel.toUpperCase()} OTP (link-phone)`, digits, () =>
+    deliverOtpToPhone(digits, otp, channel),
+  );
+  if (raced.settled && !raced.result?.sent && !devFallback) {
+    throw new AppError(raced.result?.message || 'Failed to send OTP', 502, 'OTP_PROVIDER_ERROR');
+  }
+
+  return {
+    sessionId,
+    channel: raced.result?.channel || deliveredChannel,
+    resendCooldownSeconds: appConfig.otp.resendCooldownSeconds,
+  };
 }
 
 export async function verifyLinkPhoneOtp(customerId: string, sessionId: string, otp: string) {

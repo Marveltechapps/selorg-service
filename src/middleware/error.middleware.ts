@@ -90,7 +90,13 @@ export function errorHandlerMiddleware(err: Error, req: Request, res: Response, 
     details = { stack: err.stack, name: err.name, ...(err instanceof AppError && err.details ? { validationDetails: err.details } : {}) };
   }
 
-  res.status(statusCode).json(ResponseFormatter.error(message, statusCode, details));
+  // Surface the machine-readable AppError code (e.g. USER_NOT_FOUND) so clients
+  // can branch on it — the human `message` alone isn't stable enough to match on.
+  const appCode = err instanceof AppError ? err.code : undefined;
+
+  res
+    .status(statusCode)
+    .json(ResponseFormatter.error(message, statusCode, details, { appCode }));
 }
 
 /** 404 handler. Register after all routes, before errorHandlerMiddleware. */
@@ -130,19 +136,44 @@ export function apiEnvelopeMiddleware(req: Request, res: Response, next: NextFun
     }
     if (typeof body === 'object') {
       const record = body as Record<string, unknown>;
+      const errorField = record.error;
+      const errorObj =
+        typeof errorField === 'object' && errorField !== null
+          ? (errorField as Record<string, unknown>)
+          : undefined;
+
+      // Extract a machine-readable code from wherever a hand-written response put it.
+      const pickAppCode = (): string | undefined => {
+        const c =
+          errorObj?.appCode ??
+          (typeof errorObj?.code === 'string' ? errorObj.code : undefined) ??
+          (typeof record.code === 'string' ? record.code : undefined) ??
+          (typeof record.appCode === 'string' ? record.appCode : undefined);
+        return typeof c === 'string' && c ? c : undefined;
+      };
+
+      const pickMessage = (): string =>
+        (typeof record.message === 'string' && record.message.trim()) ||
+        (errorObj && typeof errorObj.message === 'string' && errorObj.message.trim()) ||
+        (typeof errorField === 'string' && errorField.trim() && errorField !== 'Bad Request' && errorField.trim()) ||
+        (status >= 500 ? 'An unexpected error occurred' : 'Request failed');
+
       if (Object.prototype.hasOwnProperty.call(record, 'success')) {
+        // Already-standard error envelopes (carry error.title) pass through as-is.
+        if (record.success === false && status >= 400 && !(errorObj && errorObj.title)) {
+          const normalized = ResponseFormatter.error(pickMessage(), status, errorObj?.details ?? record.details ?? null, {
+            appCode: pickAppCode(),
+          });
+          if (record.data != null) (normalized as unknown as Record<string, unknown>).data = record.data;
+          return originalJson(normalized);
+        }
         return originalJson(body);
       }
+
       if (status >= 400) {
-        const errorField = record.error;
-        const msg =
-          (typeof record.message === 'string' && record.message.trim() && record.message.trim()) ||
-          (typeof errorField === 'object' && errorField !== null && (errorField as Record<string, unknown>).message
-            ? String((errorField as Record<string, unknown>).message)
-            : null) ||
-          (typeof errorField === 'string' && errorField.trim() && errorField !== 'Bad Request' && errorField.trim()) ||
-          'Request failed';
-        return originalJson(ResponseFormatter.error(msg, status));
+        return originalJson(
+          ResponseFormatter.error(pickMessage(), status, record.details ?? null, { appCode: pickAppCode() }),
+        );
       }
       return originalJson(ResponseFormatter.success(body, 'Success'));
     }

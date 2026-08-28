@@ -104,6 +104,8 @@ export interface IOtpSession extends Document {
   verified: boolean;
   verifiedAt: Date | null;
   purpose: 'login' | 'link_phone';
+  /** Whether this session was started for an existing-user login or a new-user signup. */
+  intent: 'login' | 'signup';
   userId: string | null;
   metadata?: { ip?: string; userAgent?: string; deviceId?: string };
   createdAt: Date;
@@ -126,6 +128,7 @@ const otpSessionSchema = new Schema<IOtpSession>(
     verified: { type: Boolean, default: false },
     verifiedAt: { type: Date, default: null },
     purpose: { type: String, enum: ['login', 'link_phone'], default: 'login', index: true },
+    intent: { type: String, enum: ['login', 'signup'], default: 'login' },
     userId: { type: String, default: null, index: true },
     metadata: { ip: String, userAgent: String, deviceId: String },
   },

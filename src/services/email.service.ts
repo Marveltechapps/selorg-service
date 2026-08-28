@@ -122,16 +122,34 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   ]);
 }
 
+/**
+ * Resend only accepts a `from` on a domain verified in the account. `selorg.com`
+ * is NOT verified there — `otp@mineralbridge.com` is (see RESEND_VERIFIED_FROM).
+ * Use the verified address but keep the human display name from the caller.
+ */
+function getResendFrom(payloadFrom: string): string {
+  const verifiedRaw = String(
+    process.env.RESEND_VERIFIED_FROM || process.env.CUSTOMER_RESEND_VERIFIED_FROM || '',
+  ).trim();
+  if (!verifiedRaw) {
+    return String(process.env.RESEND_FROM || '').trim() || payloadFrom;
+  }
+  const verifiedEmail = parseFromAddress(verifiedRaw).email;
+  const displayName = parseFromAddress(payloadFrom).name || APP_NAME;
+  return `"${displayName}" <${verifiedEmail}>`;
+}
+
 async function sendViaResend(payload: EmailPayload): Promise<EmailResult | null> {
   const apiKey = String(process.env.RESEND_API_KEY || '').trim();
   if (!apiKey) return null;
   const started = Date.now();
+  const from = getResendFrom(payload.from);
   const response = await withTimeout(
     fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        from: payload.from,
+        from,
         to: [payload.to],
         reply_to: process.env.EMAIL_REPLY_TO || 'admin@selorg.com',
         subject: payload.subject,

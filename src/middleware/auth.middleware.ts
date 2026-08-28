@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import { getAdminJwtSecret, getCustomerJwtSecret, tokenBlocklist } from '../utils/auth';
 import { getDefaultPermissionsForRole, userHasAllPermissions } from '../config/permissions';
 import { logger } from '../utils/logger';
+import { ResponseFormatter } from '../utils/response';
 import { CustomerUser } from '../modules/auth/auth.model';
 import type { AdminAuthUser } from '../types/express';
 
@@ -154,15 +155,18 @@ async function resolveCustomerFromToken(token: string): Promise<{ _id: string; p
 
 /** Required customer auth: verifies the Bearer JWT and attaches `req.customer`. */
 export async function authenticateCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const deny = (status: number, message: string, appCode: string) => {
+    res.status(status).json(ResponseFormatter.error(message, status, null, { appCode }));
+  };
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader) {
-      res.status(401).json({ success: false, message: 'Authorization required' });
+      deny(401, 'Authentication required. Please sign in.', 'AUTH_TOKEN_REQUIRED');
       return;
     }
     const parts = authHeader.split(' ');
     if (parts.length !== 2 || parts[0] !== 'Bearer') {
-      res.status(401).json({ success: false, message: 'Invalid authorization format' });
+      deny(401, 'Invalid authorization format. Expected a Bearer token.', 'AUTH_TOKEN_INVALID');
       return;
     }
     const token = parts[1];
@@ -170,27 +174,32 @@ export async function authenticateCustomer(req: Request, res: Response, next: Ne
     let resolved;
     try {
       resolved = await resolveCustomerFromToken(token);
-    } catch {
-      res.status(401).json({ success: false, message: 'Invalid token' });
+    } catch (jwtErr) {
+      const expired = (jwtErr as Error)?.name === 'TokenExpiredError';
+      deny(
+        401,
+        expired ? 'Your session has expired. Please sign in again.' : 'Invalid authentication token.',
+        expired ? 'AUTH_TOKEN_EXPIRED' : 'AUTH_TOKEN_INVALID',
+      );
       return;
     }
     if (tokenBlocklist.has(token)) {
-      res.status(401).json({ success: false, message: 'Token has been revoked. Please log in again.' });
+      deny(401, 'This session has been revoked. Please sign in again.', 'AUTH_TOKEN_REVOKED');
       return;
     }
     if (resolved === 'blocked') {
-      res.status(403).json({ success: false, message: 'Your account has been blocked. Please contact support.' });
+      deny(403, 'Your account has been blocked. Please contact support.', 'ACCOUNT_BLOCKED');
       return;
     }
     if (!resolved) {
-      res.status(401).json({ success: false, message: 'Invalid token payload' });
+      deny(401, 'Invalid authentication token.', 'AUTH_TOKEN_INVALID');
       return;
     }
     req.customer = resolved;
     next();
   } catch (err) {
     logger.error('Customer auth middleware error', { error: (err as Error).message });
-    res.status(500).json({ success: false, message: 'Internal server error' });
+    res.status(500).json(ResponseFormatter.error('Internal server error', 500));
   }
 }
 

@@ -6,6 +6,9 @@ export const sendOtpSchema = z
     email: z.string().trim().email('Valid email address required').optional(),
     channel: z.enum(['sms', 'whatsapp', 'email']).optional(),
     preferredChannel: z.enum(['sms', 'whatsapp', 'email']).optional(),
+    // 'login' requires an existing customer; 'signup' creates one on verify.
+    // Omitted -> behaves like the previous auto-upsert (backward compatible).
+    intent: z.enum(['login', 'signup']).optional(),
   })
   .refine((data) => Boolean(data.phoneNumber || data.email), {
     message: 'phoneNumber or email required',

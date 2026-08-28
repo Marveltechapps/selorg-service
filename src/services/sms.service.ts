@@ -25,7 +25,12 @@ export interface SmsResult {
   configured?: boolean;
 }
 
-const SMS_TIMEOUT_MS = 15000;
+// Per-provider HTTP timeout. Kept short so a slow/unreachable gateway can't stall
+// the OTP flow — delivery runs in the background anyway (see auth.service.sendOtp).
+const SMS_TIMEOUT_MS = Math.max(
+  3000,
+  Math.min(12000, parseInt(process.env.SMS_TIMEOUT_MS || '8000', 10)),
+);
 const MAX_DEBUG_BODY_LENGTH = 2000;
 let lastSmsResult: SmsResult | null = null;
 
@@ -152,7 +157,7 @@ function toE164India(phone: string): string | null {
   return digits.length === 10 ? `+91${digits}` : null;
 }
 
-const MAX_REDIRECTS = 5;
+const MAX_REDIRECTS = 2;
 const SMS_HEADERS = { 'User-Agent': 'Mozilla/5.0 (compatible; SelorgService-SMS/1.0)', Accept: '*/*' };
 
 function httpRequestWithRedirects(

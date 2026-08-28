@@ -9,6 +9,7 @@ export interface CreateOtpSessionParams {
   channel: string;
   providerResponseId?: string;
   purpose?: 'login' | 'link_phone';
+  intent?: 'login' | 'signup';
   userId?: string | null;
   ttlSeconds: number;
 }
@@ -27,6 +28,7 @@ export async function createOtpSession(params: CreateOtpSessionParams): Promise<
     attemptCount: 0,
     verified: false,
     purpose: params.purpose || 'login',
+    intent: params.intent || 'login',
     userId: params.userId ? String(params.userId) : null,
     providerResponseId: params.providerResponseId ? String(params.providerResponseId).slice(0, 255) : undefined,
   });
@@ -41,6 +43,10 @@ export function findCustomerByPhone(phoneNumber: string, excludeId?: string) {
   const filter: Record<string, unknown> = { phoneNumber };
   if (excludeId) filter._id = { $ne: excludeId };
   return CustomerUser.findOne(filter).select('_id phoneVerified').lean();
+}
+
+export function findCustomerByEmail(email: string) {
+  return CustomerUser.findOne({ email }).select('_id phoneVerified').lean();
 }
 
 export function findCustomerById(id: string) {
