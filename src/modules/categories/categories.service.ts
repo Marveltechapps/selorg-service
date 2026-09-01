@@ -206,6 +206,25 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
 
 // --- Controller-level business logic (ported from legacy categoriesController.js) ---------
 
+export async function listAllCategories() {
+  const categories = await categoriesRepo.findAllCategories();
+  return categories.map((c) => {
+    const media = enrichCategory(c);
+    return {
+      id: String(c._id),
+      name: c.name,
+      slug: c.slug,
+      parentId: c.parentId ? String(c.parentId) : null,
+      isActive: c.isActive,
+      order: c.order ?? 0,
+      imageUrl: media.imageUrl || '',
+      thumbnailUrl: media.thumbnailUrl || '',
+      cardImageUrl: media.cardImageUrl || '',
+      emoji: c.emoji || '',
+    };
+  });
+}
+
 export async function listCategories() {
   const categories = await categoriesRepo.findTopLevelActiveCategories();
   // Dedupe case + plural/singular L1 twins ("Millet Mandi" / "Millets Mandi"). The legacy

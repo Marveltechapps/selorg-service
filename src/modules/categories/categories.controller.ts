@@ -11,6 +11,14 @@ export async function listCategories(_req: Request, res: Response, next: NextFun
   }
 }
 
+export async function listAllCategories(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.status(200).json(ResponseFormatter.success(await categoriesService.listAllCategories()));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function getCategoryDetail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { subCategoryId } = req.query as CategoryDetailQuery;

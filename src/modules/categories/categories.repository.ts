@@ -8,6 +8,10 @@ export function findTopLevelActiveCategories() {
   return Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort({ order: 1 }).lean();
 }
 
+export function findAllCategories() {
+  return Category.find({}).sort({ order: 1 }).lean();
+}
+
 export function findCategoryByIdActive(id: string) {
   return Category.findOne({ _id: id, isActive: true }).lean();
 }

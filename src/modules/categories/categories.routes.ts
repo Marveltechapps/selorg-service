@@ -14,6 +14,7 @@ router.get('/:id', validate(categoryDetailQuerySchema, 'query'), categoriesContr
 export const adminRouter = Router();
 adminRouter.use(authenticateAdmin, requireRole('admin', 'super_admin'));
 adminRouter.get('/', categoriesController.listCategories);
+adminRouter.get('/all', categoriesController.listAllCategories);
 adminRouter.get('/:id/children', categoriesController.getSubcategoriesByCategorySlug);
 adminRouter.post('/', categoriesController.createCategory);
 adminRouter.put('/:id', categoriesController.updateCategory);
