@@ -68,3 +68,8 @@ export function upsertPushToken(userId: string, token: string, update: Record<st
 export function deactivateToken(userId: string, token: string) {
   return PushToken.findOneAndUpdate({ userId, token }, { $set: { active: false } });
 }
+
+export async function getActiveFcmTokens(userId: string): Promise<string[]> {
+  const docs = await PushToken.find({ userId, active: true, tokenType: 'fcm' }).select('token').lean();
+  return docs.map(d => d.token);
+}

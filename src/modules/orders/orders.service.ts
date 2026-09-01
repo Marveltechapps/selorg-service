@@ -15,6 +15,8 @@ import * as orderRepo from './order.repository';
 import { executeCancellation, canCustomerCancel } from './cancellation.service';
 import { getOrCreateWallet, debitWalletForOrder, refundWalletForFailedOrderPayment, roundInr } from '../wallet/wallet.service';
 import { logger } from '../../utils/logger';
+import { sendToTokens } from '../../services/fcm.service';
+import { getActiveFcmTokens } from '../notifications/notifications.repository';
 
 export { canCustomerCancel };
 
@@ -29,11 +31,56 @@ const usePricingEngineForOrders = true;
  * every notification call as non-blocking (wrapped in try/catch, errors swallowed) — a no-op
  * here preserves that same fire-and-forget contract without silently mis-behaving.
  */
-function notifyOrderStatus(_order: IOrder, _status: string, _opts?: Record<string, unknown>): void {
-  // Deferred — see comment above.
+const ORDER_STATUS_COPY: Record<string, { title: string; body: string }> = {
+  confirmed:      { title: '✅ Order confirmed!', body: 'Your order has been confirmed and will be packed shortly.' },
+  'getting-packed': { title: '📦 Order being packed', body: 'Your items are being packed for delivery.' },
+  'on-the-way':   { title: '🚚 Order on the way!', body: 'Your order is out for delivery. Hang tight!' },
+  arrived:        { title: '📍 Delivery arrived', body: 'Your delivery rider is at your location.' },
+  delivered:      { title: '🎉 Order delivered!', body: 'Your order has been delivered. Enjoy!' },
+  cancelled:      { title: '❌ Order cancelled', body: 'Your order has been cancelled.' },
+};
+
+function notifyOrderStatus(order: IOrder, status: string): void {
+  const copy = ORDER_STATUS_COPY[status];
+  if (!copy) return;
+  const userId = String(order.userId || '');
+  if (!userId) return;
+  setImmediate(async () => {
+    try {
+      const tokens = await getActiveFcmTokens(userId);
+      if (tokens.length) {
+        await sendToTokens(tokens, {
+          title: copy.title,
+          body: copy.body,
+          data: { orderId: String(order._id), orderNumber: order.orderNumber || '', screen: 'OrderDetail' },
+        });
+      }
+    } catch (err) {
+      logger.warn('[FCM] notifyOrderStatus failed', { error: (err as Error).message });
+    }
+  });
 }
-function notifyPaymentOutcome(_order: IOrder, _outcome: string, _opts?: Record<string, unknown>): void {
-  // Deferred — see comment above.
+
+function notifyPaymentOutcome(order: IOrder, outcome: string): void {
+  const userId = String(order.userId || '');
+  if (!userId) return;
+  const copy = outcome === 'success'
+    ? { title: '💳 Payment successful', body: `Payment received for order #${order.orderNumber || String(order._id).slice(-6).toUpperCase()}.` }
+    : { title: '⚠️ Payment failed', body: 'Your payment could not be processed. Please retry.' };
+  setImmediate(async () => {
+    try {
+      const tokens = await getActiveFcmTokens(userId);
+      if (tokens.length) {
+        await sendToTokens(tokens, {
+          title: copy.title,
+          body: copy.body,
+          data: { orderId: String(order._id), screen: 'OrderDetail' },
+        });
+      }
+    } catch (err) {
+      logger.warn('[FCM] notifyPaymentOutcome failed', { error: (err as Error).message });
+    }
+  });
 }
 
 /**
@@ -341,7 +388,7 @@ export async function voidUnpaidOnlineOrder(userId: string, orderId: string, rea
   }
 
   const validOutcome = (['failed', 'cancelled', 'timeout'] as const).includes(outcome) ? outcome : 'failed';
-  notifyPaymentOutcome(claimed, validOutcome, { reason: reason || '' });
+  notifyPaymentOutcome(claimed, validOutcome);
   return { ok: true };
 }
 
@@ -755,7 +802,7 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   }
 
   await order.save();
-  notifyOrderStatus(order, newStatus, { actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
+  notifyOrderStatus(order, newStatus);
   // Real-time customer WebSocket broadcast (legacy `websocketService`) deferred with the rest
   // of the ops-integration layer — see runPostOrderIntegrations boundary note above.
 
