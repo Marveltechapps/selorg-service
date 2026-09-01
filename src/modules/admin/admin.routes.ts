@@ -14,6 +14,7 @@ import * as pickerOpsCtrl from './admin-picker-ops.controller';
 import * as trainingVideosCtrl from './admin-training-videos.controller';
 import * as pickerConfigCtrl from './admin-picker-config.controller';
 import * as pickerActionLogsCtrl from './admin-picker-action-logs.controller';
+import * as adminOrdersCtrl from './admin-orders.controller';
 import masterDataRoutes from './master-data.routes';
 import storeWarehouseRoutes from './store-warehouse.routes';
 import storeWarehouseSubRoutes from './store-warehouse-sub.routes';
@@ -159,6 +160,7 @@ protectedRouter.use('/support', supportRouter);
 
 // ─── Customers ────────────────────────────────────────────────────────────────
 const customersRouter = Router();
+customersRouter.post('/', customersCtrl.createCustomer);
 customersRouter.get('/', customersCtrl.listCustomers);
 customersRouter.get('/stats', customersCtrl.getCustomerStats);
 customersRouter.get('/:id', customersCtrl.getCustomerById);
@@ -175,6 +177,12 @@ customersRouter.get('/:id/password-info', customersCtrl.getCustomerPasswordInfo)
 customersRouter.put('/:id/reset-password', customersCtrl.resetCustomerPassword);
 customersRouter.put('/:id/set-password', customersCtrl.setCustomerPassword);
 protectedRouter.use('/customers', customersRouter);
+
+// ─── Admin Orders ─────────────────────────────────────────────────────────────
+const adminOrdersRouter = Router();
+adminOrdersRouter.get('/', adminOrdersCtrl.listAdminOrders);
+adminOrdersRouter.post('/', adminOrdersCtrl.placeOrderOnBehalf);
+protectedRouter.use('/orders', adminOrdersRouter);
 
 // ─── Picker Ops ───────────────────────────────────────────────────────────────
 const pickerOpsRouter = Router();

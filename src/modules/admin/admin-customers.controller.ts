@@ -1,8 +1,69 @@
 import { Request, Response, NextFunction } from 'express';
+import { CustomerUser } from '../auth/auth.model';
+import { AppError } from '../../utils/AppError';
+
+export async function createCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { name, email, phoneNumber } = req.body as { name?: string; email?: string; phoneNumber?: string };
+    if (!name?.trim()) throw AppError.badRequest('name is required');
+    if (!email?.trim() && !phoneNumber?.trim()) throw AppError.badRequest('email or phoneNumber is required');
+
+    const normalizedEmail = email?.trim().toLowerCase() || undefined;
+    const normalizedPhone = phoneNumber?.replace(/\D/g, '').slice(-10) || undefined;
+
+    if (normalizedEmail) {
+      const existing = await CustomerUser.findOne({ email: normalizedEmail }).lean();
+      if (existing) throw new AppError('A customer with this email already exists', 409, 'EMAIL_EXISTS');
+    }
+    if (normalizedPhone) {
+      const existing = await CustomerUser.findOne({ phoneNumber: normalizedPhone }).lean();
+      if (existing) throw new AppError('A customer with this phone number already exists', 409, 'PHONE_EXISTS');
+    }
+
+    const customer = await CustomerUser.create({
+      name: name.trim(),
+      email: normalizedEmail,
+      phoneNumber: normalizedPhone,
+      status: 'active',
+      onboardingCompleted: false,
+      phoneVerified: false,
+    });
+
+    const shaped = {
+      id: String(customer._id),
+      name: customer.name,
+      phone: customer.phoneNumber ?? '',
+      email: customer.email ?? '',
+      status: { label: 'Active', tone: 'green' },
+      orders: 0,
+      totalSpend: '₹0',
+      walletBalance: 0,
+      lastOrder: '—',
+      tickets: 0,
+    };
+
+    res.status(201).json({ success: true, data: shaped });
+  } catch (error) {
+    next(error);
+  }
+}
 
 export async function listCustomers(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.status(200).json({ success: true, data: [], total: 0 });
+    const customers = await CustomerUser.find({}).sort({ createdAt: -1 }).limit(200).lean();
+    const shaped = customers.map((c) => ({
+      id: String(c._id),
+      name: c.name,
+      phone: c.phoneNumber ?? '',
+      email: c.email ?? '',
+      status: c.status === 'active' ? { label: 'Active', tone: 'green' } : { label: 'Blocked', tone: 'red' },
+      orders: 0,
+      totalSpend: '₹0',
+      walletBalance: 0,
+      lastOrder: '—',
+      tickets: 0,
+    }));
+    res.status(200).json({ success: true, data: shaped, total: shaped.length });
   } catch (error) {
     next(error);
   }

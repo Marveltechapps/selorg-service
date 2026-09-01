@@ -63,6 +63,7 @@ import warehouseRoutes from './modules/warehouse/warehouse.routes';
 import paymentApiRoutes from './modules/payments/payment-api.routes';
 import merchRoutes from './modules/merch/merch.routes';
 import productionRoutes from './modules/production/production.routes';
+import adminProductsRoutes from './modules/products/products.admin.routes';
 import { registerEventListeners } from './events/registerListeners';
 
 export function createApp() {
@@ -230,6 +231,7 @@ export function createApp() {
   app.use('/api/payment', paymentApiRoutes);
   app.use('/api/v1/merch', merchRoutes);
   app.use('/api/v1/production', productionRoutes);
+  app.use('/api/v1/admin/products', adminProductsRoutes);
 
   // Wire domain event listeners
   registerEventListeners();

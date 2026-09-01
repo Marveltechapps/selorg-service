@@ -27,8 +27,11 @@ export async function login(email: string, password: string, requestedRole = 'ad
   const userRoleLower = user.role ? user.role.toLowerCase().trim() : '';
   const requestedRoleLower = requestedRole ? requestedRole.toLowerCase().trim() : '';
   if (requestedRole && user.role) {
-    const roleMatches =
-      userRoleLower === requestedRoleLower || (userRoleLower === 'super_admin' && requestedRoleLower === 'admin');
+    // Treat 'admin', 'super_admin', 'superadmin', and 'Super Admin' as equivalent.
+    const adminAliases = new Set(['admin', 'super_admin', 'superadmin', 'super admin']);
+    const userIsAdmin = adminAliases.has(userRoleLower);
+    const requestedIsAdmin = adminAliases.has(requestedRoleLower);
+    const roleMatches = userRoleLower === requestedRoleLower || (userIsAdmin && requestedIsAdmin);
     if (!roleMatches) return null;
   }
 
