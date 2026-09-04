@@ -1,14 +1,22 @@
 import { Router } from 'express';
 import { validate } from '../../middleware/validate.middleware';
-import { authenticateCustomer, authenticateAdmin, requireRole, requirePermission } from '../../middleware/auth.middleware';
+import {
+  authenticateCustomer,
+  optionalCustomerAuth,
+  authenticateAdmin,
+  requireRole,
+  requirePermission,
+} from '../../middleware/auth.middleware';
 import { PERMISSIONS } from '../../config/permissions';
 import * as couponsController from './coupons.controller';
 import { validateCouponSchema, redeemCouponSchema, createCouponSchema } from './coupons.validation';
 
 const router = Router();
 
-router.get('/', couponsController.list);
-router.post('/validate', validate(validateCouponSchema), couponsController.validate);
+// Public, but optional auth so a signed-in caller gets per-user eligibility and
+// per-user usage limits instead of being treated as an anonymous cart.
+router.get('/', optionalCustomerAuth, couponsController.list);
+router.post('/validate', optionalCustomerAuth, validate(validateCouponSchema), couponsController.validate);
 router.post('/redeem', authenticateCustomer, validate(redeemCouponSchema), couponsController.redeem);
 
 export const adminRouter = Router();

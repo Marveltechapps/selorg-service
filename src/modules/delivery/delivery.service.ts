@@ -1,6 +1,6 @@
 import { DarkStore } from '../store/dark-store.model';
 import { getPublishedValue } from '../../services/platformConfig.service';
-import { getDeliveryPricingConfig } from '../../services/deliveryPricing.service';
+import { computeDeliveryFee, getDeliveryPricingConfig } from '../../services/deliveryPricing.service';
 
 function num(raw: unknown, fallback: number): number {
   const n = typeof raw === 'number' ? raw : Number(raw);
@@ -111,31 +111,36 @@ export async function calculateDeliveryFee(
   }
   const storeLoadMultiplier = store.currentOrderCount && store.currentOrderCount > 50 ? 1.2 : 1.0;
 
-  let deliveryFee = 0;
-  let freeDeliveryApplied = false;
+  // Distance/surge model — modelled for future dynamic pricing but NOT what an
+  // order is billed with. Kept in `breakdown` only.
+  const indicativeDynamicFee = Math.max(
+    feeMin,
+    Math.min(feeMax, Math.round((feeBase + distanceKm * feePerKm) * surgeMult * storeLoadMultiplier)),
+  );
 
-  if (orderTotal >= feeConfig.freeDeliveryThreshold) {
-    freeDeliveryApplied = true;
-  } else {
-    deliveryFee = (feeBase + distanceKm * feePerKm) * surgeMult * storeLoadMultiplier;
-    deliveryFee = Math.round(deliveryFee);
-    deliveryFee = Math.max(feeMin, Math.min(feeMax, deliveryFee));
-  }
-
-  const platformFee = orderTotal < platformSmallOrderThreshold ? platformFeeSmallOrder : 0;
+  // Billed amounts must come from the same engine order-create uses
+  // (services/deliveryPricing.service.ts), otherwise the cart shows the customer
+  // one fee and POST /orders charges another.
+  const deliveryFee = computeDeliveryFee(orderTotal, feeConfig);
+  const freeDeliveryApplied = orderTotal > 0 && orderTotal >= feeConfig.freeDeliveryThreshold;
 
   return {
     deliveryFee,
-    platformFee,
-    totalFee: deliveryFee + platformFee,
+    // Order-create bills `handlingCharge` separately from AppConfig; no additional
+    // platform fee is ever charged, so surfacing one here would overstate the bill.
+    platformFee: 0,
+    totalFee: deliveryFee,
     freeDeliveryApplied,
     freeDeliveryThreshold: feeConfig.freeDeliveryThreshold,
+    handlingCharge: feeConfig.handlingCharge,
     surgeMult,
     breakdown: {
       base: feeBase,
       distanceSurcharge: Math.round(distanceKm * feePerKm * 100) / 100,
       surgeMult,
       distanceKm: Math.round(distanceKm * 10) / 10,
+      indicativeDynamicFee,
+      smallOrderPlatformFee: orderTotal < platformSmallOrderThreshold ? platformFeeSmallOrder : 0,
     },
   };
 }

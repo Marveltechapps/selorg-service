@@ -65,7 +65,7 @@ async function resolveBlockData(block: any, siteId?: string | null): Promise<Rec
   } else if (type === 'productCarousel' || type === 'collectionCarousel') {
     const collectionId = block.dataSource?.collectionId;
     if (collectionId) {
-      const products = await resolveCollectionProducts(new mongoose.Types.ObjectId(String(collectionId)), {
+      const { products } = await resolveCollectionProducts(new mongoose.Types.ObjectId(String(collectionId)), {
         limit: maxItems || 20,
       });
       data.products = products;

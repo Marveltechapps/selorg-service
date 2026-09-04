@@ -13,6 +13,7 @@ export type OtpErrorCode =
   | 'SMS_TIMEOUT'
   | 'SMS_GATEWAY_ERROR'
   | 'SMS_GATEWAY_CONTRACT_ERROR'
+  | 'SMS_SENDER_NOT_PROVISIONED'
   | 'SMS_EMPTY_BODY';
 
 export interface SmsResult {
@@ -23,6 +24,8 @@ export interface SmsResult {
   userMessage?: string;
   internalLog?: string;
   configured?: boolean;
+  /** Raw provider error code (e.g. Twilio 21608), for operator diagnostics. */
+  providerErrorCode?: string;
 }
 
 // Per-provider HTTP timeout. Kept short so a slow/unreachable gateway can't stall
@@ -64,6 +67,31 @@ function classifySmsError(provider: string, statusCode: number | null, body: str
       internalLog: `[SMS] ${provider} auth failure status=${code} body=${raw.slice(0, 200)}`,
     };
   }
+  // The sender itself isn't cleared to reach this destination: Twilio trial accounts
+  // reject every number that isn't on the console's verified list (21608), and accounts
+  // without the destination region / A2P registration enabled reject whole countries
+  // (21408, 21606, 21612, 30034). The body mentions "number", so without this branch the
+  // check below misreads an account-provisioning problem as bad user input and tells the
+  // customer to correct a number that was perfectly valid.
+  const provisioningCode = raw.match(/\b(21608|21408|21606|21612|30034|30032)\b/)?.[1];
+  if (
+    provisioningCode ||
+    /trial\s*account|unverified\s*number|the\s*number\s*\S+\s*is\s*unverified|permission\s*to\s*send.*not\s*enabled|not\s*enabled\s*for\s*the\s*region/i.test(
+      raw,
+    )
+  ) {
+    return {
+      sent: false,
+      errorCode: 'SMS_SENDER_NOT_PROVISIONED',
+      providerErrorCode: provisioningCode,
+      userMessage: 'OTP delivery is not enabled for this number yet. Please contact support.',
+      internalLog:
+        `[SMS] ${provider} sender not provisioned for destination (code=${provisioningCode || 'n/a'} status=${code}). ` +
+        `The account/sender cannot deliver to this destination — upgrade the account, enable the destination region, ` +
+        `or switch to a DLT-registered Indian provider. body=${raw.slice(0, 300)}`,
+    };
+  }
+
   const invalidNumberFailure =
     /invalid\s*(mobile|number|phone)/i.test(lower) ||
     /(valid\s*(mobile|number|phone)\s*(is\s*)?required|enter\s*a?\s*valid\s*(mobile|number|phone))/i.test(lower) ||
@@ -386,19 +414,34 @@ async function twilioSend(to: string, from: string, body: string, provider: stri
         res.on('data', (c) => (data += c));
         res.on('end', () => {
           const ok = (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300;
-          if (ok) {
+          let parsed: Record<string, unknown> | null = null;
+          try {
+            parsed = JSON.parse(data);
+          } catch {
+            // ignore parse error
+          }
+          const msgStatus = String(parsed?.status ?? '').toLowerCase();
+          const msgErrorCode = parsed?.error_code ?? null;
+
+          // A 2xx only means Twilio accepted the message for queueing. It still stamps a
+          // terminal `status` of failed/undelivered (plus an error_code) on requests it
+          // rejects outright, so trusting the HTTP code alone reports undelivered OTPs as sent.
+          if (ok && msgStatus !== 'failed' && msgStatus !== 'undelivered' && !msgErrorCode) {
             lastSmsResult = { sent: true, provider };
             resolve({ sent: true, provider });
             return;
           }
-          let errMessage: string | undefined;
-          try {
-            const j = JSON.parse(data);
-            errMessage = j?.message ?? j?.error_message ?? j?.more_info;
-          } catch {
-            // ignore parse error
-          }
-          setLastSmsError(provider, res.statusCode ?? null, data, errMessage);
+
+          const errMessage =
+            (parsed?.message as string) ?? (parsed?.error_message as string) ?? (parsed?.more_info as string) ?? undefined;
+          setLastSmsError(
+            provider,
+            res.statusCode ?? null,
+            // Fold the terminal status/error_code into the body so classifySmsError sees them
+            // even when the HTTP layer reported success.
+            ok ? `${data} status=${msgStatus} error_code=${msgErrorCode ?? ''}` : data,
+            errMessage,
+          );
           resolve({ ...(lastSmsResult as SmsResult) });
         });
       },

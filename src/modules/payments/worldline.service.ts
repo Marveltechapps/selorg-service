@@ -649,6 +649,42 @@ export async function completePayment(
     };
   }
 
+  // Presentation redirects (`paynimo_bridge=1`) only carry UI hints. Applying them here
+  // used to mark real payments failed (mapStatus('failed') + hash mismatch). Ignore and
+  // let the client poll /worldline/status — processGatewayReturn already verified.
+  const responseObj =
+    response && typeof response === 'object' && !Array.isArray(response)
+      ? (response as Record<string, unknown>)
+      : null;
+  const isPresentationOnly =
+    !!responseObj &&
+    (String(responseObj.paynimo_bridge || '') === '1' ||
+      (!String(responseObj.msg || responseObj.hash || responseObj.tpsl_txn_id || responseObj.clnt_txn_ref || responseObj.txn_status || '').trim() &&
+        ['success', 'failed', 'cancelled', 'canceled', 'pending'].includes(String(responseObj.status || '').toLowerCase())));
+
+  if (isPresentationOnly) {
+    logger.info('Worldline complete ignored presentation-only payload', {
+      orderId: String(orderId),
+      txnId: String(txnId),
+      keys: responseObj ? Object.keys(responseObj) : [],
+      paymentStatus: payment.status,
+    });
+    return {
+      data: {
+        orderId: String(orderId),
+        txnId: String(txnId),
+        status: payment.status,
+        statusCode: payment.statusCode,
+        statusMessage: payment.statusMessage || 'Awaiting verification — poll status',
+        hashOk: payment.verificationError === 'none',
+        tpslTxnId: payment.tpslTxnId,
+        bankTxnId: payment.bankTxnId,
+        purpose: payment.purpose || 'order',
+        presentationOnly: true,
+      },
+    };
+  }
+
   logWorldlineCallbackPayload('completePayment', response);
 
   if (clientDebug && typeof clientDebug === 'object') {

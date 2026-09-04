@@ -467,14 +467,36 @@ export async function deleteAttribute(_req: Request, res: Response): Promise<voi
 }
 
 // ── Public: GET /sections/:key/products ───────────────────────────────────────
+// Resolves products for a home section key. Preferred path is a CMS
+// HomeSectionDefinition of type `collections` (linked via collectionId).
+// Falls back to legacy HomeSection.productIds keyed by sectionKey.
 
 export async function getSectionProducts(req: Request, res: Response, next: NextFunction) {
   try {
-    const { HomeSection } = await import('./home.models');
+    const { HomeSection, HomeSectionDefinition } = await import('./home.models');
     const { Product } = await import('../products/products.model');
+    const { resolveCollectionProducts } = await import('../collections/collections.service');
     const { key } = req.params;
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
+
+    const definition = await HomeSectionDefinition.findOne({ key }).lean();
+    if (definition?.type === 'collections' && definition.collectionId) {
+      const { products, total } = await resolveCollectionProducts(
+        definition.collectionId as import('mongoose').Types.ObjectId,
+        { page, limit },
+      );
+      res.status(200).json({
+        success: true,
+        data: {
+          title: definition.label || key,
+          products,
+          pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+        },
+      });
+      return;
+    }
+
     const section = await HomeSection.findOne({ sectionKey: key, isActive: true }).lean();
     if (!section) {
       res.status(404).json({ success: false, message: 'Section not found' });

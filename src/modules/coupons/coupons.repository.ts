@@ -17,8 +17,12 @@ export function findByCode(code: string) {
   return PricingCoupon.findOne({ code: String(code || '').toUpperCase() }).lean();
 }
 
+/** Guests (and any caller without a resolvable customer id) have no redemption
+ *  history, so return 0 rather than letting ObjectId casting throw. */
 export function countUserRedemptions(couponId: mongoose.Types.ObjectId | string, userId: mongoose.Types.ObjectId | string) {
-  return CouponRedemption.countDocuments({ couponId, userId: new mongoose.Types.ObjectId(String(userId)) });
+  const id = String(userId || '');
+  if (!mongoose.Types.ObjectId.isValid(id)) return Promise.resolve(0);
+  return CouponRedemption.countDocuments({ couponId, userId: new mongoose.Types.ObjectId(id) });
 }
 
 export function recordRedemption(payload: {
