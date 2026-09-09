@@ -156,6 +156,16 @@ router.get('/samples', ctrl.listSamples);
 router.get('/samples/:id', ctrl.getSampleById);
 router.post('/samples', ctrl.createSample);
 
+// ─── Wallet: Deposit ──────────────────────────────────────────────────────────
+router.post('/wallet/deposit', authenticatePicker, ctrl.depositCash);
+
+// ─── Bulk Delivery ────────────────────────────────────────────────────────────
+router.get('/bulk/batch', authenticatePicker, ctrl.getBulkBatch);
+router.post('/bulk/bag/load', authenticatePicker, ctrl.loadBulkBag);
+router.post('/bulk/start', authenticatePicker, ctrl.startBulkDelivery);
+router.post('/bulk/stops/:stopIdx/deliver', authenticatePicker, ctrl.markBulkStopDelivered);
+router.post('/bulk/stops/:stopIdx/fail', authenticatePicker, ctrl.markBulkStopFailed);
+
 // ─── Shared Orders ────────────────────────────────────────────────────────────
 router.get('/shared-orders/completed', authenticatePicker, ctrl.getCompletedSharedOrders);
 router.get('/shared-orders/assignorders', authenticatePicker, ctrl.getAssignOrders);

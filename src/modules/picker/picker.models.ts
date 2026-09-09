@@ -41,6 +41,9 @@ export interface IPickerUser extends Document {
   locationOtpForLocationId?: string;
   deletionRequestedAt?: Date;
   deletionReason: string;
+  pushToken?: string;
+  pushTokenPlatform?: 'fcm' | 'apns';
+  activeDeviceId?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -85,6 +88,9 @@ const PickerUserSchema = new Schema<IPickerUser>(
     locationOtpForLocationId: { type: String, default: null },
     deletionRequestedAt: { type: Date, default: null },
     deletionReason: { type: String, default: '' },
+    pushToken: { type: String, default: null },
+    pushTokenPlatform: { type: String, enum: ['fcm', 'apns'], default: null },
+    activeDeviceId: { type: String, default: null },
   },
   { timestamps: true, collection: 'picker_users' },
 );
@@ -480,3 +486,69 @@ const PickerTrainingVideoSchema = new Schema<IPickerTrainingVideo>(
 );
 
 export const PickerTrainingVideo = mongoose.models.PickerTrainingVideo || mongoose.model<IPickerTrainingVideo>('PickerTrainingVideo', PickerTrainingVideoSchema);
+
+// ─── Picker Cash Deposit ──────────────────────────────────────────────────────
+
+export interface IPickerCashDeposit extends Document {
+  userId: mongoose.Types.ObjectId;
+  amount: number;
+  method: string;
+  ref: string;
+  status: 'pending' | 'confirmed' | 'rejected';
+  confirmedBy?: mongoose.Types.ObjectId;
+  confirmedAt?: Date;
+  notes?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const PickerCashDepositSchema = new Schema<IPickerCashDeposit>(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, index: true },
+    amount: { type: Number, required: true, min: 1 },
+    method: { type: String, required: true, default: 'upi' },
+    ref: { type: String, required: true, unique: true, index: true },
+    status: { type: String, enum: ['pending', 'confirmed', 'rejected'], default: 'pending', index: true },
+    confirmedBy: { type: Schema.Types.ObjectId },
+    confirmedAt: { type: Date },
+    notes: { type: String },
+  },
+  { timestamps: true, collection: 'picker_cash_deposits' },
+);
+PickerCashDepositSchema.index({ userId: 1, createdAt: -1 });
+
+export const PickerCashDeposit = mongoose.models.PickerCashDeposit || mongoose.model<IPickerCashDeposit>('PickerCashDeposit', PickerCashDepositSchema);
+
+// ─── Picker Support Ticket ────────────────────────────────────────────────────
+
+export interface IPickerSupportTicket extends Document {
+  userId: mongoose.Types.ObjectId;
+  subject: string;
+  description: string;
+  category: string;
+  status: 'open' | 'in_progress' | 'resolved' | 'closed';
+  priority: 'low' | 'medium' | 'high';
+  assignedTo?: mongoose.Types.ObjectId;
+  resolvedAt?: Date;
+  messages: Array<{ text: string; fromPicker: boolean; createdAt: Date }>;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const PickerSupportTicketSchema = new Schema<IPickerSupportTicket>(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, index: true },
+    subject: { type: String, required: true },
+    description: { type: String, required: true },
+    category: { type: String, required: true, default: 'general' },
+    status: { type: String, enum: ['open', 'in_progress', 'resolved', 'closed'], default: 'open', index: true },
+    priority: { type: String, enum: ['low', 'medium', 'high'], default: 'medium' },
+    assignedTo: { type: Schema.Types.ObjectId },
+    resolvedAt: { type: Date },
+    messages: [{ text: String, fromPicker: Boolean, createdAt: { type: Date, default: Date.now }, _id: false }],
+  },
+  { timestamps: true, collection: 'picker_support_tickets' },
+);
+PickerSupportTicketSchema.index({ userId: 1, createdAt: -1 });
+
+export const PickerSupportTicket = mongoose.models.PickerSupportTicket || mongoose.model<IPickerSupportTicket>('PickerSupportTicket', PickerSupportTicketSchema);

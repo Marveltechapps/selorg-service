@@ -3,8 +3,9 @@ import {
   PickerUser, PickerShift, PickerShiftAssignment, PickerAttendance, PickerWallet,
   PickerTransaction, PickerWithdrawalRequest, PickerDocument, PickerDevice,
   PickerNotification, PickerBankAccount, PickerWorkLocation, PickerTrainingVideo,
-  PickerActionLog,
+  PickerActionLog, PickerCashDeposit, PickerSupportTicket,
 } from './picker.models';
+import { Order } from '../orders/order.model';
 
 // ─── User Profile ─────────────────────────────────────────────────────────────
 
@@ -310,4 +311,408 @@ export async function getPerformance(userId: string, startDate?: Date, endDate?:
   const totalWorked = attendance.reduce((s, a) => s + (a.totalWorkedMinutes || 0), 0);
   const totalOrders = attendance.reduce((s, a) => s + (a.ordersCompleted || 0), 0);
   return { totalShifts, present, absent: totalShifts - present, totalWorkedMinutes: totalWorked, totalOrdersCompleted: totalOrders, averageOrdersPerShift: totalShifts > 0 ? Math.round(totalOrders / totalShifts) : 0 };
+}
+
+// ─── Wallet: Extra ────────────────────────────────────────────────────────────
+
+export async function getWalletBalance(userId: string) {
+  const wallet = await PickerWallet.findOne({ userId: new mongoose.Types.ObjectId(userId) }).lean() as any;
+  if (!wallet) return { balance: 0, availableBalance: 0, pendingBalance: 0, reservedBalance: 0, currency: 'INR' };
+  return { balance: wallet.availableBalance, availableBalance: wallet.availableBalance, pendingBalance: wallet.pendingBalance, reservedBalance: wallet.reservedBalance, currency: wallet.currency };
+}
+
+export async function getEarningsBreakdown(userId: string) {
+  const uid = new mongoose.Types.ObjectId(userId);
+  const [wallet, transactions] = await Promise.all([
+    PickerWallet.findOne({ userId: uid }).lean() as Promise<any>,
+    PickerTransaction.find({ userId: uid, type: 'credit' }).sort({ createdAt: -1 }).limit(100).lean() as Promise<Array<any>>,
+  ]);
+  const total = (transactions as Array<any>).reduce((s: number, t: any) => s + t.amount, 0);
+  const byType: Record<string, number> = {};
+  for (const t of (transactions as Array<any>)) {
+    const key = t.description || 'earnings';
+    byType[key] = (byType[key] || 0) + t.amount;
+  }
+  const breakdown = Object.entries(byType).map(([label, amount]) => ({ label, amount }));
+  return { total: `₹${total.toLocaleString('en-IN')}`, totalRaw: total, orders: (transactions as Array<any>).length, availableBalance: (wallet as any)?.availableBalance ?? 0, breakdown };
+}
+
+export async function getWalletHistory(userId: string, page = 1, limit = 20) {
+  return getTransactions(userId, page, limit);
+}
+
+export async function getTransactionById(transactionId: string) {
+  return PickerTransaction.findById(transactionId).lean();
+}
+
+export async function getWithdrawalRequestById(requestId: string) {
+  return PickerWithdrawalRequest.findById(requestId).lean();
+}
+
+export async function depositCash(userId: string, amount: number, method: string) {
+  const ref = 'DP' + Math.floor(100000 + Math.random() * 900000);
+  const deposit = await PickerCashDeposit.create({ userId: new mongoose.Types.ObjectId(userId), amount, method: method || 'upi', ref, status: 'pending' });
+  await PickerTransaction.create({ userId: new mongoose.Types.ObjectId(userId), type: 'debit', amount, description: `Cash deposit via ${method || 'upi'} — ${ref}`, referenceId: ref, status: 'pending' });
+  return deposit;
+}
+
+// ─── Notifications: Extra ─────────────────────────────────────────────────────
+
+export async function markAllNotificationsRead(userId: string) {
+  const result = await PickerNotification.updateMany({ userId: new mongoose.Types.ObjectId(userId), read: false }, { read: true });
+  return { modified: result.modifiedCount };
+}
+
+// ─── Bank Accounts: Extra ─────────────────────────────────────────────────────
+
+export async function updateBankAccount(accountId: string, data: Record<string, unknown>) {
+  const allowed = ['accountHolderName', 'accountNumber', 'ifscCode', 'bankName', 'branchName'];
+  const safe = Object.fromEntries(Object.entries(data).filter(([k]) => allowed.includes(k)));
+  return PickerBankAccount.findByIdAndUpdate(accountId, safe, { new: true }).lean();
+}
+
+export async function setBankAccountDefault(userId: string, accountId: string) {
+  await PickerBankAccount.updateMany({ userId: new mongoose.Types.ObjectId(userId) }, { isPrimary: false });
+  return PickerBankAccount.findByIdAndUpdate(accountId, { isPrimary: true }, { new: true }).lean();
+}
+
+export async function deleteBankAccount(accountId: string) {
+  return PickerBankAccount.findByIdAndDelete(accountId).lean();
+}
+
+// ─── Attendance: Summary ──────────────────────────────────────────────────────
+
+export async function getAttendanceSummary(userId: string) {
+  const uid = new mongoose.Types.ObjectId(userId);
+  const now = new Date();
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const records = await PickerAttendance.find({ userId: uid, punchIn: { $gte: startOfMonth } }).lean() as Array<{ status?: string; lateByMinutes?: number; totalWorkedMinutes?: number }>;
+  const present = records.filter((r) => ['ON_DUTY', 'COMPLETED', 'present'].includes(r.status || '')).length;
+  const late = records.filter((r) => (r.lateByMinutes || 0) > 0).length;
+  const totalWorkedMinutes = records.reduce((s, r) => s + (r.totalWorkedMinutes || 0), 0);
+  return { present, absent: 0, late, totalWorkedMinutes, month: now.getMonth() + 1, year: now.getFullYear() };
+}
+
+export async function getAttendanceStats(userId: string) {
+  const uid = new mongoose.Types.ObjectId(userId);
+  const records = await PickerAttendance.find({ userId: uid }).sort({ punchIn: -1 }).limit(30).lean() as Array<{ totalWorkedMinutes?: number; ordersCompleted?: number; status?: string; punchIn?: Date }>;
+  const totalMinutes = records.reduce((s, r) => s + (r.totalWorkedMinutes || 0), 0);
+  const totalOrders = records.reduce((s, r) => s + (r.ordersCompleted || 0), 0);
+  return { totalShifts: records.length, totalWorkedMinutes: totalMinutes, totalOrders, avgMinutesPerShift: records.length > 0 ? Math.round(totalMinutes / records.length) : 0 };
+}
+
+// ─── Location ─────────────────────────────────────────────────────────────────
+
+export async function getCurrentLocation(userId: string) {
+  const user = await PickerUser.findById(userId).select('gpsLocation currentLocationId').lean() as any;
+  return { location: user?.gpsLocation ?? null, locationId: user?.currentLocationId ?? null };
+}
+
+export async function updateUserLocation(userId: string, latitude: number, longitude: number) {
+  return PickerUser.findByIdAndUpdate(userId, { gpsLocation: { latitude, longitude, timestamp: new Date() }, lastSeenAt: new Date() }, { new: true }).select('gpsLocation').lean();
+}
+
+export async function setUserLocation(userId: string, locationId: string) {
+  return PickerUser.findByIdAndUpdate(userId, { currentLocationId: locationId, lastSeenAt: new Date() }, { new: true }).select('currentLocationId').lean();
+}
+
+// ─── Presence / Heartbeat ─────────────────────────────────────────────────────
+
+export async function updateLastSeen(userId: string, batteryLevel?: number, location?: { latitude: number; longitude: number }) {
+  const update: Record<string, unknown> = { lastSeenAt: new Date() };
+  if (batteryLevel != null) update.batteryLevel = batteryLevel;
+  if (location) update.gpsLocation = { ...location, timestamp: new Date() };
+  return PickerUser.findByIdAndUpdate(userId, update).lean();
+}
+
+// ─── Push Token ───────────────────────────────────────────────────────────────
+
+export async function savePushToken(userId: string, token: string, platform?: 'fcm' | 'apns') {
+  return PickerUser.findByIdAndUpdate(userId, { pushToken: token, pushTokenPlatform: platform || 'fcm', lastSeenAt: new Date() }, { new: true }).select('pushToken pushTokenPlatform').lean();
+}
+
+// ─── Account ──────────────────────────────────────────────────────────────────
+
+export async function requestAccountDeletion(userId: string, reason?: string) {
+  return PickerUser.findByIdAndUpdate(userId, { deletionRequestedAt: new Date(), deletionReason: reason || '' }, { new: true }).lean();
+}
+
+// ─── Profile: Contract / Employment / Overview ────────────────────────────────
+
+export async function getUserContract(userId: string) {
+  const user = await PickerUser.findById(userId).select('contractInfo').lean() as any;
+  return user?.contractInfo ?? null;
+}
+
+export async function updateUserContract(userId: string, data: Record<string, unknown>) {
+  const allowed = ['legalName', 'contractStartDate', 'documentId'];
+  const safe = Object.fromEntries(Object.entries(data).filter(([k]) => allowed.includes(k)));
+  const update = Object.fromEntries(Object.entries(safe).map(([k, v]) => [`contractInfo.${k}`, v]));
+  return PickerUser.findByIdAndUpdate(userId, update, { new: true }).select('contractInfo').lean();
+}
+
+export async function getEmployment(userId: string) {
+  const user = await PickerUser.findById(userId).select('employment').lean() as any;
+  return user?.employment ?? null;
+}
+
+export async function updateEmployment(userId: string, data: Record<string, unknown>) {
+  const allowed = ['joiningDate', 'role', 'shiftType', 'employerName', 'employeeId', 'department'];
+  const safe = Object.fromEntries(Object.entries(data).filter(([k]) => allowed.includes(k)));
+  const update = Object.fromEntries(Object.entries(safe).map(([k, v]) => [`employment.${k}`, v]));
+  return PickerUser.findByIdAndUpdate(userId, update, { new: true }).select('employment').lean();
+}
+
+export async function setLocationType(userId: string, locationType: string) {
+  return PickerUser.findByIdAndUpdate(userId, { locationType }, { new: true }).select('locationType').lean();
+}
+
+export async function setUpi(userId: string, upiId: string, upiName?: string) {
+  const update: Record<string, unknown> = { upiId, upiPayoutVerificationStatus: 'pending' };
+  if (upiName) update.upiName = upiName;
+  return PickerUser.findByIdAndUpdate(userId, update, { new: true }).select('upiId upiName upiPayoutVerificationStatus').lean();
+}
+
+export async function getProfileOverview(userId: string) {
+  const uid = new mongoose.Types.ObjectId(userId);
+  const [user, wallet, attendanceCount, txCount] = await Promise.all([
+    PickerUser.findById(userId).lean() as any,
+    PickerWallet.findOne({ userId: uid }).lean() as Promise<any>,
+    PickerAttendance.countDocuments({ userId: uid }),
+    PickerTransaction.countDocuments({ userId: uid }),
+  ]);
+  return {
+    name: user?.name, phone: user?.phone, status: user?.status,
+    availableBalance: (wallet as any)?.availableBalance ?? 0,
+    totalShifts: attendanceCount, totalTransactions: txCount,
+    trainingCompleted: user?.trainingCompleted ?? false,
+    faceVerificationStatus: user?.faceVerificationStatus,
+  };
+}
+
+export async function getLinkStatus(userId: string) {
+  const user = await PickerUser.findById(userId).select('hhdUserId activeDeviceId').lean() as any;
+  return { linked: !!(user?.hhdUserId || user?.activeDeviceId), hhdUserId: user?.hhdUserId ?? null, deviceId: user?.activeDeviceId ?? null };
+}
+
+// ─── Onboarding ───────────────────────────────────────────────────────────────
+
+export async function getOnboardingState(userId: string) {
+  const user = await PickerUser.findById(userId).lean() as any;
+  if (!user) throw Object.assign(new Error('User not found'), { statusCode: 404 });
+  const steps = [
+    { id: 'profile', label: 'Profile', done: !!(user.name && user.email) },
+    { id: 'documents', label: 'Documents', done: false },
+    { id: 'training', label: 'Training', done: user.trainingCompleted === true },
+    { id: 'face_verification', label: 'Face Verification', done: ['verified', 'overridden_approved'].includes(user.faceVerificationStatus) },
+    { id: 'bank', label: 'Bank Account', done: false },
+  ];
+  const completedSteps = steps.filter((s) => s.done).length;
+  const stateLabel = completedSteps === steps.length ? 'complete' : completedSteps === 0 ? 'pending' : 'in_progress';
+  return { state: stateLabel, completedSteps, totalSteps: steps.length, steps };
+}
+
+// ─── Training: Extra ──────────────────────────────────────────────────────────
+
+export async function getTrainingVideoById(videoId: string) {
+  return PickerTrainingVideo.findOne({ videoId }).lean();
+}
+
+export async function getTrainingUserProgress(userId: string) {
+  const user = await PickerUser.findById(userId).select('trainingProgress trainingCompleted trainingCompletedAt').lean() as any;
+  return { progress: user?.trainingProgress ?? {}, completed: user?.trainingCompleted ?? false, completedAt: user?.trainingCompletedAt ?? null };
+}
+
+export async function getTrainingProgress(userId: string) {
+  const [user, allVideos] = await Promise.all([
+    PickerUser.findById(userId).select('trainingProgress trainingCompleted').lean() as any,
+    PickerTrainingVideo.find({ isActive: true }).select('videoId').lean() as unknown as Array<{ videoId: string }>,
+  ]);
+  if (!allVideos.length) return { percentage: 0, completed: user?.trainingCompleted ?? false };
+  const progress = (user?.trainingProgress ?? {}) as Record<string, number>;
+  const total = allVideos.reduce((s, v) => s + (progress[v.videoId] || 0), 0);
+  const percentage = Math.round(total / allVideos.length);
+  return { percentage, completed: user?.trainingCompleted ?? false };
+}
+
+export async function completeTrainingVideo(userId: string, videoId: string) {
+  return updateTrainingProgress(userId, videoId, 100);
+}
+
+// ─── Shift Readiness ──────────────────────────────────────────────────────────
+
+export async function getShiftReadiness(userId: string) {
+  const user = await PickerUser.findById(userId).lean() as any;
+  const checks = [
+    { id: 'training', label: 'Training complete', passed: user?.trainingCompleted === true },
+    { id: 'face', label: 'Face verified', passed: ['verified', 'overridden_approved'].includes(user?.faceVerificationStatus) },
+    { id: 'docs', label: 'Documents approved', passed: false },
+  ];
+  const ready = checks.every((c) => c.passed);
+  return { ready, checks };
+}
+
+// ─── Device ───────────────────────────────────────────────────────────────────
+
+export async function getAssignedDevice(userId: string) {
+  return PickerDevice.findOne({ assignedTo: new mongoose.Types.ObjectId(userId), status: 'assigned' }).lean();
+}
+
+// ─── Performance: Extra ───────────────────────────────────────────────────────
+
+export async function getPerformanceSummary(userId: string) {
+  const now = new Date();
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  return getPerformance(userId, startOfMonth, now);
+}
+
+export async function getPerformanceHistory(userId: string, months = 3) {
+  const history = [];
+  const now = new Date();
+  for (let i = 0; i < months; i++) {
+    const start = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const end = new Date(now.getFullYear(), now.getMonth() - i + 1, 0);
+    const perf = await getPerformance(userId, start, end);
+    history.push({ month: start.getMonth() + 1, year: start.getFullYear(), ...perf });
+  }
+  return history;
+}
+
+// ─── Support Tickets (Picker) ─────────────────────────────────────────────────
+
+export async function listPickerSupportTickets(userId: string, page = 1, limit = 20) {
+  const skip = (page - 1) * limit;
+  const [tickets, total] = await Promise.all([
+    PickerSupportTicket.find({ userId: new mongoose.Types.ObjectId(userId) }).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    PickerSupportTicket.countDocuments({ userId: new mongoose.Types.ObjectId(userId) }),
+  ]);
+  return { tickets, total, page, limit, totalPages: Math.ceil(total / limit) };
+}
+
+export async function createPickerSupportTicket(userId: string, subject: string, description: string, category?: string) {
+  return PickerSupportTicket.create({ userId: new mongoose.Types.ObjectId(userId), subject, description, category: category || 'general', messages: [{ text: description, fromPicker: true, createdAt: new Date() }] });
+}
+
+// ─── Shared Orders (Rider ↔ CustomerOrder bridge) ────────────────────────────
+
+const ACTIVE_RIDER_STATUSES = ['confirmed', 'getting-packed', 'on-the-way', 'arrived'];
+const COMPLETED_RIDER_STATUSES = ['delivered'];
+
+export async function getAssignedOrders(pickerId: string, page = 1, limit = 20) {
+  const skip = (page - 1) * limit;
+  const [orders, total] = await Promise.all([
+    Order.find({ riderId: pickerId, status: { $in: ACTIVE_RIDER_STATUSES } })
+      .sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    Order.countDocuments({ riderId: pickerId, status: { $in: ACTIVE_RIDER_STATUSES } }),
+  ]);
+  return { orders, total, page, limit };
+}
+
+export async function getCompletedAssignedOrders(pickerId: string, page = 1, limit = 20) {
+  const skip = (page - 1) * limit;
+  const [orders, total] = await Promise.all([
+    Order.find({ riderId: pickerId, status: { $in: COMPLETED_RIDER_STATUSES } })
+      .sort({ deliveredAt: -1 }).skip(skip).limit(limit).lean(),
+    Order.countDocuments({ riderId: pickerId, status: { $in: COMPLETED_RIDER_STATUSES } }),
+  ]);
+  return { orders, total, page, limit };
+}
+
+export async function getAssignedOrderById(pickerId: string, orderId: string) {
+  return Order.findOne({ _id: new mongoose.Types.ObjectId(orderId), riderId: pickerId }).lean();
+}
+
+const RIDER_STATUS_MAP: Record<string, string> = {
+  accepted: 'getting-packed',
+  picked_up: 'on-the-way',
+  arrived: 'arrived',
+  cancelled: 'cancelled',
+};
+
+export async function updateRiderOrderStatus(
+  pickerId: string,
+  orderId: string,
+  riderStatus: string,
+  opts?: { reason?: string; note?: string },
+) {
+  const order = await Order.findOne({ _id: new mongoose.Types.ObjectId(orderId), riderId: pickerId });
+  if (!order) throw Object.assign(new Error('Order not found or not assigned to you'), { statusCode: 404 });
+
+  const newStatus = RIDER_STATUS_MAP[riderStatus];
+  if (!newStatus) throw Object.assign(new Error(`Unknown rider status: ${riderStatus}`), { statusCode: 400 });
+
+  order.status = newStatus as any;
+  order.timeline.push({
+    status: newStatus,
+    timestamp: new Date(),
+    note: opts?.note || '',
+    actor: `rider:${pickerId}`,
+  } as any);
+
+  if (newStatus === 'cancelled') {
+    order.cancellationReason = opts?.reason || opts?.note || 'Cancelled by rider';
+  }
+
+  await order.save();
+  return order.toObject();
+}
+
+export async function completeRiderOrder(
+  pickerId: string,
+  orderId: string,
+  otp: string,
+  photo?: string,
+) {
+  const order = await Order.findOne({ _id: new mongoose.Types.ObjectId(orderId), riderId: pickerId });
+  if (!order) throw Object.assign(new Error('Order not found or not assigned to you'), { statusCode: 404 });
+
+  if (order.status === 'delivered') {
+    throw Object.assign(new Error('Order already delivered'), { statusCode: 409 });
+  }
+
+  if (order.deliveryOtp) {
+    if (order.otpAttempts >= 5) {
+      throw Object.assign(new Error('Too many OTP attempts'), { statusCode: 429 });
+    }
+    if (order.deliveryOtp !== String(otp)) {
+      order.otpAttempts = (order.otpAttempts || 0) + 1;
+      await order.save();
+      throw Object.assign(new Error('Invalid delivery OTP'), { statusCode: 400 });
+    }
+    order.otpVerified = true;
+  }
+
+  order.status = 'delivered';
+  order.deliveredAt = new Date();
+  order.timeline.push({
+    status: 'delivered',
+    timestamp: new Date(),
+    note: photo ? `Proof photo: ${photo}` : '',
+    actor: `rider:${pickerId}`,
+  } as any);
+
+  await order.save();
+
+  const deliveryEarning = 25;
+  await creditRiderWallet(pickerId, deliveryEarning, `Delivery earnings — Order #${order.orderNumber}`, String(order._id));
+
+  return order.toObject();
+}
+
+async function creditRiderWallet(pickerId: string, amount: number, description: string, referenceId: string) {
+  const pickOid = new mongoose.Types.ObjectId(pickerId);
+  await PickerWallet.findOneAndUpdate(
+    { userId: pickOid },
+    { $inc: { availableBalance: amount, totalEarnings: amount } },
+    { upsert: true, new: true },
+  );
+  await PickerTransaction.create({
+    userId: pickOid,
+    type: 'credit',
+    amount,
+    description,
+    referenceId,
+    status: 'completed',
+    currency: 'INR',
+  });
 }

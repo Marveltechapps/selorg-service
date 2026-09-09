@@ -71,6 +71,9 @@ import {
   getScannedItem,
 } from './hhd.scanneditem.controller';
 
+// Task controller
+import { getTasks, updateTask } from './hhd.task.controller';
+
 // Pick controller
 import { reportIssue } from './hhd.pick.controller';
 
@@ -181,6 +184,12 @@ scannedItemRouter.use(protect);
 scannedItemRouter.route('/').get(getScannedItems).post(createScannedItem);
 scannedItemRouter.get('/:id', getScannedItem);
 
+// ── Task routes (/tasks) ──────────────────────────────────────────────────────
+const taskRouter = Router();
+taskRouter.use(protect);
+taskRouter.get('/', getTasks);
+taskRouter.put('/:taskId', updateTask);
+
 // ── Pick routes (/pick) ───────────────────────────────────────────────────────
 const pickRouter = Router();
 pickRouter.post('/report-issue', protect, reportIssue);
@@ -197,6 +206,7 @@ router.use('/dashboard', dashboardRouter);
 router.use('/admin', adminRouter);
 router.use('/devices', deviceRouter);
 router.use('/scanned-items', scannedItemRouter);
+router.use('/tasks', taskRouter);
 router.use('/pick', pickRouter);
 
 export default router;

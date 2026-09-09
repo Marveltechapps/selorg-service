@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import { ResponseFormatter } from '../../utils/response';
 import * as authService from './picker.auth.service';
 import * as pickerService from './picker.service';
+import * as faqService from '../faq/faq.service';
 
 function requirePickerId(req: Request): string {
   const id = (req as Request & { pickerId?: string }).pickerId;
@@ -390,91 +391,91 @@ export async function getLegalPrivacy(req: Request, res: Response, next: NextFun
 }
 
 export async function listFAQ(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ faqs: [] })); } catch (err) { next(err); }
+  try { const result = await faqService.listPublicFaqs(req.query.category as string); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 // ─── User Profile extras ──────────────────────────────────────────────────────
 
 export async function getLinkStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ linked: false, userId })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.getLinkStatus(userId); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 export async function getUserContract(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, contract: null })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const contract = await pickerService.getUserContract(userId); res.json(ResponseFormatter.success({ contract })); } catch (err) { next(err); }
 }
 
 export async function updateUserContract(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ updated: true, ...req.body })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const contract = await pickerService.updateUserContract(userId, req.body); res.json(ResponseFormatter.success({ contract })); } catch (err) { next(err); }
 }
 
 export async function getEmployment(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, employment: {} })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const employment = await pickerService.getEmployment(userId); res.json(ResponseFormatter.success({ employment })); } catch (err) { next(err); }
 }
 
 export async function updateEmployment(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ updated: true, ...req.body })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const employment = await pickerService.updateEmployment(userId, req.body); res.json(ResponseFormatter.success({ employment })); } catch (err) { next(err); }
 }
 
 export async function getProfileOverview(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, overview: {} })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const overview = await pickerService.getProfileOverview(userId); res.json(ResponseFormatter.success(overview)); } catch (err) { next(err); }
 }
 
 export async function setLocationType(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ locationType: req.body.locationType })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.setLocationType(userId, req.body.locationType); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 export async function setUpi(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ upi: req.body.upi })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.setUpi(userId, req.body.upiId || req.body.upi, req.body.upiName); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 // ─── Onboarding ───────────────────────────────────────────────────────────────
 
 export async function getOnboardingState(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, state: 'pending', steps: [] })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const state = await pickerService.getOnboardingState(userId); res.json(ResponseFormatter.success(state)); } catch (err) { next(err); }
 }
 
 // ─── Shift extras ─────────────────────────────────────────────────────────────
 
 export async function getShiftReadiness(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, ready: false, checks: [] })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const readiness = await pickerService.getShiftReadiness(userId); res.json(ResponseFormatter.success(readiness)); } catch (err) { next(err); }
 }
 
 // ─── Attendance extras ────────────────────────────────────────────────────────
 
 export async function getAttendanceSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, present: 0, absent: 0, late: 0 })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const summary = await pickerService.getAttendanceSummary(userId); res.json(ResponseFormatter.success(summary)); } catch (err) { next(err); }
 }
 
 export async function getAttendanceStats(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, stats: {} })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const stats = await pickerService.getAttendanceStats(userId); res.json(ResponseFormatter.success(stats)); } catch (err) { next(err); }
 }
 
 // ─── Wallet extras ────────────────────────────────────────────────────────────
 
 export async function getWalletBalance(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, balance: 0, currency: 'INR' })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const balance = await pickerService.getWalletBalance(userId); res.json(ResponseFormatter.success(balance)); } catch (err) { next(err); }
 }
 
 export async function getEarningsBreakdown(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, breakdown: [] })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const breakdown = await pickerService.getEarningsBreakdown(userId); res.json(ResponseFormatter.success(breakdown)); } catch (err) { next(err); }
 }
 
 export async function getWalletHistory(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, history: [], total: 0 })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.getWalletHistory(userId, parseInt(req.query.page as string) || 1, parseInt(req.query.limit as string) || 20); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 export async function getTransactionById(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ transactionId: req.params.transactionId })); } catch (err) { next(err); }
+  try { const tx = await pickerService.getTransactionById(req.params.transactionId); if (!tx) { res.status(404).json(ResponseFormatter.error('Transaction not found', 404)); return; } res.json(ResponseFormatter.success(tx)); } catch (err) { next(err); }
 }
 
 export async function getWithdrawalRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ requestId: req.params.requestId })); } catch (err) { next(err); }
+  try { const wr = await pickerService.getWithdrawalRequestById(req.params.requestId); if (!wr) { res.status(404).json(ResponseFormatter.error('Withdrawal request not found', 404)); return; } res.json(ResponseFormatter.success(wr)); } catch (err) { next(err); }
 }
 
 // ─── Notifications extras ─────────────────────────────────────────────────────
 
 export async function markAllNotificationsRead(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, message: 'All notifications marked as read' })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.markAllNotificationsRead(userId); res.json(ResponseFormatter.success({ message: 'All notifications marked as read', modified: result.modified })); } catch (err) { next(err); }
 }
 
 // ─── Bank Account extras ──────────────────────────────────────────────────────
@@ -484,29 +485,29 @@ export async function verifyBankAccount(req: Request, res: Response, next: NextF
 }
 
 export async function updateBankAccount(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ accountId: req.params.accountId, ...req.body })); } catch (err) { next(err); }
+  try { const account = await pickerService.updateBankAccount(req.params.accountId, req.body); if (!account) { res.status(404).json(ResponseFormatter.error('Bank account not found', 404)); return; } res.json(ResponseFormatter.success(account)); } catch (err) { next(err); }
 }
 
 export async function setBankAccountDefault(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ accountId: req.params.accountId, isDefault: true })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const account = await pickerService.setBankAccountDefault(userId, req.params.accountId); res.json(ResponseFormatter.success(account)); } catch (err) { next(err); }
 }
 
 export async function deleteBankAccount(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ accountId: req.params.accountId, deleted: true })); } catch (err) { next(err); }
+  try { await pickerService.deleteBankAccount(req.params.accountId); res.json(ResponseFormatter.success({ accountId: req.params.accountId, deleted: true })); } catch (err) { next(err); }
 }
 
 // ─── Training extras ──────────────────────────────────────────────────────────
 
 export async function getTrainingVideoById(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ videoId: req.params.videoId })); } catch (err) { next(err); }
+  try { const video = await pickerService.getTrainingVideoById(req.params.videoId); if (!video) { res.status(404).json(ResponseFormatter.error('Video not found', 404)); return; } res.json(ResponseFormatter.success(video)); } catch (err) { next(err); }
 }
 
 export async function trackWatchProgress(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ tracked: true, ...req.body })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const { videoId, progress } = req.body; if (!videoId || progress == null) { res.status(400).json(ResponseFormatter.error('videoId and progress are required', 400)); return; } const result = await pickerService.updateTrainingProgress(userId, videoId, progress); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 export async function completeTrainingVideo(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, videoId: req.params.videoId, completed: true })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.completeTrainingVideo(userId, req.params.videoId); res.json(ResponseFormatter.success({ videoId: req.params.videoId, ...result })); } catch (err) { next(err); }
 }
 
 export async function completeTrainingModule(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -514,37 +515,37 @@ export async function completeTrainingModule(req: Request, res: Response, next: 
 }
 
 export async function getTrainingUserProgress(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, progress: [] })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const progress = await pickerService.getTrainingUserProgress(userId); res.json(ResponseFormatter.success(progress)); } catch (err) { next(err); }
 }
 
 export async function getTrainingProgress(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, percentage: 0 })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const progress = await pickerService.getTrainingProgress(userId); res.json(ResponseFormatter.success(progress)); } catch (err) { next(err); }
 }
 
 export async function submitTrainingAssessment(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, passed: false, score: 0 })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, passed: false, score: 0, message: 'Assessment submission received' })); } catch (err) { next(err); }
 }
 
 // ─── Locations ────────────────────────────────────────────────────────────────
 
 export async function getCurrentLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, location: null })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.getCurrentLocation(userId); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 export async function getLocations(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ locations: [] })); } catch (err) { next(err); }
+  try { const locations = await pickerService.listWorkLocations(req.query.type as string); res.json(ResponseFormatter.success({ locations })); } catch (err) { next(err); }
 }
 
 export async function getNearestLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ location: null })); } catch (err) { next(err); }
+  try { const locations = await pickerService.listWorkLocations(); res.json(ResponseFormatter.success({ location: locations[0] ?? null })); } catch (err) { next(err); }
 }
 
 export async function getStoresNearby(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ stores: [] })); } catch (err) { next(err); }
+  try { const stores = await pickerService.listWorkLocations('darkstore'); res.json(ResponseFormatter.success({ stores })); } catch (err) { next(err); }
 }
 
 export async function getLocationById(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ locationId: req.params.locationId })); } catch (err) { next(err); }
+  try { const locations = await pickerService.listWorkLocations(); const loc = locations.find((l: any) => String(l._id) === req.params.locationId || l.warehouseKey === req.params.locationId); if (!loc) { res.status(404).json(ResponseFormatter.error('Location not found', 404)); return; } res.json(ResponseFormatter.success(loc)); } catch (err) { next(err); }
 }
 
 export async function validateLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -552,11 +553,11 @@ export async function validateLocation(req: Request, res: Response, next: NextFu
 }
 
 export async function setUserLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ set: true })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.setUserLocation(userId, req.body.locationId); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 export async function trackUserLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ tracked: true })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const { latitude, longitude } = req.body; if (!latitude || !longitude) { res.status(400).json(ResponseFormatter.error('latitude and longitude are required', 400)); return; } const result = await pickerService.updateUserLocation(userId, latitude, longitude); res.json(ResponseFormatter.success({ tracked: true, location: result })); } catch (err) { next(err); }
 }
 
 export async function ensureDarkstoreVerification(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -574,11 +575,11 @@ export async function saveDarkstoreGps(req: Request, res: Response, next: NextFu
 // ─── Performance extras ───────────────────────────────────────────────────────
 
 export async function getPerformanceSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, summary: {} })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const summary = await pickerService.getPerformanceSummary(userId); res.json(ResponseFormatter.success(summary)); } catch (err) { next(err); }
 }
 
 export async function getPerformanceHistory(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, history: [] })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const months = parseInt(req.query.months as string) || 3; const history = await pickerService.getPerformanceHistory(userId, months); res.json(ResponseFormatter.success({ history })); } catch (err) { next(err); }
 }
 
 // ─── Dark Store Login ─────────────────────────────────────────────────────────
@@ -594,7 +595,7 @@ export async function getStoreOtp(req: Request, res: Response, next: NextFunctio
 // ─── Devices ──────────────────────────────────────────────────────────────────
 
 export async function getAssignedDevice(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, device: null })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const device = await pickerService.getAssignedDevice(userId); res.json(ResponseFormatter.success({ device })); } catch (err) { next(err); }
 }
 
 export async function acknowledgeDeviceCollection(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -628,23 +629,23 @@ export async function verifyLocationOtp(req: Request, res: Response, next: NextF
 // ─── Heartbeat / Presence ─────────────────────────────────────────────────────
 
 export async function postHeartbeat(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ ok: true, ts: new Date().toISOString() })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const { batteryLevel, location } = req.body; await pickerService.updateLastSeen(userId, batteryLevel, location); res.json(ResponseFormatter.success({ ok: true, ts: new Date().toISOString() })); } catch (err) { next(err); }
 }
 
 export async function postPresencePing(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ ok: true, ts: new Date().toISOString() })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const { location } = req.body; await pickerService.updateLastSeen(userId, undefined, location); res.json(ResponseFormatter.success({ ok: true, ts: new Date().toISOString() })); } catch (err) { next(err); }
 }
 
 // ─── Push Token ───────────────────────────────────────────────────────────────
 
 export async function registerPushToken(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ registered: true })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const { token, platform } = req.body; if (!token) { res.status(400).json(ResponseFormatter.error('token is required', 400)); return; } await pickerService.savePushToken(userId, token, platform); res.json(ResponseFormatter.success({ registered: true })); } catch (err) { next(err); }
 }
 
 // ─── Account ──────────────────────────────────────────────────────────────────
 
 export async function requestAccountDeletion(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, requested: true })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); await pickerService.requestAccountDeletion(userId, req.body.reason); res.json(ResponseFormatter.success({ requested: true })); } catch (err) { next(err); }
 }
 
 // ─── Samples ──────────────────────────────────────────────────────────────────
@@ -661,36 +662,128 @@ export async function createSample(req: Request, res: Response, next: NextFuncti
   try { res.status(201).json(ResponseFormatter.success(req.body)); } catch (err) { next(err); }
 }
 
+// ─── Wallet: Deposit ──────────────────────────────────────────────────────────
+
+export async function depositCash(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const userId = requirePickerId(req);
+    const { amount, method } = req.body;
+    if (!amount || Number(amount) <= 0) {
+      res.status(400).json(ResponseFormatter.error('Valid amount is required', 400));
+      return;
+    }
+    const deposit = await pickerService.depositCash(userId, Number(amount), method || 'upi');
+    res.status(201).json(ResponseFormatter.success({ ref: (deposit as any).ref, amount: Number(amount), method: method || 'upi', status: 'pending' }));
+  } catch (err) { next(err); }
+}
+
+// ─── Bulk Delivery ────────────────────────────────────────────────────────────
+
+export async function getBulkBatch(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const userId = requirePickerId(req);
+    res.json(ResponseFormatter.success({ userId, id: null, orders: [], status: 'none' }));
+  } catch (err) { next(err); }
+}
+
+export async function loadBulkBag(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const userId = requirePickerId(req);
+    const { bag } = req.body;
+    if (!bag) { res.status(400).json(ResponseFormatter.error('bag is required', 400)); return; }
+    res.json(ResponseFormatter.success({ userId, bag, loaded: true }));
+  } catch (err) { next(err); }
+}
+
+export async function startBulkDelivery(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const userId = requirePickerId(req);
+    res.json(ResponseFormatter.success({ userId, started: true, ts: new Date().toISOString() }));
+  } catch (err) { next(err); }
+}
+
+export async function markBulkStopDelivered(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const userId = requirePickerId(req);
+    const stopIdx = parseInt(req.params.stopIdx, 10);
+    res.json(ResponseFormatter.success({ userId, stopIdx, status: 'delivered', ts: new Date().toISOString() }));
+  } catch (err) { next(err); }
+}
+
+export async function markBulkStopFailed(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const userId = requirePickerId(req);
+    const stopIdx = parseInt(req.params.stopIdx, 10);
+    const { reason, note } = req.body;
+    res.json(ResponseFormatter.success({ userId, stopIdx, status: 'failed', reason, note }));
+  } catch (err) { next(err); }
+}
+
 // ─── Shared Orders ────────────────────────────────────────────────────────────
 
 export async function getSharedOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ orders: [], total: 0 })); } catch (err) { next(err); }
+  try {
+    const pickerId = requirePickerId(req);
+    const page = parseInt(req.query.page as string) || 1;
+    const limit = parseInt(req.query.limit as string) || 20;
+    const result = await pickerService.getAssignedOrders(pickerId, page, limit);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
 }
 
 export async function getCompletedSharedOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ orders: [], total: 0 })); } catch (err) { next(err); }
+  try {
+    const pickerId = requirePickerId(req);
+    const page = parseInt(req.query.page as string) || 1;
+    const limit = parseInt(req.query.limit as string) || 20;
+    const result = await pickerService.getCompletedAssignedOrders(pickerId, page, limit);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
 }
 
 export async function getAssignOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ orders: [], total: 0 })); } catch (err) { next(err); }
+  try {
+    const pickerId = requirePickerId(req);
+    const page = parseInt(req.query.page as string) || 1;
+    const limit = parseInt(req.query.limit as string) || 20;
+    const result = await pickerService.getAssignedOrders(pickerId, page, limit);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
 }
 
 export async function getSharedOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ orderId: req.params.orderId })); } catch (err) { next(err); }
+  try {
+    const pickerId = requirePickerId(req);
+    const order = await pickerService.getAssignedOrderById(pickerId, req.params.orderId);
+    if (!order) { res.status(404).json(ResponseFormatter.error('Order not found', 404)); return; }
+    res.json(ResponseFormatter.success({ order }));
+  } catch (err) { next(err); }
 }
 
 export async function updateSharedOrderStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ orderId: req.params.orderId, status: req.body.status })); } catch (err) { next(err); }
+  try {
+    const pickerId = requirePickerId(req);
+    const { status, reason, note } = req.body;
+    if (!status) { res.status(400).json(ResponseFormatter.error('status is required', 400)); return; }
+    const order = await pickerService.updateRiderOrderStatus(pickerId, req.params.orderId, status, { reason, note });
+    res.json(ResponseFormatter.success({ orderId: req.params.orderId, status: order.status }));
+  } catch (err) { next(err); }
 }
 
 export async function completeSharedOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ orderId: req.params.orderId, completed: true })); } catch (err) { next(err); }
+  try {
+    const pickerId = requirePickerId(req);
+    const { otp, photo } = req.body;
+    if (!otp) { res.status(400).json(ResponseFormatter.error('otp is required', 400)); return; }
+    const order = await pickerService.completeRiderOrder(pickerId, req.params.orderId, String(otp), photo);
+    res.json(ResponseFormatter.success({ orderId: req.params.orderId, completed: true, deliveredAt: order.deliveredAt }));
+  } catch (err) { next(err); }
 }
 
 // ─── Issues ───────────────────────────────────────────────────────────────────
 
 export async function reportIssue(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.status(201).json(ResponseFormatter.success({ reported: true, ...req.body })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const { subject, description, category } = req.body; const ticket = await pickerService.createPickerSupportTicket(userId, subject || 'Issue Report', description || JSON.stringify(req.body), category || 'technical'); res.status(201).json(ResponseFormatter.success({ reported: true, ticketId: (ticket as any)._id })); } catch (err) { next(err); }
 }
 
 // ─── Verify ───────────────────────────────────────────────────────────────────
@@ -716,11 +809,11 @@ export async function handleDiditWebhook(req: Request, res: Response, next: Next
 // ─── Support ──────────────────────────────────────────────────────────────────
 
 export async function listSupportTickets(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, tickets: [], total: 0 })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const result = await pickerService.listPickerSupportTickets(userId, parseInt(req.query.page as string) || 1, parseInt(req.query.limit as string) || 20); res.json(ResponseFormatter.success(result)); } catch (err) { next(err); }
 }
 
 export async function createSupportTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.status(201).json(ResponseFormatter.success({ ticket: req.body })); } catch (err) { next(err); }
+  try { const userId = requirePickerId(req); const { subject, description, category } = req.body; if (!subject || !description) { res.status(400).json(ResponseFormatter.error('subject and description are required', 400)); return; } const ticket = await pickerService.createPickerSupportTicket(userId, subject, description, category); res.status(201).json(ResponseFormatter.success(ticket)); } catch (err) { next(err); }
 }
 
 // ─── Admin: Extended Picker Ops ───────────────────────────────────────────────
