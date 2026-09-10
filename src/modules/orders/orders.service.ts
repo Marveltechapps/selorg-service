@@ -9,6 +9,7 @@ import { calculatePricing, compareWithLegacy } from '../../services/pricing.serv
 import * as cartService from '../cart/cart.service';
 import { resolveStoreId } from '../store/store.repository';
 import { DarkStore } from '../store/dark-store.model';
+import { emitOrderStatus, emitOrderAssigned } from '../../services/realtime.service';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { assertStockAllowsAsync } from '../products/products.stock';
 import { buildPaymentMethodPresentation, buildEstimatedDeliveryMessage, inferInstrumentFieldsFromWorldline } from './paymentMethodDisplay';
@@ -837,8 +838,8 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
 
   await order.save();
   notifyOrderStatus(order, newStatus);
-  // Real-time customer WebSocket broadcast (legacy `websocketService`) deferred with the rest
-  // of the ops-integration layer — see runPostOrderIntegrations boundary note above.
+  emitOrderStatus(String(order._id), { status: newStatus, orderNumber: order.orderNumber, note: note || '' });
+  if (riderId) emitOrderAssigned(String(order._id), String(riderId), { orderNumber: order.orderNumber, status: newStatus });
 
   return formatOrderForApp(order.toObject());
 }

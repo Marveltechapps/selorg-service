@@ -5,6 +5,7 @@ import * as riderService from './rider.service';
 import * as dispatchService from './dispatch.service';
 import * as shiftService from './shift.service';
 import { Compliance, Contract, Training, Vehicle, MaintenanceTask, RiderDashboardNotification, RiderHR } from './rider.models';
+import { listActiveRiderPositions } from '../../services/realtime.service';
 
 const CACHE_TTL = 30; // seconds
 
@@ -185,6 +186,13 @@ export async function batchAssignByStore(req: Request, res: Response, next: Next
     await cacheService.delPattern('riders:*');
     await cacheService.del('distribution');
     res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function getLiveRiderPositions(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const positions = await listActiveRiderPositions();
+    res.json(ResponseFormatter.success({ riders: positions, count: positions.length }));
   } catch (err) { next(err); }
 }
 

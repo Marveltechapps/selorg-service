@@ -6,6 +6,7 @@ import {
   PickerActionLog, PickerCashDeposit, PickerSupportTicket,
 } from './picker.models';
 import { Order } from '../orders/order.model';
+import { storeRiderPosition, emitRiderLocation, emitOrderStatus } from '../../services/realtime.service';
 
 // ─── User Profile ─────────────────────────────────────────────────────────────
 
@@ -422,7 +423,14 @@ export async function updateLastSeen(userId: string, batteryLevel?: number, loca
   const update: Record<string, unknown> = { lastSeenAt: new Date() };
   if (batteryLevel != null) update.batteryLevel = batteryLevel;
   if (location) update.gpsLocation = { ...location, timestamp: new Date() };
-  return PickerUser.findByIdAndUpdate(userId, update).lean();
+  const result = await PickerUser.findByIdAndUpdate(userId, update).lean();
+  // Mirror the live position to Redis with a short TTL so admin/customer live
+  // maps can query without hitting Mongo, and push it to subscribed admins.
+  if (location && typeof location.latitude === 'number' && typeof location.longitude === 'number') {
+    await storeRiderPosition(userId, location.latitude, location.longitude);
+    emitRiderLocation(userId, location.latitude, location.longitude);
+  }
+  return result;
 }
 
 // ─── Push Token ───────────────────────────────────────────────────────────────
@@ -654,6 +662,7 @@ export async function updateRiderOrderStatus(
   }
 
   await order.save();
+  emitOrderStatus(String(order._id), { status: newStatus, orderNumber: order.orderNumber, note: opts?.note || '', actor: `rider:${pickerId}` });
   return order.toObject();
 }
 
@@ -696,6 +705,7 @@ export async function completeRiderOrder(
   const deliveryEarning = 25;
   await creditRiderWallet(pickerId, deliveryEarning, `Delivery earnings — Order #${order.orderNumber}`, String(order._id));
 
+  emitOrderStatus(String(order._id), { status: 'delivered', orderNumber: order.orderNumber, actor: `rider:${pickerId}` });
   return order.toObject();
 }
 

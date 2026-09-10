@@ -6,6 +6,7 @@ import { validateJWTSecret } from './middleware/auth.middleware';
 import { connectDB, waitForConnection } from './database/mongoose';
 import { logger } from './utils/logger';
 import { warmSmtpConnection, logEmailProviderStatus } from './services/email.service';
+import { initRealtime } from './services/realtime.service';
 
 async function bootstrap() {
   if (!appConfig.isTest) {
@@ -20,6 +21,7 @@ async function bootstrap() {
 
   const app = createApp();
   const httpServer = createServer(app);
+  initRealtime(httpServer);
 
   if (appConfig.isTest) {
     return app;

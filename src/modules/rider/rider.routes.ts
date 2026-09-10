@@ -30,6 +30,7 @@ router.get('/dispatch/orders/:orderId/assignment', authenticateAdmin, ctrl.getOr
 router.post('/dispatch/assign', authenticateAdmin, ctrl.assignOrder);
 router.post('/dispatch/batch-assign', authenticateAdmin, ctrl.batchAssignOrders);
 router.post('/dispatch/batch-assign-by-store', authenticateAdmin, ctrl.batchAssignByStore);
+router.get('/live-positions', authenticateAdmin, ctrl.getLiveRiderPositions);
 router.post('/dispatch/auto-assign', authenticateAdmin, ctrl.autoAssignOrders);
 router.post('/dispatch/simulate', authenticateAdmin, ctrl.simulateAutoAssign);
 router.post('/dispatch/manual-order', authenticateAdmin, ctrl.createManualOrder);
