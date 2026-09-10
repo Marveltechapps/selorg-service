@@ -8,6 +8,7 @@ import { CouponRedemption } from '../coupons/coupon-redemption.model';
 import { calculatePricing, compareWithLegacy } from '../../services/pricing.service';
 import * as cartService from '../cart/cart.service';
 import { resolveStoreId } from '../store/store.repository';
+import { DarkStore } from '../store/dark-store.model';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { assertStockAllowsAsync } from '../products/products.stock';
 import { buildPaymentMethodPresentation, buildEstimatedDeliveryMessage, inferInstrumentFieldsFromWorldline } from './paymentMethodDisplay';
@@ -573,7 +574,40 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
   const orderNumber = await orderRepo.generateOrderNumber();
   const slaMinutes = Math.max(10, Number(process.env.DEFAULT_DELIVERY_SLA_MINUTES) || 30);
   const estimatedDelivery = new Date(Date.now() + slaMinutes * 60 * 1000);
-  const matchedStoreObjectId = await resolveStoreId(ADYAR_STORE_ID);
+  // Route order to nearest active darkstore whose service radius covers the delivery point.
+  // Falls back to legacy Adyar constant only if lat/lng are unavailable (e.g. geocoding failed).
+  let matchedStoreObjectId: mongoose.Types.ObjectId | null = null;
+  if (deliveryLatitude != null && deliveryLongitude != null) {
+    const nearest = await DarkStore.findOne({
+      isActive: true,
+      location: {
+        $near: {
+          $geometry: { type: 'Point', coordinates: [Number(deliveryLongitude), Number(deliveryLatitude)] },
+          $maxDistance: Number(process.env.DELIVERY_ASSIGN_SEARCH_MAX_M) || 10000,
+        },
+      },
+    }).lean();
+    if (nearest) {
+      const R = 6371;
+      const dLat = ((nearest.location.coordinates[1] - Number(deliveryLatitude)) * Math.PI) / 180;
+      const dLng = ((nearest.location.coordinates[0] - Number(deliveryLongitude)) * Math.PI) / 180;
+      const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos((Number(deliveryLatitude) * Math.PI) / 180) *
+          Math.cos((nearest.location.coordinates[1] * Math.PI) / 180) *
+          Math.sin(dLng / 2) ** 2;
+      const distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      if (distanceKm <= (nearest.serviceRadius || 5)) {
+        matchedStoreObjectId = nearest._id as mongoose.Types.ObjectId;
+      } else {
+        return { error: 'Delivery address is outside our service area' };
+      }
+    } else {
+      return { error: 'No serviceable store found near your location' };
+    }
+  } else {
+    matchedStoreObjectId = await resolveStoreId(ADYAR_STORE_ID);
+  }
 
   // --- Selorg Wallet checkout (full or partial) ---
   // Amounts are always computed server-side from live wallet balance + order total.

@@ -55,7 +55,7 @@ import locationsRoutes from './modules/locations/locations.routes';
 import collectionsRoutes, { adminRouter as collectionsAdminRoutes } from './modules/collections/collections.routes';
 import pagesRoutes, { adminRouter as pagesAdminRoutes } from './modules/pages/pages.routes';
 import cmsAdminRoutes from './modules/pages/cms.admin.routes';
-import customerStoreRoutes, { merchAdminRouter as customerMerchAdminRoutes } from './modules/store/store.routes';
+import customerStoreRoutes, { merchAdminRouter as customerMerchAdminRoutes, adminDarkstoreRouter } from './modules/store/store.routes';
 import searchRoutes from './modules/products/search.routes';
 import sharedRoutes from './modules/shared/shared.routes';
 import appConfigRoutes, { adminRouter as appConfigAdminRoutes, cancellationPolicyAdminRouter } from './modules/app-config/app-config.routes';
@@ -223,6 +223,7 @@ export function createApp() {
   app.use('/api/v1/customer/admin/cms', cmsAdminRoutes);
   app.use('/api/v1/customer/store', customerStoreRoutes);
   app.use('/api/v1/customer/admin/merch', customerMerchAdminRoutes);
+  app.use('/api/v1/admin/darkstores', adminDarkstoreRouter);
   app.use('/api/v1/customer/admin/cancellation-policies', cancellationPolicyAdminRouter);
   app.use('/api/v1/customer/search', searchRoutes);
   app.use('/api/v1/shared', sharedRoutes);

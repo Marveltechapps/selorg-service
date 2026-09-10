@@ -29,4 +29,16 @@ merchAdminRouter.post('/inventory/:storeId/sync', syncStoreInventoryAdmin);
 merchAdminRouter.get('/inventory/:storeId/history', getStoreInventoryHistoryAdmin);
 merchAdminRouter.post('/inventory/:storeId/replenish', triggerStoreReplenishmentAdmin);
 
+// Cleaner top-level admin router mounted at /api/v1/admin/darkstores (see app.ts).
+export const adminDarkstoreRouter = Router();
+adminDarkstoreRouter.use(authenticateAdmin, requireRole('admin', 'super_admin'));
+adminDarkstoreRouter.get('/', listStoresAdmin);
+adminDarkstoreRouter.post('/', createStoreAdmin);
+adminDarkstoreRouter.put('/:id', updateStoreAdmin);
+adminDarkstoreRouter.delete('/:id', deleteStoreAdmin);
+adminDarkstoreRouter.put('/:storeId/inventory', updateStoreInventoryAdmin);
+adminDarkstoreRouter.get('/:storeId/inventory', getStoreInventoryHistoryAdmin);
+adminDarkstoreRouter.post('/:storeId/inventory/sync', syncStoreInventoryAdmin);
+adminDarkstoreRouter.post('/:storeId/replenish', triggerStoreReplenishmentAdmin);
+
 export default router;
