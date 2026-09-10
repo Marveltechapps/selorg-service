@@ -57,7 +57,7 @@ export const appConfig = {
       String(process.env.ALLOW_CUSTOMER_TEST_OTP || '').toLowerCase() === 'true' ||
       (process.env.NODE_ENV || 'development') !== 'production',
     devMode: process.env.OTP_DEV_MODE === '1' || process.env.OTP_DEV_MODE === 'true',
-    testMobile: process.env.OTP_TEST_MOBILE || '9698790921',
+    testMobile: (process.env.OTP_TEST_MOBILE || '9698790921').replace(/\D/g, '').slice(-10),
     testOtp: process.env.OTP_TEST_OTP || '8790',
   },
 

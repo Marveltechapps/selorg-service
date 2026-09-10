@@ -181,6 +181,8 @@ protectedRouter.use('/customers', customersRouter);
 // ─── Admin Orders ─────────────────────────────────────────────────────────────
 const adminOrdersRouter = Router();
 adminOrdersRouter.get('/', adminOrdersCtrl.listAdminOrders);
+adminOrdersRouter.get('/:id/logs', adminOrdersCtrl.getAdminOrderLogs);
+adminOrdersRouter.get('/:id', adminOrdersCtrl.getAdminOrder);
 adminOrdersRouter.post('/', adminOrdersCtrl.placeOrderOnBehalf);
 protectedRouter.use('/orders', adminOrdersRouter);
 

@@ -19,7 +19,72 @@ export async function listAdminOrders(req: Request, res: Response, next: NextFun
       Order.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       Order.countDocuments(filter),
     ]);
-    res.status(200).json({ success: true, data: orders, meta: { total, page, limit } });
+
+    // Enrich with customer name and phone for admin display
+    const userIds = [...new Set(orders.map((o) => String(o.userId)).filter(Boolean))];
+    const users = userIds.length
+      ? await CustomerUser.find({ _id: { $in: userIds.map((id) => new mongoose.Types.ObjectId(id)) } })
+          .select('name phoneNumber')
+          .lean()
+      : [];
+    const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+    const enriched = orders.map((o) => {
+      const user = userMap.get(String(o.userId));
+      return {
+        ...o,
+        customer_name: (user as { name?: string } | undefined)?.name ?? 'Customer',
+        customer_phone: (user as { phoneNumber?: string } | undefined)?.phoneNumber ?? '',
+      };
+    });
+
+    res.status(200).json({ success: true, data: enriched, meta: { total, page, limit } });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getAdminOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { id } = req.params;
+    const order = await Order.findOne(
+      mongoose.Types.ObjectId.isValid(id) ? { _id: id } : { orderNumber: id }
+    ).lean();
+    if (!order) {
+      res.status(404).json({ success: false, error: 'Order not found' });
+      return;
+    }
+    const user = order.userId
+      ? await CustomerUser.findById(order.userId).select('name phoneNumber').lean()
+      : null;
+    const enriched = {
+      ...order,
+      customer_name: (user as { name?: string } | null)?.name ?? 'Customer',
+      customer_phone: (user as { phoneNumber?: string } | null)?.phoneNumber ?? '',
+    };
+    res.status(200).json({ success: true, data: enriched });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getAdminOrderLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { id } = req.params;
+    const order = await Order.findOne(
+      mongoose.Types.ObjectId.isValid(id) ? { _id: id } : { orderNumber: id }
+    ).select('timeline').lean();
+    if (!order) {
+      res.status(404).json({ success: false, error: 'Order not found' });
+      return;
+    }
+    const logs = (order.timeline ?? []).map((entry: Record<string, unknown>) => ({
+      status: entry.status,
+      timestamp: entry.timestamp,
+      note: entry.note ?? '',
+      actor: entry.actor ?? 'system',
+    }));
+    res.status(200).json({ success: true, data: logs });
   } catch (err) {
     next(err);
   }

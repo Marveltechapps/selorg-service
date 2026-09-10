@@ -56,7 +56,8 @@ function generateSecurePassword(length = 8): string {
 }
 
 function pickTestOtp(digits: string): string | null {
-  return appConfig.otp.allowFixedTestOtp && digits === appConfig.otp.testMobile ? appConfig.otp.testOtp : null;
+  const testMobile = normalizePhone(appConfig.otp.testMobile);
+  return appConfig.otp.allowFixedTestOtp && digits === testMobile ? appConfig.otp.testOtp : null;
 }
 
 /** Provider-agnostic OTP delivery result — both phone and email delivery normalize to this shape. */
@@ -157,6 +158,7 @@ export interface SendOtpResult {
   sessionId: string;
   channel: string;
   resendCooldownSeconds: number;
+  deliveryStatus?: 'sent' | 'failed' | 'pending';
   devNote?: string;
 }
 
@@ -209,10 +211,12 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     if (raced.settled && !raced.result?.sent && !devFallback) {
       throw new AppError(raced.result?.message || 'Failed to send OTP email. Please try again.', 502, 'EMAIL_PROVIDER_ERROR');
     }
+    const emailDeliveryStatus = !raced.settled ? 'pending' : raced.result?.sent ? 'sent' : 'failed';
     return {
       sessionId,
       channel: raced.result?.channel || 'email',
       resendCooldownSeconds: appConfig.otp.resendCooldownSeconds,
+      deliveryStatus: emailDeliveryStatus,
     };
   }
 
@@ -267,10 +271,15 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     throw new AppError(raced.result?.message || 'Failed to send OTP', 502, 'OTP_PROVIDER_ERROR');
   }
 
+  const deliveryStatus = !raced.settled ? 'pending' : raced.result?.sent ? 'sent' : 'failed';
   return {
     sessionId,
     channel: raced.result?.channel || deliveredChannel,
     resendCooldownSeconds: appConfig.otp.resendCooldownSeconds,
+    deliveryStatus,
+    ...(devFallback && deliveryStatus === 'failed'
+      ? { devNote: 'SMS delivery failed — OTP is in the server console logs (search [DEV])' }
+      : {}),
   };
 }
 
@@ -375,6 +384,7 @@ export async function verifyOtp(
 export interface ResendOtpResult {
   channel: string;
   resendCooldownSeconds: number;
+  deliveryStatus?: 'sent' | 'failed' | 'pending';
 }
 
 export async function resendOtp(sessionId: string, requesterId?: string): Promise<ResendOtpResult> {
@@ -421,7 +431,8 @@ export async function resendOtp(sessionId: string, requesterId?: string): Promis
     await session.save();
   }
 
-  return { channel: session.channel, resendCooldownSeconds: appConfig.otp.resendCooldownSeconds };
+  const resendDeliveryStatus = !raced.settled ? 'pending' : raced.result?.sent ? 'sent' : 'failed';
+  return { channel: session.channel, resendCooldownSeconds: appConfig.otp.resendCooldownSeconds, deliveryStatus: resendDeliveryStatus };
 }
 
 /** Revokes the current access/refresh token so it is rejected by auth middleware. Never throws — logout must always succeed for the client. */

@@ -6,6 +6,7 @@ const router = Router();
 
 router.use(authenticateAdmin);
 
+router.get('/bulk-upload/template', adminProductsController.downloadTemplate);
 router.get('/', adminProductsController.listProducts);
 router.get('/:id', adminProductsController.getProduct);
 router.post('/', adminProductsController.createProduct);

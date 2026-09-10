@@ -1,20 +1,26 @@
 import mongoose from 'mongoose';
 import { Order, IOrder } from './order.model';
 
+function orderFilter(orderId: string) {
+  return mongoose.Types.ObjectId.isValid(orderId)
+    ? { _id: orderId }
+    : { orderNumber: orderId };
+}
+
 export function findById(orderId: string) {
-  return Order.findById(orderId);
+  return Order.findOne(orderFilter(orderId));
 }
 
 export function findByIdLean(orderId: string) {
-  return Order.findById(orderId).lean();
+  return Order.findOne(orderFilter(orderId)).lean();
 }
 
 export function findOneForUser(orderId: string, userId: string | mongoose.Types.ObjectId) {
-  return Order.findOne({ _id: orderId, userId });
+  return Order.findOne({ ...orderFilter(orderId), userId });
 }
 
 export function findOneForUserLean(orderId: string, userId: string | mongoose.Types.ObjectId) {
-  return Order.findOne({ _id: orderId, userId }).lean();
+  return Order.findOne({ ...orderFilter(orderId), userId }).lean();
 }
 
 export function listForUser(userId: mongoose.Types.ObjectId, query: Record<string, unknown>, skip: number, limit: number) {
