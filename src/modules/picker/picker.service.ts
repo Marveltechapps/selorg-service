@@ -410,7 +410,10 @@ export async function getCurrentLocation(userId: string) {
 }
 
 export async function updateUserLocation(userId: string, latitude: number, longitude: number) {
-  return PickerUser.findByIdAndUpdate(userId, { gpsLocation: { latitude, longitude, timestamp: new Date() }, lastSeenAt: new Date() }, { new: true }).select('gpsLocation').lean();
+  const result = await PickerUser.findByIdAndUpdate(userId, { gpsLocation: { latitude, longitude, timestamp: new Date() }, lastSeenAt: new Date() }, { new: true }).select('gpsLocation').lean();
+  await storeRiderPosition(userId, latitude, longitude);
+  emitRiderLocation(userId, latitude, longitude);
+  return result;
 }
 
 export async function setUserLocation(userId: string, locationId: string) {
