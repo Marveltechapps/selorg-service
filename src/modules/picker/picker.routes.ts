@@ -1,155 +1,176 @@
 import { Router } from 'express';
 import { authenticateAdmin } from '../../middleware/auth.middleware';
-import { authenticatePicker } from './picker.auth.middleware';
+import { validate } from '../../middleware/validate.middleware';
+import { authenticatePicker, authenticatePickerAllowSuspended, requireActivePicker } from './picker.auth.middleware';
+import { pickerDocumentUpload, pickerPhotoUpload, pickerUploadErrorHandler } from './picker.upload.middleware';
+import * as v from './picker.rider.validation';
 import * as ctrl from './picker.controller';
 
 const router = Router();
+const authed = [authenticatePicker];
+const active = [authenticatePicker, requireActivePicker];
 
 // ─── Auth (public) ────────────────────────────────────────────────────────────
-router.post('/auth/send-otp', ctrl.sendOtp);
-router.post('/auth/resend-otp', ctrl.resendOtp);
-router.post('/auth/verify-otp', ctrl.verifyOtp);
-router.post('/auth/send-otp-email', ctrl.sendOtpEmail);
-router.post('/auth/resend-otp-email', ctrl.resendOtpEmail);
-router.post('/auth/verify-otp-email', ctrl.verifyOtpEmail);
+router.post('/auth/send-otp', validate(v.sendOtpSchema), ctrl.sendOtp);
+router.post('/auth/resend-otp', validate(v.sendOtpSchema), ctrl.resendOtp);
+router.post('/auth/verify-otp', validate(v.verifyOtpSchema), ctrl.verifyOtp);
+router.post('/auth/send-otp-email', validate(v.sendOtpEmailSchema), ctrl.sendOtpEmail);
+router.post('/auth/resend-otp-email', validate(v.sendOtpEmailSchema), ctrl.resendOtpEmail);
+router.post('/auth/verify-otp-email', validate(v.verifyOtpEmailSchema), ctrl.verifyOtpEmail);
+router.post('/auth/logout', ...authed, ctrl.logout);
+router.post('/auth/refresh', ...authed, ctrl.refreshToken);
 
-// ─── Config (public) ─────────────────────────────────────────────────────────
-router.get('/config', ctrl.getPublicConfig);
-
-// ─── Legal (public) ──────────────────────────────────────────────────────────
+// ─── Config / legal / FAQ (public) ────────────────────────────────────────────
+router.get('/config', validate(v.appConfigQuerySchema, 'query'), ctrl.getPublicConfig);
+router.get('/config/cancel-reasons', ...authed, validate(v.cancelReasonsQuerySchema, 'query'), ctrl.getCancelReasons);
 router.get('/legal/config', ctrl.getLegalConfig);
-router.get('/legal/terms', ctrl.getLegalTerms);
-router.get('/legal/privacy', ctrl.getLegalPrivacy);
-
-// ─── FAQ (public) ─────────────────────────────────────────────────────────────
-router.get('/faq', ctrl.listFAQ);
+router.get('/legal/terms', validate(v.legalQuerySchema, 'query'), ctrl.getLegalTerms);
+router.get('/legal/privacy', validate(v.legalQuerySchema, 'query'), ctrl.getLegalPrivacy);
+router.get('/faq', validate(v.listFaqQuerySchema, 'query'), ctrl.listFAQ);
 
 // ─── Profile ──────────────────────────────────────────────────────────────────
-router.get('/user/profile/link-status', authenticatePicker, ctrl.getLinkStatus);
-router.get('/user/profile/contract', authenticatePicker, ctrl.getUserContract);
-router.put('/user/profile/contract', authenticatePicker, ctrl.updateUserContract);
-router.get('/user/profile/employment', authenticatePicker, ctrl.getEmployment);
-router.put('/user/profile/employment', authenticatePicker, ctrl.updateEmployment);
-router.get('/user/profile/overview', authenticatePicker, ctrl.getProfileOverview);
-router.get('/user/profile', authenticatePicker, ctrl.getProfile);
-router.put('/user/profile', authenticatePicker, ctrl.updateProfile);
-router.put('/user/location-type', authenticatePicker, ctrl.setLocationType);
-router.put('/user/upi', authenticatePicker, ctrl.setUpi);
-router.get('/profile', authenticatePicker, ctrl.getProfile);
-router.put('/profile', authenticatePicker, ctrl.updateProfile);
+router.get('/user/profile/link-status', ...authed, ctrl.getLinkStatus);
+router.get('/user/profile/contract', ...authed, ctrl.getUserContract);
+router.put('/user/profile/contract', ...authed, ctrl.updateUserContract);
+router.get('/user/profile/employment', ...authed, ctrl.getEmployment);
+router.put('/user/profile/employment', ...authed, ctrl.updateEmployment);
+router.get('/user/profile/overview', ...authed, ctrl.getProfileOverview);
+router.get('/user/profile', ...authed, ctrl.getProfile);
+router.put('/user/profile', ...authed, validate(v.workforceUpdateProfileSchema), ctrl.updateProfile);
+router.put('/user/location-type', ...authed, validate(v.setLocationTypeSchema), ctrl.setLocationType);
+router.put('/user/upi', ...authed, validate(v.setUpiSchema), ctrl.setUpi);
+router.get('/profile', ...authed, ctrl.getRiderProfile);
+router.put('/profile', ...authed, validate(v.updateProfileSchema), ctrl.updateRiderProfile);
 
 // ─── Onboarding ───────────────────────────────────────────────────────────────
-router.get('/onboarding/state', authenticatePicker, ctrl.getOnboardingState);
+router.get('/onboarding/state', authenticatePickerAllowSuspended, ctrl.getOnboardingState);
+router.post('/onboarding/submit', ...authed, validate(v.submitOnboardingSchema), ctrl.submitOnboarding);
+router.post('/onboarding/kit-ack', ...authed, validate(v.kitAckSchema), ctrl.acknowledgeKit);
 
 // ─── Shifts ───────────────────────────────────────────────────────────────────
-router.get('/shifts/available', authenticatePicker, ctrl.listAvailableShifts);
-router.get('/shifts/readiness', authenticatePicker, ctrl.getShiftReadiness);
-router.get('/shifts/my', authenticatePicker, ctrl.getMyShifts);
-router.post('/shifts/select', authenticatePicker, ctrl.selectShift);
-router.post('/shifts/start', authenticatePicker, ctrl.startShift);
-router.post('/shifts/end', authenticatePicker, ctrl.endShift);
-router.post('/shifts/:shiftId/start', authenticatePicker, ctrl.startShift);
-router.post('/shifts/:shiftId/end', authenticatePicker, ctrl.endShift);
-router.post('/shifts/break/start', authenticatePicker, ctrl.startBreak);
-router.post('/shifts/break/end', authenticatePicker, ctrl.endBreak);
+router.get('/shifts/available', ...authed, validate(v.listShiftsQuerySchema, 'query'), ctrl.listAvailableShifts);
+router.get('/shifts/readiness', ...authed, ctrl.getShiftReadiness);
+router.get('/shifts/my', ...authed, ctrl.getMyShifts);
+router.post('/shifts/select', ...authed, validate(v.selectShiftSchema), ctrl.selectShift);
+router.post('/shifts/deselect', ...authed, validate(v.deselectShiftSchema), ctrl.deselectShift);
+router.post('/shifts/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
+router.post('/shifts/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
+router.post('/shifts/:shiftId/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
+router.post('/shifts/:shiftId/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
+router.post('/shifts/break/start', ...active, ctrl.startBreak);
+router.post('/shifts/break/end', ...active, ctrl.endBreak);
 
 // ─── Attendance ───────────────────────────────────────────────────────────────
-router.get('/attendance/summary', authenticatePicker, ctrl.getAttendanceSummary);
-router.get('/attendance/stats', authenticatePicker, ctrl.getAttendanceStats);
-router.post('/attendance/punch-in', authenticatePicker, ctrl.punchIn);
-router.post('/attendance/punch-out', authenticatePicker, ctrl.punchOut);
-router.get('/attendance', authenticatePicker, ctrl.getAttendance);
+router.get('/attendance/summary', ...authed, validate(v.attendanceQuerySchema, 'query'), ctrl.getAttendanceSummary);
+router.get('/attendance/stats', ...authed, validate(v.attendanceQuerySchema, 'query'), ctrl.getAttendanceStats);
+router.post('/attendance/punch-in', ...active, ctrl.punchIn);
+router.post('/attendance/punch-out', ...active, ctrl.punchOut);
+router.get('/attendance', ...authed, validate(v.attendanceQuerySchema, 'query'), ctrl.getAttendance);
+
+// ─── Dashboard / incentives ───────────────────────────────────────────────────
+// Home is the landing tab for any signed-in picker (including PENDING users the
+// app routes to Main). Shift start / punch-in still require an ACTIVE account.
+router.get('/home/summary', ...authed, validate(v.homeSummaryQuerySchema, 'query'), ctrl.getHomeSummary);
+router.get('/dashboard/today', ...active, validate(v.dayQuerySchema, 'query'), ctrl.getDashboardToday);
+router.get('/incentives/today', ...active, validate(v.dayQuerySchema, 'query'), ctrl.getIncentivesToday);
 
 // ─── Wallet ───────────────────────────────────────────────────────────────────
-router.get('/wallet/balance', authenticatePicker, ctrl.getWalletBalance);
-router.get('/wallet/earnings-breakdown', authenticatePicker, ctrl.getEarningsBreakdown);
-router.get('/wallet/history', authenticatePicker, ctrl.getWalletHistory);
-router.get('/wallet/transactions/:transactionId', authenticatePicker, ctrl.getTransactionById);
-router.get('/wallet/withdrawal-requests/:requestId', authenticatePicker, ctrl.getWithdrawalRequest);
-router.get('/wallet/transactions', authenticatePicker, ctrl.getTransactions);
-router.get('/wallet', authenticatePicker, ctrl.getWallet);
-router.post('/wallet/withdraw', authenticatePicker, ctrl.requestWithdrawal);
+router.get('/wallet/balance', ...authed, ctrl.getWalletBalance);
+router.get('/wallet/earnings-breakdown', ...authed, validate(v.earningsSummaryQuerySchema, 'query'), ctrl.getEarningsBreakdown);
+router.get('/wallet/history', ...authed, validate(v.dailyEarningsQuerySchema, 'query'), ctrl.getWalletHistory);
+router.get('/wallet/transactions/:transactionId', ...authed, ctrl.getTransactionById);
+router.get('/wallet/withdrawal-requests/:requestId', ...authed, ctrl.getWithdrawalRequest);
+router.get('/wallet/transactions', ...authed, validate(v.walletTransactionsQuerySchema, 'query'), ctrl.getTransactions);
+router.get('/wallet', ...authed, ctrl.getWallet);
+router.post('/wallet/withdraw', ...authed, validate(v.withdrawSchema), ctrl.requestWithdrawal);
+router.post('/wallet/deposit', ...active, validate(v.recordDepositSchema), ctrl.recordCashDeposit);
+
+// ─── Floating cash ────────────────────────────────────────────────────────────
+router.get('/cash/summary', ...active, ctrl.getCashSummary);
+router.get('/cash/transactions', ...active, validate(v.cashTransactionsQuerySchema, 'query'), ctrl.listCashTransactions);
+router.post('/cash/deposits', ...active, validate(v.recordDepositSchema), ctrl.recordCashDeposit);
 
 // ─── Documents ────────────────────────────────────────────────────────────────
-router.post('/documents/upload', authenticatePicker, ctrl.uploadDocument);
-router.get('/documents', authenticatePicker, ctrl.listDocuments);
-router.post('/documents', authenticatePicker, ctrl.uploadDocument);
+router.post('/documents/upload', ...authed, pickerDocumentUpload, pickerUploadErrorHandler, ctrl.uploadDocument);
+router.get('/documents', ...authed, ctrl.listDocuments);
+router.post('/documents', ...authed, pickerDocumentUpload, pickerUploadErrorHandler, validate(v.uploadDocumentSchema), ctrl.uploadDocument);
+router.post('/uploads', ...authed, pickerDocumentUpload, pickerUploadErrorHandler, ctrl.uploadFile);
 
 // ─── Notifications ────────────────────────────────────────────────────────────
-router.get('/notifications', authenticatePicker, ctrl.getNotifications);
-router.put('/notifications/read-all', authenticatePicker, ctrl.markAllNotificationsRead);
-router.put('/notifications/:notificationId/read', authenticatePicker, ctrl.markNotificationRead);
+router.get('/notifications', ...authed, ctrl.getNotifications);
+router.put('/notifications/read-all', ...authed, ctrl.markAllNotificationsRead);
+router.put('/notifications/:notificationId/read', ...authed, ctrl.markNotificationRead);
+
+// ─── Settings ─────────────────────────────────────────────────────────────────
+router.get('/settings/preferences', ...authed, ctrl.getPreferences);
+router.put('/settings/preferences', ...authed, validate(v.updatePreferencesSchema), ctrl.updatePreferences);
 
 // ─── Bank Accounts ────────────────────────────────────────────────────────────
-router.post('/bank/verify', authenticatePicker, ctrl.verifyBankAccount);
-router.get('/bank/accounts', authenticatePicker, ctrl.listBankAccounts);
-router.post('/bank/accounts', authenticatePicker, ctrl.addBankAccount);
-router.put('/bank/accounts/:accountId', authenticatePicker, ctrl.updateBankAccount);
-router.put('/bank/accounts/:accountId/set-default', authenticatePicker, ctrl.setBankAccountDefault);
-router.post('/bank/accounts/:accountId/delete', authenticatePicker, ctrl.deleteBankAccount);
-router.get('/bank-accounts', authenticatePicker, ctrl.listBankAccounts);
-router.post('/bank-accounts', authenticatePicker, ctrl.addBankAccount);
+router.post('/bank/verify', ...authed, validate(v.verifyBankSchema), ctrl.verifyBankAccount);
+router.get('/bank/accounts', ...authed, ctrl.listBankAccounts);
+router.post('/bank/accounts', ...authed, validate(v.addBankAccountSchema), ctrl.addBankAccount);
+router.put('/bank/accounts/:accountId', ...authed, ctrl.updateBankAccount);
+router.put('/bank/accounts/:accountId/set-default', ...authed, ctrl.setBankAccountDefault);
+router.post('/bank/accounts/:accountId/delete', ...authed, ctrl.deleteBankAccount);
+router.get('/bank-accounts', ...authed, ctrl.listBankAccounts);
+router.post('/bank-accounts', ...authed, ctrl.addBankAccount);
 
 // ─── Training ─────────────────────────────────────────────────────────────────
 router.get('/training/videos', ctrl.listTrainingVideos);
-router.get('/training/videos/:videoId', authenticatePicker, ctrl.getTrainingVideoById);
-router.put('/training/watch-progress', authenticatePicker, ctrl.trackWatchProgress);
-router.post('/training/complete/:videoId', authenticatePicker, ctrl.completeTrainingVideo);
-router.post('/training/modules/:moduleId/complete', authenticatePicker, ctrl.completeTrainingModule);
-router.get('/training/user-progress', authenticatePicker, ctrl.getTrainingUserProgress);
-router.get('/training/progress', authenticatePicker, ctrl.getTrainingProgress);
-router.put('/training/progress', authenticatePicker, ctrl.updateTrainingProgress);
-router.post('/training/assessment', authenticatePicker, ctrl.submitTrainingAssessment);
+router.get('/training/videos/:videoId', ...authed, ctrl.getTrainingVideoById);
+router.put('/training/watch-progress', ...authed, validate(v.updateTrainingProgressSchema), ctrl.trackWatchProgress);
+router.post('/training/complete/:videoId', ...authed, ctrl.completeTrainingVideo);
+router.post('/training/modules/:moduleId/complete', ...authed, ctrl.completeTrainingModule);
+router.get('/training/user-progress', ...authed, ctrl.getTrainingUserProgress);
+router.get('/training/progress', ...authed, ctrl.getTrainingProgress);
+router.put('/training/progress', ...authed, validate(v.updateTrainingProgressSchema), ctrl.updateTrainingProgress);
+router.post('/training/assessment', ...authed, ctrl.submitTrainingAssessment);
 
 // ─── Work Locations ───────────────────────────────────────────────────────────
-router.get('/work-locations', ctrl.listWorkLocations);
+router.get('/work-locations', validate(v.listWorkLocationsQuerySchema, 'query'), ctrl.listWorkLocations);
 
 // ─── Locations ────────────────────────────────────────────────────────────────
-router.get('/locations/current', authenticatePicker, ctrl.getCurrentLocation);
-router.post('/locations/nearest', authenticatePicker, ctrl.getNearestLocation);
-router.post('/locations/validate', authenticatePicker, ctrl.validateLocation);
-router.post('/locations/set', authenticatePicker, ctrl.setUserLocation);
-router.post('/locations/track', authenticatePicker, ctrl.trackUserLocation);
-router.post('/locations/ensure-darkstore-verification', authenticatePicker, ctrl.ensureDarkstoreVerification);
-router.post('/locations/set-darkstore-from-current', authenticatePicker, ctrl.setDarkstoreFromCurrentLocation);
-router.post('/locations/save-darkstore-gps', authenticatePicker, ctrl.saveDarkstoreGps);
-router.get('/stores/nearby', authenticatePicker, ctrl.getStoresNearby);
-router.get('/locations/:locationId', authenticatePicker, ctrl.getLocationById);
-router.get('/locations', authenticatePicker, ctrl.getLocations);
+router.get('/locations/current', ...authed, ctrl.getCurrentLocation);
+router.post('/locations/nearest', ...authed, ctrl.getNearestLocation);
+router.post('/locations/validate', ...authed, ctrl.validateLocation);
+router.post('/locations/set', ...authed, ctrl.setUserLocation);
+router.post('/locations/track', ...authed, validate(v.trackLocationSchema), ctrl.trackUserLocation);
+router.post('/locations/ensure-darkstore-verification', ...authed, ctrl.ensureDarkstoreVerification);
+router.post('/locations/set-darkstore-from-current', ...authed, ctrl.setDarkstoreFromCurrentLocation);
+router.post('/locations/save-darkstore-gps', ...authed, ctrl.saveDarkstoreGps);
+router.get('/stores/nearby', ...authed, validate(v.listWorkLocationsQuerySchema, 'query'), ctrl.getStoresNearby);
+router.get('/locations/:locationId', ...authed, ctrl.getLocationById);
+router.get('/locations', ...authed, ctrl.getLocations);
 
 // ─── Performance ──────────────────────────────────────────────────────────────
-router.get('/performance/summary', authenticatePicker, ctrl.getPerformanceSummary);
-router.get('/performance/history', authenticatePicker, ctrl.getPerformanceHistory);
-router.get('/performance', authenticatePicker, ctrl.getPerformance);
+router.get('/performance/summary', ...authed, ctrl.getPerformanceSummary);
+router.get('/performance/history', ...authed, ctrl.getPerformanceHistory);
+router.get('/performance', ...authed, ctrl.getPerformance);
 
 // ─── Dark Store Login ─────────────────────────────────────────────────────────
-router.post('/dark-store-login', authenticatePicker, ctrl.registerAtDarkStore);
-router.get('/store-otp', authenticatePicker, ctrl.getStoreOtp);
+router.post('/dark-store-login', ...authed, ctrl.registerAtDarkStore);
+router.get('/store-otp', ...authed, ctrl.getStoreOtp);
 
 // ─── Devices ──────────────────────────────────────────────────────────────────
-router.get('/devices/assigned', authenticatePicker, ctrl.getAssignedDevice);
-router.post('/devices/collection-complete', authenticatePicker, ctrl.acknowledgeDeviceCollection);
-router.post('/devices/upload-condition-photo', authenticatePicker, ctrl.uploadDeviceConditionPhoto);
-router.post('/devices/return', authenticatePicker, ctrl.returnDevice);
+router.get('/devices/assigned', ...authed, ctrl.getAssignedDevice);
+router.post('/devices/collection-complete', ...authed, ctrl.acknowledgeDeviceCollection);
+router.post('/devices/upload-condition-photo', ...authed, ctrl.uploadDeviceConditionPhoto);
+router.post('/devices/return', ...authed, ctrl.returnDevice);
 
 // ─── Manager ──────────────────────────────────────────────────────────────────
-router.post('/manager/request-otp', authenticatePicker, ctrl.requestManagerOtp);
-router.post('/manager/verify-otp', authenticatePicker, ctrl.verifyManagerOtp);
+router.post('/manager/request-otp', ...authed, ctrl.requestManagerOtp);
+router.post('/manager/verify-otp', ...authed, validate(v.managerOtpSchema), ctrl.verifyManagerOtp);
 
 // ─── Approval ─────────────────────────────────────────────────────────────────
-router.post('/approval/verify-location-otp', authenticatePicker, ctrl.verifyLocationOtp);
+router.post('/approval/verify-location-otp', ...authed, ctrl.verifyLocationOtp);
 
-// ─── Heartbeat ────────────────────────────────────────────────────────────────
-router.post('/heartbeat', authenticatePicker, ctrl.postHeartbeat);
-
-// ─── Presence ─────────────────────────────────────────────────────────────────
-router.post('/presence/ping', authenticatePicker, ctrl.postPresencePing);
-
-// ─── Push Token ───────────────────────────────────────────────────────────────
-router.post('/push-token', authenticatePicker, ctrl.registerPushToken);
+// ─── Heartbeat / presence / push ──────────────────────────────────────────────
+router.post('/heartbeat', ...authed, ctrl.postHeartbeat);
+router.post('/presence/ping', ...authed, ctrl.postPresencePing);
+router.post('/push-token', ...authed, validate(v.registerPushTokenSchema), ctrl.registerPushToken);
 
 // ─── Account ──────────────────────────────────────────────────────────────────
-router.post('/account/delete-request', authenticatePicker, ctrl.requestAccountDeletion);
+router.post('/account/delete-request', ...authed, validate(v.deleteAccountSchema), ctrl.requestAccountDeletion);
 
 // ─── Samples ──────────────────────────────────────────────────────────────────
 router.get('/samples', ctrl.listSamples);
@@ -167,27 +188,41 @@ router.post('/bulk/stops/:stopIdx/deliver', authenticatePicker, ctrl.markBulkSto
 router.post('/bulk/stops/:stopIdx/fail', authenticatePicker, ctrl.markBulkStopFailed);
 
 // ─── Shared Orders ────────────────────────────────────────────────────────────
-router.get('/shared-orders/completed', authenticatePicker, ctrl.getCompletedSharedOrders);
-router.get('/shared-orders/assignorders', authenticatePicker, ctrl.getAssignOrders);
-router.get('/shared-orders/:orderId', authenticatePicker, ctrl.getSharedOrder);
-router.put('/shared-orders/:orderId/status', authenticatePicker, ctrl.updateSharedOrderStatus);
-router.post('/shared-orders/:orderId/complete', authenticatePicker, ctrl.completeSharedOrder);
-router.get('/shared-orders', authenticatePicker, ctrl.getSharedOrders);
+router.get('/shared-orders/completed', ...active, validate(v.deliveryHistoryQuerySchema, 'query'), ctrl.getCompletedSharedOrders);
+router.get('/shared-orders/assignorders', ...active, validate(v.listAvailableOrdersQuerySchema, 'query'), ctrl.getAssignOrders);
+router.post('/shared-orders/:orderId/proof-photo', ...active, pickerPhotoUpload, pickerUploadErrorHandler, validate(v.orderIdParamSchema, 'params'), validate(v.proofPhotoSchema), ctrl.uploadOrderProofPhoto);
+router.get('/shared-orders/:orderId', ...active, validate(v.orderIdParamSchema, 'params'), ctrl.getSharedOrder);
+router.put('/shared-orders/:orderId/status', ...active, validate(v.orderIdParamSchema, 'params'), validate(v.updateOrderStatusSchema), ctrl.updateSharedOrderStatus);
+router.post('/shared-orders/:orderId/complete', ...active, validate(v.orderIdParamSchema, 'params'), validate(v.completeOrderSchema), ctrl.completeSharedOrder);
+router.get('/shared-orders', ...active, validate(v.listAvailableOrdersQuerySchema, 'query'), ctrl.getSharedOrders);
+
+// ─── Bulk delivery ────────────────────────────────────────────────────────────
+router.get('/bulk/batch', ...active, validate(v.bulkBatchQuerySchema, 'query'), ctrl.getBulkBatch);
+router.post('/bulk/bag/load', ...active, validate(v.loadBagSchema), ctrl.loadBulkBag);
+router.post('/bulk/start', ...active, validate(v.startBulkSchema), ctrl.startBulkBatch);
+router.post('/bulk/stops/:stopId/arrive', ...active, validate(v.stopIdParamSchema, 'params'), validate(v.arriveStopSchema), ctrl.arriveBulkStop);
+router.post('/bulk/stops/:stopId/proof-photo', ...active, pickerPhotoUpload, pickerUploadErrorHandler, validate(v.stopIdParamSchema, 'params'), validate(v.proofPhotoSchema), ctrl.uploadBulkStopPhoto);
+router.post('/bulk/stops/:stopId/deliver', ...active, validate(v.stopIdParamSchema, 'params'), validate(v.deliverStopSchema), ctrl.deliverBulkStop);
+router.post('/bulk/stops/:stopId/fail', ...active, validate(v.stopIdParamSchema, 'params'), validate(v.failStopSchema), ctrl.failBulkStop);
+router.get('/bulk/batches/:batchId', ...active, validate(v.batchIdParamSchema, 'params'), ctrl.getBulkBatchDetail);
+router.get('/bulk/batches', ...active, validate(v.listBulkBatchesQuerySchema, 'query'), ctrl.listBulkBatches);
 
 // ─── Issues ───────────────────────────────────────────────────────────────────
-router.post('/issues', authenticatePicker, ctrl.reportIssue);
+router.post('/issues', ...authed, validate(v.reportIssueSchema), ctrl.reportIssue);
 
 // ─── Verify ───────────────────────────────────────────────────────────────────
-router.post('/verify/face', authenticatePicker, ctrl.verifyFace);
+router.post('/verify/face', ...authed, validate(v.faceVerifySchema), ctrl.verifyFace);
 
 // ─── Didit ────────────────────────────────────────────────────────────────────
-router.post('/didit/session', authenticatePicker, ctrl.createDiditSession);
-router.get('/didit/status', authenticatePicker, ctrl.getDiditStatus);
+router.post('/didit/session', ...authed, ctrl.createDiditSession);
+router.get('/didit/status', ...authed, ctrl.getDiditStatus);
 router.post('/didit/webhook', ctrl.handleDiditWebhook);
 
 // ─── Support ──────────────────────────────────────────────────────────────────
-router.get('/support/tickets', authenticatePicker, ctrl.listSupportTickets);
-router.post('/support/tickets', authenticatePicker, ctrl.createSupportTicket);
+router.get('/support/tickets', ...authed, validate(v.listTicketsQuerySchema, 'query'), ctrl.listSupportTickets);
+router.post('/support/tickets', ...authed, validate(v.createTicketSchema), ctrl.createSupportTicket);
+router.get('/support/chat/messages', ...authed, validate(v.chatMessagesQuerySchema, 'query'), ctrl.getChatMessages);
+router.post('/support/chat/messages', ...authed, validate(v.sendChatMessageSchema), ctrl.sendChatMessage);
 
 export const pickerRouter = router;
 

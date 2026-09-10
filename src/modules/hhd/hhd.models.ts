@@ -26,16 +26,35 @@ import {
 
 // ─── HHD User ─────────────────────────────────────────────────────────────────
 
+export interface IHHDUserAccuracyStats {
+  successfulUnits: number;
+  misScans: number;
+  rescans: number;
+  substitutions: number;
+  shortPicks: number;
+}
+
+export interface IHHDUserShift {
+  startTime: string;
+  endTime: string;
+  breakScheduled?: string;
+  dailyTarget?: number;
+  shiftTarget?: number;
+}
+
 export interface IHHDUser extends Document {
-  mobile: string;
+  mobile?: string;
   name?: string;
   email?: string;
   warehouse?: string;
+  darkstore?: string;
   role: UserRole;
   password?: string;
   isActive: boolean;
   deviceId?: string;
   lastLogin?: Date;
+  shift?: IHHDUserShift;
+  accuracyStats: IHHDUserAccuracyStats;
   createdAt: Date;
   updatedAt: Date;
   generateOTP(): string;
@@ -47,14 +66,16 @@ const HHDUserSchema = new Schema<IHHDUser>(
   {
     mobile: {
       type: String,
-      required: [true, 'Please add a mobile number'],
+      required: false,
       unique: true,
+      sparse: true,
       match: [/^[6-9]\d{9}$/, 'Please add a valid 10-digit mobile number'],
       index: true,
     },
     name: { type: String, trim: true },
-    email: { type: String, trim: true, lowercase: true },
+    email: { type: String, trim: true, lowercase: true, sparse: true, unique: true, index: true },
     warehouse: { type: String, trim: true },
+    darkstore: { type: String, trim: true },
     role: {
       type: String,
       enum: Object.values(USER_ROLE),
@@ -64,6 +85,20 @@ const HHDUserSchema = new Schema<IHHDUser>(
     isActive: { type: Boolean, default: true },
     deviceId: { type: String },
     lastLogin: { type: Date },
+    shift: {
+      startTime: { type: String, default: '09:00' },
+      endTime: { type: String, default: '17:00' },
+      breakScheduled: { type: String, default: '12:00-12:30' },
+      dailyTarget: { type: Number, default: 50 },
+      shiftTarget: { type: Number, default: 25 },
+    },
+    accuracyStats: {
+      successfulUnits: { type: Number, default: 0 },
+      misScans: { type: Number, default: 0 },
+      rescans: { type: Number, default: 0 },
+      substitutions: { type: Number, default: 0 },
+      shortPicks: { type: Number, default: 0 },
+    },
   },
   { timestamps: true, collection: 'hhd_users' },
 );
@@ -87,7 +122,11 @@ HHDUserSchema.methods.matchPassword = async function (enteredPassword: string): 
 };
 
 HHDUserSchema.methods.getSignedJwtToken = function (): string {
-  return jwt.sign({ id: this._id }, process.env.JWT_SECRET || '', {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error('JWT_SECRET is not configured');
+  }
+  return jwt.sign({ id: this._id }, secret, {
     expiresIn: (process.env.JWT_EXPIRE || '7d') as any,
   });
 };
@@ -100,17 +139,32 @@ export const HHDUser =
 
 export interface IHHDOrder extends Document {
   orderId: string;
-  userId: mongoose.Types.ObjectId;
+  userId?: mongoose.Types.ObjectId | null;
+  /** Darkstore / hub key this ticket belongs to (`DS-Adyar-01`). */
+  hubKey?: string | null;
   zone: Zone;
   priority: OrderPriority;
   status: OrderStatus;
   itemCount: number;
+  /** Distinct pick lines */
+  lineCount?: number;
+  /** Total units across all lines */
+  unitCount?: number;
+  /** Target pick duration in minutes (legacy) */
   targetTime?: number;
+  /** Pick duration in seconds */
   pickTime?: number;
+  pickTimeSeconds?: number;
   bagId?: string;
   rackLocation?: string;
   riderName?: string;
   riderId?: string;
+  assignedAt?: Date;
+  slaDueAt?: Date;
+  recommendedBagSize?: string;
+  targetRackCode?: string;
+  targetRiderName?: string;
+  targetRiderId?: string;
   startedAt?: Date;
   completedAt?: Date;
   createdAt: Date;
@@ -120,7 +174,8 @@ export interface IHHDOrder extends Document {
 const HHDOrderSchema = new Schema<IHHDOrder>(
   {
     orderId: { type: String, required: [true, 'Please add an order ID'], unique: true, index: true },
-    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', required: true, index: true },
+    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', required: false, default: null, index: true },
+    hubKey: { type: String, default: null, index: true },
     zone: { type: String, enum: Object.values(ZONE), required: true },
     priority: {
       type: String,
@@ -135,12 +190,21 @@ const HHDOrderSchema = new Schema<IHHDOrder>(
       index: true,
     },
     itemCount: { type: Number, required: true, min: 1 },
+    lineCount: { type: Number, min: 0 },
+    unitCount: { type: Number, min: 0 },
     targetTime: { type: Number, min: 0 },
     pickTime: { type: Number, min: 0 },
+    pickTimeSeconds: { type: Number, min: 0 },
     bagId: { type: String },
     rackLocation: { type: String },
     riderName: { type: String },
     riderId: { type: String },
+    assignedAt: { type: Date },
+    slaDueAt: { type: Date },
+    recommendedBagSize: { type: String },
+    targetRackCode: { type: String },
+    targetRiderName: { type: String },
+    targetRiderId: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },
   },
@@ -149,6 +213,7 @@ const HHDOrderSchema = new Schema<IHHDOrder>(
 
 HHDOrderSchema.index({ userId: 1, status: 1 });
 HHDOrderSchema.index({ status: 1, createdAt: -1 });
+HHDOrderSchema.index({ hubKey: 1, status: 1, userId: 1 });
 
 export const HHDOrder =
   (mongoose.models.HHDOrder as mongoose.Model<IHHDOrder>) ||
@@ -161,11 +226,18 @@ export interface IHHDItem extends Document {
   itemCode: string;
   name: string;
   quantity: number;
+  scannedQuantity: number;
   category?: 'Fresh' | 'Snacks' | 'Grocery' | 'Care';
   status: ItemStatus;
   substituteItemCode?: string | null;
   scannedAt?: Date;
+  /** Bin code (e.g. A3-04) */
   location?: string;
+  /** Crate / tote barcode scanned by the device */
+  crate?: string;
+  packSize?: string;
+  mrp?: number;
+  expiryDate?: Date;
   notes?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -177,6 +249,7 @@ const HHDItemSchema = new Schema<IHHDItem>(
     itemCode: { type: String, required: true },
     name: { type: String, required: true },
     quantity: { type: Number, required: true, min: 1, default: 1 },
+    scannedQuantity: { type: Number, min: 0, default: 0 },
     category: { type: String, enum: ['Fresh', 'Snacks', 'Grocery', 'Care'], index: true },
     status: {
       type: String,
@@ -187,13 +260,18 @@ const HHDItemSchema = new Schema<IHHDItem>(
     substituteItemCode: { type: String, default: null },
     scannedAt: { type: Date },
     location: { type: String },
-    notes: { type: String },
+    crate: { type: String, index: true },
+    packSize: { type: String },
+    mrp: { type: Number, min: 0 },
+    expiryDate: { type: Date },
+    notes: { type: String, maxlength: 500 },
   },
   { timestamps: true, collection: 'hhd_items' },
 );
 
 HHDItemSchema.index({ orderId: 1, status: 1 });
 HHDItemSchema.index({ itemCode: 1 });
+HHDItemSchema.index({ orderId: 1, crate: 1 });
 
 export const HHDItem =
   (mongoose.models.HHDItem as mongoose.Model<IHHDItem>) ||
@@ -202,11 +280,14 @@ export const HHDItem =
 // ─── HHD Bag ──────────────────────────────────────────────────────────────────
 
 export interface IHHDBag extends Document {
+  /** Full bag QR string (e.g. BAG-25-M-4471) */
   bagId: string;
   orderId: string;
   userId: mongoose.Types.ObjectId;
   status: BagStatus;
   size?: string;
+  sizeLabel?: string;
+  litres?: number;
   scannedAt: Date;
   photoUrl?: string;
   createdAt: Date;
@@ -225,6 +306,8 @@ const HHDBagSchema = new Schema<IHHDBag>(
       index: true,
     },
     size: { type: String, index: true },
+    sizeLabel: { type: String },
+    litres: { type: Number, min: 0 },
     scannedAt: { type: Date, default: Date.now },
     photoUrl: { type: String },
   },
@@ -437,20 +520,32 @@ export const HHDInventory =
 // ─── HHD OTP ──────────────────────────────────────────────────────────────────
 
 export interface IHHDOTP extends Document {
-  mobile: string;
+  /** Generic identity key — mobile digits or lowercased email */
+  identifier: string;
+  channel: 'sms' | 'email';
+  /** @deprecated kept for backward-compatible reads of legacy rows */
+  mobile?: string;
   otp: string;
   expiresAt: Date;
   isUsed: boolean;
+  attemptCount: number;
+  lockedUntil?: Date;
+  lastSentAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
 
 const HHDOTPSchema = new Schema<IHHDOTP>(
   {
-    mobile: { type: String, required: true, index: true },
+    identifier: { type: String, required: true, index: true },
+    channel: { type: String, enum: ['sms', 'email'], default: 'sms', index: true },
+    mobile: { type: String, index: true },
     otp: { type: String, required: true },
     expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } },
     isUsed: { type: Boolean, default: false },
+    attemptCount: { type: Number, default: 0 },
+    lockedUntil: { type: Date },
+    lastSentAt: { type: Date },
   },
   { timestamps: true, collection: 'hhd_otps' },
 );
@@ -509,12 +604,18 @@ export interface IHHDCompletedOrder extends Document {
   zone: Zone;
   status: OrderStatus;
   itemCount: number;
+  lineCount?: number;
+  unitCount?: number;
   targetTime?: number;
   pickTime?: number;
+  pickTimeSeconds?: number;
   bagId?: string;
   rackLocation?: string;
   riderName?: string;
   riderId?: string;
+  assignedAt?: Date;
+  slaDueAt?: Date;
+  recommendedBagSize?: string;
   startedAt?: Date;
   completedAt?: Date;
   rackAssignedAt?: Date;
@@ -534,12 +635,18 @@ const HHDCompletedOrderSchema = new Schema<IHHDCompletedOrder>(
       index: true,
     },
     itemCount: { type: Number, required: true, min: 1 },
+    lineCount: { type: Number, min: 0 },
+    unitCount: { type: Number, min: 0 },
     targetTime: { type: Number, min: 0 },
     pickTime: { type: Number, min: 0 },
+    pickTimeSeconds: { type: Number, min: 0 },
     bagId: { type: String },
     rackLocation: { type: String },
     riderName: { type: String },
     riderId: { type: String },
+    assignedAt: { type: Date },
+    slaDueAt: { type: Date },
+    recommendedBagSize: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },
     rackAssignedAt: { type: Date },
@@ -554,3 +661,76 @@ HHDCompletedOrderSchema.index({ orderId: 1 });
 export const HHDCompletedOrder =
   (mongoose.models.HHDCompletedOrder as mongoose.Model<IHHDCompletedOrder>) ||
   mongoose.model<IHHDCompletedOrder>('HHDCompletedOrder', HHDCompletedOrderSchema);
+
+// ─── HHD Refresh Token ────────────────────────────────────────────────────────
+
+export interface IHHDRefreshToken extends Document {
+  userId: mongoose.Types.ObjectId;
+  tokenHash: string;
+  deviceId?: string;
+  expiresAt: Date;
+  revokedAt?: Date;
+  replacedBy?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const HHDRefreshTokenSchema = new Schema<IHHDRefreshToken>(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', required: true, index: true },
+    tokenHash: { type: String, required: true, unique: true, index: true },
+    deviceId: { type: String },
+    expiresAt: { type: Date, required: true, index: true },
+    revokedAt: { type: Date },
+    replacedBy: { type: String },
+  },
+  { timestamps: true, collection: 'hhd_refresh_tokens' },
+);
+
+HHDRefreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+export const HHDRefreshToken =
+  (mongoose.models.HHDRefreshToken as mongoose.Model<IHHDRefreshToken>) ||
+  mongoose.model<IHHDRefreshToken>('HHDRefreshToken', HHDRefreshTokenSchema);
+
+// ─── Assign Order (typed wrapper over legacy assignorders collection) ─────────
+
+export interface IHHDAssignOrder extends Document {
+  orderId: string;
+  userId?: mongoose.Types.ObjectId;
+  status: string;
+  completedAt?: Date;
+  scannedBy?: string;
+  scannedAt?: Date;
+  hub?: string;
+  bagId?: string;
+  packageId?: string;
+  customerOrderId?: mongoose.Types.ObjectId;
+  handedOver?: boolean;
+  deviceId?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const HHDAssignOrderSchema = new Schema<IHHDAssignOrder>(
+  {
+    orderId: { type: String, required: true, unique: true, index: true },
+    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', index: true },
+    status: { type: String, required: true, index: true },
+    completedAt: { type: Date },
+    scannedBy: { type: String },
+    scannedAt: { type: Date },
+    hub: { type: String },
+    bagId: { type: String },
+    packageId: { type: String },
+    customerOrderId: { type: Schema.Types.ObjectId, ref: 'CustomerOrder', index: true },
+    handedOver: { type: Boolean, default: false, index: true },
+    deviceId: { type: String },
+  },
+  { timestamps: true, collection: 'assignorders' },
+);
+
+export const HHDAssignOrder =
+  (mongoose.models.HHDAssignOrder as mongoose.Model<IHHDAssignOrder>) ||
+  mongoose.model<IHHDAssignOrder>('HHDAssignOrder', HHDAssignOrderSchema);
+

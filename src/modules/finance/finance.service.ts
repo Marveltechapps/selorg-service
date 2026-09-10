@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import {
   Invoice, PaymentRecord, FinanceSummary, LiveTransaction,
   FinanceVendorPayment, FinanceVendorInvoice, RefundRequest, ChargebackCase,
@@ -6,6 +7,8 @@ import {
   ReconciliationRule, RefundPolicy, InvoiceSettingsConfig, PaymentTerm,
   FinancialLimit, FinancialYearConfig, CustomerPayment,
 } from './finance.models';
+import { PickerAttendance, PickerTransaction, PickerWithdrawalRequest } from '../picker/picker.models';
+import { getEarningsSummary, getWalletBalance } from '../picker/picker.dashboard.service';
 
 function genId(prefix: string) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
 
@@ -219,19 +222,54 @@ export async function updatePickerWithdrawal(id: string, update: Record<string, 
 }
 
 export async function getPickerEarningsBreakdown(pickerId: string) {
-  return { pickerId, totalEarned: 0, totalWithdrawn: 0, pending: 0, breakdown: [] };
+  const summary = await getEarningsSummary(pickerId, { period: 'week' });
+  const withdrawn = await PickerWithdrawalRequest.aggregate<{ total: number }>([
+    { $match: { userId: new mongoose.Types.ObjectId(pickerId), status: { $in: ['PAID', 'APPROVED'] } } },
+    { $group: { _id: null, total: { $sum: '$amount' } } },
+  ]);
+  return {
+    pickerId,
+    totalEarned: summary.total,
+    totalWithdrawn: Math.round(withdrawn[0]?.total || 0),
+    pending: summary.nextPayout?.amount ?? 0,
+    breakdown: summary.breakdown,
+  };
 }
 
 export async function getPickerWalletBalance(pickerId: string) {
-  return { pickerId, balance: 0, currency: 'INR' };
+  const wallet = await getWalletBalance(pickerId);
+  return {
+    pickerId,
+    balance: wallet.availableBalance,
+    availableBalance: wallet.availableBalance,
+    pendingBalance: wallet.pendingBalance,
+    reservedBalance: wallet.reservedBalance,
+    totalEarnings: wallet.totalEarnings,
+    currency: wallet.currency,
+  };
 }
 
 export async function listAllPickerTransactions(filters: Record<string, string> = {}) {
-  return { items: [], total: 0, page: 1, limit: 50 };
+  const page = Math.max(1, parseInt(filters.page || '1', 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(filters.limit || '50', 10) || 50));
+  const query: Record<string, unknown> = {};
+  if (filters.pickerId && mongoose.isValidObjectId(filters.pickerId)) {
+    query.userId = new mongoose.Types.ObjectId(filters.pickerId);
+  }
+  const [items, total] = await Promise.all([
+    PickerTransaction.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    PickerTransaction.countDocuments(query),
+  ]);
+  return { items, total, page, limit };
 }
 
 export async function getPickerAttendance(filters: Record<string, string> = {}) {
-  return { items: [], total: 0 };
+  const query: Record<string, unknown> = {};
+  if (filters.pickerId && mongoose.isValidObjectId(filters.pickerId)) {
+    query.userId = new mongoose.Types.ObjectId(filters.pickerId);
+  }
+  const items = await PickerAttendance.find(query).sort({ punchIn: -1 }).limit(200).lean();
+  return { items, total: items.length };
 }
 
 // ─── Refunds ──────────────────────────────────────────────────────────────────

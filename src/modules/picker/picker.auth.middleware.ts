@@ -1,38 +1,69 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { PickerUser } from './picker.models';
+import { PICKER_JWT_SECRET, PICKER_TOKEN_AUDIENCE } from './picker.auth.service';
+import { ResponseFormatter } from '../../utils/response';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'picker-app-secret-change-in-production';
+/**
+ * Verifies a rider (picker) JWT and populates `req.pickerId` / `req.picker`.
+ *
+ * Two guarantees the rider contract depends on:
+ *  - a token minted for another audience (admin, customer, HHD) can never
+ *    authenticate here, even if its subject happens to collide with a picker id;
+ *  - the token's `sid` must still match `PickerUser.sessionToken`, which is what
+ *    makes logout and refresh invalidate outstanding tokens.
+ */
 
-function sendAuthError(res: Response, status: number, code: string, message: string) {
-  res.status(status).json({ success: false, error: { code, message } });
+function sendAuthError(res: Response, status: number, appCode: string, message: string): void {
+  res.status(status).json(ResponseFormatter.error(message, status, null, { appCode }));
 }
 
-export async function authenticatePicker(req: Request, res: Response, next: NextFunction): Promise<void> {
+function readToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) return null;
+  const token = authHeader.slice('Bearer '.length).trim();
+  return token || null;
+}
+
+async function authenticatePickerInner(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  opts: { allowSuspended?: boolean } = {},
+): Promise<void> {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) {
+    const token = readToken(req);
+    if (!token) {
       sendAuthError(res, 401, 'AUTH_TOKEN_REQUIRED', 'Access token required.');
       return;
     }
 
-    const token = authHeader.split(' ')[1];
     let decoded: jwt.JwtPayload;
     try {
-      decoded = jwt.verify(token, JWT_SECRET) as jwt.JwtPayload;
+      // Verified without an `audience` option so tokens minted before the claim
+      // was introduced keep working; a *foreign* audience is rejected below.
+      decoded = jwt.verify(token, PICKER_JWT_SECRET) as jwt.JwtPayload;
     } catch (err) {
       const message = (err as Error).name === 'TokenExpiredError' ? 'Token has expired.' : 'Invalid token.';
       sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', message);
       return;
     }
 
+    const audiences = decoded.aud ? ([] as string[]).concat(decoded.aud as string | string[]) : [];
+    if (audiences.length > 0 && !audiences.includes(PICKER_TOKEN_AUDIENCE)) {
+      sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'This token is not valid for this app.');
+      return;
+    }
+
     const userId = decoded.userId || decoded.sub || decoded.id;
-    if (!userId) {
+    if (!userId || !/^[a-f\d]{24}$/i.test(String(userId))) {
       sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'Invalid token payload.');
       return;
     }
 
-    const user = await PickerUser.findById(userId).select('_id sessionToken status').lean() as any;
+    const user = (await PickerUser.findById(userId)
+      .select('_id sessionToken status deliveryMode currentLocationId activeShiftId isOnline workforceRole')
+      .lean()) as any;
     if (!user) {
       sendAuthError(res, 401, 'AUTH_USER_NOT_FOUND', 'User not found.');
       return;
@@ -43,14 +74,59 @@ export async function authenticatePicker(req: Request, res: Response, next: Next
       return;
     }
 
-    if (user.status === 'SUSPENDED') {
+    if (user.status === 'SUSPENDED' && !opts.allowSuspended) {
       sendAuthError(res, 403, 'ACCOUNT_SUSPENDED', 'Your account has been suspended.');
       return;
     }
 
-    (req as Request & { pickerId?: string }).pickerId = String(user._id);
+    req.pickerId = String(user._id);
+    req.picker = {
+      id: String(user._id),
+      status: user.status,
+      deliveryMode: user.deliveryMode || 'standard',
+      currentLocationId: user.currentLocationId ?? null,
+      activeShiftId: user.activeShiftId ? String(user.activeShiftId) : null,
+      isOnline: Boolean(user.isOnline),
+      workforceRole: user.workforceRole === 'picker' || user.workforceRole === 'rider' ? user.workforceRole : null,
+    };
     next();
   } catch (error) {
     next(error);
   }
+}
+
+export async function authenticatePicker(req: Request, res: Response, next: NextFunction): Promise<void> {
+  return authenticatePickerInner(req, res, next);
+}
+
+/** Lets `/onboarding/state` return `SUSPENDED` so the status gate can render. */
+export async function authenticatePickerAllowSuspended(req: Request, res: Response, next: NextFunction): Promise<void> {
+  return authenticatePickerInner(req, res, next, { allowSuspended: true });
+}
+
+/**
+ * Additionally requires an approved account. Used by the operational endpoints
+ * (orders, bulk, cash, shifts) which a rider still in onboarding must not reach —
+ * `authenticatePicker` alone deliberately admits `PENDING` riders so they can
+ * complete onboarding and read their own profile.
+ */
+export function requireActivePicker(req: Request, res: Response, next: NextFunction): void {
+  const status = req.picker?.status;
+  if (status === 'ACTIVE') {
+    next();
+    return;
+  }
+  if (status === 'REJECTED') {
+    sendAuthError(res, 403, 'ACCOUNT_REJECTED', 'Your application was not approved.');
+    return;
+  }
+  if (status === 'BLOCKED' || status === 'INACTIVE') {
+    sendAuthError(res, 403, 'ACCOUNT_INACTIVE', 'Your account is inactive. Please contact your hub manager.');
+    return;
+  }
+  if (status === 'DELETION_PENDING') {
+    sendAuthError(res, 403, 'ACCOUNT_DELETION_PENDING', 'Your account is scheduled for deletion.');
+    return;
+  }
+  sendAuthError(res, 403, 'ONBOARDING_INCOMPLETE', 'Complete your onboarding before taking deliveries.');
 }

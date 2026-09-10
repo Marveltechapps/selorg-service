@@ -874,7 +874,18 @@ export async function getKitConfig(req: Request, res: Response, next: NextFuncti
 
 export async function getKitTrainingVideos(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json(ResponseFormatter.success({ videos: [] }));
+    res.json(ResponseFormatter.success({
+      videos: [
+        {
+          videoId: 'rider-onboarding-intro',
+          title: 'Rider onboarding',
+          url: 'https://youtu.be/IUdcxZeg4T0',
+          durationSeconds: 180,
+          order: 1,
+          isActive: true,
+        },
+      ],
+    }));
   } catch (err) { next(err); }
 }
 

@@ -8,11 +8,22 @@ function requesterIp(req: Request): string | undefined {
   return req.ip || req.socket?.remoteAddress || String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
 }
 
+/**
+ * A session is still returned when the provider rejected the message (non-production only —
+ * production turns that into a 502), so the message must reflect what actually happened
+ * rather than always claiming the OTP went out.
+ */
+function otpSentMessage(deliveryStatus: string): string {
+  return deliveryStatus === 'failed'
+    ? 'OTP generated but NOT delivered — SMS provider rejected the message. See devNote.'
+    : 'OTP sent successfully';
+}
+
 export async function sendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const body = req.body as SendOtpInput;
     const result = await authService.sendOtp(body);
-    res.status(200).json(ResponseFormatter.success(result, 'OTP sent successfully'));
+    res.status(200).json(ResponseFormatter.success(result, otpSentMessage(result.deliveryStatus)));
   } catch (err) {
     next(err);
   }
@@ -32,7 +43,7 @@ export async function resendOtp(req: Request, res: Response, next: NextFunction)
   try {
     const { sessionId } = req.body as ResendOtpInput;
     const result = await authService.resendOtp(sessionId, req.customer?._id);
-    res.status(200).json(ResponseFormatter.success(result));
+    res.status(200).json(ResponseFormatter.success(result, otpSentMessage(result.deliveryStatus)));
   } catch (err) {
     next(err);
   }
@@ -56,7 +67,7 @@ export async function sendLinkPhoneOtp(req: Request, res: Response, next: NextFu
     if (!req.customer?._id) throw AppError.unauthorized();
     const body = req.body as SendLinkPhoneOtpInput;
     const result = await authService.sendLinkPhoneOtp(req.customer._id, body);
-    res.status(200).json(ResponseFormatter.success(result, 'OTP sent successfully'));
+    res.status(200).json(ResponseFormatter.success(result, otpSentMessage(result.deliveryStatus)));
   } catch (err) {
     next(err);
   }

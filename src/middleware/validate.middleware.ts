@@ -19,7 +19,8 @@ export function validate(schema: ZodSchema, part: RequestPart = 'body') {
         field: issue.path.join('.') || part,
         message: issue.message,
       }));
-      res.status(422).json(ResponseFormatter.validationError(errors, 'Validation failed'));
+      console.error('[VALIDATION]', { url: req.originalUrl, part, errors, raw: req[part] });
+      res.status(422).json(ResponseFormatter.validationError(errors, errors[0]?.message || 'Validation failed'));
       return;
     }
     (req[part] as unknown) = result.data;

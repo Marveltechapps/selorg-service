@@ -4,7 +4,11 @@ import { Order, IOrder } from '../orders/order.model';
 import { WorldlinePayment } from './worldline-payment.model';
 import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders.service';
 import { inferInstrumentFieldsFromWorldline } from '../orders/paymentMethodDisplay';
-import { resolveReturnUrlForPlatform, sanitizeCheckoutOrigin } from './paymentRedirectUrls';
+import {
+  resolveReturnUrlForPlatform,
+  resolveWebAppBaseUrl,
+  sanitizeCheckoutOrigin,
+} from './paymentRedirectUrls';
 import { creditWallet, MAX_TOP_UP_AMOUNT } from '../wallet/wallet.service';
 import { logger } from '../../utils/logger';
 import {
@@ -67,6 +71,41 @@ function applyWorldlineInstrumentToOrder(order: IOrder, worldlinePayment: Record
 export function isEnabled(): boolean {
   const raw = String(process.env.WORLDLINE_ENABLED || '').trim().toLowerCase();
   return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
+/**
+ * Paynimo feature flags for hosted checkout.
+ * `enableExpressPay` loads the saved-instruments strip under "All Payment Options".
+ * When the merchant kit has no registered instruments (typical for new / test setups),
+ * that strip renders as a blank white panel with broken markers — so it stays off unless
+ * WORLDLINE_ENABLE_EXPRESS_PAY is explicitly enabled.
+ */
+function envFlagTrue(name: string): boolean {
+  const raw = String(process.env[name] || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
+export function buildPaynimoCheckoutFeatures(): Record<string, boolean> {
+  const expressPay = envFlagTrue('WORLDLINE_ENABLE_EXPRESS_PAY');
+  return {
+    enableAbortResponse: true,
+    enableMerTxnDetails: true,
+    showLoader: true,
+    enableExpressPay: expressPay,
+    enableInstrumentDeRegistration: expressPay,
+  };
+}
+
+/** Reused DB sessions may still carry old feature flags — normalize before handing to the SDK. */
+function withCurrentPaynimoFeatures(sessionPayload: unknown): Record<string, unknown> {
+  const base =
+    sessionPayload && typeof sessionPayload === 'object'
+      ? { ...(sessionPayload as Record<string, unknown>) }
+      : {};
+  return {
+    ...base,
+    features: buildPaynimoCheckoutFeatures(),
+  };
 }
 
 const DEFAULT_MIN_AMOUNT_INR = 1;
@@ -220,17 +259,28 @@ export async function createSession(
     deviceId,
   });
 
-  const resolvedPaymentMode = canonicalizePaynimoPaymentMode(paymentMode);
+  // Prefer client paymentMode; otherwise scope Paynimo to the order's instrument.
+  // `digital` is also used for wallet_partial_worldline — do NOT force netBanking
+  // or UPI disappears when the customer selected UPI for the online remainder.
+  const orderMethodType = String(
+    (order as unknown as { paymentMethod?: { methodType?: string } }).paymentMethod?.methodType || '',
+  )
+    .trim()
+    .toLowerCase();
+  const modeFromOrder =
+    orderMethodType === 'upi'
+      ? 'upi'
+      : orderMethodType === 'card'
+        ? 'cards'
+        : orderMethodType === 'digital'
+          ? 'all'
+          : undefined;
+  const resolvedPaymentMode = canonicalizePaynimoPaymentMode(paymentMode || modeFromOrder);
 
   const idempotencyKey = `worldline:${orderId}:${normalizedPlatform}:${attemptNo}`;
 
   const sessionPayload = {
-    features: {
-      enableAbortResponse: true,
-      enableExpressPay: true,
-      enableInstrumentDeRegistration: true,
-      enableMerTxnDetails: true,
-    },
+    features: buildPaynimoCheckoutFeatures(),
     consumerData: {
       deviceId,
       token,
@@ -255,6 +305,7 @@ export async function createSession(
 
   const sessionDurationMs = 30 * 60 * 1000;
   const sessionExpiresAt = new Date(Date.now() + sessionDurationMs);
+  const webAppBaseForRedirect = resolveWebAppBaseUrl(logger, safeCheckoutOrigin || undefined);
 
   const doc = await WorldlinePayment.findOneAndUpdate(
     { orderId, attemptNo },
@@ -281,6 +332,23 @@ export async function createSession(
     },
     { upsert: true, new: true },
   ).lean();
+
+  // Safe redirect diagnostics only — never log salts, tokens, or merchant secrets.
+  logger.info('Worldline payment initiated', {
+    event: 'worldline_payment_initiated',
+    transactionId: doc!.txnId,
+    orderId: String(orderId),
+    attemptNo: doc!.attemptNo,
+    isNew: shouldCreateNew,
+    paymentMode: resolvedPaymentMode,
+    returnUrl,
+    // Paynimo uses a single returnUrl; cancel/success/failure are status values after verify.
+    cancelUrl: webAppBaseForRedirect ? `${webAppBaseForRedirect}/checkout/payment` : null,
+    successUrl: webAppBaseForRedirect ? `${webAppBaseForRedirect}/checkout/payment` : null,
+    failureUrl: webAppBaseForRedirect ? `${webAppBaseForRedirect}/checkout/payment` : null,
+    checkoutOrigin: safeCheckoutOrigin || null,
+    webAppBaseUrl: webAppBaseForRedirect,
+  });
 
   logger.info('Worldline session managed', {
     orderId: String(orderId),
@@ -402,7 +470,7 @@ export async function createWalletTopUpSession(
         attemptNo: latestAttempt.attemptNo,
         amount: latestAttempt.amountInr,
         hashAlgo: resolveWorldlineHashAlgo(algo),
-        sessionPayload: latestAttempt.rawSessionRequest,
+        sessionPayload: withCurrentPaynimoFeatures(latestAttempt.rawSessionRequest),
       },
     };
   }
@@ -426,12 +494,7 @@ export async function createWalletTopUpSession(
   const idempotencyKey = `worldline:wallet_topup:${String(userObjectId)}:${externalOrderRef}:${normalizedPlatform}:${attemptNo}`;
 
   const sessionPayload = {
-    features: {
-      enableAbortResponse: true,
-      enableExpressPay: true,
-      enableInstrumentDeRegistration: true,
-      enableMerTxnDetails: true,
-    },
+    features: buildPaynimoCheckoutFeatures(),
     consumerData: {
       deviceId,
       token,
@@ -487,6 +550,21 @@ export async function createWalletTopUpSession(
     { upsert: true, new: true },
   ).lean();
 
+  const webAppBaseForRedirect = resolveWebAppBaseUrl(logger, safeCheckoutOrigin || undefined);
+  logger.info('Worldline payment initiated', {
+    event: 'worldline_payment_initiated',
+    purpose: 'wallet_topup',
+    transactionId: doc!.txnId,
+    attemptNo: doc!.attemptNo,
+    isNew: shouldCreateNew,
+    paymentMode: resolvedPaymentMode,
+    returnUrl,
+    cancelUrl: webAppBaseForRedirect ? `${webAppBaseForRedirect}/account/wallet` : null,
+    successUrl: webAppBaseForRedirect ? `${webAppBaseForRedirect}/account/wallet` : null,
+    failureUrl: webAppBaseForRedirect ? `${webAppBaseForRedirect}/account/wallet` : null,
+    checkoutOrigin: safeCheckoutOrigin || null,
+    webAppBaseUrl: webAppBaseForRedirect,
+  });
   logger.info('Wallet top-up session managed', { userId: uidRaw, txnId: doc!.txnId, attemptNo: doc!.attemptNo, isNew: shouldCreateNew });
 
   return {
@@ -645,6 +723,42 @@ export async function completePayment(
         tpslTxnId: payment.tpslTxnId,
         bankTxnId: payment.bankTxnId,
         purpose: payment.purpose || 'order',
+      },
+    };
+  }
+
+  // Presentation redirects (`paynimo_bridge=1`) only carry UI hints. Applying them here
+  // used to mark real payments failed (mapStatus('failed') + hash mismatch). Ignore and
+  // let the client poll /worldline/status — processGatewayReturn already verified.
+  const responseObj =
+    response && typeof response === 'object' && !Array.isArray(response)
+      ? (response as Record<string, unknown>)
+      : null;
+  const isPresentationOnly =
+    !!responseObj &&
+    (String(responseObj.paynimo_bridge || '') === '1' ||
+      (!String(responseObj.msg || responseObj.hash || responseObj.tpsl_txn_id || responseObj.clnt_txn_ref || responseObj.txn_status || '').trim() &&
+        ['success', 'failed', 'cancelled', 'canceled', 'pending'].includes(String(responseObj.status || '').toLowerCase())));
+
+  if (isPresentationOnly) {
+    logger.info('Worldline complete ignored presentation-only payload', {
+      orderId: String(orderId),
+      txnId: String(txnId),
+      keys: responseObj ? Object.keys(responseObj) : [],
+      paymentStatus: payment.status,
+    });
+    return {
+      data: {
+        orderId: String(orderId),
+        txnId: String(txnId),
+        status: payment.status,
+        statusCode: payment.statusCode,
+        statusMessage: payment.statusMessage || 'Awaiting verification — poll status',
+        hashOk: payment.verificationError === 'none',
+        tpslTxnId: payment.tpslTxnId,
+        bankTxnId: payment.bankTxnId,
+        purpose: payment.purpose || 'order',
+        presentationOnly: true,
       },
     };
   }
@@ -1309,7 +1423,7 @@ export async function createStandalonePaymentSession(
   const idempotencyKey = `worldline:standalone:${uidRaw}:${ref}:${normalizedPlatform}:${attemptNo}`;
 
   const sessionPayload = {
-    features: { enableAbortResponse: true, enableExpressPay: true, enableInstrumentDeRegistration: true, enableMerTxnDetails: true },
+    features: buildPaynimoCheckoutFeatures(),
     consumerData: {
       deviceId, token, returnUrl, paymentMode: resolvedPaymentMode, merchantId, currency: 'INR',
       consumerId, consumerMobileNo: mobileForHash, consumerEmailId: emailForHash, txnId, totalAmount: amountStr,

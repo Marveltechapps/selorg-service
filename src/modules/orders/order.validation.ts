@@ -31,10 +31,14 @@ export const createOrderSchema = z.object({
 });
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
 
-export const cancelOrderSchema = z.object({
-  reason: z.string().trim().optional(),
-});
-export type CancelOrderInput = z.infer<typeof cancelOrderSchema>;
+/** Accept missing/empty body (clients may POST with no JSON). */
+export const cancelOrderSchema = z.preprocess(
+  (val) => (val == null || typeof val !== 'object' ? {} : val),
+  z.object({
+    reason: z.string().trim().optional(),
+  }),
+);
+export type CancelOrderInput = { reason?: string };
 
 export const rateOrderSchema = z.object({
   rating: z.number().int().min(1).max(5),

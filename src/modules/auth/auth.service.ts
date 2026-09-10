@@ -109,8 +109,6 @@ export interface SendOtpParams {
   intent?: 'login' | 'signup';
 }
 
-const NO_ACCOUNT_MESSAGE = 'No account found. Please sign up first.';
-
 // How long the API waits for the OTP provider before responding anyway. If the
 // gateway answers within this window with a hard failure we surface it; otherwise
 // the response returns immediately and delivery finishes in the background. This
@@ -154,12 +152,50 @@ function raceOtpDelivery(
     ),
   ]);
 }
+/**
+ * 'sent'    - provider confirmed acceptance before OTP_DELIVERY_WAIT_MS.
+ * 'failed'  - provider rejected the message outright; no OTP will arrive.
+ * 'pending' - provider hadn't answered yet; delivery continues in the background.
+ */
+export type OtpDeliveryStatus = 'sent' | 'failed' | 'pending';
+
 export interface SendOtpResult {
   sessionId: string;
   channel: string;
   resendCooldownSeconds: number;
   deliveryStatus?: 'sent' | 'failed' | 'pending';
   devNote?: string;
+}
+
+interface ResolvedDelivery {
+  deliveryStatus: OtpDeliveryStatus;
+  devNote?: string;
+}
+
+/**
+ * Turns a raced delivery into a truthful, caller-facing result.
+ *
+ * In production a hard provider rejection is a 502 — the client must not show an
+ * "enter the code" screen for an OTP that was never sent. Outside production we keep
+ * the 200 (the code is on the console, so local testing stays unblocked) but the
+ * response reports `deliveryStatus: 'failed'` and carries the provider's reason
+ * instead of silently claiming success.
+ */
+function resolveDelivery(
+  raced: RacedDelivery,
+  devFallback: boolean,
+  target: string,
+  fallbackMessage: string,
+  appCode: 'OTP_PROVIDER_ERROR' | 'EMAIL_PROVIDER_ERROR' = 'OTP_PROVIDER_ERROR',
+): ResolvedDelivery {
+  if (!raced.settled) return { deliveryStatus: 'pending' };
+  if (raced.result?.sent) return { deliveryStatus: 'sent' };
+
+  const reason = raced.result?.message || fallbackMessage;
+  if (!devFallback) throw new AppError(reason, 502, appCode);
+
+  logger.error(`[OTP] NOT DELIVERED to ${target} — ${reason}. Returning 200 because this is a non-production environment; the code above is console-only.`);
+  return { deliveryStatus: 'failed', devNote: `SMS was NOT delivered: ${reason}` };
 }
 
 export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
@@ -169,12 +205,11 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     const normalizedEmail = normalizeEmail(params.email || '');
     if (!normalizedEmail) throw AppError.badRequest('Valid email address required');
 
-    if (params.intent === 'login' || params.intent === 'signup') {
+    // Login OTP is allowed without an existing account (OTP login = login-or-register).
+    // Signup still rejects emails that already belong to an account.
+    if (params.intent === 'signup') {
       const existing = await authRepo.findCustomerByEmail(normalizedEmail);
-      if (params.intent === 'login' && !existing) {
-        throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
-      }
-      if (params.intent === 'signup' && existing) {
+      if (existing) {
         throw new AppError(
           'An account with this email already exists. Please log in.',
           409,
@@ -224,12 +259,11 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
   const digits = normalizePhone(params.phoneNumber);
   if (digits.length !== 10 || /^0+$/.test(digits)) throw AppError.badRequest('phoneNumber must be exactly 10 digits');
 
-  if (params.intent === 'login' || params.intent === 'signup') {
+  // Login OTP is allowed without an existing account (OTP login = login-or-register).
+  // Signup still rejects phones that already belong to an account.
+  if (params.intent === 'signup') {
     const existing = await authRepo.findCustomerByPhone(digits);
-    if (params.intent === 'login' && !existing) {
-      throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
-    }
-    if (params.intent === 'signup' && existing) {
+    if (existing) {
       throw new AppError(
         'An account with this phone number already exists. Please log in.',
         409,
@@ -267,9 +301,7 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     digits,
     () => deliverOtpToPhone(digits, otp, channel),
   );
-  if (raced.settled && !raced.result?.sent && !devFallback) {
-    throw new AppError(raced.result?.message || 'Failed to send OTP', 502, 'OTP_PROVIDER_ERROR');
-  }
+  const delivery = resolveDelivery(raced, devFallback, digits, 'Failed to send OTP');
 
   const deliveryStatus = !raced.settled ? 'pending' : raced.result?.sent ? 'sent' : 'failed';
   return {
@@ -303,17 +335,15 @@ export async function verifyOtp(
   if (session.verified) throw AppError.badRequest('OTP already used');
   if (session.otpExpiresAt && session.otpExpiresAt < new Date()) throw AppError.badRequest('OTP expired');
 
-  // Enforce the session's intent against current DB state.
-  if (session.intent === 'login' || session.intent === 'signup') {
+  // Signup still rejects identifiers that already belong to an account.
+  // Login sessions may create the user on first verify (upsertCustomerUser).
+  if (session.intent === 'signup') {
     const existing = session.email
       ? await authRepo.findCustomerByEmail(session.email)
       : session.phoneNumber
       ? await authRepo.findCustomerByPhone(session.phoneNumber)
       : null;
-    if (session.intent === 'login' && !existing) {
-      throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
-    }
-    if (session.intent === 'signup' && existing) {
+    if (existing) {
       throw new AppError(
         `An account with this ${session.email ? 'email' : 'phone number'} already exists. Please log in.`,
         409,
@@ -423,9 +453,7 @@ export async function resendOtp(sessionId: string, requesterId?: string): Promis
     target,
     () => (isEmail ? deliverOtpToEmail(session.email!, otp) : deliverOtpToPhone(target, otp, channel)),
   );
-  if (raced.settled && !raced.result?.sent && !devFallback) {
-    throw new AppError(raced.result?.message || 'Failed to resend OTP', 502, 'OTP_PROVIDER_ERROR');
-  }
+  const delivery = resolveDelivery(raced, devFallback, target, 'Failed to resend OTP');
   if (raced.result?.channel && raced.result.channel !== session.channel) {
     session.channel = raced.result.channel;
     await session.save();
@@ -476,14 +504,13 @@ export async function sendLinkPhoneOtp(
   const raced = await raceOtpDelivery(`${deliveredChannel.toUpperCase()} OTP (link-phone)`, digits, () =>
     deliverOtpToPhone(digits, otp, channel),
   );
-  if (raced.settled && !raced.result?.sent && !devFallback) {
-    throw new AppError(raced.result?.message || 'Failed to send OTP', 502, 'OTP_PROVIDER_ERROR');
-  }
+  const delivery = resolveDelivery(raced, devFallback, digits, 'Failed to send OTP');
 
   return {
     sessionId,
     channel: raced.result?.channel || deliveredChannel,
     resendCooldownSeconds: appConfig.otp.resendCooldownSeconds,
+    ...delivery,
   };
 }
 

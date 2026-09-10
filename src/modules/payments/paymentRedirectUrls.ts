@@ -6,6 +6,11 @@ import { logger } from '../../utils/logger';
  * deployments must never redirect customers to localhost / private IPs even if
  * NODE_ENV is mis-set — localhost redirects are opt-in only via
  * ALLOW_LOCAL_PAYNIMO_REDIRECT=true. Default fallback is always https://www.selorg.com.
+ *
+ * IMPORTANT: Do not treat unrelated hosted signals (e.g. DIDIT_WEBHOOK_BASE_URL) as
+ * proof that Worldline itself is hosted — that incorrectly ignores local
+ * WORLDLINE_RETURN_URL / WORLDLINE_WEB_APP_URL and 302s customers to the old
+ * production web app (www.selorg.com) after Cancel/Success/Failure.
  */
 
 const PRODUCTION_WEB_APP_URL = 'https://www.selorg.com';
@@ -34,12 +39,18 @@ export function isLocalOrPrivateHost(urlOrHost: unknown): boolean {
   }
 }
 
-/** True when this process is clearly serving a hosted API, even if NODE_ENV is misconfigured. */
+/**
+ * True when this process is clearly serving a hosted Worldline/API callback stack,
+ * even if NODE_ENV is misconfigured.
+ *
+ * Only Worldline return + public API bases count. DIDIT (or other product) webhook
+ * bases often point at production while Worldline is still local — including them
+ * forced cancel/success redirects to www.selorg.com (old web app).
+ */
 export function isHostedWorldlineDeployment(): boolean {
   const hostedSignals = [
     process.env.WORLDLINE_RETURN_URL,
     process.env.API_BASE_URL,
-    process.env.DIDIT_WEBHOOK_BASE_URL,
     process.env.PUBLIC_API_URL,
   ];
   for (const signal of hostedSignals) {
@@ -90,6 +101,23 @@ export function sanitizeCheckoutOrigin(candidate: unknown, log = logger): string
       });
       return null;
     }
+    return url.origin.replace(/\/$/, '');
+  }
+
+  // Explicitly configured customer-web hosts (staging / preview) may be non-selorg.com.
+  const configuredHosts = [process.env.WORLDLINE_WEB_APP_URL, process.env.CUSTOMER_WEB_URL, process.env.FRONTEND_URL]
+    .map((v) => trimEnv(v))
+    .filter(Boolean)
+    .map((v) => {
+      try {
+        return new URL(v!.includes('://') ? v! : `https://${v}`).hostname.toLowerCase();
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+
+  if (configuredHosts.includes(host.toLowerCase())) {
     return url.origin.replace(/\/$/, '');
   }
 
@@ -156,12 +184,17 @@ export function resolveWorldlineApiReturnUrl(log = logger): string {
   return PRODUCTION_API_RETURN_URL;
 }
 
-/** Platform-specific return URL embedded in the Paynimo session payload. */
-export function resolveReturnUrlForPlatform(platform: string, log = logger, checkoutOrigin?: unknown): string {
-  const normalized = String(platform || '').trim().toLowerCase();
-  if (normalized === 'web') {
-    return `${resolveWebAppBaseUrl(log, checkoutOrigin)}/paynimo-return.html`;
-  }
+/**
+ * Platform-specific return URL embedded in the Paynimo session payload.
+ * All platforms use the API callback: the server verifies the gateway response
+ * then 302s to `{webApp}/checkout/payment?paynimo_bridge=1&…`.
+ * (`checkoutOrigin` is unused here — it is stored on the payment doc for the post-verify redirect.)
+ */
+export function resolveReturnUrlForPlatform(
+  _platform: string,
+  log = logger,
+  _checkoutOrigin?: unknown,
+): string {
   return resolveWorldlineApiReturnUrl(log);
 }
 

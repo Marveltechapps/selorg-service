@@ -226,7 +226,8 @@ function buildPaymentResultRedirectUrl({
   checkoutOrigin?: unknown;
 }): string {
   const base = resolveWebAppBaseUrl(logger, checkoutOrigin);
-  const path = purpose === 'wallet_topup' ? '/account/wallet' : '/payment';
+  // Current V1.3 web app payment page is /checkout/payment (not legacy /payment on www.selorg.com).
+  const path = purpose === 'wallet_topup' ? '/account/wallet' : '/checkout/payment';
   const url = new URL(path, base.endsWith('/') ? base : `${base}/`);
   url.searchParams.set('paynimo_bridge', '1');
   url.searchParams.set('status', resolveWorldlineResponseStatus(status));
@@ -243,12 +244,18 @@ function redirectToPaymentResultPage(
   payload: { status: string; message?: string; orderId?: unknown; txnId?: unknown; amount?: unknown; purpose?: unknown; checkoutOrigin?: unknown },
 ): void {
   const redirectUrl = buildPaymentResultRedirectUrl(payload);
+  const webBase = resolveWebAppBaseUrl(logger, payload.checkoutOrigin);
+  const resultPath = payload.purpose === 'wallet_topup' ? '/account/wallet' : '/checkout/payment';
   logger.info('WORLDLINE_RETURN_REDIRECT', {
     event: 'worldline_return_redirect',
     status: payload.status,
     orderId: payload.orderId || '',
     txnId: payload.txnId || '',
     redirectUrl,
+    webAppBaseUrl: webBase,
+    cancelUrl: `${webBase}${resultPath}`,
+    successUrl: `${webBase}${resultPath}`,
+    failureUrl: `${webBase}${resultPath}`,
     checkoutOrigin: payload.checkoutOrigin || null,
   });
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');

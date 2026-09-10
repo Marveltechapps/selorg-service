@@ -10,9 +10,35 @@ import mongoose, { Document, Schema } from 'mongoose';
 
 export type OrderStatus = 'pending' | 'confirmed' | 'getting-packed' | 'on-the-way' | 'arrived' | 'delivered' | 'cancelled';
 
+/**
+ * Last-mile stage of the assigned rider, tracked alongside `status`. The rider app's
+ * `accepted`/`picked_up` states have no equivalent in the customer-facing `status` enum,
+ * and a rider cancellation returns the order to the hub rather than cancelling it.
+ */
+export type OrderRiderStage = 'offered' | 'accepted' | 'picked_up' | 'delivered' | 'cancelled';
+
+export const ORDER_RIDER_STAGES: readonly OrderRiderStage[] = ['offered', 'accepted', 'picked_up', 'delivered', 'cancelled'];
+
+/** Reason ids sent by `CancelOrderSheet`. Stored enumerated so ops can report on them. */
+export const RIDER_CANCEL_REASONS = ['unreachable', 'refused', 'address', 'asked', 'vehicle', 'other'] as const;
+export type RiderCancelReason = (typeof RIDER_CANCEL_REASONS)[number];
+
+/** Reason ids sent by `BulkExceptionSheet` — deliberately a shorter list than the standard one. */
+export const BULK_EXCEPTION_REASONS = ['unreachable', 'refused', 'address', 'other'] as const;
+export type BulkExceptionReason = (typeof BULK_EXCEPTION_REASONS)[number];
+
 const timelineEventSchema = new Schema(
   {
-    status: { type: String, enum: ['pending', 'confirmed', 'getting-packed', 'on-the-way', 'arrived', 'delivered', 'cancelled'], required: true },
+    // Rider stages are appended here alongside customer statuses so a single feed shows the
+    // whole lifecycle; `status` on the order itself keeps the original customer-facing enum.
+    status: {
+      type: String,
+      enum: [
+        'pending', 'confirmed', 'getting-packed', 'on-the-way', 'arrived', 'delivered', 'cancelled',
+        'accepted', 'picked_up', 'rider_cancelled', 'delivery_failed',
+      ],
+      required: true,
+    },
     timestamp: { type: Date, default: Date.now },
     note: { type: String, default: '' },
     actor: { type: String, default: '' },
@@ -91,6 +117,34 @@ export interface IOrder extends Document {
   supportTicketId?: mongoose.Types.ObjectId;
   storeId?: mongoose.Types.ObjectId;
   riderId: string | null;
+  /**
+   * The `PickerUser` holding this order. `riderId` remains the legacy free-string field used by
+   * the ops dashboard; `pickerId` is the single indexed relation the rider app queries by.
+   */
+  pickerId?: mongoose.Types.ObjectId | null;
+  riderStage?: OrderRiderStage | null;
+  offerHubKey?: string | null;
+  offerExpiresAt?: Date | null;
+  assignedAt?: Date | null;
+  acceptedAt?: Date | null;
+  pickedUpAt?: Date | null;
+  riderPayout: number;
+  riderEarningBreakdown?: { base?: number; distance?: number; incentive?: number };
+  dispatchBay?: string;
+  bagCode?: string;
+  distanceKm?: number;
+  etaMinutes?: number;
+  isPriority: boolean;
+  slaDeadline?: Date | null;
+  deliveryType: 'standard' | 'bulk';
+  bulkBatchId?: string | null;
+  podPhotoId?: mongoose.Types.ObjectId | null;
+  riderCancellationReason?: RiderCancelReason | BulkExceptionReason | null;
+  riderCancellationNote?: string;
+  riderCancelledAt?: Date | null;
+  riderReassignmentCount: number;
+  codCollectedAmount?: number | null;
+  deliveryFailedAt?: Date | null;
   ratingScore?: number;
   ratingComment: string;
   fulfillmentReleased: boolean;
@@ -152,6 +206,30 @@ const orderSchema = new Schema<IOrder>(
     supportTicketId: { type: Schema.Types.ObjectId, ref: 'AdminSupportTicket' },
     storeId: { type: Schema.Types.ObjectId, ref: 'Store' },
     riderId: { type: String, default: null, index: true },
+    pickerId: { type: Schema.Types.ObjectId, ref: 'PickerUser', default: null, index: true },
+    riderStage: { type: String, enum: [...ORDER_RIDER_STAGES, null], default: null, index: true },
+    offerHubKey: { type: String, default: null },
+    offerExpiresAt: { type: Date, default: null },
+    assignedAt: { type: Date, default: null },
+    acceptedAt: { type: Date, default: null },
+    pickedUpAt: { type: Date, default: null },
+    riderPayout: { type: Number, default: 0 },
+    riderEarningBreakdown: { base: Number, distance: Number, incentive: Number },
+    dispatchBay: { type: String },
+    bagCode: { type: String },
+    distanceKm: { type: Number },
+    etaMinutes: { type: Number },
+    isPriority: { type: Boolean, default: false },
+    slaDeadline: { type: Date, default: null },
+    deliveryType: { type: String, enum: ['standard', 'bulk'], default: 'standard', index: true },
+    bulkBatchId: { type: String, default: null, index: true },
+    podPhotoId: { type: Schema.Types.ObjectId, ref: 'PickerPodPhoto', default: null },
+    riderCancellationReason: { type: String, default: null },
+    riderCancellationNote: { type: String, default: '' },
+    riderCancelledAt: { type: Date, default: null },
+    riderReassignmentCount: { type: Number, default: 0 },
+    codCollectedAmount: { type: Number, default: null },
+    deliveryFailedAt: { type: Date, default: null },
     ratingScore: { type: Number, min: 1, max: 5 },
     ratingComment: { type: String, default: '' },
     fulfillmentReleased: { type: Boolean, default: false },
@@ -166,6 +244,11 @@ orderSchema.index({ orderNumber: 1 });
 orderSchema.index({ status: 1, createdAt: -1 });
 orderSchema.index({ storeId: 1, status: 1 });
 orderSchema.index({ riderId: 1, status: 1 });
+// Rider-app access paths: "my active order", "my completed deliveries", and the hub offer pool.
+orderSchema.index({ pickerId: 1, riderStage: 1 });
+orderSchema.index({ pickerId: 1, deliveredAt: -1 });
+orderSchema.index({ offerHubKey: 1, riderStage: 1, status: 1 });
+orderSchema.index({ bagCode: 1 });
 
 export const Order =
   (mongoose.models.CustomerOrder as mongoose.Model<IOrder>) || mongoose.model<IOrder>('CustomerOrder', orderSchema, 'customer_orders');

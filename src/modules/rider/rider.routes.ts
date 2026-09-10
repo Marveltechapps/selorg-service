@@ -64,13 +64,15 @@ router.post('/fleet', authenticateAdmin, ctrl.createVehicle);
 router.put('/fleet/:vehicleId', authenticateAdmin, ctrl.updateVehicle);
 router.delete('/fleet/:vehicleId', authenticateAdmin, ctrl.deleteVehicle);
 
-// ─── Rider-app facing shift routes (public/rider auth) ───────────────────────
-router.get('/shifts/available/list', ctrl.listAvailableShiftsForRider);
-router.get('/shifts/my', ctrl.getMyShiftsForRider);
-router.post('/shifts/select', ctrl.selectShiftForRider);
-router.post('/shifts/cancel', ctrl.cancelShiftForRider);
-router.post('/shifts/start', ctrl.startShiftForRider);
-router.post('/shifts/end', ctrl.endShiftForRider);
+// Rider-app facing shift routes — locked to admin tokens. The rider app uses
+// `/api/v1/picker/shifts/*`; these `/rider/shifts/*` paths previously accepted
+// an unauthenticated `riderId` from the body/query (gap A2).
+router.get('/shifts/available/list', authenticateAdmin, ctrl.listAvailableShiftsForRider);
+router.get('/shifts/my', authenticateAdmin, ctrl.getMyShiftsForRider);
+router.post('/shifts/select', authenticateAdmin, ctrl.selectShiftForRider);
+router.post('/shifts/cancel', authenticateAdmin, ctrl.cancelShiftForRider);
+router.post('/shifts/start', authenticateAdmin, ctrl.startShiftForRider);
+router.post('/shifts/end', authenticateAdmin, ctrl.endShiftForRider);
 
 // ─── Rider order routes ───────────────────────────────────────────────────────
 router.get('/orders', authenticateAdmin, ctrl.listRiderOrders);

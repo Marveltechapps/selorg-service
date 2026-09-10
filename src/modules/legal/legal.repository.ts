@@ -8,9 +8,14 @@ export function isCustomerLegalDoc(doc: Pick<ILegalDocument, 'appTarget'> | null
   return doc.appTarget == null || doc.appTarget === 'customer';
 }
 
-export function findCurrentOrVersioned(type: LegalDocType, version?: string) {
-  const filter = version ? { type, version, $or: CUSTOMER_TARGET_OR } : { type, isCurrent: true, $or: CUSTOMER_TARGET_OR };
-  return LegalDocument.findOne(filter).lean();
+export async function findCurrentOrVersioned(type: LegalDocType, version?: string) {
+  const filter = version
+    ? { type, version, $or: CUSTOMER_TARGET_OR }
+    : { type, isCurrent: true, $or: CUSTOMER_TARGET_OR };
+  const current = await LegalDocument.findOne(filter).lean();
+  if (current || version) return current;
+  // Fallback: newest customer-facing doc of this type (handles mis-flagged isCurrent).
+  return LegalDocument.findOne({ type, $or: CUSTOMER_TARGET_OR }).sort({ updatedAt: -1 }).lean();
 }
 
 export function listLegalDocuments(type?: LegalDocType) {

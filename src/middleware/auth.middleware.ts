@@ -21,6 +21,20 @@ export function validateJWTSecret(): void {
   }
 }
 
+/**
+ * Audiences that belong to a different auth domain. Rider tokens are signed with
+ * `aud: 'picker'`; when `PICKER_JWT_SECRET` is not configured separately they share
+ * the admin secret and would otherwise verify here, granting a rider the default
+ * permissions of an admin role. The claim check keeps the domains disjoint
+ * regardless of secret configuration.
+ */
+const FOREIGN_TOKEN_AUDIENCES = new Set(['picker']);
+
+function hasForeignAudience(payload: jwt.JwtPayload): boolean {
+  if (!payload?.aud) return false;
+  return ([] as string[]).concat(payload.aud as string | string[]).some((aud) => FOREIGN_TOKEN_AUDIENCES.has(aud));
+}
+
 function sendAuthError(res: Response, req: Request, status: number, code: string, message: string) {
   res.status(status).json({
     success: false,
@@ -52,6 +66,12 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
           ? 'Token has expired. Please refresh your token.'
           : 'Invalid or malformed token. Please provide a valid token.';
       sendAuthError(res, req, 403, 'AUTH_TOKEN_INVALID', message);
+      return;
+    }
+
+    if (hasForeignAudience(decoded)) {
+      logger.warn('Rejected foreign-audience token at admin auth', { aud: decoded.aud, requestId: req.id, path: req.path });
+      sendAuthError(res, req, 403, 'AUTH_TOKEN_INVALID', 'This token is not valid for the dashboard API.');
       return;
     }
 
@@ -142,6 +162,7 @@ export function requirePermission(...requiredPermissions: string[]) {
 
 async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked'> {
   const payload = jwt.verify(token, getCustomerJwtSecret()) as jwt.JwtPayload;
+  if (hasForeignAudience(payload)) return null;
   if (!payload?.sub || !mongoose.Types.ObjectId.isValid(String(payload.sub))) return null;
 
   const result: { _id: string; profile?: Record<string, unknown> } = { _id: String(payload.sub) };

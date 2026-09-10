@@ -129,7 +129,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  */
 function getResendFrom(payloadFrom: string): string {
   const verifiedRaw = String(
-    process.env.RESEND_VERIFIED_FROM || process.env.CUSTOMER_RESEND_VERIFIED_FROM || '',
+    process.env.RESEND_VERIFIED_FROM ||
+      process.env.RIDER_RESEND_VERIFIED_FROM ||
+      process.env.CUSTOMER_RESEND_VERIFIED_FROM ||
+      '',
   ).trim();
   if (!verifiedRaw) {
     return String(process.env.RESEND_FROM || '').trim() || payloadFrom;

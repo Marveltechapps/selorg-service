@@ -4,6 +4,11 @@ import { ResponseFormatter } from '../../utils/response';
 import * as ordersService from './orders.service';
 import { Order } from './order.model';
 import type { CreateOrderInput, RateOrderInput, VerifyOrderOtpInput, UpdateOrderStatusInput } from './order.validation';
+import {
+  persistCustomerOrderIdempotency,
+  readCustomerIdempotencyKey,
+  replayCustomerOrderIdempotency,
+} from './order.idempotency';
 
 function requireCustomerId(req: Request): string {
   if (!req.customer?._id) throw AppError.unauthorized();
@@ -42,11 +47,23 @@ export async function getDetail(req: Request, res: Response, next: NextFunction)
 export async function create(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requireCustomerId(req);
+    const idempotencyKey = readCustomerIdempotencyKey(req);
+    if (idempotencyKey) {
+      const replay = await replayCustomerOrderIdempotency(userId, idempotencyKey);
+      if (replay) {
+        res.status(replay.statusCode).json(ResponseFormatter.success(replay.body));
+        return;
+      }
+    }
+
     const order = await ordersService.createOrder(userId, req.body as CreateOrderInput);
     const err = errorOf(order);
     if (err) {
       res.status(400).json(ResponseFormatter.error(err, 400));
       return;
+    }
+    if (idempotencyKey) {
+      await persistCustomerOrderIdempotency(userId, idempotencyKey, order, 201);
     }
     res.status(201).json(ResponseFormatter.success(order));
   } catch (err) {

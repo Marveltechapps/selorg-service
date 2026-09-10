@@ -22,14 +22,14 @@ function applySort(products: any[], sortBy: string): any[] {
 export async function resolveCollectionProducts(
   collectionId: mongoose.Types.ObjectId,
   options: { page?: number; limit?: number; sort?: string } = {},
-): Promise<any[]> {
+): Promise<{ products: any[]; total: number }> {
   const col = await Collection.findOne({ _id: collectionId, isActive: true }).lean();
-  if (!col) return [];
+  if (!col) return { products: [], total: 0 };
 
   const now = new Date();
   if (col.schedule) {
-    if (col.schedule.startDate && col.schedule.startDate > now) return [];
-    if (col.schedule.endDate && col.schedule.endDate < now) return [];
+    if (col.schedule.startDate && col.schedule.startDate > now) return { products: [], total: 0 };
+    if (col.schedule.endDate && col.schedule.endDate < now) return { products: [], total: 0 };
   }
 
   const page = Math.max(1, options.page || 1);
@@ -63,8 +63,9 @@ export async function resolveCollectionProducts(
     products = applySort(products, sortBy);
   }
 
+  const total = products.length;
   const start = (page - 1) * limit;
-  return products.slice(start, start + limit);
+  return { products: products.slice(start, start + limit), total };
 }
 
 export async function getCollectionBySlug(slug: string, options: { page?: number; limit?: number; sort?: string } = {}) {
@@ -73,7 +74,9 @@ export async function getCollectionBySlug(slug: string, options: { page?: number
   const collection = await Collection.findOne(query).lean();
   if (!collection) return null;
 
-  const products = await resolveCollectionProducts(collection._id as mongoose.Types.ObjectId, options);
+  const page = options.page || 1;
+  const limit = options.limit || 20;
+  const { products, total } = await resolveCollectionProducts(collection._id as mongoose.Types.ObjectId, options);
   return {
     id: String(collection._id),
     name: collection.name,
@@ -82,10 +85,10 @@ export async function getCollectionBySlug(slug: string, options: { page?: number
     tagline: collection.tagline || collection.description || (collection as any).additionalImportedFields?.Tagline || '',
     products,
     pagination: {
-      page: options.page || 1,
-      limit: options.limit || 20,
-      total: products.length,
-      totalPages: Math.max(1, Math.ceil(products.length / (options.limit || 20))),
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
     },
   };
 }
