@@ -29,6 +29,7 @@ router.get('/dispatch/orders/:orderId/recommendations', authenticateAdmin, ctrl.
 router.get('/dispatch/orders/:orderId/assignment', authenticateAdmin, ctrl.getOrderAssignmentDetails);
 router.post('/dispatch/assign', authenticateAdmin, ctrl.assignOrder);
 router.post('/dispatch/batch-assign', authenticateAdmin, ctrl.batchAssignOrders);
+router.post('/dispatch/batch-assign-by-store', authenticateAdmin, ctrl.batchAssignByStore);
 router.post('/dispatch/auto-assign', authenticateAdmin, ctrl.autoAssignOrders);
 router.post('/dispatch/simulate', authenticateAdmin, ctrl.simulateAutoAssign);
 router.post('/dispatch/manual-order', authenticateAdmin, ctrl.createManualOrder);

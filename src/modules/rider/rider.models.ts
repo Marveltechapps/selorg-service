@@ -23,6 +23,7 @@ export interface IRider extends Document {
   avgEtaMins: number;
   rating: number;
   zone: string | null;
+  homeStoreId: mongoose.Types.ObjectId | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -42,6 +43,7 @@ const RiderSchema = new Schema<IRider>(
     avgEtaMins: { type: Number, required: true, min: 0, default: 0 },
     rating: { type: Number, required: true, min: 0, max: 5, default: 0 },
     zone: { type: String, default: null, index: true },
+    homeStoreId: { type: Schema.Types.ObjectId, ref: 'DarkStore', default: null, index: true },
   },
   { timestamps: true, collection: 'riders', id: false },
 );

@@ -177,6 +177,17 @@ export async function batchAssignOrders(req: Request, res: Response, next: NextF
   } catch (err) { next(err); }
 }
 
+export async function batchAssignByStore(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { storeId } = req.body as { storeId?: string };
+    if (!storeId) { res.status(400).json(ResponseFormatter.error('storeId is required', 400)); return; }
+    const result = await dispatchService.batchAssignByStore(storeId);
+    await cacheService.delPattern('riders:*');
+    await cacheService.del('distribution');
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
 export async function autoAssignOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const result = await dispatchService.autoAssignOrders(req.body?.orderIds || null);

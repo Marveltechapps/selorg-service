@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 import { PickerUser, PickerOtp } from './picker.models';
 import { sendOtpSms } from '../../services/sms.service';
@@ -105,13 +106,20 @@ export async function verifyOtp(phone: unknown, otp: unknown, options: { preferr
     await user.save();
   }
 
+  // Persist the store the picker signed in against (their home store for
+  // this session). Used by dispatch batchAssignByStore to scope work.
+  if (options.storeId && mongoose.Types.ObjectId.isValid(options.storeId)) {
+    user.storeId = new mongoose.Types.ObjectId(options.storeId);
+    await user.save();
+  }
+
   const sessionToken = crypto.randomUUID();
   user.sessionToken = sessionToken;
   await user.save();
 
   const token = jwt.sign({ sub: String(user._id), userId: String(user._id), sid: sessionToken }, JWT_SECRET, { expiresIn: '7d' });
 
-  return { success: true, message: 'OTP verified', token, isNewUser, user: { phone: user.phone, id: String(user._id), email: user.email || null, loginMethod: user.loginMethod || loginMethod } };
+  return { success: true, message: 'OTP verified', token, isNewUser, user: { phone: user.phone, id: String(user._id), email: user.email || null, loginMethod: user.loginMethod || loginMethod, storeId: user.storeId ? String(user.storeId) : null } };
 }
 
 // ─── Email OTP ────────────────────────────────────────────────────────────────

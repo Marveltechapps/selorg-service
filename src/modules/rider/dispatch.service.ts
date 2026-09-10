@@ -541,3 +541,144 @@ export async function updateClusterOrders(clusterId: string, orderIds: string[])
   await cluster.save();
   return { clusterId: cluster.clusterId, orderIds: ids, center, orders };
 }
+
+// ─── Batch assign by dark store ──────────────────────────────────────────────
+// Fetches every unassigned customer order for a specific dark store and
+// distributes them across riders whose homeStoreId matches (or all available
+// riders if no store-scoped riders exist). Uses the same capacity/score
+// primitives as autoAssignOrders but scoped to one store's operational unit.
+
+interface BatchAssignByStoreResult {
+  storeId: string;
+  totalOrders: number;
+  assigned: number;
+  failed: number;
+  assignments: Array<{ orderId: string; riderId: string | null; riderName?: string; status: 'assigned' | 'failed'; reason: string | null }>;
+}
+
+export async function batchAssignByStore(storeId: string): Promise<BatchAssignByStoreResult> {
+  if (!mongoose.Types.ObjectId.isValid(storeId)) {
+    throw Object.assign(new Error('Invalid storeId'), { statusCode: 400 });
+  }
+  const storeOid = new mongoose.Types.ObjectId(storeId);
+
+  // Pull unassigned confirmed/getting-packed customer orders for this store.
+  // We query the shared `orders` collection via WarehouseOrderModel to reuse
+  // this module's assign primitives, but filter by the customer-order fields.
+  const unassignedOrders = (await WarehouseOrderModel.find({
+    storeId: storeOid,
+    status: { $in: ['confirmed', 'getting-packed'] },
+    $or: [{ riderId: null }, { riderId: { $exists: false } }],
+  })
+    .sort({ createdAt: 1 })
+    .limit(100)
+    .lean()) as Record<string, unknown>[];
+
+  if (!unassignedOrders.length) {
+    return { storeId, totalOrders: 0, assigned: 0, failed: 0, assignments: [] };
+  }
+
+  // Prefer riders whose home store matches; if none, fall back to any
+  // available rider (early operational state where riders aren't mapped yet).
+  const scopedRiders = (await Rider.find({
+    homeStoreId: storeOid,
+    status: { $in: ['online', 'idle', 'busy'] },
+    $expr: { $lt: ['$capacity.currentLoad', '$capacity.maxLoad'] },
+  }).lean()) as Record<string, unknown>[];
+
+  const availableRiders =
+    scopedRiders.length > 0
+      ? scopedRiders
+      : ((await Rider.find({
+          status: { $in: ['online', 'idle'] },
+          $expr: { $lt: ['$capacity.currentLoad', '$capacity.maxLoad'] },
+        }).lean()) as Record<string, unknown>[]);
+
+  if (!availableRiders.length) {
+    return {
+      storeId,
+      totalOrders: unassignedOrders.length,
+      assigned: 0,
+      failed: unassignedOrders.length,
+      assignments: unassignedOrders.map((o) => ({
+        orderId: String(o._id),
+        riderId: null,
+        status: 'failed',
+        reason: 'No riders available for this store',
+      })),
+    };
+  }
+
+  // Simple round-robin least-loaded assignment. Keeps the store's load balanced
+  // across its riders without needing full auto-assign scoring for now.
+  const workingLoads = new Map<string, number>(
+    availableRiders.map((r) => [String(r.id), (r.capacity as { currentLoad: number }).currentLoad]),
+  );
+
+  const assignments: BatchAssignByStoreResult['assignments'] = [];
+  let assigned = 0;
+  let failed = 0;
+
+  for (const rawOrder of unassignedOrders) {
+    const orderIdStr = String(rawOrder._id);
+    // Pick the least-loaded still-eligible rider each iteration.
+    let best: Record<string, unknown> | null = null;
+    let bestLoad = Infinity;
+    for (const r of availableRiders) {
+      const rid = String(r.id);
+      const load = workingLoads.get(rid) ?? 0;
+      const max = (r.capacity as { maxLoad: number }).maxLoad;
+      if (load >= max) continue;
+      if (load < bestLoad) {
+        best = r;
+        bestLoad = load;
+      }
+    }
+    if (!best) {
+      assignments.push({ orderId: orderIdStr, riderId: null, status: 'failed', reason: 'All riders at capacity' });
+      failed++;
+      continue;
+    }
+
+    try {
+      // Update the customer order directly (WarehouseOrderModel wraps the same
+      // `orders` collection so we can persist riderId back onto it).
+      await WarehouseOrderModel.updateOne(
+        { _id: rawOrder._id },
+        {
+          $set: { riderId: String(best.id) },
+          $push: {
+            timeline: {
+              status: rawOrder.status,
+              timestamp: new Date(),
+              note: `Auto-assigned to ${best.name} via batch-by-store`,
+              actor: 'system:dispatch',
+            },
+          },
+        },
+      );
+      workingLoads.set(String(best.id), (workingLoads.get(String(best.id)) ?? 0) + 1);
+      assignments.push({
+        orderId: orderIdStr,
+        riderId: String(best.id),
+        riderName: String(best.name),
+        status: 'assigned',
+        reason: null,
+      });
+      assigned++;
+    } catch (err) {
+      logger.error(`batchAssignByStore: failed to assign order ${orderIdStr}`, err as Record<string, unknown>);
+      assignments.push({ orderId: orderIdStr, riderId: null, status: 'failed', reason: (err as Error).message });
+      failed++;
+    }
+  }
+
+  // Persist updated capacity for riders we assigned to.
+  await Promise.all(
+    Array.from(workingLoads.entries()).map(([rid, load]) =>
+      Rider.updateOne({ id: rid }, { $set: { 'capacity.currentLoad': load } }),
+    ),
+  );
+
+  return { storeId, totalOrders: unassignedOrders.length, assigned, failed, assignments };
+}
