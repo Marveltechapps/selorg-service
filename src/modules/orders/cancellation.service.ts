@@ -6,6 +6,7 @@ import { CustomerUser } from '../auth/auth.model';
 import * as cartService from '../cart/cart.service';
 import { creditWallet, refundWalletForFailedOrderPayment } from '../wallet/wallet.service';
 import { logger } from '../../utils/logger';
+import * as orderRepo from './order.repository';
 
 function roundMoney(amount: unknown): number {
   return Math.round((Number(amount) || 0) * 100) / 100;
@@ -30,8 +31,9 @@ async function getActivePolicy(paymentMethod?: string): Promise<EffectivePolicy>
   if (!policy) {
     policy = await CancellationPolicy.findOne({ isActive: true, appliesTo: 'all' }).lean();
   }
+  // Default matches the policy schema enum + webapp UI (cancel until out for delivery).
   const base: EffectivePolicy = policy || {
-    allowedStatuses: ['pending', 'confirmed'],
+    allowedStatuses: ['pending', 'confirmed', 'getting-packed'],
     freeWindowMinutes: 2,
     cancellationFeePercent: 0,
     maxCancellationFee: 0,
@@ -50,7 +52,7 @@ async function getActivePolicy(paymentMethod?: string): Promise<EffectivePolicy>
  * apply in full.
  */
 export async function canCustomerCancel(userId: string, orderId: string): Promise<{ allowed: boolean; reason?: string; cancellationFee?: number; isPastFreeWindow?: boolean; policy?: EffectivePolicy }> {
-  const order = await Order.findOne({ _id: orderId, userId }).lean();
+  const order = await orderRepo.findOneForUserLean(orderId, userId);
   if (!order) return { allowed: false, reason: 'Order not found' };
 
   const policy = await getActivePolicy(order.paymentMethod?.methodType);
@@ -116,7 +118,7 @@ export async function executeCancellation(userId: string, orderId: string, reaso
   const check = await canCustomerCancel(userId, orderId);
   if (!check.allowed) return { error: check.reason || 'Cannot cancel order' };
 
-  const order = await Order.findOne({ _id: orderId, userId });
+  const order = await orderRepo.findOneForUser(orderId, userId);
   if (!order) return { error: 'Order not found' };
 
   order.status = 'cancelled';

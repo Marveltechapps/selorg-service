@@ -2,12 +2,13 @@ import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
+import { ResponseFormatter } from '../../utils/response';
 import { HHDUser } from './hhd.models';
+import { mapUserView } from './hhd.mappers';
 import { PickerUser } from '../picker/picker.models';
 
 /**
  * GET /users/profile
- * Returns the HHD user profile.
  * Query: { sync } - if "1" or "true", update lastLogin to mark presence.
  */
 export async function getProfile(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -16,16 +17,17 @@ export async function getProfile(req: Request, res: Response, next: NextFunction
       req.query?.sync === '1' || req.query?.sync === 'true' || (req.query?.sync as unknown) === true;
     const userId = req.hhdUser?.id;
 
-    const user = await HHDUser.findById(userId).select('-password').lean();
+    const user = await HHDUser.findById(userId).select('-password');
     if (!user) {
       return next(new AppError('User not found', 404, 'NOT_FOUND'));
     }
 
     if (touchPresence) {
       await HHDUser.updateOne({ _id: userId }, { $set: { lastLogin: new Date() } }).catch(() => {});
+      user.lastLogin = new Date();
     }
 
-    res.status(200).json({ success: true, data: user });
+    res.status(200).json(ResponseFormatter.success(mapUserView(user)));
   } catch (error) {
     next(error);
   }
@@ -33,7 +35,7 @@ export async function getProfile(req: Request, res: Response, next: NextFunction
 
 /**
  * PUT /users/profile
- * Body: { name, email, warehouse, mobile, deviceId }
+ * Body: { name, email, warehouse, darkstore, mobile, deviceId, shift }
  */
 export async function updateProfile(
   req: Request,
@@ -41,12 +43,20 @@ export async function updateProfile(
   next: NextFunction,
 ): Promise<void> {
   try {
-    const { name, email, warehouse, mobile, deviceId } = req.body as {
+    const { name, email, warehouse, darkstore, mobile, deviceId, shift } = req.body as {
       name?: string;
       email?: string;
       warehouse?: string;
+      darkstore?: string;
       mobile?: string;
       deviceId?: string;
+      shift?: {
+        startTime?: string;
+        endTime?: string;
+        breakScheduled?: string;
+        dailyTarget?: number;
+        shiftTarget?: number;
+      };
     };
 
     const user = await HHDUser.findById(req.hhdUser?.id);
@@ -57,11 +67,21 @@ export async function updateProfile(
     if (name !== undefined) user.name = name;
     if (email !== undefined) user.email = email;
     if (warehouse !== undefined) user.warehouse = warehouse;
+    if (darkstore !== undefined) user.darkstore = darkstore;
     if (mobile !== undefined) user.mobile = mobile;
     if (deviceId !== undefined) user.deviceId = deviceId;
+    if (shift && typeof shift === 'object') {
+      user.shift = {
+        startTime: shift.startTime ?? user.shift?.startTime ?? '09:00',
+        endTime: shift.endTime ?? user.shift?.endTime ?? '17:00',
+        breakScheduled: shift.breakScheduled ?? user.shift?.breakScheduled,
+        dailyTarget: shift.dailyTarget ?? user.shift?.dailyTarget,
+        shiftTarget: shift.shiftTarget ?? user.shift?.shiftTarget,
+      };
+    }
 
     await user.save();
-    res.status(200).json({ success: true, data: user });
+    res.status(200).json(ResponseFormatter.success(mapUserView(user)));
   } catch (error) {
     next(error);
   }
@@ -69,7 +89,6 @@ export async function updateProfile(
 
 /**
  * GET /users/contract
- * Returns contract info from the linked PickerUser (read-only).
  */
 export async function getContract(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -78,7 +97,9 @@ export async function getContract(req: Request, res: Response, next: NextFunctio
     })
       .select('contractInfo')
       .lean();
-    res.status(200).json({ success: true, data: (pickerUser as any)?.contractInfo ?? {} });
+    res
+      .status(200)
+      .json(ResponseFormatter.success((pickerUser as { contractInfo?: unknown } | null)?.contractInfo ?? {}));
   } catch (error) {
     next(error);
   }
@@ -86,7 +107,6 @@ export async function getContract(req: Request, res: Response, next: NextFunctio
 
 /**
  * GET /users/employment
- * Returns employment details from the linked PickerUser (read-only).
  */
 export async function getEmployment(
   req: Request,
@@ -99,7 +119,9 @@ export async function getEmployment(
     })
       .select('employment')
       .lean();
-    res.status(200).json({ success: true, data: (pickerUser as any)?.employment ?? {} });
+    res
+      .status(200)
+      .json(ResponseFormatter.success((pickerUser as { employment?: unknown } | null)?.employment ?? {}));
   } catch (error) {
     next(error);
   }
@@ -107,7 +129,6 @@ export async function getEmployment(
 
 /**
  * GET /users/linked-picker-profile
- * Returns the linked Picker profile for HHD device display.
  */
 export async function getLinkedPickerProfile(
   req: Request,
@@ -122,17 +143,16 @@ export async function getLinkedPickerProfile(
       .lean();
 
     if (!pickerUser) {
-      res.status(200).json({ success: true, data: { linked: false, picker: null } });
+      res.status(200).json(ResponseFormatter.success({ linked: false, picker: null }));
       return;
     }
 
-    res.status(200).json({
-      success: true,
-      data: {
+    res.status(200).json(
+      ResponseFormatter.success({
         linked: true,
         picker: pickerUser,
-      },
-    });
+      }),
+    );
   } catch (error) {
     next(error);
   }
@@ -140,7 +160,6 @@ export async function getLinkedPickerProfile(
 
 /**
  * POST /users/heartbeat
- * Keeps the picker's lastSeenAt updated so they appear AVAILABLE for auto-assignment.
  * Body: { deviceId, batteryLevel }
  */
 export async function postHeartbeat(
@@ -159,6 +178,15 @@ export async function postHeartbeat(
       batteryLevel?: number;
     };
 
+    if (batteryLevel !== undefined && batteryLevel !== null) {
+      const n = Number(batteryLevel);
+      if (!Number.isFinite(n) || n < 0 || n > 100) {
+        return next(
+          new AppError('batteryLevel must be a number between 0 and 100', 400, 'VALIDATION_ERROR'),
+        );
+      }
+    }
+
     const hhdUser = await HHDUser.findById(hhdUserId);
     if (!hhdUser) {
       return next(new AppError('User not found', 404, 'NOT_FOUND'));
@@ -169,22 +197,24 @@ export async function postHeartbeat(
     hhdUser.lastLogin = now;
     await hhdUser.save();
 
-    // Update linked PickerUser.lastSeenAt if a link exists
     const pickerUser = await PickerUser.findOne({
       hhdUserId: new mongoose.Types.ObjectId(hhdUserId),
     });
 
     if (!pickerUser) {
-      res.status(200).json({
-        success: true,
-        data: { lastSeenAt: null, linked: false, hsdDeviceOnline: false },
-        message: 'No picker account for this mobile; heartbeat recorded on HHD only',
-      });
+      res.status(200).json(
+        ResponseFormatter.success(
+          { lastSeenAt: null, linked: false, hsdDeviceOnline: false },
+          'No picker account for this mobile; heartbeat recorded on HHD only',
+        ),
+      );
       return;
     }
 
     pickerUser.lastSeenAt = now;
-    if (batteryLevel !== undefined) pickerUser.batteryLevel = batteryLevel;
+    if (batteryLevel !== undefined && batteryLevel !== null) {
+      pickerUser.batteryLevel = Number(batteryLevel);
+    }
     await pickerUser.save();
 
     logger.info('[HHD Heartbeat] Picker presence updated', {
@@ -192,15 +222,14 @@ export async function postHeartbeat(
       pickerUserId: (pickerUser._id as { toString(): string }).toString(),
     });
 
-    res.status(200).json({
-      success: true,
-      data: {
+    res.status(200).json(
+      ResponseFormatter.success({
         lastSeenAt: now,
         linked: true,
         deviceId: bodyDeviceId ?? hhdUser.deviceId ?? null,
         hsdDeviceOnline: false,
-      },
-    });
+      }),
+    );
   } catch (error) {
     next(error);
   }

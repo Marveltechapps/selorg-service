@@ -17,8 +17,7 @@ import * as orderRepo from './order.repository';
 import { executeCancellation, canCustomerCancel } from './cancellation.service';
 import { getOrCreateWallet, debitWalletForOrder, refundWalletForFailedOrderPayment, roundInr } from '../wallet/wallet.service';
 import { logger } from '../../utils/logger';
-import { sendToTokens } from '../../services/fcm.service';
-import { getActiveFcmTokens } from '../notifications/notifications.repository';
+import * as fulfillment from './fulfillment.service';
 
 export { canCustomerCancel };
 
@@ -33,67 +32,26 @@ const usePricingEngineForOrders = true;
  * every notification call as non-blocking (wrapped in try/catch, errors swallowed) — a no-op
  * here preserves that same fire-and-forget contract without silently mis-behaving.
  */
-const ORDER_STATUS_COPY: Record<string, { title: string; body: string }> = {
-  confirmed:      { title: '✅ Order confirmed!', body: 'Your order has been confirmed and will be packed shortly.' },
-  'getting-packed': { title: '📦 Order being packed', body: 'Your items are being packed for delivery.' },
-  'on-the-way':   { title: '🚚 Order on the way!', body: 'Your order is out for delivery. Hang tight!' },
-  arrived:        { title: '📍 Delivery arrived', body: 'Your delivery rider is at your location.' },
-  delivered:      { title: '🎉 Order delivered!', body: 'Your order has been delivered. Enjoy!' },
-  cancelled:      { title: '❌ Order cancelled', body: 'Your order has been cancelled.' },
-};
-
-function notifyOrderStatus(order: IOrder, status: string): void {
-  const copy = ORDER_STATUS_COPY[status];
-  if (!copy) return;
-  const userId = String(order.userId || '');
-  if (!userId) return;
-  setImmediate(async () => {
-    try {
-      const tokens = await getActiveFcmTokens(userId);
-      if (tokens.length) {
-        await sendToTokens(tokens, {
-          title: copy.title,
-          body: copy.body,
-          data: { orderId: String(order._id), orderNumber: order.orderNumber || '', screen: 'OrderDetail' },
-        });
-      }
-    } catch (err) {
-      logger.warn('[FCM] notifyOrderStatus failed', { error: (err as Error).message });
-    }
+function notifyOrderStatus(order: IOrder, status: string, opts?: Record<string, unknown>): void {
+  void fulfillment.notifyCustomerOrderLifecycle(order, status, {
+    actor: typeof opts?.actor === 'string' ? opts.actor : undefined,
+    note: typeof opts?.note === 'string' ? opts.note : undefined,
+  });
+}
+function notifyPaymentOutcome(order: IOrder, outcome: string, opts?: Record<string, unknown>): void {
+  void fulfillment.notifyPaymentOutcome(order, outcome, {
+    reason: typeof opts?.reason === 'string' ? opts.reason : undefined,
   });
 }
 
-function notifyPaymentOutcome(order: IOrder, outcome: string): void {
-  const userId = String(order.userId || '');
-  if (!userId) return;
-  const copy = outcome === 'success'
-    ? { title: '💳 Payment successful', body: `Payment received for order #${order.orderNumber || String(order._id).slice(-6).toUpperCase()}.` }
-    : { title: '⚠️ Payment failed', body: 'Your payment could not be processed. Please retry.' };
-  setImmediate(async () => {
-    try {
-      const tokens = await getActiveFcmTokens(userId);
-      if (tokens.length) {
-        await sendToTokens(tokens, {
-          title: copy.title,
-          body: copy.body,
-          data: { orderId: String(order._id), screen: 'OrderDetail' },
-        });
-      }
-    } catch (err) {
-      logger.warn('[FCM] notifyPaymentOutcome failed', { error: (err as Error).message });
-    }
-  });
-}
-
-/**
- * Darkstore/warehouse/finance ops-side integrations and WebSocket broadcasts (legacy
- * `runPostOrderIntegrations`) are deliberately NOT ported: they write into sub-apps
- * (darkstore, warehouse, finance) that don't exist yet in selorg-service and are out of
- * scope for the customer-facing orders module. This is a documented boundary, not a bug —
- * revisit when those sub-apps are ported.
- */
-async function runPostOrderIntegrations(..._args: unknown[]): Promise<void> {
-  // Deferred — see comment above.
+async function runPostOrderIntegrations(
+  userId: string,
+  response: Record<string, unknown>,
+  paymentStatus?: string,
+  methodType?: string,
+  totalBill?: number,
+): Promise<void> {
+  await fulfillment.runPostOrderIntegrations(userId, response, paymentStatus, methodType, totalBill);
 }
 
 function isGatewayPrepayment(resolvedMethodType?: string): boolean {
@@ -244,6 +202,13 @@ function formatOrderForApp(o: Record<string, unknown> & { _worldlinePayment?: Re
     paymentStatus: o.paymentStatus || 'pending',
     storeId: o.storeId ? String(o.storeId) : null,
     riderId: o.riderId ? String(o.riderId) : null,
+    pickerId: o.pickerId ? String(o.pickerId) : null,
+    riderStage: o.riderStage || null,
+    bagCode: o.bagCode || null,
+    offerHubKey: o.offerHubKey || null,
+    dispatchBay: o.dispatchBay || null,
+    acceptedAt: o.acceptedAt || null,
+    pickedUpAt: o.pickedUpAt || null,
   };
 }
 
@@ -390,7 +355,7 @@ export async function voidUnpaidOnlineOrder(userId: string, orderId: string, rea
   }
 
   const validOutcome = (['failed', 'cancelled', 'timeout'] as const).includes(outcome) ? outcome : 'failed';
-  notifyPaymentOutcome(claimed, validOutcome);
+  notifyPaymentOutcome(claimed, validOutcome, { reason: reason || '' });
   return { ok: true };
 }
 
@@ -787,6 +752,7 @@ export async function cancelOrder(userId: string, orderId: string, reason?: stri
   const result = await executeCancellation(userId, orderId, reason);
   if (!result) return null;
   if ('error' in result) return result;
+  await fulfillment.onCustomerOrderCancelled(result);
   return formatOrderForApp(result.toObject());
 }
 
@@ -837,23 +803,30 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   }
 
   await order.save();
-  notifyOrderStatus(order, newStatus);
+  notifyOrderStatus(order, newStatus, { actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
   emitOrderStatus(String(order._id), { status: newStatus, orderNumber: order.orderNumber, note: note || '' });
   if (riderId) emitOrderAssigned(String(order._id), String(riderId), { orderNumber: order.orderNumber, status: newStatus });
-
   return formatOrderForApp(order.toObject());
 }
 
 export async function getActiveOrder(userId: string): Promise<Record<string, unknown> | null> {
   const activeStatuses = ['pending', 'confirmed', 'getting-packed', 'on-the-way', 'arrived'];
+  // Unpaid gateway drafts (paymentStatus: pending) must not surface as "active order"
+  // on home/header — only settled online/wallet or accepted COD orders.
+  const settledPayment = { paymentStatus: { $in: ['paid', 'cod_pending'] as const } };
   const uid = new mongoose.Types.ObjectId(userId);
-  let order = await Order.findOne({ userId: uid, status: { $in: activeStatuses } })
+  let order = await Order.findOne({ userId: uid, status: { $in: activeStatuses }, ...settledPayment })
     .sort({ createdAt: -1 })
     .lean();
 
   if (!order) {
     const recentCutoff = new Date(Date.now() - 5 * 60 * 1000);
-    order = await Order.findOne({ userId: uid, status: { $in: ['cancelled', 'delivered'] }, updatedAt: { $gte: recentCutoff } })
+    order = await Order.findOne({
+      userId: uid,
+      status: { $in: ['cancelled', 'delivered'] },
+      updatedAt: { $gte: recentCutoff },
+      ...settledPayment,
+    })
       .sort({ updatedAt: -1 })
       .lean();
   }
@@ -865,6 +838,11 @@ export async function getActiveOrder(userId: string): Promise<Record<string, unk
 
   const paymentMethod = order.paymentMethod as unknown as { methodType?: string } | undefined;
   if (order.status === 'cancelled' && order.paymentStatus === 'failed' && isGatewayPrepayment(paymentMethod?.methodType) && Date.now() - new Date(order.createdAt || 0).getTime() > 60 * 60 * 1000) {
+    return null;
+  }
+
+  // After Worldline reconcile, an unpaid draft may remain — never expose it as active.
+  if (order.paymentStatus !== 'paid' && order.paymentStatus !== 'cod_pending') {
     return null;
   }
 
@@ -905,7 +883,7 @@ async function buildTrackingPayload(order: Record<string, unknown>): Promise<Rec
     formatted.deliveryTimeMinutes = null;
   }
 
-  return formatted;
+  return fulfillment.attachTrackingDetails(order, formatted);
 }
 
 export async function reorderItems(userId: string, orderId: string): Promise<Record<string, unknown> | { error: string; skipped?: unknown[]; itemsAdded?: number }> {

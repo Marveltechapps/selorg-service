@@ -24,6 +24,21 @@ export interface HHDAuthUser {
   role: string;
 }
 
+/**
+ * Rider (picker) identity resolved by picker.auth.middleware.ts. The fields are the
+ * ones every rider handler needs for authorization and hub scoping, so they are
+ * loaded once instead of re-queried per service call.
+ */
+export interface PickerAuthUser {
+  id: string;
+  status: 'PENDING' | 'ACTIVE' | 'INACTIVE' | 'REJECTED' | 'SUSPENDED' | 'BLOCKED' | 'DELETION_PENDING';
+  deliveryMode: 'standard' | 'bulk';
+  currentLocationId?: string | null;
+  activeShiftId?: string | null;
+  isOnline: boolean;
+  workforceRole?: 'picker' | 'rider' | null;
+}
+
 declare global {
   namespace Express {
     interface Request {
@@ -34,6 +49,10 @@ declare global {
       customer?: CustomerAuthUser;
       /** Set by hhd.auth.middleware.ts `protect` (HHD device JWT). */
       hhdUser?: HHDAuthUser;
+      /** Set by picker/picker.auth.middleware.ts `authenticatePicker` (rider JWT). */
+      pickerId?: string;
+      /** Set alongside `pickerId`; the rider's authorization-relevant state. */
+      picker?: PickerAuthUser;
       rawBody?: Buffer;
     }
   }

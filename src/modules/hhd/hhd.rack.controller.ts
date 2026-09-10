@@ -1,7 +1,21 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
-import { HHDRack, HHDOrder, HHDCompletedOrder } from './hhd.models';
+import { ResponseFormatter } from '../../utils/response';
+import { eventBus } from '../../events/eventBus';
+import { EVENT_TYPES } from '../../events/eventTypes';
+import {
+  HHDRack,
+  HHDOrder,
+  HHDCompletedOrder,
+  HHDPhoto,
+  HHDAssignOrder,
+} from './hhd.models';
 import { ORDER_STATUS } from './hhd.constants';
+import { deriveZoneFromRackIdentifier, formatRackSlot } from './hhd.mappers';
+import { assertOrderTransition } from './hhd.order-state';
+import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
+import * as fulfillment from '../orders/fulfillment.service';
+import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 
 interface ParsedRackQR {
   rackIdentifier: string;
@@ -18,28 +32,58 @@ function parseRackQR(qrCode: string): ParsedRackQR {
     throw new AppError(
       'Invalid rack QR code format. Expected format: Rack-{identifier}-Slot{number} ({rider name}). Example: Rack-D1-Slot3 (John Doe)',
       400,
-      'BAD_REQUEST',
+      'INVALID_RACK_QR',
     );
   }
   const rackIdentifier = match[1].toUpperCase();
   const slotNumber = parseInt(match[2], 10);
   const riderName = match[3].trim();
   if (isNaN(slotNumber) || slotNumber < 1) {
-    throw new AppError('Invalid slot number in QR code', 400, 'BAD_REQUEST');
+    throw new AppError('Invalid slot number in QR code', 400, 'INVALID_RACK_QR');
   }
-  if (!riderName || riderName.length === 0) {
-    throw new AppError('Rider name is required in QR code format', 400, 'BAD_REQUEST');
+  if (!riderName) {
+    throw new AppError('Rider name is required in QR code format', 400, 'INVALID_RACK_QR');
   }
   const rackCode = `Rack-${rackIdentifier}-Slot${slotNumber}`;
   return { rackIdentifier, slotNumber, riderName, rackCode };
 }
 
+function serializeRack(rack: {
+  rackCode: string;
+  rackIdentifier: string;
+  slotNumber: number;
+  zone: string;
+  riderName?: string | null;
+  riderId?: string | null;
+  assignedAt?: Date | null;
+  isAvailable?: boolean;
+  currentOrderId?: string | null;
+  location?: string;
+}) {
+  return {
+    code: rack.rackCode,
+    slot: formatRackSlot(rack.rackIdentifier, rack.slotNumber),
+    rider: rack.riderName ?? null,
+    riderId: rack.riderId ?? null,
+    zone: rack.zone,
+    assignedAt: rack.assignedAt ?? null,
+    isAvailable: rack.isAvailable,
+    currentOrderId: rack.currentOrderId ?? null,
+    location: rack.location,
+  };
+}
+
 /**
  * POST /racks/scan
- * Body: { qrCode, orderId, riderId, pickTime }
+ * Body: { qrCode, orderId, riderId?, pickTime? }
  */
 export async function scanRack(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const userId = req.hhdUser?.id;
+    if (!userId) {
+      return next(new AppError('User ID is required', 401, 'AUTH_REQUIRED'));
+    }
+
     const { qrCode, orderId, riderId, pickTime } = req.body as {
       qrCode?: string;
       orderId?: string;
@@ -48,95 +92,228 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
     };
 
     if (!qrCode || !orderId) {
-      return next(new AppError('Please provide qrCode and orderId', 400, 'BAD_REQUEST'));
+      return next(new AppError('Please provide qrCode and orderId', 400, 'VALIDATION_ERROR'));
     }
 
-    const { rackIdentifier, slotNumber, riderName, rackCode: parsedRackCode } = parseRackQR(qrCode);
+    const idempotencyKey = readIdempotencyKey(req);
+    const result = await withHhdIdempotency(
+      userId,
+      'racks.scan',
+      idempotencyKey,
+      async () => {
+        const { rackIdentifier, slotNumber, riderName, rackCode: parsedRackCode } =
+          parseRackQR(qrCode);
 
-    let rack = await HHDRack.findOne({ rackIdentifier, slotNumber });
-    if (!rack) {
-      const zone = rackIdentifier.charAt(0);
-      rack = await HHDRack.create({
-        rackCode: parsedRackCode,
-        rackIdentifier,
-        slotNumber,
-        location: `${rackIdentifier}-Slot${slotNumber}`,
-        zone: `Zone ${zone}`,
-        isAvailable: true,
-      });
-    }
+        const order = await HHDOrder.findOne({ orderId });
+        if (!order) {
+          throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
+        }
+        if (!order.userId || String(order.userId) !== String(userId)) {
+          throw new AppError('Order belongs to another operator', 403, 'ACCESS_DENIED');
+        }
 
-    if (!rack.isAvailable) {
-      return next(
-        new AppError(
-          `Rack ${parsedRackCode} is not available. Currently assigned to order ${rack.currentOrderId}`,
-          400,
-          'BAD_REQUEST',
-        ),
-      );
-    }
+        if (order.bagId) {
+          const verifiedPhoto = await HHDPhoto.findOne({
+            orderId,
+            bagId: order.bagId,
+            verified: true,
+          });
+          if (!verifiedPhoto) {
+            throw new AppError(
+              'Proof photo must be verified before rack assignment',
+              409,
+              'PHOTO_NOT_VERIFIED',
+            );
+          }
+        }
 
-    rack.isAvailable = false;
-    rack.currentOrderId = orderId;
-    rack.riderName = riderName;
-    if (riderId) rack.riderId = riderId;
-    rack.assignedAt = new Date();
-    await rack.save();
+        let rack = await HHDRack.findOne({ rackIdentifier, slotNumber });
+        if (!rack) {
+          const zone = deriveZoneFromRackIdentifier(rackIdentifier);
+          rack = await HHDRack.create({
+            rackCode: parsedRackCode,
+            rackIdentifier,
+            slotNumber,
+            location: `${rackIdentifier}-Slot${slotNumber}`,
+            zone,
+            isAvailable: true,
+          });
+        }
 
-    const userId = req.hhdUser?.id;
-    if (!userId) {
-      return next(new AppError('User ID is required', 401, 'AUTH_REQUIRED'));
-    }
+        if (!rack.isAvailable && rack.currentOrderId && rack.currentOrderId !== orderId) {
+          const occupying = await HHDOrder.findOne({ orderId: rack.currentOrderId })
+            .select('status')
+            .lean();
+          const occupyingDone =
+            !occupying ||
+            occupying.status === ORDER_STATUS.COMPLETED ||
+            occupying.status === ORDER_STATUS.HANDED_OFF ||
+            occupying.status === ORDER_STATUS.RACK_ASSIGNED;
+          if (occupyingDone) {
+            // Previous bag already handed off / completed — free the slot for the next order
+            rack.isAvailable = true;
+            rack.currentOrderId = undefined;
+            await rack.save();
+          } else {
+            throw new AppError(
+              `Rack ${parsedRackCode} is not available. Currently assigned to order ${rack.currentOrderId}`,
+              409,
+              'RACK_OCCUPIED',
+            );
+          }
+        }
 
-    const order = await HHDOrder.findOne({ orderId, userId });
+        const completedAt = new Date();
+        let pickTimeSeconds: number;
+        if (typeof pickTime === 'number' && Number.isFinite(pickTime) && pickTime > 0) {
+          // Client may send seconds; treat as seconds when large, else accept as seconds explicitly per contract
+          pickTimeSeconds = Math.round(pickTime);
+        } else if (order.startedAt) {
+          pickTimeSeconds = Math.max(
+            0,
+            Math.round((completedAt.getTime() - new Date(order.startedAt).getTime()) / 1000),
+          );
+        } else if (order.pickTimeSeconds != null) {
+          pickTimeSeconds = Math.round(Number(order.pickTimeSeconds));
+        } else if (order.pickTime != null) {
+          pickTimeSeconds = Math.round(Number(order.pickTime) * 60);
+        } else {
+          pickTimeSeconds = 0;
+        }
 
-    if (order) {
-      let calculatedPickTime = pickTime;
-      if (!calculatedPickTime && order.startedAt) {
-        const startTime = new Date(order.startedAt).getTime();
-        const completedTime = Date.now();
-        calculatedPickTime = Math.round((completedTime - startTime) / 60000);
-      } else if (!calculatedPickTime && order.pickTime) {
-        calculatedPickTime = order.pickTime;
-      }
+        const pickTimeMinutes = Math.round((pickTimeSeconds / 60) * 100) / 100;
 
-      order.status = ORDER_STATUS.COMPLETED;
-      order.completedAt = new Date();
-      order.rackLocation = parsedRackCode;
-      order.riderName = riderName;
-      if (riderId) order.riderId = riderId;
-      if (calculatedPickTime) order.pickTime = calculatedPickTime;
-      await order.save();
+        // Canonical warehouse path: photo_verified → rack_assigned → completed (handover).
+        if (order.status === ORDER_STATUS.PHOTO_VERIFIED) {
+          assertOrderTransition(order.status, ORDER_STATUS.RACK_ASSIGNED);
+          order.status = ORDER_STATUS.RACK_ASSIGNED;
+        } else if (
+          order.status !== ORDER_STATUS.RACK_ASSIGNED &&
+          order.status !== ORDER_STATUS.COMPLETED &&
+          order.status !== ORDER_STATUS.HANDED_OFF
+        ) {
+          assertOrderTransition(order.status, ORDER_STATUS.COMPLETED);
+        }
 
-      const completedOrderData = {
-        orderId: order.orderId,
-        userId: order.userId,
-        zone: order.zone,
-        status: ORDER_STATUS.COMPLETED,
-        itemCount: order.itemCount,
-        targetTime: order.targetTime,
-        pickTime: calculatedPickTime ?? order.pickTime,
-        bagId: order.bagId,
-        rackLocation: parsedRackCode,
-        riderName,
-        riderId: riderId ?? order.riderId,
-        startedAt: order.startedAt,
-        completedAt: new Date(),
-        rackAssignedAt: new Date(),
-      };
+        rack.isAvailable = false;
+        rack.currentOrderId = orderId;
+        rack.riderName = riderName;
+        if (riderId) rack.riderId = riderId;
+        rack.assignedAt = completedAt;
+        await rack.save();
 
-      const existingCompletedOrder = await HHDCompletedOrder.findOne({ orderId });
-      if (!existingCompletedOrder) {
-        await HHDCompletedOrder.create(completedOrderData);
-      }
-      await HHDOrder.deleteOne({ orderId, userId });
-    }
+        order.rackLocation = parsedRackCode;
+        order.targetRackCode = parsedRackCode;
+        order.riderName = riderName;
+        order.targetRiderName = riderName;
+        if (riderId) {
+          order.riderId = riderId;
+          order.targetRiderId = riderId;
+        }
+        order.pickTimeSeconds = pickTimeSeconds;
+        order.pickTime = pickTimeMinutes;
+        await order.save();
 
-    res.status(200).json({
-      success: true,
-      data: rack,
-      message: 'Rack scanned and assigned successfully. Order moved to Completed Orders.',
-    });
+        const hub = await fulfillment.resolveHhdHub(userId);
+        // Persist rack on CustomerOrder.dispatchBay so Rider App shows the same location.
+        await fulfillment.completeHandover({
+          hhdOrderId: orderId,
+          scannedBy: userId,
+          hub,
+          bagId: order.bagId || null,
+          packageId: order.bagId || orderId,
+          dispatchBay: parsedRackCode,
+          rackCode: parsedRackCode,
+        });
+
+        if (order.status !== ORDER_STATUS.COMPLETED && order.status !== ORDER_STATUS.HANDED_OFF) {
+          if (order.status === ORDER_STATUS.RACK_ASSIGNED) {
+            assertOrderTransition(order.status, ORDER_STATUS.COMPLETED);
+          }
+          order.status = ORDER_STATUS.COMPLETED;
+        }
+        order.completedAt = completedAt;
+        await order.save();
+
+        const lineCount = Number(order.lineCount ?? order.itemCount ?? 0);
+        const unitCount = Number(order.unitCount ?? order.itemCount ?? 0);
+
+        await HHDCompletedOrder.findOneAndUpdate(
+          { orderId },
+          {
+            $set: {
+              orderId: order.orderId,
+              userId: order.userId,
+              zone: order.zone,
+              status: ORDER_STATUS.COMPLETED,
+              itemCount: order.itemCount,
+              lineCount,
+              unitCount,
+              targetTime: order.targetTime,
+              pickTime: pickTimeMinutes,
+              pickTimeSeconds,
+              bagId: order.bagId,
+              rackLocation: parsedRackCode,
+              riderName,
+              riderId: riderId ?? order.riderId,
+              assignedAt: order.assignedAt,
+              slaDueAt: order.slaDueAt,
+              recommendedBagSize: order.recommendedBagSize,
+              startedAt: order.startedAt,
+              completedAt,
+              rackAssignedAt: completedAt,
+            },
+          },
+          { upsert: true, new: true },
+        );
+
+        await HHDAssignOrder.findOneAndUpdate(
+          { orderId },
+          {
+            $set: {
+              orderId,
+              userId: order.userId,
+              status: 'handed_off',
+              completedAt,
+              handedOver: true,
+            },
+          },
+          { upsert: true },
+        );
+
+        eventBus.emit(EVENT_TYPES.ORDER_PICKED, {
+          orderId,
+          userId,
+          rackCode: parsedRackCode,
+          dispatchBay: parsedRackCode,
+          hubKey: hub || DEFAULT_HUB_KEY,
+          offerHubKey: hub || DEFAULT_HUB_KEY,
+        });
+
+        const body = {
+          rack: {
+            code: rack.rackCode,
+            slot: formatRackSlot(rack.rackIdentifier, rack.slotNumber),
+            rider: riderName,
+            riderId: riderId ?? rack.riderId ?? null,
+            zone: rack.zone,
+            assignedAt: completedAt,
+          },
+          order: {
+            id: order.orderId,
+            status: ORDER_STATUS.COMPLETED,
+            completedAt,
+            pickTimeSeconds,
+          },
+        };
+
+        return { body, statusCode: 200 };
+      },
+    );
+
+    res
+      .status(result.statusCode)
+      .json(ResponseFormatter.success(result.body, 'Rack assigned. Order completed.'));
   } catch (error) {
     next(error);
   }
@@ -155,8 +332,9 @@ export async function getAvailableRacks(
     const { zone } = req.query as { zone?: string };
     const query: Record<string, unknown> = { isAvailable: true };
     if (zone) query.zone = zone;
-    const racks = await HHDRack.find(query);
-    res.status(200).json({ success: true, count: racks.length, data: racks });
+    const racks = await HHDRack.find(query).lean();
+    const data = racks.map((r) => serializeRack(r));
+    res.status(200).json(ResponseFormatter.success(data));
   } catch (error) {
     next(error);
   }
@@ -168,11 +346,11 @@ export async function getAvailableRacks(
 export async function getRack(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { rackCode } = req.params;
-    const rack = await HHDRack.findOne({ rackCode });
+    const rack = await HHDRack.findOne({ rackCode }).lean();
     if (!rack) {
       return next(new AppError(`Rack not found with code ${rackCode}`, 404, 'NOT_FOUND'));
     }
-    res.status(200).json({ success: true, data: rack });
+    res.status(200).json(ResponseFormatter.success(serializeRack(rack)));
   } catch (error) {
     next(error);
   }

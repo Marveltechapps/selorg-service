@@ -109,8 +109,6 @@ export interface SendOtpParams {
   intent?: 'login' | 'signup';
 }
 
-const NO_ACCOUNT_MESSAGE = 'No account found. Please sign up first.';
-
 // How long the API waits for the OTP provider before responding anyway. If the
 // gateway answers within this window with a hard failure we surface it; otherwise
 // the response returns immediately and delivery finishes in the background. This
@@ -207,12 +205,11 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     const normalizedEmail = normalizeEmail(params.email || '');
     if (!normalizedEmail) throw AppError.badRequest('Valid email address required');
 
-    if (params.intent === 'login' || params.intent === 'signup') {
+    // Login OTP is allowed without an existing account (OTP login = login-or-register).
+    // Signup still rejects emails that already belong to an account.
+    if (params.intent === 'signup') {
       const existing = await authRepo.findCustomerByEmail(normalizedEmail);
-      if (params.intent === 'login' && !existing) {
-        throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
-      }
-      if (params.intent === 'signup' && existing) {
+      if (existing) {
         throw new AppError(
           'An account with this email already exists. Please log in.',
           409,
@@ -262,12 +259,11 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
   const digits = normalizePhone(params.phoneNumber);
   if (digits.length !== 10 || /^0+$/.test(digits)) throw AppError.badRequest('phoneNumber must be exactly 10 digits');
 
-  if (params.intent === 'login' || params.intent === 'signup') {
+  // Login OTP is allowed without an existing account (OTP login = login-or-register).
+  // Signup still rejects phones that already belong to an account.
+  if (params.intent === 'signup') {
     const existing = await authRepo.findCustomerByPhone(digits);
-    if (params.intent === 'login' && !existing) {
-      throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
-    }
-    if (params.intent === 'signup' && existing) {
+    if (existing) {
       throw new AppError(
         'An account with this phone number already exists. Please log in.',
         409,
@@ -339,17 +335,15 @@ export async function verifyOtp(
   if (session.verified) throw AppError.badRequest('OTP already used');
   if (session.otpExpiresAt && session.otpExpiresAt < new Date()) throw AppError.badRequest('OTP expired');
 
-  // Enforce the session's intent against current DB state.
-  if (session.intent === 'login' || session.intent === 'signup') {
+  // Signup still rejects identifiers that already belong to an account.
+  // Login sessions may create the user on first verify (upsertCustomerUser).
+  if (session.intent === 'signup') {
     const existing = session.email
       ? await authRepo.findCustomerByEmail(session.email)
       : session.phoneNumber
       ? await authRepo.findCustomerByPhone(session.phoneNumber)
       : null;
-    if (session.intent === 'login' && !existing) {
-      throw new AppError(NO_ACCOUNT_MESSAGE, 404, 'USER_NOT_FOUND');
-    }
-    if (session.intent === 'signup' && existing) {
+    if (existing) {
       throw new AppError(
         `An account with this ${session.email ? 'email' : 'phone number'} already exists. Please log in.`,
         409,

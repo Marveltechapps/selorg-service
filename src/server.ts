@@ -30,6 +30,8 @@ async function bootstrap() {
   try {
     await connectDB();
     await waitForConnection(30000);
+    const { ensurePickerDocumentIndexes } = await import('./modules/picker/picker.models');
+    await ensurePickerDocumentIndexes();
   } catch (dbErr) {
     logger.error('Cannot start server without database', {
       error: (dbErr as Error).message,
@@ -37,6 +39,9 @@ async function bootstrap() {
     });
     process.exit(1);
   }
+
+  const { initOrderRealtime } = await import('./realtime/orderRealtime');
+  initOrderRealtime(httpServer);
 
   httpServer
     .listen(appConfig.port, appConfig.host, () => {

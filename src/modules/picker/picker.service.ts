@@ -3,7 +3,7 @@ import {
   PickerUser, PickerShift, PickerShiftAssignment, PickerAttendance, PickerWallet,
   PickerTransaction, PickerWithdrawalRequest, PickerDocument, PickerDevice,
   PickerNotification, PickerBankAccount, PickerWorkLocation, PickerTrainingVideo,
-  PickerActionLog, PickerCashDeposit, PickerSupportTicket,
+  PickerActionLog, deriveDeliveryMode,
 } from './picker.models';
 import { Order } from '../orders/order.model';
 import { storeRiderPosition, emitRiderLocation, emitOrderStatus } from '../../services/realtime.service';
@@ -15,9 +15,40 @@ export async function getProfile(userId: string) {
 }
 
 export async function updateProfile(userId: string, updates: Record<string, unknown>) {
-  const allowed = ['name', 'email', 'age', 'gender', 'photoUri', 'locationType', 'upiId', 'upiName', 'gpsLocation'];
+  const allowed = [
+    'name', 'email', 'age', 'gender', 'photoUri', 'locationType', 'upiId', 'upiName', 'gpsLocation',
+    'vehicleType', 'vehicleRegistrationNumber',
+  ];
   const safe = Object.fromEntries(Object.entries(updates).filter(([k]) => allowed.includes(k)));
+  if (typeof updates.photoUrl === 'string' && !safe.photoUri) safe.photoUri = updates.photoUrl;
+  if (typeof safe.vehicleType === 'string') {
+    safe.deliveryMode = deriveDeliveryMode(safe.vehicleType as string);
+  }
   return PickerUser.findByIdAndUpdate(userId, safe, { new: true }).lean();
+}
+
+/** Credits a completed delivery onto the rider's payout wallet. */
+export async function creditEarnings(
+  userId: string,
+  amount: number,
+  description: string,
+  referenceId?: string,
+): Promise<void> {
+  if (!amount || amount <= 0) return;
+  const oid = new mongoose.Types.ObjectId(userId);
+  await PickerWallet.findOneAndUpdate(
+    { userId: oid },
+    { $inc: { availableBalance: amount, totalEarnings: amount }, $setOnInsert: { userId: oid, currency: 'INR' } },
+    { upsert: true },
+  );
+  await PickerTransaction.create({
+    userId: oid,
+    type: 'credit',
+    amount,
+    description,
+    referenceId,
+    status: 'completed',
+  });
 }
 
 // ─── Shifts ───────────────────────────────────────────────────────────────────
@@ -85,7 +116,30 @@ export async function endBreak(userId: string) {
 export async function punchIn(userId: string, location?: Record<string, unknown>, shiftId?: string) {
   const existing = await PickerAttendance.findOne({ userId: new mongoose.Types.ObjectId(userId), punchOut: null });
   if (existing) throw Object.assign(new Error('Already punched in'), { statusCode: 400 });
-  const attendance = new PickerAttendance({ userId: new mongoose.Types.ObjectId(userId), punchIn: new Date(), locationIn: location, shiftId, status: 'ON_DUTY' });
+  let lateByMinutes = 0;
+  let warehouseKey: string | undefined;
+  if (shiftId && mongoose.isValidObjectId(shiftId)) {
+    const shift = await PickerShift.findById(shiftId).select('startTime warehouseKey').lean() as { startTime?: string; warehouseKey?: string } | null;
+    warehouseKey = shift?.warehouseKey;
+    if (shift?.startTime) {
+      const match = /^(\d{1,2}):(\d{2})/.exec(shift.startTime);
+      if (match) {
+        const startMin = Number(match[1]) * 60 + Number(match[2]);
+        const now = new Date(Date.now() + 330 * 60000);
+        const nowMin = now.getUTCHours() * 60 + now.getUTCMinutes();
+        lateByMinutes = Math.max(0, nowMin - startMin);
+      }
+    }
+  }
+  const attendance = new PickerAttendance({
+    userId: new mongoose.Types.ObjectId(userId),
+    punchIn: new Date(),
+    locationIn: location,
+    shiftId,
+    warehouseKey,
+    status: 'ON_DUTY',
+    lateByMinutes,
+  });
   await attendance.save();
   return attendance;
 }
@@ -95,10 +149,24 @@ export async function punchOut(userId: string, location?: Record<string, unknown
   if (!attendance) throw Object.assign(new Error('Not punched in'), { statusCode: 400 });
   attendance.punchOut = new Date();
   attendance.locationOut = location;
-  attendance.status = 'COMPLETED';
   const worked = Math.floor((attendance.punchOut.getTime() - attendance.punchIn.getTime()) / 60000);
   const breakTime = attendance.breaks.reduce((s: number, b: any) => s + (b.endTime ? Math.floor((b.endTime.getTime() - b.startTime.getTime()) / 60000) : 0), 0);
   attendance.totalWorkedMinutes = Math.max(0, worked - breakTime);
+  let scheduled = 9 * 60;
+  if (attendance.shiftId && mongoose.isValidObjectId(String(attendance.shiftId))) {
+    const shift = await PickerShift.findById(attendance.shiftId).select('startTime endTime').lean() as { startTime?: string; endTime?: string } | null;
+    const parse = (v?: string) => {
+      const m = v ? /^(\d{1,2}):(\d{2})/.exec(v) : null;
+      return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+    };
+    const start = parse(shift?.startTime);
+    const end = parse(shift?.endTime);
+    if (start != null && end != null) scheduled = end > start ? end - start : end + 24 * 60 - start;
+  }
+  attendance.overtimeMinutes = Math.max(0, attendance.totalWorkedMinutes - scheduled);
+  attendance.overtimeHours = Math.round((attendance.overtimeMinutes / 60) * 10) / 10;
+  attendance.regularHours = Math.round(((attendance.totalWorkedMinutes - attendance.overtimeMinutes) / 60) * 10) / 10;
+  attendance.status = attendance.totalWorkedMinutes < scheduled * 0.5 ? 'half-day' : 'present';
   await attendance.save();
   return attendance;
 }
@@ -173,6 +241,14 @@ export async function markNotificationRead(userId: string, notificationId: strin
   return PickerNotification.findOneAndUpdate({ _id: notificationId, userId: new mongoose.Types.ObjectId(userId) }, { read: true }, { new: true });
 }
 
+export async function markAllNotificationsRead(userId: string): Promise<number> {
+  const result = await PickerNotification.updateMany(
+    { userId: new mongoose.Types.ObjectId(userId), read: false },
+    { read: true },
+  );
+  return result.modifiedCount || 0;
+}
+
 // ─── Bank Accounts ────────────────────────────────────────────────────────────
 
 export async function listBankAccounts(userId: string) {
@@ -209,6 +285,10 @@ export async function updateTrainingProgress(userId: string, videoId: string, pr
   const allComplete = allVideos.every((v) => (tp[v.videoId] || 0) >= 100);
   if (allComplete && !user.trainingCompleted) { user.trainingCompleted = true; user.trainingCompletedAt = new Date(); }
   await user.save();
+  const completedSteps = Array.from(new Set([...(user.onboarding?.completedSteps || []), 5]));
+  await PickerUser.updateOne({ _id: user._id }, {
+    $set: { 'onboarding.completedSteps': completedSteps, 'onboarding.currentStep': Math.max(user.onboarding?.currentStep || 1, 6) },
+  });
   return { trainingProgress: tp, trainingCompleted: user.trainingCompleted };
 }
 
@@ -271,7 +351,10 @@ export async function listPickerDevices(filters: { status?: string; warehouseKey
 }
 
 export async function assignDevice(deviceId: string, userId: string) {
-  await PickerDevice.findOneAndUpdate({ deviceId }, { assignedTo: new mongoose.Types.ObjectId(userId), status: 'assigned' });
+  await PickerDevice.findOneAndUpdate(
+    { deviceId },
+    { assignedTo: new mongoose.Types.ObjectId(userId), status: 'assigned', assignedAt: new Date() },
+  );
   await PickerUser.findByIdAndUpdate(userId, { activeDeviceId: deviceId });
   return PickerDevice.findOne({ deviceId }).lean();
 }
@@ -350,19 +433,9 @@ export async function getWithdrawalRequestById(requestId: string) {
   return PickerWithdrawalRequest.findById(requestId).lean();
 }
 
-export async function depositCash(userId: string, amount: number, method: string) {
-  const ref = 'DP' + Math.floor(100000 + Math.random() * 900000);
-  const deposit = await PickerCashDeposit.create({ userId: new mongoose.Types.ObjectId(userId), amount, method: method || 'upi', ref, status: 'pending' });
-  await PickerTransaction.create({ userId: new mongoose.Types.ObjectId(userId), type: 'debit', amount, description: `Cash deposit via ${method || 'upi'} — ${ref}`, referenceId: ref, status: 'pending' });
-  return deposit;
-}
-
-// ─── Notifications: Extra ─────────────────────────────────────────────────────
-
-export async function markAllNotificationsRead(userId: string) {
-  const result = await PickerNotification.updateMany({ userId: new mongoose.Types.ObjectId(userId), read: false }, { read: true });
-  return { modified: result.modifiedCount };
-}
+// Cash-deposit + duplicate markAllNotificationsRead removed — cash handling
+// moved to picker.cash.service.ts (recordDeposit), and the notifications
+// helper is already defined above with the correct signature.
 
 // ─── Bank Accounts: Extra ─────────────────────────────────────────────────────
 
@@ -589,20 +662,8 @@ export async function getPerformanceHistory(userId: string, months = 3) {
   return history;
 }
 
-// ─── Support Tickets (Picker) ─────────────────────────────────────────────────
-
-export async function listPickerSupportTickets(userId: string, page = 1, limit = 20) {
-  const skip = (page - 1) * limit;
-  const [tickets, total] = await Promise.all([
-    PickerSupportTicket.find({ userId: new mongoose.Types.ObjectId(userId) }).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-    PickerSupportTicket.countDocuments({ userId: new mongoose.Types.ObjectId(userId) }),
-  ]);
-  return { tickets, total, page, limit, totalPages: Math.ceil(total / limit) };
-}
-
-export async function createPickerSupportTicket(userId: string, subject: string, description: string, category?: string) {
-  return PickerSupportTicket.create({ userId: new mongoose.Types.ObjectId(userId), subject, description, category: category || 'general', messages: [{ text: description, fromPicker: true, createdAt: new Date() }] });
-}
+// Support-ticket helpers removed — the model was retired from picker.models.ts
+// in the split refactor. Consumers should hit picker.support.service.ts.
 
 // ─── Shared Orders (Rider ↔ CustomerOrder bridge) ────────────────────────────
 

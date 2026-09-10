@@ -175,7 +175,10 @@ function buildOtpMessage(otp: string): string {
 }
 
 function normalizeMobileForVendor(phone: string): string {
-  return String(phone).replace(/\D/g, '');
+  // SpearUC / Indian DLT gateways expect exactly 10 digits (see OTP_PROCESS_WORKFLOW.md).
+  const digits = String(phone).replace(/\D/g, '');
+  if (digits.length >= 10) return digits.slice(-10);
+  return digits;
 }
 
 function toE164India(phone: string): string | null {
@@ -268,7 +271,10 @@ function isConfigVendorSuccess(statusCode: number, body: string): boolean {
   return true;
 }
 
-/** Generic HTTP SMS gateway configured via SMS_VENDOR_URL (param names via SMS_PARAM_MOBILE/MESSAGE). */
+/** Generic HTTP SMS gateway configured via SMS_VENDOR_URL (param names via SMS_PARAM_MOBILE/MESSAGE).
+ *  Matches OTP_PROCESS_WORKFLOW.md: GET {smsvendor}to_mobileno={10dig}&sms_text={msg}
+ *  Success only when gateway body reports status === "success".
+ */
 async function sendViaConfigSms(phone: string, otp: string): Promise<SmsResult> {
   const cfg = loadOtpConfig();
   if (!cfg.smsVendorUrl) return { sent: false };
@@ -276,6 +282,14 @@ async function sendViaConfigSms(phone: string, otp: string): Promise<SmsResult> 
   const baseClean = cfg.smsVendorUrl.replace(/&+$/, '');
   const msg = buildOtpMessage(otp);
   const digits = normalizeMobileForVendor(phone);
+  if (digits.length !== 10 || /^0+$/.test(digits)) {
+    return {
+      sent: false,
+      errorCode: 'SMS_INVALID_NUMBER',
+      userMessage: 'Invalid phone number.',
+      internalLog: `[SMS] config_smsvendor rejected non-10-digit mobile (${digits})`,
+    };
+  }
   const mobile = (cfg.smsPrependCountryCode && cfg.smsCountryCode ? cfg.smsCountryCode : '') + digits;
   const sep = baseClean.includes('?') ? '&' : '?';
   const usePost = cfg.smsMethod === 'POST';
@@ -293,8 +307,8 @@ async function sendViaConfigSms(phone: string, otp: string): Promise<SmsResult> 
       : await httpRequestWithRedirects('GET', buildUrl(mobile), null);
 
     if (isConfigVendorSuccess(r.statusCode, r.body)) {
-      lastSmsResult = { sent: true, provider: 'config_smsvendor' };
-      return { sent: true, provider: 'config_smsvendor' };
+      lastSmsResult = { sent: true, provider: 'config_smsvendor', channel: 'sms' };
+      return { sent: true, provider: 'config_smsvendor', channel: 'sms' };
     }
     setLastSmsError('config_smsvendor', r.statusCode, r.body);
     return { ...(lastSmsResult as SmsResult) };
