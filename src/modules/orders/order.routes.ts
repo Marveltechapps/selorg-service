@@ -20,4 +20,12 @@ router.post('/:id/verify-otp', authenticateCustomer, validate(verifyOrderOtpSche
 router.put('/:id/update-status', authenticateAdmin, validate(updateOrderStatusSchema), orderController.updateStatus);
 router.post('/:id/reorder', authenticateCustomer, orderController.reorder);
 
+// ─── Admin-authenticated sub-router ──────────────────────────────────────────
+// Mounted separately at /api/v1/admin/orders (see app.ts).
+export const adminOrderRouter = Router();
+adminOrderRouter.get('/', authenticateAdmin, orderController.adminList);
+adminOrderRouter.get('/:id', authenticateAdmin, orderController.adminGetDetail);
+adminOrderRouter.get('/:id/logs', authenticateAdmin, orderController.adminGetLogs);
+adminOrderRouter.put('/:id/update-status', authenticateAdmin, validate(updateOrderStatusSchema), orderController.updateStatus);
+
 export default router;

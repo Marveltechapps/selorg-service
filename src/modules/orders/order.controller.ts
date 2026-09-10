@@ -194,3 +194,40 @@ export async function reorder(req: Request, res: Response, next: NextFunction): 
     next(err);
   }
 }
+
+// ─── Admin (dashboard) endpoints ──────────────────────────────────────────────
+
+export async function adminList(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const page = parseInt(String(req.query.page || ''), 10) || 1;
+    const limit = Math.min(parseInt(String(req.query.limit || ''), 10) || 20, 200);
+    const status = (req.query.status as string) || undefined;
+    const storeId = (req.query.storeId as string) || undefined;
+    const riderId = (req.query.riderId as string) || undefined;
+    const search = (req.query.search as string) || undefined;
+    const result = await ordersService.adminListOrders(page, limit, { status, storeId, riderId, search });
+    res.status(200).json(ResponseFormatter.success(result));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminGetDetail(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const order = await ordersService.adminGetOrderById(req.params.id);
+    if (!order) throw AppError.notFound('Order');
+    res.status(200).json(ResponseFormatter.success(order));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminGetLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const logs = await ordersService.adminGetOrderLogs(req.params.id);
+    if (!logs) throw AppError.notFound('Order');
+    res.status(200).json(ResponseFormatter.success({ data: logs }));
+  } catch (err) {
+    next(err);
+  }
+}

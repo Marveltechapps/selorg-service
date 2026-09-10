@@ -904,3 +904,54 @@ export async function reorderItems(userId: string, orderId: string): Promise<Rec
 
   return { success: true, itemsAdded: added.length, added, skipped };
 }
+
+// ─── Admin (dashboard) order queries ─────────────────────────────────────────
+// Unlike listOrders/getOrderById, these are not scoped to a customer. They power
+// the admin dashboard's order management screens.
+
+export async function adminListOrders(
+  page = 1,
+  limit = 20,
+  filters: { status?: string; storeId?: string; riderId?: string; search?: string } = {},
+): Promise<{ data: Record<string, unknown>[]; pagination: { page: number; limit: number; total: number; totalPages: number } }> {
+  const query: Record<string, unknown> = {};
+  if (filters.status) query.status = filters.status;
+  if (filters.storeId) query.storeId = filters.storeId;
+  if (filters.riderId) query.riderId = filters.riderId;
+  if (filters.search) {
+    const rx = new RegExp(filters.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    query.$or = [{ orderNumber: rx }, { 'shippingAddress.contactName': rx }, { 'shippingAddress.contactPhone': rx }];
+  }
+  const skip = (Math.max(1, page) - 1) * limit;
+  const [orders, total] = await Promise.all([
+    Order.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    Order.countDocuments(query),
+  ]);
+  return {
+    data: orders.map((o) => formatOrderForApp(o as unknown as Record<string, unknown>)),
+    pagination: { page: Math.max(1, page), limit, total, totalPages: Math.ceil(total / limit) || 1 },
+  };
+}
+
+export async function adminGetOrderById(orderId: string): Promise<Record<string, unknown> | null> {
+  if (!mongoose.Types.ObjectId.isValid(orderId)) return null;
+  const order = await Order.findById(orderId).lean();
+  if (!order) return null;
+  const worldlinePayment = await WorldlinePayment.findOne({ orderId: order._id, purpose: { $ne: 'wallet_topup' } })
+    .sort({ createdAt: -1 })
+    .lean();
+  return formatOrderForApp({ ...order, _worldlinePayment: worldlinePayment || null } as unknown as Record<string, unknown>);
+}
+
+export async function adminGetOrderLogs(orderId: string): Promise<Array<Record<string, unknown>> | null> {
+  if (!mongoose.Types.ObjectId.isValid(orderId)) return null;
+  const order = await Order.findById(orderId).select('timeline orderNumber').lean();
+  if (!order) return null;
+  const timeline = (order.timeline as Array<Record<string, unknown>>) || [];
+  return timeline.map((e) => ({
+    status: e.status,
+    timestamp: e.timestamp,
+    note: e.note || '',
+    actor: e.actor || 'system',
+  }));
+}

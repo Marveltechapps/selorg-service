@@ -31,7 +31,7 @@ import productsRoutes from './modules/products/products.routes';
 import couponsRoutes, { adminRouter as couponsAdminRoutes } from './modules/coupons/coupons.routes';
 import categoriesRoutes, { adminRouter as categoriesAdminRoutes } from './modules/categories/categories.routes';
 import cartRoutes from './modules/cart/cart.routes';
-import orderRoutes from './modules/orders/order.routes';
+import orderRoutes, { adminOrderRouter } from './modules/orders/order.routes';
 import paymentsRoutes from './modules/payments/payments.routes';
 import walletRoutes from './modules/wallet/wallet.routes';
 import refundsRoutes from './modules/refunds/refunds.routes';
@@ -189,6 +189,7 @@ export function createApp() {
   app.use('/api/v1/customer/cart', cartRoutes);
   app.use('/api/v1/customer/orders', orderRoutes);
   app.use('/api/v1/customer/orders', invoiceRoutes);
+  app.use('/api/v1/admin/orders', adminOrderRouter);
   app.use('/api/v1/customer/payments', paymentsRoutes);
   app.use('/api/v1/customer/wallet', walletRoutes);
   app.use('/api/v1/customer/coupons', couponsRoutes);
