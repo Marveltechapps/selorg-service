@@ -1223,47 +1223,54 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
       }
     }
 
+    // Re-read after self-heal so walletCredited is current.
+    const freshWalletPayment =
+      ((await WorldlinePayment.findById(walletPayment._id).lean()) as unknown as PaymentDoc | null) || walletPayment;
+    const credited = !!(freshWalletPayment as unknown as { walletCredited?: boolean }).walletCredited;
+
     let walletUiState = 'WAITING_FOR_PAYMENT';
     let walletRecommendedAction = 'NONE';
-    const isExpired = walletPayment.sessionExpiresAt && new Date() > (walletPayment.sessionExpiresAt as unknown as Date);
+    const isExpired = freshWalletPayment.sessionExpiresAt && new Date() > (freshWalletPayment.sessionExpiresAt as unknown as Date);
 
-    if (walletPayment.status === 'success' && walletPayment.verificationError === 'none') {
+    // Credited wins over a later cancel/abort presentation — money already moved.
+    if (credited || (freshWalletPayment.status === 'success' && freshWalletPayment.verificationError === 'none')) {
       walletUiState = 'PAID';
       walletRecommendedAction = 'NONE';
-    } else if (walletPayment.status === 'pending') {
+    } else if (freshWalletPayment.status === 'pending') {
       walletUiState = 'PENDING_VERIFICATION';
       walletRecommendedAction = 'POLL_STATUS';
-    } else if (walletPayment.status === 'unknown') {
+    } else if (freshWalletPayment.status === 'unknown') {
       walletUiState = 'UNKNOWN';
       walletRecommendedAction = 'CONTACT_SUPPORT';
-    } else if (isTerminal(walletPayment.status) || isExpired) {
-      walletUiState = 'RETRY_AVAILABLE';
-      walletRecommendedAction = 'RETRY_PAYMENT';
-    } else if (walletPayment.status === 'created' || walletPayment.status === 'initiated') {
-      walletUiState = 'WAITING_FOR_PAYMENT';
-      walletRecommendedAction = 'OPEN_GATEWAY';
-    } else if (walletPayment.status === 'failed') {
+    } else if (freshWalletPayment.status === 'failed') {
       walletUiState = 'FAILED';
       walletRecommendedAction = 'RETRY_PAYMENT';
-    } else if (walletPayment.status === 'cancelled') {
+    } else if (freshWalletPayment.status === 'cancelled') {
       walletUiState = 'RETRY_AVAILABLE';
       walletRecommendedAction = 'RETRY_PAYMENT';
+    } else if (isTerminal(freshWalletPayment.status) || isExpired) {
+      walletUiState = 'RETRY_AVAILABLE';
+      walletRecommendedAction = 'RETRY_PAYMENT';
+    } else if (freshWalletPayment.status === 'created' || freshWalletPayment.status === 'initiated') {
+      walletUiState = 'WAITING_FOR_PAYMENT';
+      walletRecommendedAction = 'OPEN_GATEWAY';
     }
 
     return {
       data: {
         orderId: String(orderId),
-        orderPaymentStatus: walletPayment.status === 'success' && walletPayment.verificationError === 'none' ? 'paid' : 'pending',
+        orderPaymentStatus: credited || (freshWalletPayment.status === 'success' && freshWalletPayment.verificationError === 'none') ? 'paid' : 'pending',
         uiState: walletUiState,
         recommendedAction: walletRecommendedAction,
-        purpose: walletPayment.purpose || 'order',
-        walletCredited: !!(walletPayment as unknown as { walletCredited?: boolean }).walletCredited,
+        purpose: freshWalletPayment.purpose || 'order',
+        walletCredited: credited,
+        amountInr: freshWalletPayment.amountInr,
         latestPayment: {
-          txnId: walletPayment.txnId,
-          status: walletPayment.status,
-          statusCode: walletPayment.statusCode,
-          statusMessage: walletPayment.statusMessage,
-          verificationError: walletPayment.verificationError,
+          txnId: freshWalletPayment.txnId,
+          status: freshWalletPayment.status,
+          statusCode: freshWalletPayment.statusCode,
+          statusMessage: freshWalletPayment.statusMessage,
+          verificationError: freshWalletPayment.verificationError,
           isExpired: !!isExpired,
         },
       },
