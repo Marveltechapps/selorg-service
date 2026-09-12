@@ -3,6 +3,7 @@ import { mapEmbeddedVariants, enrichProductsWithVariants, pickImageFields, filte
 import { normalizeDescriptionForClient } from './products.description';
 import { attachLiveSellableStock } from './products.stock';
 import { IProduct } from './products.model';
+import { Category } from '../categories/categories.model';
 
 type LeanProduct = Partial<IProduct> & { _id: unknown };
 
@@ -52,8 +53,20 @@ export async function getProductDetail(id: string, storeId?: string | null) {
   const relatedWithVariants = await enrichProductsWithVariants(relatedProducts, { maxProductLines: 8 });
   const relatedWithStock = await attachLiveSellableStock(relatedWithVariants, { storeId: storeId || null });
 
+  let subcategoryName = '';
+  if (product.subcategoryId) {
+    const sub = await Category.findById(product.subcategoryId).select('name').lean();
+    subcategoryName = String(sub?.name || '').trim();
+  }
+
   const [enrichedProduct] = await attachLiveSellableStock(
-    [{ ...product, images: normalizeImagesForClient(product), description: normalizeDescriptionForClient(product.description), deliveryInfo: product.deliveryInfo || '10-min delivery' }],
+    [{
+      ...product,
+      images: normalizeImagesForClient(product),
+      description: normalizeDescriptionForClient(product.description),
+      deliveryInfo: product.deliveryInfo || '10-min delivery',
+      subcategoryName: subcategoryName || undefined,
+    }],
     { storeId: storeId || null },
   );
 

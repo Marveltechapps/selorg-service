@@ -211,6 +211,7 @@ export async function getAppProfile(pickerId: string) {
     upiId: user.upiId || null,
     upiPayoutVerificationStatus: user.upiPayoutVerificationStatus || 'none',
     upiPayoutRejectionReason: user.upiPayoutRejectionReason || null,
+    upiPayoutSubmittedAt: user.upiPayoutSubmittedAt ? new Date(user.upiPayoutSubmittedAt).toISOString() : null,
   };
 }
 
@@ -333,7 +334,14 @@ export async function setUpi(pickerId: string, upiRaw?: string) {
   if (!UPI_RE.test(upi)) throw AppError.badRequest('Enter a valid UPI ID');
   const user = await PickerUser.findByIdAndUpdate(
     pickerId,
-    { upiId: upi, upiPayoutVerificationStatus: 'pending' },
+    {
+      upiId: upi,
+      upiPayoutVerificationStatus: 'pending',
+      upiPayoutRejectionReason: '',
+      upiPayoutSubmittedAt: new Date(),
+      upiPayoutReviewedAt: null,
+      upiPayoutReviewedBy: null,
+    },
     { new: true },
   ).lean() as any;
   if (!user) throw AppError.notFound('User');
@@ -341,6 +349,8 @@ export async function setUpi(pickerId: string, upiRaw?: string) {
     upiId: user.upiId,
     upiName: user.upiName || null,
     upiPayoutVerificationStatus: user.upiPayoutVerificationStatus,
+    upiPayoutRejectionReason: user.upiPayoutRejectionReason || null,
+    upiPayoutSubmittedAt: user.upiPayoutSubmittedAt ? new Date(user.upiPayoutSubmittedAt).toISOString() : null,
   };
 }
 
@@ -1223,7 +1233,9 @@ export async function getAttendanceStats(pickerId: string, month?: string) {
 
 export async function getWalletBalanceView(pickerId: string, month?: string) {
   const wallet = await getOrCreateWallet(pickerId);
-  const user = await PickerUser.findById(pickerId).select('upiPayoutVerificationStatus').lean() as any;
+  const user = await PickerUser.findById(pickerId)
+    .select('upiId upiPayoutVerificationStatus upiPayoutRejectionReason upiPayoutSubmittedAt')
+    .lean() as any;
   const account = await PickerBankAccount.findOne({ userId: oid(pickerId), isPrimary: true }).lean() as any
     || await PickerBankAccount.findOne({ userId: oid(pickerId) }).lean() as any;
   const { from, to, label } = monthWindow(month);
@@ -1243,9 +1255,25 @@ export async function getWalletBalanceView(pickerId: string, month?: string) {
     currency: wallet.currency || 'INR',
     bankLabel: account ? bankLabel(account.bankName, account.accountNumber) : null,
     bankVerified: Boolean(account?.isVerified),
+    bankStatus: account ? bankVerificationStatus(account) : 'none',
+    bankSubmittedAt: account?.submittedAt
+      ? new Date(account.submittedAt).toISOString()
+      : account?.createdAt ? new Date(account.createdAt).toISOString() : null,
+    bankRejectionReason: account?.rejectionReason || null,
     upiVerified: user?.upiPayoutVerificationStatus === 'verified',
+    upiStatus: user?.upiPayoutVerificationStatus || 'none',
+    upiSubmittedAt: user?.upiPayoutSubmittedAt ? new Date(user.upiPayoutSubmittedAt).toISOString() : null,
+    upiRejectionReason: user?.upiPayoutRejectionReason || null,
     minWithdrawal: pickerConfig.minWithdrawal,
   };
+}
+
+/**
+ * Older accounts predate `verificationStatus`, so fall back to the `isVerified` flag.
+ */
+function bankVerificationStatus(account: any): 'pending' | 'verified' | 'rejected' {
+  if (account.verificationStatus) return account.verificationStatus;
+  return account.isVerified ? 'verified' : 'pending';
 }
 
 function longPay(date: Date): string {
@@ -1402,6 +1430,12 @@ function toBankDto(a: any) {
     branchName: a.branchName || null,
     isVerified: Boolean(a.isVerified),
     isPrimary: Boolean(a.isPrimary),
+    verificationStatus: bankVerificationStatus(a),
+    rejectionReason: a.rejectionReason || null,
+    submittedAt: a.submittedAt
+      ? new Date(a.submittedAt).toISOString()
+      : a.createdAt ? new Date(a.createdAt).toISOString() : null,
+    reviewedAt: a.reviewedAt ? new Date(a.reviewedAt).toISOString() : null,
     label: bankLabel(a.bankName, a.accountNumber),
   };
 }
@@ -1435,7 +1469,14 @@ export async function addBankAccountApp(pickerId: string, data: Record<string, u
     await PickerBankAccount.updateMany({ userId }, { isPrimary: false });
     mapped.isPrimary = true;
   }
-  const created = await PickerBankAccount.create({ userId, ...mapped, isVerified: false });
+  const created = await PickerBankAccount.create({
+    userId,
+    ...mapped,
+    isVerified: false,
+    verificationStatus: 'pending',
+    rejectionReason: '',
+    submittedAt: new Date(),
+  });
   await markOnboardingStep(pickerId, 8);
   return toBankDto(created);
 }
@@ -1445,14 +1486,9 @@ export async function verifyBankAccountApp(pickerId: string, body: Record<string
   const ifsc = mapped.ifscCode || String(body.ifsc || '').toUpperCase();
   const acc = mapped.accountNumber || String(body.accountNumber || body.acc || '');
   const holder = mapped.accountHolderName || String(body.holderName || body.holder || '');
+  // Format check only (no penny-drop provider). Read-only on purpose: writing the
+  // holder name here would change an already-approved account without re-review.
   const valid = IFSC_RE.test(ifsc) && /^\d{9,18}$/.test(acc);
-  if (valid && (body.accountId || acc)) {
-    const q: Record<string, unknown> = { userId: oid(pickerId) };
-    if (body.accountId) q._id = body.accountId;
-    else q.accountNumber = acc;
-    // Format check only — do not mark verified (no penny-drop provider).
-    await PickerBankAccount.updateOne(q, { $set: { accountHolderName: holder || undefined } });
-  }
   return { valid, holderName: holder || null };
 }
 
@@ -1464,6 +1500,19 @@ export async function updateBankAccountApp(pickerId: string, accountId: string, 
   if (mapped.ifscCode) updates.ifscCode = mapped.ifscCode;
   if (mapped.bankName) updates.bankName = mapped.bankName;
   if (mapped.branchName) updates.branchName = mapped.branchName;
+
+  // Changing the payout destination invalidates any prior review.
+  if (mapped.accountNumber || mapped.ifscCode || mapped.accountHolderName) {
+    Object.assign(updates, {
+      isVerified: false,
+      verificationStatus: 'pending',
+      rejectionReason: '',
+      submittedAt: new Date(),
+      reviewedAt: null,
+      reviewedBy: null,
+    });
+  }
+
   const account = await PickerBankAccount.findOneAndUpdate(
     { _id: accountId, userId: oid(pickerId) },
     { $set: updates },

@@ -58,8 +58,10 @@ export function canonicalizePaynimoPaymentMode(value: unknown): string {
   if (lower === 'netbanking' || lower === 'nb') return 'netBanking';
   if (lower === 'card' || lower === 'cards') return 'cards';
   if (lower === 'wallet' || lower === 'wallets') return 'wallets';
-  if (lower === 'all') return 'all';
-  return raw;
+  if (lower === 'all' || lower === 'digital') return 'all';
+  // Unknown / legacy order method strings must not reach Paynimo as-is —
+  // invalid modes render an empty instrument list on the hosted checkout.
+  return 'all';
 }
 
 /** Paynimo uses totalamount in the token string; amount must match item line(s), two decimals. */

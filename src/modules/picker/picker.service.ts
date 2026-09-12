@@ -7,6 +7,7 @@ import {
 } from './picker.models';
 import { Order } from '../orders/order.model';
 import { storeRiderPosition, emitRiderLocation, emitOrderStatus } from '../../services/realtime.service';
+import { bankLabel, maskAccountNumber } from './picker.format';
 
 // ─── User Profile ─────────────────────────────────────────────────────────────
 
@@ -257,6 +258,204 @@ export async function listBankAccounts(userId: string) {
 
 export async function addBankAccount(userId: string, data: Record<string, unknown>) {
   return PickerBankAccount.create({ userId: new mongoose.Types.ObjectId(userId), ...data });
+}
+
+// ─── Payout method verification (admin) ───────────────────────────────────────
+
+export type PayoutMethodStatus = 'pending' | 'verified' | 'rejected';
+
+export interface PayoutVerificationItem {
+  id: string;
+  kind: 'bank' | 'upi';
+  pickerId: string;
+  pickerName: string | null;
+  pickerPhone: string | null;
+  status: PayoutMethodStatus;
+  submittedAt: string | null;
+  reviewedAt: string | null;
+  rejectionReason: string | null;
+  /** Masked payout destination, safe to render in the dashboard. */
+  label: string | null;
+  fields: Array<{ label: string; value: string }>;
+}
+
+function bankStatusOf(account: { verificationStatus?: string; isVerified?: boolean }): PayoutMethodStatus {
+  if (account.verificationStatus === 'verified' || account.verificationStatus === 'rejected') {
+    return account.verificationStatus;
+  }
+  if (account.verificationStatus === 'pending') return 'pending';
+  return account.isVerified ? 'verified' : 'pending';
+}
+
+function iso(value?: Date | null): string | null {
+  return value ? new Date(value).toISOString() : null;
+}
+
+/**
+ * Unified queue of bank accounts and UPI IDs awaiting (or past) payout review.
+ * Account numbers are never returned in full — only the masked label and IFSC.
+ */
+export async function listPayoutVerifications(
+  filters: { status?: PayoutMethodStatus; search?: string; page?: number; limit?: number } = {},
+) {
+  const { status, search, page = 1, limit = 50 } = filters;
+
+  const userQuery: Record<string, unknown> = {};
+  if (search) {
+    const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    userQuery.$or = [{ name: rx }, { phone: rx }];
+  }
+  const users = await PickerUser.find(userQuery)
+    .select('name phone upiId upiPayoutVerificationStatus upiPayoutRejectionReason upiPayoutSubmittedAt upiPayoutReviewedAt')
+    .lean() as any[];
+  const userById = new Map(users.map((u) => [String(u._id), u]));
+
+  const accounts = await PickerBankAccount.find({ userId: { $in: users.map((u) => u._id) } })
+    .sort({ createdAt: -1 })
+    .lean() as any[];
+
+  const items: PayoutVerificationItem[] = [];
+
+  for (const a of accounts) {
+    const user = userById.get(String(a.userId));
+    items.push({
+      id: String(a._id),
+      kind: 'bank',
+      pickerId: String(a.userId),
+      pickerName: user?.name || null,
+      pickerPhone: user?.phone || null,
+      status: bankStatusOf(a),
+      submittedAt: iso(a.submittedAt || a.createdAt),
+      reviewedAt: iso(a.reviewedAt),
+      rejectionReason: a.rejectionReason || null,
+      label: bankLabel(a.bankName, a.accountNumber),
+      fields: [
+        { label: 'Account holder', value: a.accountHolderName || '—' },
+        { label: 'Bank', value: a.bankName || '—' },
+        { label: 'Account number', value: maskAccountNumber(a.accountNumber) },
+        { label: 'IFSC', value: a.ifscCode || '—' },
+        { label: 'Primary', value: a.isPrimary ? 'Yes' : 'No' },
+      ],
+    });
+  }
+
+  for (const u of users) {
+    if (!u.upiId || u.upiPayoutVerificationStatus === 'none') continue;
+    items.push({
+      id: String(u._id),
+      kind: 'upi',
+      pickerId: String(u._id),
+      pickerName: u.name || null,
+      pickerPhone: u.phone || null,
+      status: (u.upiPayoutVerificationStatus || 'pending') as PayoutMethodStatus,
+      submittedAt: iso(u.upiPayoutSubmittedAt),
+      reviewedAt: iso(u.upiPayoutReviewedAt),
+      rejectionReason: u.upiPayoutRejectionReason || null,
+      label: u.upiId,
+      fields: [{ label: 'UPI ID', value: u.upiId }],
+    });
+  }
+
+  const filtered = status ? items.filter((i) => i.status === status) : items;
+  filtered.sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
+
+  const skip = (page - 1) * limit;
+  return {
+    items: filtered.slice(skip, skip + limit),
+    total: filtered.length,
+    pendingTotal: items.filter((i) => i.status === 'pending').length,
+    page,
+    limit,
+  };
+}
+
+async function notifyPayoutDecision(
+  userId: mongoose.Types.ObjectId,
+  method: 'Bank account' | 'UPI',
+  decision: PayoutMethodStatus,
+  rejectionReason?: string,
+): Promise<void> {
+  const approved = decision === 'verified';
+  await PickerNotification.create({
+    userId,
+    type: 'payout',
+    title: approved ? `${method} verified` : `${method} verification failed`,
+    body: approved
+      ? `Your ${method.toLowerCase()} has been verified. Payouts will be sent here.`
+      : rejectionReason
+        ? `${method} rejected: ${rejectionReason}`
+        : `${method} was rejected. Please update your details and submit again.`,
+    data: { method, decision },
+    read: false,
+  });
+}
+
+export async function reviewBankAccount(
+  pickerId: string,
+  accountId: string,
+  decision: PayoutMethodStatus,
+  reviewedBy: string,
+  rejectionReason?: string,
+) {
+  if (decision === 'rejected' && !String(rejectionReason || '').trim()) {
+    throw Object.assign(new Error('A rejection reason is required'), { statusCode: 400 });
+  }
+  const account = await PickerBankAccount.findOneAndUpdate(
+    { _id: accountId, userId: new mongoose.Types.ObjectId(pickerId) },
+    {
+      $set: {
+        verificationStatus: decision,
+        isVerified: decision === 'verified',
+        rejectionReason: decision === 'rejected' ? String(rejectionReason).trim() : '',
+        reviewedAt: new Date(),
+        reviewedBy: mongoose.isValidObjectId(reviewedBy) ? new mongoose.Types.ObjectId(reviewedBy) : null,
+      },
+    },
+    { new: true },
+  );
+  if (!account) return null;
+  await notifyPayoutDecision(account.userId, 'Bank account', decision, rejectionReason);
+  return {
+    id: String(account._id),
+    pickerId,
+    status: account.verificationStatus,
+    label: bankLabel(account.bankName, account.accountNumber),
+    rejectionReason: account.rejectionReason || null,
+    reviewedAt: iso(account.reviewedAt),
+  };
+}
+
+export async function reviewUpiPayout(
+  pickerId: string,
+  decision: PayoutMethodStatus,
+  reviewedBy: string,
+  rejectionReason?: string,
+) {
+  if (decision === 'rejected' && !String(rejectionReason || '').trim()) {
+    throw Object.assign(new Error('A rejection reason is required'), { statusCode: 400 });
+  }
+  const user = await PickerUser.findOneAndUpdate(
+    { _id: new mongoose.Types.ObjectId(pickerId), upiId: { $nin: [null, ''] } },
+    {
+      $set: {
+        upiPayoutVerificationStatus: decision,
+        upiPayoutRejectionReason: decision === 'rejected' ? String(rejectionReason).trim() : '',
+        upiPayoutReviewedAt: new Date(),
+        upiPayoutReviewedBy: mongoose.isValidObjectId(reviewedBy) ? new mongoose.Types.ObjectId(reviewedBy) : null,
+      },
+    },
+    { new: true },
+  );
+  if (!user) return null;
+  await notifyPayoutDecision(user._id as mongoose.Types.ObjectId, 'UPI', decision, rejectionReason);
+  return {
+    id: pickerId,
+    pickerId,
+    status: user.upiPayoutVerificationStatus,
+    label: user.upiId || null,
+    rejectionReason: user.upiPayoutRejectionReason || null,
+    reviewedAt: iso(user.upiPayoutReviewedAt),
+  };
 }
 
 // ─── Work Locations ───────────────────────────────────────────────────────────

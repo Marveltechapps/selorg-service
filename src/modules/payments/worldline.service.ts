@@ -24,6 +24,7 @@ import {
   resolvePaymentOutcome,
   verifyGatewayResponse,
   logWorldlineCallbackPayload,
+  normalizeWorldlineGatewayPayload,
   WORLDLINE_ERROR_INCOMPLETE_NORMALIZE,
   WORLDLINE_ERROR_HASH_MISMATCH_EMPTY_TPSL,
 } from './worldline.crypto';
@@ -262,6 +263,8 @@ export async function createSession(
   // Prefer client paymentMode; otherwise scope Paynimo to the order's instrument.
   // `digital` is also used for wallet_partial_worldline — do NOT force netBanking
   // or UPI disappears when the customer selected UPI for the online remainder.
+  // Web hosted checkout: always use `all`. Single-mode payloads frequently render
+  // an empty instrument list when the scheme isn't configured for that mode alone.
   const orderMethodType = String(
     (order as unknown as { paymentMethod?: { methodType?: string } }).paymentMethod?.methodType || '',
   )
@@ -275,7 +278,10 @@ export async function createSession(
         : orderMethodType === 'digital'
           ? 'all'
           : undefined;
-  const resolvedPaymentMode = canonicalizePaynimoPaymentMode(paymentMode || modeFromOrder);
+  const resolvedPaymentMode =
+    normalizedPlatform === 'web'
+      ? 'all'
+      : canonicalizePaynimoPaymentMode(paymentMode || modeFromOrder);
 
   const idempotencyKey = `worldline:${orderId}:${normalizedPlatform}:${attemptNo}`;
 
@@ -897,6 +903,35 @@ export async function completePayment(
   return { data: baseData };
 }
 
+/** Lightweight lookup for redirect routing — no status mutation. */
+export async function peekGatewayReturnContext(
+  response: unknown,
+): Promise<{ orderId?: string; txnId?: string; purpose?: string; checkoutOrigin?: string } | null> {
+  try {
+    const respObj = (response && typeof response === 'object' ? response : {}) as Record<string, unknown>;
+    const normalized = normalizeWorldlineGatewayPayload(response);
+    const txnId = String(
+      normalized.clnt_txn_ref ||
+        respObj.clnt_txn_ref ||
+        respObj.txnId ||
+        respObj.TXN_ID ||
+        respObj.clntTxnRef ||
+        '',
+    ).trim();
+    if (!txnId) return null;
+    const payment = await WorldlinePayment.findOne({ txnId }).lean();
+    if (!payment) return { txnId };
+    return {
+      txnId,
+      orderId: String(payment.orderId),
+      purpose: (payment as { purpose?: string }).purpose || 'order',
+      checkoutOrigin: (payment as { checkoutOrigin?: string }).checkoutOrigin || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Worldline can POST/GET to the merchant returnUrl after checkout.
  * This endpoint must not require customer auth — the gateway calls it directly.
@@ -914,9 +949,9 @@ export async function processGatewayReturn({
 
   logWorldlineCallbackPayload('processGatewayReturn', response);
   const respObj = (response && typeof response === 'object' ? response : {}) as Record<string, unknown>;
-  const normalizedLookup = respObj;
+  const normalizedLookup = normalizeWorldlineGatewayPayload(response);
   const txnId = String(
-    (normalizedLookup as Record<string, unknown>).clnt_txn_ref ||
+    normalizedLookup.clnt_txn_ref ||
       respObj.clnt_txn_ref ||
       respObj.txnId ||
       respObj.TXN_ID ||

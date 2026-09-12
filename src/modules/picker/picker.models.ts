@@ -138,6 +138,9 @@ export interface IPickerUser extends Document {
   upiName?: string;
   upiPayoutVerificationStatus: 'none' | 'pending' | 'verified' | 'rejected';
   upiPayoutRejectionReason: string;
+  upiPayoutSubmittedAt?: Date;
+  upiPayoutReviewedAt?: Date;
+  upiPayoutReviewedBy?: mongoose.Types.ObjectId;
   hhdUserId?: mongoose.Types.ObjectId;
   agencyId?: mongoose.Types.ObjectId;
   storeId?: mongoose.Types.ObjectId;
@@ -230,8 +233,11 @@ const PickerUserSchema = new Schema<IPickerUser>(
     currentLocationId: { type: String },
     upiId: { type: String },
     upiName: { type: String },
-    upiPayoutVerificationStatus: { type: String, enum: ['none', 'pending', 'verified', 'rejected'], default: 'none' },
+    upiPayoutVerificationStatus: { type: String, enum: ['none', 'pending', 'verified', 'rejected'], default: 'none', index: true },
     upiPayoutRejectionReason: { type: String, default: '' },
+    upiPayoutSubmittedAt: { type: Date, default: null },
+    upiPayoutReviewedAt: { type: Date, default: null },
+    upiPayoutReviewedBy: { type: Schema.Types.ObjectId, default: null },
     hhdUserId: { type: Schema.Types.ObjectId, default: null },
     agencyId: { type: Schema.Types.ObjectId, default: null, index: true },
     storeId: { type: Schema.Types.ObjectId, default: null, index: true },
@@ -654,12 +660,31 @@ export interface IPickerBankAccount extends Document {
   branchName?: string;
   isVerified: boolean;
   isPrimary: boolean;
+  verificationStatus: 'pending' | 'verified' | 'rejected';
+  rejectionReason: string;
+  submittedAt?: Date;
+  reviewedAt?: Date;
+  reviewedBy?: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
 
 const PickerBankAccountSchema = new Schema<IPickerBankAccount>(
-  { userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, index: true }, accountHolderName: { type: String, required: true }, accountNumber: { type: String, required: true }, ifscCode: { type: String, required: true }, bankName: { type: String }, branchName: { type: String }, isVerified: { type: Boolean, default: false }, isPrimary: { type: Boolean, default: false } },
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, index: true },
+    accountHolderName: { type: String, required: true },
+    accountNumber: { type: String, required: true },
+    ifscCode: { type: String, required: true },
+    bankName: { type: String },
+    branchName: { type: String },
+    isVerified: { type: Boolean, default: false },
+    isPrimary: { type: Boolean, default: false },
+    verificationStatus: { type: String, enum: ['pending', 'verified', 'rejected'], default: 'pending', index: true },
+    rejectionReason: { type: String, default: '' },
+    submittedAt: { type: Date, default: Date.now },
+    reviewedAt: { type: Date, default: null },
+    reviewedBy: { type: Schema.Types.ObjectId, default: null },
+  },
   { timestamps: true, collection: 'picker_bank_accounts' },
 );
 
