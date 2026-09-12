@@ -177,6 +177,11 @@ router.get('/samples', ctrl.listSamples);
 router.get('/samples/:id', ctrl.getSampleById);
 router.post('/samples', ctrl.createSample);
 
+// NOTE: Legacy duplicate wallet/bulk registrations referencing undefined handlers
+// (depositCash, startBulkDelivery, markBulkStop*) were removed. Canonical routes:
+// POST /wallet/deposit (above), and /bulk/* block below with validation + active gate.
+
+
 // ─── Shared Orders ────────────────────────────────────────────────────────────
 router.get('/shared-orders/completed', ...active, validate(v.deliveryHistoryQuerySchema, 'query'), ctrl.getCompletedSharedOrders);
 router.get('/shared-orders/assignorders', ...active, validate(v.listAvailableOrdersQuerySchema, 'query'), ctrl.getAssignOrders);
@@ -235,8 +240,12 @@ adminRouter.post('/pickers/:id/link-hhd', authenticateAdmin, ctrl.adminLinkHHD);
 adminRouter.delete('/pickers/:id/link-hhd', authenticateAdmin, ctrl.adminUnlinkHHD);
 adminRouter.patch('/pickers/:id/documents/review', authenticateAdmin, ctrl.adminReviewDocument);
 adminRouter.patch('/pickers/:id/bank/:accountId/review', authenticateAdmin, ctrl.adminReviewBankAccount);
+adminRouter.patch('/pickers/:id/upi/review', authenticateAdmin, ctrl.adminReviewUpiPayout);
 adminRouter.patch('/pickers/:id/face-verification/override', authenticateAdmin, ctrl.adminOverrideFaceVerification);
 adminRouter.get('/pickers/:id', authenticateAdmin, ctrl.adminGetPickerById);
+
+// Payout method verification (bank + UPI)
+adminRouter.get('/payout-verifications', authenticateAdmin, ctrl.adminListPayoutVerifications);
 
 // Withdrawals
 adminRouter.get('/withdrawals', authenticateAdmin, ctrl.adminListWithdrawals);

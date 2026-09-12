@@ -374,6 +374,11 @@ export async function getCategoryProductsBySlug(
     products: productsWithStock.map((p) => {
       const enriched = enrichProduct(p);
       const media = pickImageFields(enriched);
+      const subcategoryId = p.subcategoryId ? String(p.subcategoryId) : '';
+      const subcategoryName =
+        (subcategories.find((s) => String(s._id) === subcategoryId)?.name as string | undefined) ||
+        (allSubsForTaxonomy.find((s) => String(s._id) === subcategoryId)?.name as string | undefined) ||
+        '';
       return {
         id: String(p._id),
         name: p.name,
@@ -395,6 +400,9 @@ export async function getCategoryProductsBySlug(
         isActive: p.isActive,
         status: p.status,
         maxOrderLimit: pickMaxOrderLimit(p),
+        categoryId: p.categoryId ? String(p.categoryId) : String(category._id),
+        subcategoryId: subcategoryId || undefined,
+        subcategoryName: subcategoryName || undefined,
       };
     }),
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },

@@ -13,7 +13,7 @@ function requesterIp(req: Request): string | undefined {
  * production turns that into a 502), so the message must reflect what actually happened
  * rather than always claiming the OTP went out.
  */
-function otpSentMessage(deliveryStatus: string): string {
+function otpSentMessage(deliveryStatus?: string): string {
   return deliveryStatus === 'failed'
     ? 'OTP generated but NOT delivered — SMS provider rejected the message. See devNote.'
     : 'OTP sent successfully';
