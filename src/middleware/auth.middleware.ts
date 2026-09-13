@@ -49,13 +49,15 @@ function sendAuthError(res: Response, req: Request, status: number, code: string
  */
 export function authenticateAdmin(req: Request, res: Response, next: NextFunction): void {
   try {
+    const cookieToken = (req.cookies as Record<string, string | undefined>)?.selorg_admin_token;
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      sendAuthError(res, req, 401, 'AUTH_TOKEN_REQUIRED', 'Access token required. Please provide a valid Bearer token.');
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : undefined;
+    const token = cookieToken || bearerToken;
+
+    if (!token) {
+      sendAuthError(res, req, 401, 'AUTH_TOKEN_REQUIRED', 'Access token required. Please log in.');
       return;
     }
-
-    const token = authHeader.split(' ')[1];
     let decoded: jwt.JwtPayload;
     try {
       decoded = jwt.verify(token, getAdminJwtSecret()) as jwt.JwtPayload;

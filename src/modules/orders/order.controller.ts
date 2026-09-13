@@ -222,7 +222,8 @@ export async function adminList(req: Request, res: Response, next: NextFunction)
     const storeId = (req.query.storeId as string) || undefined;
     const riderId = (req.query.riderId as string) || undefined;
     const search = (req.query.search as string) || undefined;
-    const result = await ordersService.adminListOrders(page, limit, { status, storeId, riderId, search });
+    const date = (req.query.date as string) || undefined;
+    const result = await ordersService.adminListOrders(page, limit, { status, storeId, riderId, search, date });
     res.status(200).json(ResponseFormatter.success(result));
   } catch (err) {
     next(err);

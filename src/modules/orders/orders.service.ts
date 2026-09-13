@@ -14,6 +14,7 @@ import { geocodeAddress } from '../../services/geocoding.service';
 import { assertStockAllowsAsync } from '../products/products.stock';
 import { buildPaymentMethodPresentation, buildEstimatedDeliveryMessage, inferInstrumentFieldsFromWorldline } from './paymentMethodDisplay';
 import * as orderRepo from './order.repository';
+import { CustomerUser } from '../auth/auth.model';
 import { executeCancellation, canCustomerCancel } from './cancellation.service';
 import { getOrCreateWallet, debitWalletForOrder, refundWalletForFailedOrderPayment, roundInr } from '../wallet/wallet.service';
 import { logger } from '../../utils/logger';
@@ -925,7 +926,7 @@ export async function reorderItems(userId: string, orderId: string): Promise<Rec
 export async function adminListOrders(
   page = 1,
   limit = 20,
-  filters: { status?: string; storeId?: string; riderId?: string; search?: string } = {},
+  filters: { status?: string; storeId?: string; riderId?: string; search?: string; date?: string } = {},
 ): Promise<{ data: Record<string, unknown>[]; pagination: { page: number; limit: number; total: number; totalPages: number } }> {
   const query: Record<string, unknown> = {};
   if (filters.status) query.status = filters.status;
@@ -935,30 +936,70 @@ export async function adminListOrders(
     const rx = new RegExp(filters.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     query.$or = [{ orderNumber: rx }, { 'shippingAddress.contactName': rx }, { 'shippingAddress.contactPhone': rx }];
   }
+  if (filters.date) {
+    // Interpret date as IST (UTC+5:30)
+    const day = filters.date;
+    query.createdAt = {
+      $gte: new Date(`${day}T00:00:00+05:30`),
+      $lte: new Date(`${day}T23:59:59.999+05:30`),
+    };
+  }
   const skip = (Math.max(1, page) - 1) * limit;
   const [orders, total] = await Promise.all([
     Order.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     Order.countDocuments(query),
   ]);
+
+  // Enrich with customer name and phone
+  const userIds = [...new Set(orders.map((o) => String(o.userId)).filter(Boolean))];
+  const users = userIds.length
+    ? await CustomerUser.find({ _id: { $in: userIds.map((id) => new mongoose.Types.ObjectId(id)) } })
+        .select('name phoneNumber savedCheckoutContact')
+        .lean()
+    : [];
+  const userMap = new Map(users.map((u) => [String(u._id), u as { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } }]));
+
+  const enriched = orders.map((o) => {
+    const u = userMap.get(String(o.userId));
+    return {
+      ...formatOrderForApp(o as unknown as Record<string, unknown>),
+      customer_name: u?.name || u?.savedCheckoutContact?.fullName || '',
+      customer_phone: u?.phoneNumber || u?.savedCheckoutContact?.phone || '',
+    };
+  });
+
   return {
-    data: orders.map((o) => formatOrderForApp(o as unknown as Record<string, unknown>)),
+    data: enriched,
     pagination: { page: Math.max(1, page), limit, total, totalPages: Math.ceil(total / limit) || 1 },
   };
 }
 
 export async function adminGetOrderById(orderId: string): Promise<Record<string, unknown> | null> {
-  if (!mongoose.Types.ObjectId.isValid(orderId)) return null;
-  const order = await Order.findById(orderId).lean();
+  const filter = mongoose.Types.ObjectId.isValid(orderId)
+    ? { _id: orderId }
+    : { orderNumber: orderId };
+  const order = await Order.findOne(filter).lean();
   if (!order) return null;
   const worldlinePayment = await WorldlinePayment.findOne({ orderId: order._id, purpose: { $ne: 'wallet_topup' } })
     .sort({ createdAt: -1 })
     .lean();
-  return formatOrderForApp({ ...order, _worldlinePayment: worldlinePayment || null } as unknown as Record<string, unknown>);
+  const user = order.userId
+    ? await CustomerUser.findById(order.userId)
+        .select('name phoneNumber savedCheckoutContact')
+        .lean() as { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } } | null
+    : null;
+  return {
+    ...formatOrderForApp({ ...order, _worldlinePayment: worldlinePayment || null } as unknown as Record<string, unknown>),
+    customer_name: user?.name || user?.savedCheckoutContact?.fullName || '',
+    customer_phone: user?.phoneNumber || user?.savedCheckoutContact?.phone || '',
+  };
 }
 
 export async function adminGetOrderLogs(orderId: string): Promise<Array<Record<string, unknown>> | null> {
-  if (!mongoose.Types.ObjectId.isValid(orderId)) return null;
-  const order = await Order.findById(orderId).select('timeline orderNumber').lean();
+  const filter = mongoose.Types.ObjectId.isValid(orderId)
+    ? { _id: orderId }
+    : { orderNumber: orderId };
+  const order = await Order.findOne(filter).select('timeline orderNumber').lean();
   if (!order) return null;
   const timeline = (order.timeline as Array<Record<string, unknown>>) || [];
   return timeline.map((e) => ({

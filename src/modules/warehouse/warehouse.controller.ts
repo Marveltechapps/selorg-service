@@ -21,6 +21,8 @@ import {
   InternalTransfer,
   ReorderRequest,
   InterWarehouseTransfer,
+  WDTransferRequest,
+  WDTransferLog,
   Shift,
   Absence,
   PickingBatch,
@@ -37,6 +39,7 @@ import {
   mergeWarehouseFilter,
   warehouseKeyMatch,
 } from './warehouse.models';
+import { WarehouseInventory } from '../products/store-inventory.model';
 
 const ACTIVE_PICKLIST_FILTER = { status: { $nin: ['completed', 'cancelled'] } };
 
@@ -1743,6 +1746,119 @@ export async function exportInterWarehouseTransfers(req: Request, res: Response,
   } catch (err) {
     next(err);
   }
+}
+
+// ─── WD Transfer Requests (Warehouse → Darkstore) ────────────────────────────
+
+export async function getWDTransferRequests(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { status, warehouseId } = req.query;
+    const filter: Record<string, unknown> = {};
+    if (warehouseId) filter.warehouse_id = warehouseId;
+    if (status) filter.status = status;
+    const requests = await WDTransferRequest.find(filter).sort({ createdAt: -1 }).lean();
+    res.json({ success: true, data: requests });
+  } catch (err) { next(err); }
+}
+
+export async function getWDTransferRequestById(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id }).lean();
+    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
+    res.json({ success: true, data: request });
+  } catch (err) { next(err); }
+}
+
+export async function getWDTransferLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const logs = await WDTransferLog.find({ transfer_id: req.params.id }).sort({ createdAt: 1 }).lean();
+    res.json({ success: true, data: logs });
+  } catch (err) { next(err); }
+}
+
+export async function acceptWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { items } = req.body as { items?: Array<{ sku: string; approved_qty: number }> };
+    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
+    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
+    if (request.status !== 'pending') { res.status(400).json({ success: false, message: `Cannot accept a request with status: ${request.status}` }); return; }
+
+    if (items && items.length > 0) {
+      const itemMap = new Map(items.map((i) => [i.sku, i.approved_qty]));
+      request.items = request.items.map((item) => ({
+        ...item,
+        approved_qty: itemMap.has(item.sku) ? itemMap.get(item.sku)! : item.requested_qty,
+      })) as typeof request.items;
+    } else {
+      request.items = request.items.map((item) => ({ ...item, approved_qty: item.requested_qty })) as typeof request.items;
+    }
+
+    const actor = req.user?.userId || req.user?.email || 'system';
+    request.status = 'accepted';
+    request.accepted_by = actor;
+    await request.save();
+    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'accepted', performed_by: actor, snapshot: { items: request.items } });
+    res.json({ success: true, data: request });
+  } catch (err) { next(err); }
+}
+
+export async function rejectWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
+    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
+    if (!['pending'].includes(request.status)) { res.status(400).json({ success: false, message: `Cannot reject a request with status: ${request.status}` }); return; }
+    const actor = req.user?.userId || req.user?.email || 'system';
+    request.status = 'rejected';
+    if (req.body.notes) request.notes = req.body.notes;
+    await request.save();
+    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'rejected', performed_by: actor, note: req.body.notes });
+    res.json({ success: true, data: request });
+  } catch (err) { next(err); }
+}
+
+export async function packWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { items } = req.body as { items?: Array<{ sku: string; packed_qty: number }> };
+    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
+    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
+    if (request.status !== 'accepted') { res.status(400).json({ success: false, message: `Cannot pack a request with status: ${request.status}` }); return; }
+
+    if (items && items.length > 0) {
+      const itemMap = new Map(items.map((i) => [i.sku, i.packed_qty]));
+      request.items = request.items.map((item) => ({
+        ...item,
+        packed_qty: itemMap.has(item.sku) ? itemMap.get(item.sku)! : item.approved_qty,
+      })) as typeof request.items;
+    } else {
+      request.items = request.items.map((item) => ({ ...item, packed_qty: item.approved_qty })) as typeof request.items;
+    }
+
+    const actor = req.user?.userId || req.user?.email || 'system';
+    request.status = 'packed';
+    await request.save();
+    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'packed', performed_by: actor, snapshot: { items: request.items } });
+    res.json({ success: true, data: request });
+  } catch (err) { next(err); }
+}
+
+export async function dispatchWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { driver_name, driver_phone, vehicle_no, notes } = req.body;
+    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
+    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
+    if (request.status !== 'packed') { res.status(400).json({ success: false, message: `Cannot dispatch a request with status: ${request.status}` }); return; }
+
+    const actor = req.user?.userId || req.user?.email || 'system';
+    request.status = 'dispatched';
+    request.dispatch_date = new Date();
+    if (driver_name) request.driver_name = driver_name;
+    if (driver_phone) request.driver_phone = driver_phone;
+    if (vehicle_no) request.vehicle_no = vehicle_no;
+    if (notes) request.notes = notes;
+    await request.save();
+    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'dispatched', performed_by: actor, note: `Driver: ${driver_name || '—'}, Vehicle: ${vehicle_no || '—'}` });
+    res.json({ success: true, data: request });
+  } catch (err) { next(err); }
 }
 
 // ─── Utilities ────────────────────────────────────────────────────────────────

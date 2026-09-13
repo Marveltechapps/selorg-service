@@ -6,6 +6,29 @@ import { AppError } from '../../utils/AppError';
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 export const uploadMiddleware = upload.single('file');
 
+const uploadImage = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+export const uploadImageMiddleware = uploadImage.single('image');
+
+export async function uploadProductImage(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    if (!req.file) throw AppError.badRequest('No image file provided');
+    const { uploadBufferToS3 } = await import('../../services/s3.service');
+    const { randomUUID } = await import('crypto');
+    const ext = req.file.mimetype.split('/')[1]?.replace('jpeg', 'jpg') ?? 'jpg';
+    const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images';
+    const url = await uploadBufferToS3(
+      req.file.buffer,
+      bucket,
+      'products',
+      `${randomUUID()}.${ext}`,
+      req.file.mimetype,
+    );
+    res.status(200).json({ success: true, data: { url } });
+  } catch (err) {
+    next(err);
+  }
+}
+
 // Mastersheet header row — used for template generation
 const MASTERSHEET_HEADERS = [
   'SKU Code', 'SKU Name', 'Priority', 'SKU Classification', 'SKU Sub-Classification',
@@ -19,10 +42,10 @@ const MASTERSHEET_HEADERS = [
   'Receiving Validation Code', 'Picking Instructions', 'Shipping Instructions',
   'Threshold Alert Required', 'Threshold Qty', 'Shipping Charges', 'Handling Charges',
   'Is ARS Applicable?', 'Follow Style', 'ARS Calculation Method', 'Fixed Stock',
-  'Model Stock', 'SKUimgURL', 'Search Keywords', 'Order Limit Type',
+  'Model Stock', 'SKUimgURL', 'Image URL 2', 'Image URL 3', 'Image URL 4', 'Image URL 5', 'Search Keywords', 'Order Limit Type',
   'Min Qty Per Order', 'Max Qty Per Order', 'Max Weight Per Order',
   'Cart Limit Per Order', 'Max Order Value', 'Max Cart Qty', 'Max Cart Weight',
-  'Allow Mixed Pack', 'Restriction Type',
+  'Allow Mixed Pack', 'Restriction Type', 'Warehouse Code',
 ];
 
 export async function listProducts(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -37,6 +60,14 @@ export async function listProducts(req: Request, res: Response, next: NextFuncti
       const regex = new RegExp(String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       filter.$or = [{ name: regex }, { sku: regex }, { brand: regex }];
     }
+
+    // Filter by warehouse: only return products that have a WarehouseInventory entry for this warehouse
+    if (req.query.warehouseId) {
+      const { WarehouseInventory } = await import('./store-inventory.model');
+      const productIds = await WarehouseInventory.distinct('productId', { warehouseId: req.query.warehouseId });
+      filter._id = { $in: productIds };
+    }
+
     const [products, total] = await Promise.all([
       Product.find(filter).select('-udf -styleAttributes -storeLinks').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       Product.countDocuments(filter),
@@ -59,11 +90,43 @@ export async function getProduct(req: Request, res: Response, next: NextFunction
 
 export async function createProduct(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { sku, name } = req.body as { sku?: string; name?: string };
+    const body = req.body as Record<string, unknown>;
+    const { sku, name } = body as { sku?: string; name?: string };
     if (!sku || !name) throw AppError.badRequest('sku and name are required');
     const exists = await Product.findOne({ sku }).lean();
     if (exists) throw AppError.badRequest(`Product with SKU "${sku}" already exists`);
-    const product = await Product.create({ ...req.body, status: req.body.status ?? 'draft' });
+
+    // Strip warehouse fields + convert description string before saving product
+    const warehouseStock = (body.warehouseStock ?? []) as Array<{ warehouseId: string; quantity: number }>;
+    const { warehouseStock: _ws, warehouseIds: _wids, totalWarehouseQty: _wqty, ...productFields } = body;
+    if (productFields.description !== undefined && typeof productFields.description === 'string') {
+      productFields.description = { about: productFields.description };
+    }
+    if (Array.isArray(productFields.images) && productFields.images.length > 0 && !productFields.imageUrl) {
+      productFields.imageUrl = productFields.images[0];
+    }
+    const product = await Product.create({ ...productFields, status: (productFields.status as string) ?? 'draft' });
+
+    // Create per-warehouse inventory entries from explicit rows
+    const validRows = Array.isArray(warehouseStock)
+      ? warehouseStock.filter((r) => r.warehouseId)
+      : [];
+    if (validRows.length > 0) {
+      const { WarehouseInventory } = await import('./store-inventory.model');
+      await Promise.all(
+        validRows.map((row) =>
+          WarehouseInventory.create({
+            warehouseId: row.warehouseId,
+            productId: product._id,
+            quantity: Math.max(0, Number(row.quantity) || 0),
+            reservedQty: 0,
+            isAvailable: true,
+            lowStockThreshold: 5,
+          }).catch(() => {}),
+        ),
+      );
+    }
+
     res.status(201).json({ success: true, data: product });
   } catch (err) {
     next(err);
@@ -72,7 +135,21 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
 
 export async function updateProduct(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const product = await Product.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true, runValidators: true }).lean();
+    const body = { ...req.body as Record<string, unknown> };
+    // Strip warehouse fields — not stored on the Product doc
+    delete body.warehouseStock;
+    delete body.warehouseIds;
+    delete body.totalWarehouseQty;
+    delete body.warehouseId;
+    delete body.initialWarehouseQty;
+    // Convert plain description string to nested object
+    if (body.description !== undefined && typeof body.description === 'string') {
+      body.description = { about: body.description };
+    }
+    if (Array.isArray(body.images) && (body.images as string[]).length > 0 && !body.imageUrl) {
+      body.imageUrl = (body.images as string[])[0];
+    }
+    const product = await Product.findByIdAndUpdate(req.params.id, { $set: body }, { new: true, runValidators: false }).lean();
     if (!product) throw AppError.notFound('Product not found');
     res.status(200).json({ success: true, data: product });
   } catch (err) {
@@ -99,8 +176,8 @@ const MASTERSHEET_HINTS = [
   'Cost price', 'HSN Code', 'Tax %', '', '', '', '', '', '', '', '', '',
   'Product description', 'Nutrition info', 'Origin region', 'Health benefits',
   'Shipping policy', '', '', '', '', '', 'Yes / No', '', '', '', 'Yes / No', '', '',
-  '', '', 'Image URL', 'Comma-separated keywords', 'None / Qty / Weight / Value',
-  '', '', '', '', '', '', '', 'Yes / No', '',
+  '', '', 'Image URL', 'Image URL 2 (optional)', 'Image URL 3 (optional)', 'Image URL 4 (optional)', 'Image URL 5 (optional)', 'Comma-separated keywords', 'None / Qty / Weight / Value',
+  '', '', '', '', '', '', '', 'Yes / No', '', 'e.g. WH-01',
 ];
 
 const MASTERSHEET_SAMPLE = [
@@ -108,7 +185,7 @@ const MASTERSHEET_SAMPLE = [
   '500g', 'EACH', '', '', 0.5, 10, 15, 10, '', '', 'India', 'Fruits|Native Fruits|Mango',
   99, 79, 45, '0804', 5, '', '', '', '', '', '', '', '', '',
   'About this product', '', '', '', '', '', '', '', '', '', 'No', 0, 0, 0, 'No', '', '',
-  0, 0, 'https://example.com/img.jpg', 'mango,fruit', 'None', '', '', '', '', '', '', '', 'No', '',
+  0, 0, 'https://example.com/img.jpg', '', '', '', '', 'mango,fruit', 'None', '', '', '', '', '', '', '', 'No', '', 'WH-01',
 ];
 
 // Columns where the hint says "Mandatory" (0-based indexes into MASTERSHEET_HEADERS)
@@ -209,7 +286,6 @@ export async function bulkUpload(req: Request, res: Response, next: NextFunction
     } else {
       const XLSX = await import('xlsx');
       const wb = XLSX.read(req.file.buffer, { type: 'buffer' });
-      // Support "SKU Master" sheet (mastersheet format) or fall back to first sheet
       const sheetName = wb.SheetNames.includes('SKU Master') ? 'SKU Master' : wb.SheetNames[0]!;
       const ws = wb.Sheets[sheetName]!;
       rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
@@ -218,36 +294,58 @@ export async function bulkUpload(req: Request, res: Response, next: NextFunction
     if (rows.length === 0) throw AppError.badRequest('File contains no data rows');
     if (rows.length > 2000) throw AppError.badRequest('Maximum 2000 rows per upload');
 
+    const { WarehouseInventory } = await import('./store-inventory.model');
+    const { WarehouseLocation } = await import('../warehouse/warehouse.models');
+
+    // Cache warehouse lookups to avoid repeated DB hits per row
+    const warehouseCache = new Map<string, string | null>();
+    async function resolveWarehouseId(code: string): Promise<string | null> {
+      const key = code.toUpperCase();
+      if (warehouseCache.has(key)) return warehouseCache.get(key)!;
+      const wh = await WarehouseLocation.findOne({ code: key }).select('_id').lean();
+      const id = wh ? String(wh._id) : null;
+      warehouseCache.set(key, id);
+      return id;
+    }
+
     const results = { created: 0, updated: 0, skipped: 0, errors: [] as { row: number; sku: string; error: string }[] };
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]!;
       const sku = String(row['SKU Code'] ?? row.sku ?? row.SKU ?? '').trim();
 
-      // Skip mastersheet metadata rows (validation hints, repeated headers)
-      if (isMetaRow(sku)) {
-        results.skipped++;
-        continue;
-      }
+      if (isMetaRow(sku)) { results.skipped++; continue; }
 
       const name = String(row['SKU Name'] ?? row.name ?? row.Name ?? '').trim();
-      if (!name) {
-        results.errors.push({ row: i + 2, sku, error: 'Missing SKU Name' });
-        continue;
-      }
+      if (!name) { results.errors.push({ row: i + 2, sku, error: 'Missing SKU Name' }); continue; }
 
       try {
         const payload = normalizeRow(row);
-        // Ensure price is always set (Product model requires it)
         if (payload.price === undefined || payload.price === null) payload.price = 0;
 
+        let productId: string;
         const existing = await Product.findOne({ sku });
         if (existing) {
           await Product.updateOne({ sku }, { $set: payload });
+          productId = String(existing._id);
           results.updated++;
         } else {
-          await Product.create({ ...payload, sku, name, status: 'active' });
+          const created = await Product.create({ ...payload, sku, name, status: 'active' });
+          productId = String(created._id);
           results.created++;
+        }
+
+        // Create/upsert WarehouseInventory if warehouse_code is provided
+        const whCode = String(row['Warehouse Code'] ?? row.warehouse_code ?? '').trim();
+        if (whCode) {
+          const warehouseId = await resolveWarehouseId(whCode);
+          if (warehouseId) {
+            await WarehouseInventory.updateOne(
+              { warehouseId, productId },
+              { $setOnInsert: { warehouseId, productId, quantity: 0, reservedQty: 0, isAvailable: true, lowStockThreshold: 5 } },
+              { upsert: true },
+            );
+          }
         }
       } catch (err) {
         results.errors.push({ row: i + 2, sku, error: (err as Error).message });
@@ -319,6 +417,16 @@ function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
     fixedStock: num(g(row, 'Fixed Stock', 'fixedStock')),
     modelStock: num(g(row, 'Model Stock', 'modelStock')),
     imageUrl: str(g(row, 'SKUimgURL', 'imageUrl', 'image_url')),
+    images: (() => {
+      const urls = [
+        str(g(row, 'SKUimgURL', 'imageUrl', 'image_url')),
+        str(g(row, 'Image URL 2', 'imageUrl2')),
+        str(g(row, 'Image URL 3', 'imageUrl3')),
+        str(g(row, 'Image URL 4', 'imageUrl4')),
+        str(g(row, 'Image URL 5', 'imageUrl5')),
+      ].filter(Boolean) as string[];
+      return urls.length > 0 ? urls : undefined;
+    })(),
     searchKeywords: keywordArr,
     orderLimitType: str(g(row, 'Order Limit Type', 'orderLimitType')),
     minOrderQty: num(g(row, 'Min Qty Per Order', 'minOrderQty')),

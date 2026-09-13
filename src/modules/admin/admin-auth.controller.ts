@@ -41,6 +41,15 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
       userAgent: req.get('user-agent'),
     });
 
+    const isProduction = process.env.NODE_ENV === 'production';
+    res.cookie('selorg_admin_token', result.token, {
+      httpOnly: true,
+      secure: isProduction,
+      sameSite: isProduction ? 'strict' : 'lax',
+      maxAge: 24 * 60 * 60 * 1000, // 1 day
+      path: '/',
+    });
+
     res.status(200).json(ResponseFormatter.success(result));
   } catch (err) {
     next(err);
@@ -49,9 +58,20 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
 
 export function logout(req: Request, res: Response, next: NextFunction): void {
   try {
+    const cookieToken = (req.cookies as Record<string, string | undefined>)?.selorg_admin_token;
     const authHeader = req.headers.authorization;
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : undefined;
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : undefined;
+    const token = cookieToken || bearerToken;
     authService.logout(token);
+
+    const isProduction = process.env.NODE_ENV === 'production';
+    res.clearCookie('selorg_admin_token', {
+      httpOnly: true,
+      secure: isProduction,
+      sameSite: isProduction ? 'strict' : 'lax',
+      path: '/',
+    });
+
     res.status(200).json(ResponseFormatter.success(null, 'Logged out successfully.'));
   } catch (err) {
     next(err);

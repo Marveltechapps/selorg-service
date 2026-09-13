@@ -2,6 +2,7 @@ import './config/env';
 import express, { type Request, type Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import cookieParser from 'cookie-parser';
 import mongoSanitize from 'express-mongo-sanitize';
 import hpp from 'hpp';
 import xss from 'xss-clean';
@@ -151,6 +152,7 @@ export function createApp() {
   app.use(xss());
   app.use(compression({ threshold: 1024, level: 6 }));
 
+  app.use(cookieParser());
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
