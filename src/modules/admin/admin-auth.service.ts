@@ -7,7 +7,7 @@ import * as repo from './admin.repository';
 import * as lockout from './admin-login-lockout';
 import { recordAuditLog } from '../../services/audit.service';
 
-const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '1h';
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '1d';
 
 export interface AdminLoginResult {
   token: string;

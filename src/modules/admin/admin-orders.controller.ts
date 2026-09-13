@@ -15,6 +15,14 @@ export async function listAdminOrders(req: Request, res: Response, next: NextFun
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     if (req.query.customerId) filter.userId = req.query.customerId;
+    if (req.query.date) {
+      // Interpret date as IST (UTC+5:30) — orders stored in UTC
+      const day = String(req.query.date);
+      filter.createdAt = {
+        $gte: new Date(`${day}T00:00:00+05:30`),
+        $lte: new Date(`${day}T23:59:59.999+05:30`),
+      };
+    }
     const [orders, total] = await Promise.all([
       Order.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       Order.countDocuments(filter),
@@ -24,17 +32,17 @@ export async function listAdminOrders(req: Request, res: Response, next: NextFun
     const userIds = [...new Set(orders.map((o) => String(o.userId)).filter(Boolean))];
     const users = userIds.length
       ? await CustomerUser.find({ _id: { $in: userIds.map((id) => new mongoose.Types.ObjectId(id)) } })
-          .select('name phoneNumber')
+          .select('name phoneNumber savedCheckoutContact')
           .lean()
       : [];
     const userMap = new Map(users.map((u) => [String(u._id), u]));
 
     const enriched = orders.map((o) => {
-      const user = userMap.get(String(o.userId));
+      const u = userMap.get(String(o.userId)) as { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } } | undefined;
       return {
         ...o,
-        customer_name: (user as { name?: string } | undefined)?.name ?? 'Customer',
-        customer_phone: (user as { phoneNumber?: string } | undefined)?.phoneNumber ?? '',
+        customer_name: u?.name || u?.savedCheckoutContact?.fullName || '',
+        customer_phone: u?.phoneNumber || u?.savedCheckoutContact?.phone || '',
       };
     });
 
@@ -55,12 +63,12 @@ export async function getAdminOrder(req: Request, res: Response, next: NextFunct
       return;
     }
     const user = order.userId
-      ? await CustomerUser.findById(order.userId).select('name phoneNumber').lean()
+      ? await CustomerUser.findById(order.userId).select('name phoneNumber savedCheckoutContact').lean() as { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } } | null
       : null;
     const enriched = {
       ...order,
-      customer_name: (user as { name?: string } | null)?.name ?? 'Customer',
-      customer_phone: (user as { phoneNumber?: string } | null)?.phoneNumber ?? '',
+      customer_name: user?.name || user?.savedCheckoutContact?.fullName || '',
+      customer_phone: user?.phoneNumber || user?.savedCheckoutContact?.phone || '',
     };
     res.status(200).json({ success: true, data: enriched });
   } catch (err) {

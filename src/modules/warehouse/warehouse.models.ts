@@ -1445,3 +1445,182 @@ WarehouseTrainingSchema.index({ warehouseKey: 1, id: 1 }, { unique: true });
 export const WarehouseTraining =
   (mongoose.models.WarehouseTraining as mongoose.Model<IWarehouseTraining>) ||
   mongoose.model<IWarehouseTraining>('WarehouseTraining', WarehouseTrainingSchema, 'warehouse_trainings');
+
+// ─── Warehouse Staff Mapping ──────────────────────────────────────────────────
+
+export interface IWarehouseStaffMapping extends Document {
+  warehouseId: mongoose.Types.ObjectId;
+  userId: string;
+  role: 'manager' | 'picker' | 'delivery_boy';
+  status: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const WarehouseStaffMappingSchema = new Schema<IWarehouseStaffMapping>(
+  {
+    warehouseId: { type: Schema.Types.ObjectId, ref: 'Store', required: true, index: true },
+    userId: { type: String, required: true, trim: true, index: true },
+    role: { type: String, required: true, enum: ['manager', 'picker', 'delivery_boy'], index: true },
+    status: { type: Boolean, required: true, default: true },
+  },
+  { timestamps: true, collection: 'warehouse_staff_mappings' },
+);
+
+WarehouseStaffMappingSchema.index({ warehouseId: 1, userId: 1 }, { unique: true });
+
+export const WarehouseStaffMapping =
+  (mongoose.models.WarehouseStaffMapping as mongoose.Model<IWarehouseStaffMapping>) ||
+  mongoose.model<IWarehouseStaffMapping>('WarehouseStaffMapping', WarehouseStaffMappingSchema, 'warehouse_staff_mappings');
+
+// ─── Warehouse Location (schema-driven) ──────────────────────────────────────
+
+export interface IWarehouseLocation extends Document {
+  name: string;
+  code: string;
+  type: 'warehouse' | 'dark_store';
+  address: string;
+  city: string;
+  state: string;
+  pincode: string;
+  latitude: number;
+  longitude: number;
+  service_radius_km: number;
+  status: boolean;
+  open_time: string;
+  close_time: string;
+  max_orders_per_day: number;
+  max_orders_per_hour: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const WarehouseLocationSchema = new Schema<IWarehouseLocation>(
+  {
+    name: { type: String, required: true, trim: true, maxlength: 150 },
+    code: { type: String, required: true, trim: true, maxlength: 50, unique: true, uppercase: true },
+    type: { type: String, required: true, enum: ['warehouse', 'dark_store'], default: 'warehouse', index: true },
+    address: { type: String, required: true, trim: true },
+    city: { type: String, required: true, trim: true, maxlength: 100 },
+    state: { type: String, required: true, trim: true, maxlength: 100 },
+    pincode: { type: String, required: true, trim: true, maxlength: 20 },
+    latitude: { type: Number, required: true },
+    longitude: { type: Number, required: true },
+    service_radius_km: { type: Number, required: true, default: 5, min: 1 },
+    status: { type: Boolean, required: true, default: true, index: true },
+    open_time: { type: String, required: true, default: '09:00' },
+    close_time: { type: String, required: true, default: '21:00' },
+    max_orders_per_day: { type: Number, required: true, default: 500, min: 1 },
+    max_orders_per_hour: { type: Number, required: true, default: 50, min: 1 },
+  },
+  { timestamps: true, collection: 'warehouse_locations' },
+);
+
+WarehouseLocationSchema.index({ city: 1, status: 1 });
+WarehouseLocationSchema.index({ latitude: 1, longitude: 1 });
+
+export const WarehouseLocation =
+  (mongoose.models.WarehouseLocation as mongoose.Model<IWarehouseLocation>) ||
+  mongoose.model<IWarehouseLocation>('WarehouseLocation', WarehouseLocationSchema, 'warehouse_locations');
+
+// ─── WD (Warehouse → Darkstore) Transfer Request ─────────────────────────────
+
+export interface IWDTransferItem {
+  product_id: mongoose.Types.ObjectId;
+  product_name: string;
+  sku: string;
+  requested_qty: number;
+  approved_qty: number;
+  packed_qty: number;
+  received_qty: number;
+}
+
+export interface IWDTransferRequest extends Document {
+  transfer_id: string;
+  warehouse_id: mongoose.Types.ObjectId;
+  dark_store_id: string;
+  status: 'pending' | 'accepted' | 'rejected' | 'packed' | 'dispatched' | 'completed';
+  items: IWDTransferItem[];
+  requested_by: string;
+  accepted_by?: string;
+  dispatch_date?: Date;
+  driver_name?: string;
+  driver_phone?: string;
+  vehicle_no?: string;
+  notes?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const wdTransferItemSchema = new Schema<IWDTransferItem>(
+  {
+    product_id: { type: Schema.Types.ObjectId, ref: 'CustomerProduct' },
+    product_name: { type: String, default: '' },
+    sku: { type: String, default: '' },
+    requested_qty: { type: Number, default: 0, min: 0 },
+    approved_qty: { type: Number, default: 0, min: 0 },
+    packed_qty: { type: Number, default: 0, min: 0 },
+    received_qty: { type: Number, default: 0, min: 0 },
+  },
+  { _id: false },
+);
+
+const wdTransferRequestSchema = new Schema<IWDTransferRequest>(
+  {
+    transfer_id: { type: String, required: true, unique: true, index: true },
+    warehouse_id: { type: Schema.Types.ObjectId, ref: 'WarehouseLocation', required: true },
+    dark_store_id: { type: String, required: true, index: true },
+    status: {
+      type: String,
+      enum: ['pending', 'accepted', 'rejected', 'packed', 'dispatched', 'completed'],
+      default: 'pending',
+      index: true,
+    },
+    items: { type: [wdTransferItemSchema], default: [] },
+    requested_by: { type: String, default: '' },
+    accepted_by: { type: String },
+    dispatch_date: { type: Date },
+    driver_name: { type: String },
+    driver_phone: { type: String },
+    vehicle_no: { type: String },
+    notes: { type: String },
+  },
+  { timestamps: true, collection: 'wd_transfer_requests' },
+);
+
+wdTransferRequestSchema.index({ warehouse_id: 1, status: 1 });
+wdTransferRequestSchema.index({ dark_store_id: 1, status: 1 });
+
+export const WDTransferRequest =
+  (mongoose.models.WDTransferRequest as mongoose.Model<IWDTransferRequest>) ||
+  mongoose.model<IWDTransferRequest>('WDTransferRequest', wdTransferRequestSchema, 'wd_transfer_requests');
+
+// ─── WD Transfer Action Log ───────────────────────────────────────────────────
+
+export interface IWDTransferLog extends Document {
+  transfer_id: string;
+  action: 'created' | 'accepted' | 'rejected' | 'packed' | 'dispatched' | 'received' | 'completed';
+  performed_by: string;
+  note?: string;
+  snapshot?: Record<string, unknown>;
+  createdAt: Date;
+}
+
+const wdTransferLogSchema = new Schema<IWDTransferLog>(
+  {
+    transfer_id: { type: String, required: true, index: true },
+    action: {
+      type: String,
+      enum: ['created', 'accepted', 'rejected', 'packed', 'dispatched', 'received', 'completed'],
+      required: true,
+    },
+    performed_by: { type: String, default: 'system' },
+    note: { type: String },
+    snapshot: { type: Schema.Types.Mixed },
+  },
+  { timestamps: true, collection: 'wd_transfer_logs' },
+);
+
+export const WDTransferLog =
+  (mongoose.models.WDTransferLog as mongoose.Model<IWDTransferLog>) ||
+  mongoose.model<IWDTransferLog>('WDTransferLog', wdTransferLogSchema, 'wd_transfer_logs');

@@ -227,6 +227,13 @@ router.post('/logistics/orders/:id/cancel', ctrl.cancelLogisticsOrder);
 router.get('/logistics/orders/:id/tracking', ctrl.getLogisticsOrderTracking);
 router.post('/logistics/estimate', ctrl.getLogisticsEstimate);
 
+// ─── WD Transfer Requests (Darkstore → Warehouse) ─────────────────────────────
+router.post('/transfer-requests', ctrl.createWDTransferRequest);
+router.get('/transfer-requests', ctrl.getDarkstoreWDTransferRequests);
+router.get('/transfer-requests/:id', ctrl.getDarkstoreWDTransferRequestById);
+router.get('/transfer-requests/:id/logs', ctrl.getDarkstoreWDTransferLogs);
+router.post('/transfer-requests/:id/receive', ctrl.receiveWDTransferRequest);
+
 // ─── Pick Ops ─────────────────────────────────────────────────────────────────
 router.get('/pick-ops', ctrl.getPicklists);
 

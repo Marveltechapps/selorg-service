@@ -123,6 +123,14 @@ import {
   getInterWarehouseTransferItems,
   updateInterWarehouseTransferStatus,
   exportInterWarehouseTransfers,
+  // WD Transfer Requests (Warehouse → Darkstore)
+  getWDTransferRequests,
+  getWDTransferRequestById,
+  getWDTransferLogs,
+  acceptWDTransferRequest,
+  rejectWDTransferRequest,
+  packWDTransferRequest,
+  dispatchWDTransferRequest,
   // Utilities
   getZones,
   uploadSKUs,
@@ -316,6 +324,15 @@ router.get('/transfers/export', wh, exportInterWarehouseTransfers);
 router.get('/transfers/:id', wh, getInterWarehouseTransferDetails);
 router.get('/transfers/:id/items', wh, getInterWarehouseTransferItems);
 router.put('/transfers/:id/status', wh, updateInterWarehouseTransferStatus);
+
+// ─── WD Transfer Requests (Warehouse → Darkstore) ─────────────────────────────
+router.get('/darkstore-requests', wh, getWDTransferRequests);
+router.get('/darkstore-requests/:id', wh, getWDTransferRequestById);
+router.get('/darkstore-requests/:id/logs', wh, getWDTransferLogs);
+router.post('/darkstore-requests/:id/accept', wh, acceptWDTransferRequest);
+router.post('/darkstore-requests/:id/reject', wh, rejectWDTransferRequest);
+router.post('/darkstore-requests/:id/pack', wh, packWDTransferRequest);
+router.post('/darkstore-requests/:id/dispatch', wh, dispatchWDTransferRequest);
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 router.get('/utilities/zones', wh, getZones);
