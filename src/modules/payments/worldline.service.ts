@@ -24,6 +24,7 @@ import {
   resolvePaymentOutcome,
   verifyGatewayResponse,
   logWorldlineCallbackPayload,
+  normalizeWorldlineGatewayPayload,
   WORLDLINE_ERROR_INCOMPLETE_NORMALIZE,
   WORLDLINE_ERROR_HASH_MISMATCH_EMPTY_TPSL,
 } from './worldline.crypto';
@@ -262,6 +263,8 @@ export async function createSession(
   // Prefer client paymentMode; otherwise scope Paynimo to the order's instrument.
   // `digital` is also used for wallet_partial_worldline — do NOT force netBanking
   // or UPI disappears when the customer selected UPI for the online remainder.
+  // Web hosted checkout: always use `all`. Single-mode payloads frequently render
+  // an empty instrument list when the scheme isn't configured for that mode alone.
   const orderMethodType = String(
     (order as unknown as { paymentMethod?: { methodType?: string } }).paymentMethod?.methodType || '',
   )
@@ -275,7 +278,10 @@ export async function createSession(
         : orderMethodType === 'digital'
           ? 'all'
           : undefined;
-  const resolvedPaymentMode = canonicalizePaynimoPaymentMode(paymentMode || modeFromOrder);
+  const resolvedPaymentMode =
+    normalizedPlatform === 'web'
+      ? 'all'
+      : canonicalizePaynimoPaymentMode(paymentMode || modeFromOrder);
 
   const idempotencyKey = `worldline:${orderId}:${normalizedPlatform}:${attemptNo}`;
 
@@ -897,6 +903,35 @@ export async function completePayment(
   return { data: baseData };
 }
 
+/** Lightweight lookup for redirect routing — no status mutation. */
+export async function peekGatewayReturnContext(
+  response: unknown,
+): Promise<{ orderId?: string; txnId?: string; purpose?: string; checkoutOrigin?: string } | null> {
+  try {
+    const respObj = (response && typeof response === 'object' ? response : {}) as Record<string, unknown>;
+    const normalized = normalizeWorldlineGatewayPayload(response);
+    const txnId = String(
+      normalized.clnt_txn_ref ||
+        respObj.clnt_txn_ref ||
+        respObj.txnId ||
+        respObj.TXN_ID ||
+        respObj.clntTxnRef ||
+        '',
+    ).trim();
+    if (!txnId) return null;
+    const payment = await WorldlinePayment.findOne({ txnId }).lean();
+    if (!payment) return { txnId };
+    return {
+      txnId,
+      orderId: String(payment.orderId),
+      purpose: (payment as { purpose?: string }).purpose || 'order',
+      checkoutOrigin: (payment as { checkoutOrigin?: string }).checkoutOrigin || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Worldline can POST/GET to the merchant returnUrl after checkout.
  * This endpoint must not require customer auth — the gateway calls it directly.
@@ -914,9 +949,9 @@ export async function processGatewayReturn({
 
   logWorldlineCallbackPayload('processGatewayReturn', response);
   const respObj = (response && typeof response === 'object' ? response : {}) as Record<string, unknown>;
-  const normalizedLookup = respObj;
+  const normalizedLookup = normalizeWorldlineGatewayPayload(response);
   const txnId = String(
-    (normalizedLookup as Record<string, unknown>).clnt_txn_ref ||
+    normalizedLookup.clnt_txn_ref ||
       respObj.clnt_txn_ref ||
       respObj.txnId ||
       respObj.TXN_ID ||
@@ -1188,47 +1223,54 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
       }
     }
 
+    // Re-read after self-heal so walletCredited is current.
+    const freshWalletPayment =
+      ((await WorldlinePayment.findById(walletPayment._id).lean()) as unknown as PaymentDoc | null) || walletPayment;
+    const credited = !!(freshWalletPayment as unknown as { walletCredited?: boolean }).walletCredited;
+
     let walletUiState = 'WAITING_FOR_PAYMENT';
     let walletRecommendedAction = 'NONE';
-    const isExpired = walletPayment.sessionExpiresAt && new Date() > (walletPayment.sessionExpiresAt as unknown as Date);
+    const isExpired = freshWalletPayment.sessionExpiresAt && new Date() > (freshWalletPayment.sessionExpiresAt as unknown as Date);
 
-    if (walletPayment.status === 'success' && walletPayment.verificationError === 'none') {
+    // Credited wins over a later cancel/abort presentation — money already moved.
+    if (credited || (freshWalletPayment.status === 'success' && freshWalletPayment.verificationError === 'none')) {
       walletUiState = 'PAID';
       walletRecommendedAction = 'NONE';
-    } else if (walletPayment.status === 'pending') {
+    } else if (freshWalletPayment.status === 'pending') {
       walletUiState = 'PENDING_VERIFICATION';
       walletRecommendedAction = 'POLL_STATUS';
-    } else if (walletPayment.status === 'unknown') {
+    } else if (freshWalletPayment.status === 'unknown') {
       walletUiState = 'UNKNOWN';
       walletRecommendedAction = 'CONTACT_SUPPORT';
-    } else if (isTerminal(walletPayment.status) || isExpired) {
-      walletUiState = 'RETRY_AVAILABLE';
-      walletRecommendedAction = 'RETRY_PAYMENT';
-    } else if (walletPayment.status === 'created' || walletPayment.status === 'initiated') {
-      walletUiState = 'WAITING_FOR_PAYMENT';
-      walletRecommendedAction = 'OPEN_GATEWAY';
-    } else if (walletPayment.status === 'failed') {
+    } else if (freshWalletPayment.status === 'failed') {
       walletUiState = 'FAILED';
       walletRecommendedAction = 'RETRY_PAYMENT';
-    } else if (walletPayment.status === 'cancelled') {
+    } else if (freshWalletPayment.status === 'cancelled') {
       walletUiState = 'RETRY_AVAILABLE';
       walletRecommendedAction = 'RETRY_PAYMENT';
+    } else if (isTerminal(freshWalletPayment.status) || isExpired) {
+      walletUiState = 'RETRY_AVAILABLE';
+      walletRecommendedAction = 'RETRY_PAYMENT';
+    } else if (freshWalletPayment.status === 'created' || freshWalletPayment.status === 'initiated') {
+      walletUiState = 'WAITING_FOR_PAYMENT';
+      walletRecommendedAction = 'OPEN_GATEWAY';
     }
 
     return {
       data: {
         orderId: String(orderId),
-        orderPaymentStatus: walletPayment.status === 'success' && walletPayment.verificationError === 'none' ? 'paid' : 'pending',
+        orderPaymentStatus: credited || (freshWalletPayment.status === 'success' && freshWalletPayment.verificationError === 'none') ? 'paid' : 'pending',
         uiState: walletUiState,
         recommendedAction: walletRecommendedAction,
-        purpose: walletPayment.purpose || 'order',
-        walletCredited: !!(walletPayment as unknown as { walletCredited?: boolean }).walletCredited,
+        purpose: freshWalletPayment.purpose || 'order',
+        walletCredited: credited,
+        amountInr: freshWalletPayment.amountInr,
         latestPayment: {
-          txnId: walletPayment.txnId,
-          status: walletPayment.status,
-          statusCode: walletPayment.statusCode,
-          statusMessage: walletPayment.statusMessage,
-          verificationError: walletPayment.verificationError,
+          txnId: freshWalletPayment.txnId,
+          status: freshWalletPayment.status,
+          statusCode: freshWalletPayment.statusCode,
+          statusMessage: freshWalletPayment.statusMessage,
+          verificationError: freshWalletPayment.verificationError,
           isExpired: !!isExpired,
         },
       },

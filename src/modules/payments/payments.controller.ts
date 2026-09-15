@@ -284,6 +284,7 @@ export async function worldlineReturn(req: Request, res: Response): Promise<void
     const err = errorOf(result);
     if (err) {
       const presentation = inferWorldlineReturnPresentation(response, null, err);
+      // Always forward purpose when known so wallet top-ups never land on order UI.
       redirectToPaymentResultPage(res, {
         status: presentation.status,
         message: presentation.message || String(err),
@@ -308,6 +309,17 @@ export async function worldlineReturn(req: Request, res: Response): Promise<void
     });
   } catch (err) {
     logger.error('worldline return error', { error: (err as Error)?.message });
-    redirectToPaymentResultPage(res, { status: 'failed', message: 'We could not confirm your payment status right now. Please try again.' });
+    // Recover purpose when possible so wallet top-ups still redirect to /account/wallet.
+    // Do NOT re-run processGatewayReturn (may have partially applied updates).
+    const response = { ...(req.query || {}), ...(req.body || {}) } as Record<string, unknown>;
+    const recovered = await worldlineService.peekGatewayReturnContext(response).catch(() => null);
+    redirectToPaymentResultPage(res, {
+      status: 'failed',
+      message: 'We could not confirm your payment status right now. Please try again.',
+      orderId: recovered?.orderId,
+      txnId: recovered?.txnId,
+      purpose: recovered?.purpose,
+      checkoutOrigin: recovered?.checkoutOrigin,
+    });
   }
 }

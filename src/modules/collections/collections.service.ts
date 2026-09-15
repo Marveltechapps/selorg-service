@@ -1,12 +1,13 @@
 import mongoose from 'mongoose';
 import { Collection } from './collections.model';
 import { Product } from '../products/products.model';
+import { Category } from '../categories/categories.model';
 
 const PRODUCT_SELECT = {
   name: 1, images: 1, imageUrl: 1, thumbnailUrl: 1, cardImageUrl: 1,
   price: 1, originalPrice: 1, discount: 1, quantity: 1, size: 1, tag: 1,
   mrp: 1, taxPercent: 1, isSaleable: 1, stock: 1, stockQuantity: 1,
-  maxOrderLimit: 1, hierarchyCode: 1, sku: 1,
+  maxOrderLimit: 1, hierarchyCode: 1, sku: 1, categoryId: 1, subcategoryId: 1,
 };
 
 function applySort(products: any[], sortBy: string): any[] {
@@ -17,6 +18,33 @@ function applySort(products: any[], sortBy: string): any[] {
   else if (sortBy === 'name') arr.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   else if (sortBy === 'sortOrder') arr.sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
   return arr;
+}
+
+async function attachSubcategoryNames(products: any[]): Promise<any[]> {
+  const subIds = [
+    ...new Set(
+      products
+        .map((p) => (p.subcategoryId != null ? String(p.subcategoryId) : ''))
+        .filter(Boolean),
+    ),
+  ];
+  if (subIds.length === 0) return products;
+
+  const subs = await Category.find({ _id: { $in: subIds } })
+    .select('_id name')
+    .lean();
+  const nameById = new Map(subs.map((s) => [String(s._id), String(s.name || '')]));
+
+  return products.map((p) => {
+    const subcategoryId = p.subcategoryId != null ? String(p.subcategoryId) : '';
+    const subcategoryName = subcategoryId ? nameById.get(subcategoryId) || '' : '';
+    return {
+      ...p,
+      categoryId: p.categoryId != null ? String(p.categoryId) : undefined,
+      subcategoryId: subcategoryId || undefined,
+      subcategoryName: subcategoryName || undefined,
+    };
+  });
 }
 
 export async function resolveCollectionProducts(
@@ -65,7 +93,8 @@ export async function resolveCollectionProducts(
 
   const total = products.length;
   const start = (page - 1) * limit;
-  return { products: products.slice(start, start + limit), total };
+  const pageProducts = await attachSubcategoryNames(products.slice(start, start + limit));
+  return { products: pageProducts, total };
 }
 
 export async function getCollectionBySlug(slug: string, options: { page?: number; limit?: number; sort?: string } = {}) {

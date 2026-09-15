@@ -34,18 +34,18 @@ function normalizeAddressFields<T extends AddressFields>(fields: T): T {
   return { ...fields, line1: line1 || 'Address', city: city || 'Unknown' };
 }
 
-/** Merges geocoding results but keeps the user's typed house/floor in line1. */
+/**
+ * Merges geocoding results but keeps what the customer actually typed. The form collects
+ * house/floor (line1) and area (line2) explicitly, so geocoding may only fill blanks —
+ * appending the geocoded street into line2 used to overwrite the chosen area.
+ */
 function mergeWithEnrichment(body: AddressFields, enriched: AddressFields | null): AddressFields {
   if (!enriched) return normalizeAddressFields(body);
-  const userLine1 = (body.line1 != null ? String(body.line1) : '').trim();
   const merged = normalizeAddressFields({ ...body, ...enriched });
-  if (userLine1) {
-    merged.line1 = userLine1;
-    const geoStreet = (enriched.line1 != null ? String(enriched.line1) : '').trim();
-    if (geoStreet && geoStreet !== userLine1) {
-      merged.line2 = [merged.line2, geoStreet].map((s) => (s != null ? String(s) : '').trim()).filter(Boolean).join(', ');
-    }
-  }
+  const userLine1 = (body.line1 != null ? String(body.line1) : '').trim();
+  const userArea = (body.line2 != null ? String(body.line2) : '').trim();
+  if (userLine1) merged.line1 = userLine1;
+  if (userArea) merged.line2 = userArea;
   return merged;
 }
 
@@ -80,7 +80,7 @@ async function enrichWithGeocoding(body: AddressFields & { address?: string }): 
 
   if (hasLatLng && !hasAddress) {
     const geo = await reverseGeocode(Number(latitude), Number(longitude));
-    if (geo) return { line1: geo.line1, line2: geo.line2 || '', landmark: '', city: geo.city || city || '', state: geo.state || '', pincode: geo.pincode || '', latitude: Number(latitude), longitude: Number(longitude) };
+    if (geo) return { line1: geo.line1, line2: geo.line2 || '', landmark: landmark || '', city: geo.city || city || '', state: geo.state || '', pincode: geo.pincode || '', latitude: Number(latitude), longitude: Number(longitude) };
   }
 
   if (hasAddress && !hasLatLng && addressStr.trim()) {
@@ -88,9 +88,10 @@ async function enrichWithGeocoding(body: AddressFields & { address?: string }): 
     if (geo) return { line1: geo.line1 || line1 || '', line2: geo.line2 || line2 || '', landmark: landmark || '', city: geo.city || city || '', state: geo.state || state || '', pincode: geo.pincode || pincode || '', latitude: geo.latitude, longitude: geo.longitude };
   }
 
+  // Pin + typed fields: the customer's own values win, geocoding only backfills blanks.
   if (hasLatLng && hasAddress) {
     const geo = await reverseGeocode(Number(latitude), Number(longitude));
-    if (geo) return { line1: geo.line1 || line1 || '', line2: geo.line2 || line2 || '', landmark: landmark || '', city: geo.city || city || '', state: geo.state || state || '', pincode: geo.pincode || pincode || '', latitude: Number(latitude), longitude: Number(longitude) };
+    if (geo) return { line1: line1 || geo.line1 || '', line2: line2 || geo.line2 || '', landmark: landmark || '', city: city || geo.city || '', state: state || geo.state || '', pincode: pincode || geo.pincode || '', latitude: Number(latitude), longitude: Number(longitude) };
   }
 
   return null;

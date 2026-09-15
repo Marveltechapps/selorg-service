@@ -1296,10 +1296,62 @@ export async function adminUnlinkHHD(req: Request, res: Response, next: NextFunc
   try { res.json(ResponseFormatter.success({ pickerId: req.params.id, unlinked: true })); } catch (err) { next(err); }
 }
 
+/** Maps the dashboard's approve/reject vocabulary onto the stored status. */
+function parsePayoutDecision(body: unknown): 'verified' | 'rejected' | null {
+  const raw = String((body as { status?: unknown; decision?: unknown })?.status
+    ?? (body as { decision?: unknown })?.decision ?? '').toLowerCase();
+  if (raw === 'verified' || raw === 'approved' || raw === 'approve') return 'verified';
+  if (raw === 'rejected' || raw === 'reject') return 'rejected';
+  return null;
+}
+
+export async function adminListPayoutVerifications(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { status, search, page, limit } = req.query as Record<string, string>;
+    if (status && !['pending', 'verified', 'rejected'].includes(status)) {
+      res.status(400).json(ResponseFormatter.error('status must be pending, verified or rejected', 400));
+      return;
+    }
+    const result = await pickerService.listPayoutVerifications({
+      status: status as pickerService.PayoutMethodStatus | undefined,
+      search,
+      page: parseInt(page) || 1,
+      limit: parseInt(limit) || 50,
+    });
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
 export async function adminReviewBankAccount(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { status, rejectionReason } = req.body;
-    res.json(ResponseFormatter.success({ pickerId: req.params.id, accountId: req.params.accountId, status, rejectionReason }));
+    const decision = parsePayoutDecision(req.body);
+    if (!decision) { res.status(400).json(ResponseFormatter.error('status must be verified or rejected', 400)); return; }
+    const reviewedBy = req.user?.userId || 'system';
+    const result = await pickerService.reviewBankAccount(
+      req.params.id,
+      req.params.accountId,
+      decision,
+      reviewedBy,
+      req.body.rejectionReason || req.body.note,
+    );
+    if (!result) { res.status(404).json(ResponseFormatter.error('Bank account not found', 404)); return; }
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function adminReviewUpiPayout(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const decision = parsePayoutDecision(req.body);
+    if (!decision) { res.status(400).json(ResponseFormatter.error('status must be verified or rejected', 400)); return; }
+    const reviewedBy = req.user?.userId || 'system';
+    const result = await pickerService.reviewUpiPayout(
+      req.params.id,
+      decision,
+      reviewedBy,
+      req.body.rejectionReason || req.body.note,
+    );
+    if (!result) { res.status(404).json(ResponseFormatter.error('No UPI ID submitted for this picker', 404)); return; }
+    res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
 
