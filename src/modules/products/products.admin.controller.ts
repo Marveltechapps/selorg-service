@@ -254,7 +254,7 @@ export async function downloadTemplate(req: Request, res: Response, next: NextFu
 
 // Detects mastersheet metadata rows (rows 2-4: validation hints & repeated headers)
 // These rows have text like "Mandatory", "SKU Code", "Not Null, Unique" in the SKU Code column
-function isMetaRow(sku: string): boolean {
+export function isMetaRow(sku: string): boolean {
   if (!sku) return true;
   const lower = sku.toLowerCase();
   return (
@@ -365,7 +365,7 @@ function g(row: Record<string, unknown>, ...keys: string[]): unknown {
   return undefined;
 }
 
-function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
+export function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
   const num = (v: unknown) => (v !== '' && v !== undefined && v !== null && !Number.isNaN(Number(v)) ? Number(v) : undefined);
   const str = (v: unknown) => (v !== undefined && v !== '' && v !== null ? String(v).trim() : undefined);
   const bool = (v: unknown) => { const s = String(v ?? '').toLowerCase().trim(); return s === 'yes' || s === 'true' || s === '1' ? true : s === 'no' || s === 'false' || s === '0' ? false : undefined; };
