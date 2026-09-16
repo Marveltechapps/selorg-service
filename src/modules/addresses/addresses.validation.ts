@@ -3,7 +3,10 @@ import { z } from 'zod';
 export const createAddressSchema = z
   .object({
     label: z.string().trim().optional(),
-    line1: z.string().trim().optional(),
+    line1: z
+      .string({ required_error: 'Address line 1 is required' })
+      .trim()
+      .min(1, 'Address line 1 is required'),
     line2: z.string().trim().optional(),
     landmark: z.string().trim().optional(),
     city: z.string().trim().optional(),
