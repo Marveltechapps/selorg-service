@@ -31,7 +31,8 @@ interface AddressFields {
 function normalizeAddressFields<T extends AddressFields>(fields: T): T {
   const line1 = (fields.line1 != null ? String(fields.line1) : '').trim();
   const city = (fields.city != null ? String(fields.city) : '').trim();
-  return { ...fields, line1: line1 || 'Address', city: city || 'Unknown' };
+  // Do not invent a placeholder line1 — callers must supply a real street/house line.
+  return { ...fields, line1, city: city || 'Unknown' };
 }
 
 /**

@@ -1,3 +1,5 @@
+import mongoose from 'mongoose';
+import { AppError } from '../../utils/AppError';
 import * as productsRepo from './products.repository';
 import { mapEmbeddedVariants, enrichProductsWithVariants, pickImageFields, filterHierarchySiblingsForProductLine, normalizeImagesForClient, VariantRow } from './products.variants';
 import { normalizeDescriptionForClient } from './products.description';
@@ -8,9 +10,16 @@ import { Category } from '../categories/categories.model';
 type LeanProduct = Partial<IProduct> & { _id: unknown };
 
 export async function getProductDetail(id: string, storeId?: string | null) {
+  if (!id || !String(id).trim()) {
+    throw AppError.badRequest('Product id required');
+  }
+  if (!mongoose.Types.ObjectId.isValid(String(id))) {
+    throw AppError.badRequest('Invalid product id');
+  }
+
   const product = (await productsRepo.findProductDetailById(id)) as LeanProduct | null;
   if (!product) {
-    return { product: { _id: id, isActive: false }, variants: [], relatedProducts: [] };
+    throw AppError.notFound('Product', id);
   }
 
   let variants: VariantRow[] = [];

@@ -1,9 +1,19 @@
 import { z } from 'zod';
 
+/** Allow clearing email with "" / omit, but reject malformed non-empty values. */
+const optionalEmailField = z
+  .string()
+  .trim()
+  .optional()
+  .refine(
+    (val) => val === undefined || val === "" || z.string().email().safeParse(val).success,
+    { message: "Invalid email address" },
+  );
+
 export const updateProfileSchema = z
   .object({
     name: z.string().optional(),
-    email: z.string().optional(),
+    email: optionalEmailField,
     avatarUrl: z.string().optional(),
     profileImageUrl: z.string().optional(),
     phoneNumber: z.string().optional(),
@@ -12,7 +22,7 @@ export const updateProfileSchema = z
     savedCheckoutContact: z
       .object({
         fullName: z.string().optional(),
-        email: z.string().optional(),
+        email: optionalEmailField,
         phone: z.string().optional(),
       })
       .nullable()

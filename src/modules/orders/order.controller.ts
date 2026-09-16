@@ -150,7 +150,13 @@ export async function canCancel(req: Request, res: Response, next: NextFunction)
   try {
     const userId = requireCustomerId(req);
     const result = await ordersService.canCustomerCancel(userId, req.params.id);
-    res.status(200).json(ResponseFormatter.success(result));
+    // Expose both `allowed` (cancellation service) and `canCancel` (customer app contract).
+    res.status(200).json(
+      ResponseFormatter.success({
+        ...result,
+        canCancel: result.allowed,
+      }),
+    );
   } catch (err) {
     next(err);
   }
