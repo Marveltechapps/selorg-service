@@ -45,7 +45,8 @@ async function resolveDispatchBay(order: { dispatchBay?: string | null; orderNum
 
 /**
  * Straight-line hub→drop distance. Returns null when either end lacks
- * coordinates; unlike `dispatch.service.calculateDistance` this never falls back
+ * coordinates or the span exceeds the service radius (bad seed geo);
+ * unlike `dispatch.service.calculateDistance` this never falls back
  * to an address hash, because the figure is shown to the rider as a real distance.
  */
 function computeDistanceKm(
@@ -55,6 +56,18 @@ function computeDistanceKm(
   if (!hub || !hasCoords(hub.latitude, hub.longitude)) return null;
   if (!address || !hasCoords(address.latitude, address.longitude)) return null;
   const km = haversineKm(hub.latitude as number, hub.longitude as number, address.latitude as number, address.longitude as number);
+  const rounded = Math.round(km * 10) / 10;
+  // Out-of-market seed coords (e.g. Mountain View vs Adyar) produce ~14k km —
+  // treat as missing so payout/ETA stay sane.
+  if (rounded > pickerConfig.maxServiceDistanceKm) return null;
+  return rounded;
+}
+
+/** Drop persisted absurd distances from earlier accepts on bad coords. */
+function sanitizeDistanceKm(distanceKm: number | null | undefined): number | null {
+  if (distanceKm == null || !Number.isFinite(Number(distanceKm))) return null;
+  const km = Number(distanceKm);
+  if (km < 0 || km > pickerConfig.maxServiceDistanceKm) return null;
   return Math.round(km * 10) / 10;
 }
 
@@ -70,7 +83,12 @@ function computeEtaMinutes(distanceKm: number | null): number | null {
 export function computeRiderPayout(distanceKm: number | null): { total: number; base: number; distance: number } {
   const base = pickerConfig.payoutBase;
   const distance = Math.round((distanceKm ?? 0) * pickerConfig.payoutPerKm);
-  return { total: base + distance, base, distance };
+  const uncapped = base + distance;
+  const total = Math.min(uncapped, pickerConfig.maxOrderPayoutInr);
+  if (uncapped > total) {
+    logger.warn('[picker] payout capped by maxOrderPayoutInr', { uncapped, total, distanceKm });
+  }
+  return { total, base, distance: Math.max(0, total - base) };
 }
 
 /** `cod` when money is still owed at the door, otherwise `prepaid`. */
@@ -87,11 +105,30 @@ function codAmountOf(order: Pick<IOrder, 'paymentStatus' | 'paymentMethod' | 'to
   return Math.max(0, due);
 }
 
-/** `"SG-2048-A"` — the bag label `BagScreen` renders. */
-function bagCodeFor(order: { orderNumber?: string; bagCode?: string }): string {
-  if (order.bagCode) return order.bagCode;
-  const { raw } = orderDisplayNumbers(order.orderNumber);
-  return `SG-${raw}-A`;
+/** Real bag / pickup identifier only — never invent a label for the rider UI. */
+function bagCodeFor(order: { orderNumber?: string; bagCode?: string }): string | null {
+  const code = String(order.bagCode || '').trim();
+  return code || null;
+}
+
+/**
+ * Distance-based rider delivery fee (shown as payout on order cards).
+ * Ranges use the same base + per-km model as admin dispatch so list/accept/detail agree.
+ */
+export function computeDistanceBasedDeliveryFee(distanceKm: number | null): {
+  total: number;
+  base: number;
+  distance: number;
+  rangeLabel: string;
+} {
+  const payout = computeRiderPayout(distanceKm);
+  let rangeLabel = 'base';
+  if (distanceKm != null && Number.isFinite(distanceKm)) {
+    if (distanceKm <= 2) rangeLabel = '0-2km';
+    else if (distanceKm <= 5) rangeLabel = '2-5km';
+    else rangeLabel = '5km+';
+  }
+  return { ...payout, rangeLabel };
 }
 
 async function resolveHubForOrder(order: Pick<IOrder, 'offerHubKey'>): Promise<{
@@ -120,9 +157,13 @@ export interface AvailableOrderDto {
   id: string;
   num: string;
   raw: string;
+  /** Distance-based rider delivery fee (INR) — same value as payout. */
+  deliveryFee: number;
   payout: number;
   pickup: string;
+  pickupAddress: string | null;
   bay: string | null;
+  bagCode: string | null;
   deliver: string;
   distanceKm: number | null;
   distance: string | null;
@@ -137,19 +178,31 @@ export interface AvailableOrderDto {
   expiresAt: string | null;
 }
 
-async function toAvailableOrderDto(order: any, pickerId: string, hubName: string): Promise<AvailableOrderDto> {
+async function toAvailableOrderDto(
+  order: any,
+  pickerId: string,
+  hub: { name: string; address: string | null; latitude: number | null; longitude: number | null },
+): Promise<AvailableOrderDto> {
   const { num, raw } = orderDisplayNumbers(order.orderNumber, String(order._id));
-  const distanceKm = order.distanceKm ?? null;
-  const etaMinutes = order.etaMinutes ?? computeEtaMinutes(distanceKm);
+  const distanceKm =
+    sanitizeDistanceKm(order.distanceKm) ?? computeDistanceKm(hub, order.deliveryAddress);
+  const etaMinutes = distanceKm != null ? computeEtaMinutes(distanceKm) : null;
   const bay = await resolveDispatchBay(order);
+  const fee =
+    distanceKm != null && order.riderPayout != null
+      ? Math.round(order.riderPayout)
+      : Math.round(computeDistanceBasedDeliveryFee(distanceKm).total);
 
   return {
     id: String(order._id),
     num,
     raw,
-    payout: Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
-    pickup: hubName,
+    deliveryFee: fee,
+    payout: fee,
+    pickup: hub.name,
+    pickupAddress: hub.address,
     bay,
+    bagCode: bagCodeFor(order),
     deliver: formatAddressLine(order.deliveryAddress),
     distanceKm,
     distance: distanceDisplay(distanceKm),
@@ -163,6 +216,15 @@ async function toAvailableOrderDto(order: any, pickerId: string, hubName: string
     riderStage: order.riderStage || 'offered',
     expiresAt: order.offerExpiresAt ? new Date(order.offerExpiresAt).toISOString() : null,
   };
+}
+
+/** True when hub→drop (or rider GPS→drop) is within the offer radius. */
+function isWithinOfferRadius(
+  distanceKm: number | null,
+  radiusKm: number,
+): boolean {
+  if (distanceKm == null || !Number.isFinite(distanceKm)) return false;
+  return distanceKm <= radiusKm;
 }
 
 /**
@@ -187,7 +249,9 @@ export async function listAvailableOrders(
   params: { scope: 'available' | 'mine' | 'all'; page: number; limit: number },
 ): Promise<{ orders: AvailableOrderDto[]; total: number; page: number; limit: number; totalPages: number }> {
   const userId = new mongoose.Types.ObjectId(pickerId);
-  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode').lean()) as any;
+  const user = (await PickerUser.findById(pickerId)
+    .select('isOnline currentLocationId deliveryMode gpsLocation')
+    .lean()) as any;
   if (!user) throw AppError.notFound('Picker');
 
   // ObjectId / orphan hub refs must resolve to the same warehouseKey CustomerOrder.offerHubKey uses.
@@ -223,11 +287,10 @@ export async function listAvailableOrders(
   else if (params.scope === 'available') query = availableFilter;
   else query = { $or: [mineFilter, availableFilter] };
 
-  const skip = (params.page - 1) * params.limit;
-  const [rows, total, offeredAtHub, offeredAny] = await Promise.all([
-    // Own orders first so the active card is never paged out of view.
-    Order.find(query).sort({ pickerId: -1, isPriority: -1, createdAt: 1 }).skip(skip).limit(params.limit).lean(),
-    Order.countDocuments(query),
+  // Wider fetch then radius-filter offered rows (hub-scale volume; mine always kept).
+  const fetchLimit = Math.min(Math.max(params.limit * 5, 50), 200);
+  const [rows, offeredAtHub, offeredAny] = await Promise.all([
+    Order.find(query).sort({ pickerId: -1, isPriority: -1, createdAt: 1 }).limit(fetchLimit).lean(),
     Order.countDocuments(availableFilter),
     Order.countDocuments({
       pickerId: null,
@@ -236,6 +299,67 @@ export async function listAvailableOrders(
     }),
   ]);
 
+  const hubKeys = Array.from(new Set((rows as any[]).map((o) => o.offerHubKey).filter(Boolean)));
+  if (riderHubKey) hubKeys.push(riderHubKey);
+  const hubs = (await PickerWorkLocation.find({ warehouseKey: { $in: hubKeys } })
+    .select('warehouseKey name address coordinates')
+    .lean()) as Array<{
+    warehouseKey: string;
+    name: string;
+    address?: string;
+    coordinates?: { latitude?: number; longitude?: number };
+  }>;
+  const hubByKey = new Map(
+    hubs.map((h) => [
+      h.warehouseKey,
+      {
+        name: h.name,
+        address: h.address || null,
+        latitude: h.coordinates?.latitude ?? null,
+        longitude: h.coordinates?.longitude ?? null,
+      },
+    ]),
+  );
+
+  const offerRadiusKm = pickerConfig.orderOfferRadiusKm;
+  const riderGps = user.gpsLocation;
+  const hasRiderGps = hasCoords(riderGps?.latitude, riderGps?.longitude);
+
+  const radiusEligible = (rows as any[]).filter((order) => {
+    const isMine = String(order.pickerId || '') === pickerId;
+    if (isMine) return true;
+
+    const hub = hubByKey.get(order.offerHubKey) || {
+      name: 'Selorg Darkstore',
+      address: null,
+      latitude: null,
+      longitude: null,
+    };
+    const hubDropKm = computeDistanceKm(hub, order.deliveryAddress);
+    if (!isWithinOfferRadius(hubDropKm, offerRadiusKm)) return false;
+
+    // Live GPS: also require rider→drop within the same radius.
+    if (hasRiderGps) {
+      const drop = order.deliveryAddress;
+      if (!hasCoords(drop?.latitude, drop?.longitude)) return false;
+      const riderDropKm =
+        Math.round(
+          haversineKm(
+            riderGps.latitude as number,
+            riderGps.longitude as number,
+            drop.latitude as number,
+            drop.longitude as number,
+          ) * 10,
+        ) / 10;
+      if (!isWithinOfferRadius(riderDropKm, offerRadiusKm)) return false;
+    }
+    return true;
+  });
+
+  const total = radiusEligible.length;
+  const skip = (params.page - 1) * params.limit;
+  const pageRows = radiusEligible.slice(skip, skip + params.limit);
+
   logger.info('[rider-orders] listAvailableOrders', {
     pickerId,
     scope: params.scope,
@@ -243,20 +367,28 @@ export async function listAvailableOrders(
     currentLocationId: user.currentLocationId || null,
     riderHubKey,
     deliveryMode: user.deliveryMode || null,
+    offerRadiusKm,
+    hasRiderGps,
     hubClause: riderHubClause(riderHubKey),
-    returned: rows.length,
+    preRadius: (rows as any[]).length,
+    returned: pageRows.length,
     total,
     offeredMatchingRiderFilters: offeredAtHub,
     offeredAnyHubOrType: offeredAny,
   });
 
-  const hubKeys = Array.from(new Set((rows as any[]).map((o) => o.offerHubKey).filter(Boolean)));
-  const hubs = (await PickerWorkLocation.find({ warehouseKey: { $in: hubKeys } }).select('warehouseKey name').lean()) as Array<{ warehouseKey: string; name: string }>;
-  const hubNameByKey = new Map(hubs.map((h) => [h.warehouseKey, h.name]));
-
   const orders = await Promise.all(
-    (rows as any[]).map((order) =>
-      toAvailableOrderDto(order, pickerId, hubNameByKey.get(order.offerHubKey) || 'Selorg Darkstore'),
+    pageRows.map((order) =>
+      toAvailableOrderDto(
+        order,
+        pickerId,
+        hubByKey.get(order.offerHubKey) || {
+          name: 'Selorg Darkstore',
+          address: null,
+          latitude: null,
+          longitude: null,
+        },
+      ),
     ),
   );
 
@@ -287,15 +419,63 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
   const order = await loadOrderForRider(orderId, pickerId);
   const hub = await resolveHubForOrder(order);
 
-  const distanceKm = order.distanceKm ?? computeDistanceKm(hub, order.deliveryAddress);
-  const etaMinutes = order.etaMinutes ?? computeEtaMinutes(distanceKm);
+  const distanceKm =
+    sanitizeDistanceKm(order.distanceKm) ?? computeDistanceKm(hub, order.deliveryAddress);
+  const etaMinutes = computeEtaMinutes(distanceKm);
   const { num, raw } = orderDisplayNumbers(order.orderNumber, String(order._id));
 
-  const customer = (await mongoose.connection
-    .collection('customer_users')
-    .findOne({ _id: order.userId }, { projection: { name: 1, mobile: 1, phone: 1 } })) as any;
+  const [customer, rider] = await Promise.all([
+    mongoose.connection
+      .collection('customer_users')
+      .findOne({ _id: order.userId }, { projection: { name: 1, mobile: 1, phone: 1 } }) as Promise<any>,
+    PickerUser.findById(pickerId).select('gpsLocation').lean() as Promise<any>,
+  ]);
 
   const bay = await resolveDispatchBay(order);
+
+  const riderGps = rider?.gpsLocation;
+  let riderToPickup: {
+    distanceKm: number | null;
+    etaMinutes: number | null;
+    distance: string | null;
+    time: string | null;
+  } | null = null;
+
+  if (
+    hasCoords(riderGps?.latitude, riderGps?.longitude) &&
+    hasCoords(hub.latitude, hub.longitude)
+  ) {
+    const kmRaw = haversineKm(
+      riderGps.latitude as number,
+      riderGps.longitude as number,
+      hub.latitude as number,
+      hub.longitude as number,
+    );
+    const km = sanitizeDistanceKm(Math.round(kmRaw * 10) / 10);
+    const eta = computeEtaMinutes(km);
+    riderToPickup = {
+      distanceKm: km,
+      etaMinutes: eta,
+      distance: distanceDisplay(km),
+      time: durationDisplay(eta),
+    };
+  }
+
+  const pickupToCustomer = {
+    distanceKm,
+    etaMinutes,
+    distance: distanceDisplay(distanceKm),
+    time: durationDisplay(etaMinutes),
+  };
+
+  const totalDistanceKm =
+    riderToPickup?.distanceKm != null && distanceKm != null
+      ? Math.round((riderToPickup.distanceKm + distanceKm) * 10) / 10
+      : distanceKm;
+  const totalEtaMinutes =
+    riderToPickup?.etaMinutes != null && etaMinutes != null
+      ? riderToPickup.etaMinutes + etaMinutes
+      : etaMinutes;
 
   return {
     id: String(order._id),
@@ -308,7 +488,6 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
     items: (order.items || []).map((item: any) => ({
       id: String(item._id),
       name: item.productName || 'Item',
-      // `"2 bunches"` — quantity plus the pack size, as the manifest renders it.
       qty: [item.quantity, item.variantSize].filter(Boolean).join(' ').trim() || String(item.quantity ?? 1),
       quantity: item.quantity ?? 1,
       image: item.image || null,
@@ -334,11 +513,28 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
       latitude: order.deliveryAddress?.latitude ?? null,
       longitude: order.deliveryAddress?.longitude ?? null,
     },
-    payout: Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
+    payout: Math.round(
+      (distanceKm != null && order.riderPayout != null ? order.riderPayout : null) ||
+        computeDistanceBasedDeliveryFee(distanceKm).total,
+    ),
+    deliveryFee: Math.round(
+      (distanceKm != null && order.riderPayout != null ? order.riderPayout : null) ||
+        computeDistanceBasedDeliveryFee(distanceKm).total,
+    ),
     paymentMode: paymentModeOf(order),
     codAmount: codAmountOf(order),
     distanceKm,
     etaMinutes,
+    distanceAvailable: distanceKm != null,
+    etaAvailable: etaMinutes != null,
+    riderToPickup,
+    pickupToCustomer,
+    totalRoute: {
+      distanceKm: totalDistanceKm,
+      etaMinutes: totalEtaMinutes,
+      distance: distanceDisplay(totalDistanceKm),
+      time: durationDisplay(totalEtaMinutes),
+    },
   };
 }
 
@@ -361,6 +557,20 @@ export interface OrderStatusResultDto {
   riderStage: string;
   status: string;
   updatedAt: string;
+  num?: string;
+  raw?: string;
+  payout?: number;
+  deliveryFee?: number;
+  distanceKm?: number | null;
+  bay?: string | null;
+  bagCode?: string | null;
+  pickup?: {
+    name: string;
+    address: string | null;
+    latitude: number | null;
+    longitude: number | null;
+  };
+  deliver?: string;
   cancellation?: { reason: string | null; note: string | null; reassigned: boolean };
 }
 
@@ -390,19 +600,22 @@ export async function updateOrderStatus(
 async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStatusResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
 
-  const user = (await PickerUser.findById(pickerId).select('isOnline status currentLocationId').lean()) as any;
+  const user = (await PickerUser.findById(pickerId)
+    .select('isOnline status currentLocationId gpsLocation')
+    .lean()) as any;
   if (!user?.isOnline) throw new AppError('Go online before accepting orders.', 403, 'RIDER_OFFLINE');
 
-  const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey distanceKm deliveryAddress').lean();
+  const existing = await Order.findById(orderId)
+    .select('pickerId riderStage status orderNumber offerHubKey distanceKm deliveryAddress bagCode dispatchBay')
+    .lean();
   if (!existing) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   if ((existing as any).status === 'cancelled') {
     throw new AppError('This order has been cancelled', 409, 'ORDER_CANCELLED');
   }
 
   if (String((existing as any).pickerId || '') === pickerId) {
-    // Idempotent replay of the Accept tap.
-    const order = await Order.findById(orderId);
-    return { id: orderId, riderStage: order!.riderStage || 'accepted', status: order!.status, updatedAt: new Date(order!.updatedAt).toISOString() };
+    // Idempotent replay of the Accept tap — return full pickup payload.
+    return buildAcceptResult(orderId, pickerId);
   }
   if ((existing as any).pickerId) throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
   if ((existing as any).riderStage !== 'offered') {
@@ -418,9 +631,54 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   }
 
   const hub = await resolveHubForOrder(existing as any);
-  const distanceKm = (existing as any).distanceKm ?? computeDistanceKm(hub, (existing as any).deliveryAddress);
-  const payout = computeRiderPayout(distanceKm);
+  const distanceKm =
+    sanitizeDistanceKm((existing as any).distanceKm) ??
+    computeDistanceKm(hub, (existing as any).deliveryAddress);
+
+  const offerRadiusKm = pickerConfig.orderOfferRadiusKm;
+  if (!isWithinOfferRadius(distanceKm, offerRadiusKm)) {
+    throw new AppError(
+      `This order is outside the ${offerRadiusKm} km delivery radius.`,
+      403,
+      'ORDER_OUT_OF_RADIUS',
+    );
+  }
+  if (hasCoords(user.gpsLocation?.latitude, user.gpsLocation?.longitude)) {
+    const drop = (existing as any).deliveryAddress;
+    if (hasCoords(drop?.latitude, drop?.longitude)) {
+      const riderDropKm =
+        Math.round(
+          haversineKm(
+            user.gpsLocation.latitude as number,
+            user.gpsLocation.longitude as number,
+            drop.latitude as number,
+            drop.longitude as number,
+          ) * 10,
+        ) / 10;
+      if (!isWithinOfferRadius(riderDropKm, offerRadiusKm)) {
+        throw new AppError(
+          `This order is outside the ${offerRadiusKm} km delivery radius from your location.`,
+          403,
+          'ORDER_OUT_OF_RADIUS',
+        );
+      }
+    }
+  }
+
+  if (distanceKm == null) {
+    logger.warn('[picker] acceptOrder: distance unavailable — using base payout only', {
+      orderId,
+      pickerId,
+      offerHubKey: (existing as any).offerHubKey ?? null,
+      hubLat: hub.latitude,
+      hubLng: hub.longitude,
+      dropLat: (existing as any).deliveryAddress?.latitude ?? null,
+      dropLng: (existing as any).deliveryAddress?.longitude ?? null,
+    });
+  }
+  const payout = computeDistanceBasedDeliveryFee(distanceKm);
   const acceptedAt = new Date();
+  const realBagCode = bagCodeFor(existing as any);
 
   const claimed = await Order.findOneAndUpdate(
     { _id: orderId, pickerId: null, riderStage: 'offered', status: { $in: OFFERABLE_ORDER_STATUSES } },
@@ -435,7 +693,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
         riderEarningBreakdown: { base: payout.base, distance: payout.distance },
         ...(distanceKm != null ? { distanceKm, etaMinutes: computeEtaMinutes(distanceKm) } : {}),
         ...(hub.key ? { offerHubKey: hub.key } : {}),
-        bagCode: bagCodeFor(existing as any),
+        ...(realBagCode ? { bagCode: realBagCode } : {}),
       },
       // `status` is deliberately untouched: acceptance is not a customer-visible
       // milestone, but the timeline records it for the ops feed.
@@ -449,11 +707,46 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   await PickerUser.updateOne({ _id: userId }, { $set: { activeOrderId: String(claimed._id) } });
   void fulfillment.notifyRiderAccepted(claimed);
 
+  return buildAcceptResult(String(claimed._id), pickerId, claimed);
+}
+
+async function buildAcceptResult(
+  orderId: string,
+  pickerId: string,
+  claimed?: any,
+): Promise<OrderStatusResultDto> {
+  const order = claimed || (await Order.findById(orderId));
+  if (!order) {
+    return { id: orderId, riderStage: 'accepted', status: 'confirmed', updatedAt: new Date().toISOString() };
+  }
+  const hub = await resolveHubForOrder(order);
+  const bay = await resolveDispatchBay(order);
+  const distanceKm =
+    sanitizeDistanceKm(order.distanceKm) ?? computeDistanceKm(hub, order.deliveryAddress);
+  const fee = Math.round(
+    (distanceKm != null && order.riderPayout != null ? order.riderPayout : null) ||
+      computeDistanceBasedDeliveryFee(distanceKm).total,
+  );
+  const { num, raw } = orderDisplayNumbers(order.orderNumber, String(order._id));
   return {
-    id: String(claimed._id),
-    riderStage: 'accepted',
-    status: claimed.status,
-    updatedAt: new Date(claimed.updatedAt).toISOString(),
+    id: String(order._id),
+    riderStage: order.riderStage || 'accepted',
+    status: order.status,
+    updatedAt: new Date(order.updatedAt).toISOString(),
+    num,
+    raw,
+    payout: fee,
+    deliveryFee: fee,
+    distanceKm,
+    bay,
+    bagCode: bagCodeFor(order),
+    pickup: {
+      name: hub.name,
+      address: hub.address,
+      latitude: hub.latitude,
+      longitude: hub.longitude,
+    },
+    deliver: formatAddressLine(order.deliveryAddress),
   };
 }
 
@@ -766,7 +1059,7 @@ async function buildCompletionSummary(order: any, pickerId: string, codCollected
     summary: {
       payout: Math.round(order.riderPayout || 0),
       tripMinutes: acceptedAt ? Math.max(1, Math.round((deliveredAt.getTime() - acceptedAt.getTime()) / 60000)) : null,
-      distanceKm: order.distanceKm ?? null,
+      distanceKm: sanitizeDistanceKm(order.distanceKm),
       tripsToday,
     },
     cash: { collected: codCollected, cashInHand },
@@ -783,8 +1076,35 @@ export async function trackLocation(
     recordedAt?: Date; orderId?: string; batchId?: string; batteryLevel?: number;
   },
 ): Promise<{ tracked: boolean; recordedAt: string; nextPingSeconds: number }> {
+  const lat = Number(input.latitude);
+  const lng = Number(input.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    throw new AppError('Invalid latitude/longitude.', 400, 'INVALID_COORDINATES');
+  }
+  if (lat === 0 && lng === 0) {
+    throw new AppError('Invalid latitude/longitude.', 400, 'INVALID_COORDINATES');
+  }
+
   const userId = new mongoose.Types.ObjectId(pickerId);
-  const user = (await PickerUser.findById(pickerId).select('preferences').lean()) as any;
+  const user = (await PickerUser.findById(pickerId)
+    .select('preferences status currentLocationId')
+    .lean()) as any;
+
+  if (!user) {
+    throw new AppError('User not found.', 401, 'AUTH_USER_NOT_FOUND');
+  }
+
+  const status = String(user.status || '').toUpperCase();
+  if (status === 'SUSPENDED' || status === 'BLOCKED' || status === 'INACTIVE' || status === 'REJECTED') {
+    throw new AppError('Location tracking is not allowed for this account.', 403, 'TRACKING_NOT_ALLOWED');
+  }
+  if (status === 'PENDING' || status === 'DELETION_PENDING') {
+    throw new AppError(
+      'Complete onboarding and get approved before sharing live location.',
+      403,
+      'TRACKING_NOT_ALLOWED',
+    );
+  }
 
   // The Privacy Policy promises the Settings toggle actually stops tracking.
   if (user?.preferences?.locationSharing === false) {
@@ -793,16 +1113,19 @@ export async function trackLocation(
 
   const recordedAt = input.recordedAt ? new Date(input.recordedAt) : new Date();
 
+  // Missing hub is allowed — GPS still updates; orders stay gated elsewhere.
   await Promise.all([
     PickerLocationPing.create({
       pickerId: userId,
-      latitude: input.latitude,
-      longitude: input.longitude,
+      latitude: lat,
+      longitude: lng,
       accuracy: input.accuracy,
       speed: input.speed,
       heading: input.heading,
       batteryLevel: input.batteryLevel,
-      orderId: input.orderId ? new mongoose.Types.ObjectId(input.orderId) : null,
+      orderId: input.orderId && mongoose.isValidObjectId(input.orderId)
+        ? new mongoose.Types.ObjectId(input.orderId)
+        : null,
       batchId: input.batchId || null,
       recordedAt,
     }),
@@ -810,7 +1133,7 @@ export async function trackLocation(
       { _id: userId },
       {
         $set: {
-          gpsLocation: { latitude: input.latitude, longitude: input.longitude, timestamp: recordedAt },
+          gpsLocation: { latitude: lat, longitude: lng, timestamp: recordedAt },
           lastSeenAt: recordedAt,
           ...(input.batteryLevel != null ? { batteryLevel: input.batteryLevel } : {}),
         },
@@ -875,9 +1198,13 @@ export async function listDeliveryHistory(
       time: relativeDateTimeDisplay(at, now),
       addr: formatAddressLine(order.deliveryAddress),
       items: Array.isArray(order.items) ? order.items.length : 0,
-      dist: distanceDisplay(order.distanceKm ?? null),
-      distanceKm: order.distanceKm ?? null,
-      payout: Math.round(order.riderPayout || 0),
+      dist: distanceDisplay(sanitizeDistanceKm(order.distanceKm)),
+      distanceKm: sanitizeDistanceKm(order.distanceKm),
+      payout: Math.round(
+        sanitizeDistanceKm(order.distanceKm) != null
+          ? (order.riderPayout || 0)
+          : computeRiderPayout(null).total,
+      ),
       type: order.deliveryType === 'bulk' ? 'bulk' : 'standard',
       batchId: order.bulkBatchId || null,
       status: order.deliveryFailedAt ? 'failed' : order.riderStage === 'delivered' ? 'delivered' : 'cancelled',

@@ -59,6 +59,16 @@ export async function ensureOperationalHubs(): Promise<void> {
     { $setOnInsert: ADYAR_HUB },
     { upsert: true },
   );
+
+  // Soft-deactivate legacy Bangalore demo hubs seeded by older defaults.
+  // Records are kept; they no longer appear in active work-location lists.
+  await PickerWorkLocation.updateMany(
+    {
+      warehouseKey: { $in: ['kor', 'hsr', 'ind'] },
+      isActive: { $ne: false },
+    },
+    { $set: { isActive: false } },
+  );
 }
 
 /**

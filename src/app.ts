@@ -215,13 +215,16 @@ export function createApp() {
   app.use('/api/v1/admin/support-chat', supportChatAdminRoutes);
   app.use('/api/v1/hhd', hhdRoutes);
   if (!appConfig.isProduction) {
-    // Temporary local diagnostics for order → rider handoff debugging.
+    // Diagnostics require admin JWT — never expose unauthenticated order/rider dumps
+    // or setOnline on shared staging hosts.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { diagOrderFlowRouter } = require('./routes/diag-order-flow');
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { diagHubRouter } = require('./routes/diag-hubs');
-    app.use('/api/v1/diag', diagOrderFlowRouter);
-    app.use('/api/v1/diag', diagHubRouter);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { authenticateAdmin } = require('./middleware/auth.middleware');
+    app.use('/api/v1/diag', authenticateAdmin, diagOrderFlowRouter);
+    app.use('/api/v1/diag', authenticateAdmin, diagHubRouter);
   }
   app.use('/api/v1/logistics', logisticsRoutes);
   app.use('/api/v1/customer/bootstrap', bootstrapRoutes);

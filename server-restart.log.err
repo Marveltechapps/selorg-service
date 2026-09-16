@@ -1,0 +1,42 @@
+(node:1692) Warning: NodeVersionSupportWarning: The AWS SDK for JavaScript (v3)
+versions published after the first week of January 2027
+will require node >=22. You are running node v20.20.2.
+
+To continue receiving updates to AWS services, bug fixes,
+and security updates please upgrade to node >=22.
+
+More information can be found at: https://a.co/c895JFp
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:1692) [MONGOOSE] Warning: `errors` is a reserved schema pathname and may break some functionality. You are allowed to use it, but use at your own risk. To disable this warning pass `suppressReservedKeysWarning` as a schema option.
+[ERROR] {
+  timestamp: '2026-09-15T12:33:50.976Z',
+  url: '/api/v1/picker/bulk/batch',
+  method: 'GET',
+  statusCode: 404,
+  message: 'No active bulk batch assigned.',
+  userId: '6a98041ad63c3d2d2d198c49',
+  details: undefined,
+  stack: 'AppError: No active bulk batch assigned.\n' +
+    '    at loadActiveBatch (C:\\Users\\lmbac\\Desktop\\Selorg V1.3\\selorg-service\\dist\\modules\\picker\\picker.bulk.service.js:160:11)\n' +
+    '    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)\n' +
+    '    at async Object.getCurrentBatch (C:\\Users\\lmbac\\Desktop\\Selorg V1.3\\selorg-service\\dist\\modules\\picker\\picker.bulk.service.js:278:19)\n' +
+    '    at async getBulkBatch (C:\\Users\\lmbac\\Desktop\\Selorg V1.3\\selorg-service\\dist\\modules\\picker\\picker.controller.js:1671:55)',
+  name: 'AppError',
+  isDevelopment: true
+}
+[ERROR] {
+  timestamp: '2026-09-15T12:34:07.128Z',
+  url: '/api/v1/picker/shifts/go-online',
+  method: 'POST',
+  statusCode: 403,
+  message: 'You are too far from Adyar Darkstore to start your shift.',
+  userId: '6a98041ad63c3d2d2d198c49',
+  details: { distanceKm: 13942.8, allowedRadiusMetres: 250 },
+  stack: 'AppError: You are too far from Adyar Darkstore to start your shift.\n' +
+    '    at assertWithinGeofence (C:\\Users\\lmbac\\Desktop\\Selorg V1.3\\selorg-service\\dist\\modules\\picker\\picker.shift.service.js:355:15)\n' +
+    '    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)\n' +
+    '    at async Object.goOnline (C:\\Users\\lmbac\\Desktop\\Selorg V1.3\\selorg-service\\dist\\modules\\picker\\picker.shift.service.js:486:5)\n' +
+    '    at async goOnline (C:\\Users\\lmbac\\Desktop\\Selorg V1.3\\selorg-service\\dist\\modules\\picker\\picker.controller.js:424:24)',
+  name: 'AppError',
+  isDevelopment: true
+}

@@ -32,6 +32,7 @@ export interface RiderProfileDto {
   phone: string | null;
   photoUrl: string | null;
   status: ReturnType<typeof toApiAccountStatus>;
+  isOnline: boolean;
   vehicle: { type: string | null; registrationNumber: string | null; label: string | null };
   deliveryMode: 'standard' | 'bulk';
   hub: { id: string | null; name: string | null };
@@ -102,6 +103,7 @@ export async function getRiderProfile(pickerId: string): Promise<RiderProfileDto
     phone: user.phoneIsPlaceholder ? null : user.phone || null,
     photoUrl: user.photoUri || null,
     status: toApiAccountStatus(user.status),
+    isOnline: Boolean(user.isOnline),
     vehicle: {
       type: user.vehicleType || null,
       registrationNumber: user.vehicleRegistrationNumber || null,
@@ -200,42 +202,21 @@ const DEFAULT_DARKSTORES: Array<{
   geofenceRadius: number;
   dispatchBays: number;
 }> = [
+  // Chennai operational hub only — do not seed Bangalore demo hubs (kor/hsr/ind).
   {
-    warehouseKey: 'kor',
-    name: 'Koramangala Darkstore',
-    address: '80 Feet Rd, 4th Block, Koramangala',
+    warehouseKey: 'DS-Adyar-01',
+    name: 'Adyar Darkstore',
+    address: 'Lattice Bridge Road, Adyar, Chennai',
     type: 'darkstore',
     isActive: true,
-    coordinates: { latitude: 12.9352, longitude: 77.6245 },
-    geo: { type: 'Point', coordinates: [77.6245, 12.9352] },
-    geofenceRadius: 200,
-    dispatchBays: 6,
-  },
-  {
-    warehouseKey: 'hsr',
-    name: 'HSR Layout Darkstore',
-    address: '27th Main, Sector 2, HSR Layout',
-    type: 'darkstore',
-    isActive: true,
-    coordinates: { latitude: 12.9116, longitude: 77.6473 },
-    geo: { type: 'Point', coordinates: [77.6473, 12.9116] },
-    geofenceRadius: 200,
-    dispatchBays: 4,
-  },
-  {
-    warehouseKey: 'ind',
-    name: 'Indiranagar Darkstore',
-    address: '100 Feet Rd, Indiranagar',
-    type: 'darkstore',
-    isActive: true,
-    coordinates: { latitude: 12.9784, longitude: 77.6408 },
-    geo: { type: 'Point', coordinates: [77.6408, 12.9784] },
-    geofenceRadius: 200,
-    dispatchBays: 5,
+    coordinates: { latitude: 13.0067, longitude: 80.2206 },
+    geo: { type: 'Point', coordinates: [80.2206, 13.0067] },
+    geofenceRadius: 250,
+    dispatchBays: 8,
   },
 ];
 
-/** Bootstraps Bangalore darkstores when the collection is empty (local/dev), and always ensures Adyar. */
+/** Bootstraps the Chennai Adyar hub when the collection is empty (local/dev). */
 async function ensureDefaultHubs(): Promise<void> {
   const count = await PickerWorkLocation.countDocuments();
   if (count === 0) {

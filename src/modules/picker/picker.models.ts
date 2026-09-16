@@ -184,7 +184,15 @@ const PickerUserSchema = new Schema<IPickerUser>(
     name: { type: String },
     age: { type: Number },
     dob: { type: Date },
-    gender: { type: String, enum: ['male', 'female', 'other'] },
+    // Apps send title-case ("Male"); store lowercase so enum + OTP save() succeed.
+    gender: {
+      type: String,
+      enum: ['male', 'female', 'other'],
+      set: (value: unknown) => {
+        if (value == null || value === '') return undefined;
+        return String(value).trim().toLowerCase();
+      },
+    },
     photoUri: { type: String },
     altPhone: { type: String },
     address: { type: String, maxlength: 250 },
@@ -260,6 +268,19 @@ const PickerUserSchema = new Schema<IPickerUser>(
   },
   { timestamps: true, collection: 'picker_users' },
 );
+
+/** Coerce legacy title-case gender before enum validation (runs before save). */
+PickerUserSchema.pre('validate', function coerceGender(next) {
+  const raw = (this as IPickerUser).gender;
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'male' || normalized === 'female' || normalized === 'other') {
+      (this as IPickerUser).gender = normalized;
+    }
+  }
+  next();
+});
+
 PickerUserSchema.index({ status: 1 });
 PickerUserSchema.index({ lastSeenAt: -1 });
 // Email login looks accounts up by address. Non-unique: legacy rows may share one.

@@ -58,20 +58,20 @@ diagHubRouter.post('/normalize-rider-hub', async (req: Request, res: Response) =
     return;
   }
   const next = await normalizeRiderHubKey(pickerId, (before as any).currentLocationId);
+  // setOnline is intentionally removed — riders must go online via authenticated
+  // /picker/shifts/go-online or /picker/shifts/start, not via diagnostics.
   if (req.body?.setOnline === true) {
-    await PickerUser.updateOne(
-      { _id: new mongoose.Types.ObjectId(pickerId) },
-      { $set: { isOnline: true, onlineSince: new Date() } },
+    res.status(403).json(
+      ResponseFormatter.error(
+        'setOnline is disabled on diagnostic endpoints. Use POST /api/v1/picker/shifts/go-online.',
+        403,
+        null,
+        { appCode: 'DIAG_SET_ONLINE_DISABLED' },
+      ),
     );
+    return;
   }
   const after = await PickerUser.findById(pickerId).select('currentLocationId isOnline').lean();
-  const { listAvailableOrders } = await import('../modules/picker/picker.order.service');
-  let preview: unknown = null;
-  try {
-    preview = await listAvailableOrders(pickerId, { scope: 'all', page: 1, limit: 20 });
-  } catch (err) {
-    preview = { error: (err as Error).message };
-  }
   res.json(
     ResponseFormatter.success({
       pickerId,
@@ -80,7 +80,6 @@ diagHubRouter.post('/normalize-rider-hub', async (req: Request, res: Response) =
       after: (after as any)?.currentLocationId ?? null,
       resolved: next,
       isOnline: Boolean((after as any)?.isOnline),
-      availablePreview: preview,
     }),
   );
 });

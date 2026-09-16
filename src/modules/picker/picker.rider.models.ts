@@ -380,6 +380,50 @@ export const PickerLocationPing =
   (mongoose.models.PickerLocationPing as mongoose.Model<IPickerLocationPing>) ||
   mongoose.model<IPickerLocationPing>('PickerLocationPing', PickerLocationPingSchema);
 
+// ─── Online session (24h shiftless presence) ──────────────────────────────────
+
+export const ONLINE_SESSION_STATUSES = ['active', 'ended', 'stale'] as const;
+export type OnlineSessionStatus = (typeof ONLINE_SESSION_STATUSES)[number];
+
+export interface IPickerOnlineSession extends Document {
+  pickerId: mongoose.Types.ObjectId;
+  hubKey: string;
+  status: OnlineSessionStatus;
+  startedAt: Date;
+  endedAt?: Date | null;
+  endReason?: 'manual' | 'stale' | 'logout' | 'shift_end' | null;
+  lastHeartbeatAt: Date;
+  lastLocation?: { latitude: number; longitude: number; timestamp?: Date } | null;
+  deviceInfo?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const PickerOnlineSessionSchema = new Schema<IPickerOnlineSession>(
+  {
+    pickerId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, index: true },
+    hubKey: { type: String, required: true, index: true },
+    status: { type: String, enum: ONLINE_SESSION_STATUSES, default: 'active', index: true },
+    startedAt: { type: Date, required: true, default: Date.now },
+    endedAt: { type: Date, default: null },
+    endReason: { type: String, enum: ['manual', 'stale', 'logout', 'shift_end', null], default: null },
+    lastHeartbeatAt: { type: Date, required: true, default: Date.now },
+    lastLocation: {
+      latitude: { type: Number },
+      longitude: { type: Number },
+      timestamp: { type: Date },
+    },
+    deviceInfo: { type: String, default: null },
+  },
+  { timestamps: true, collection: 'picker_online_sessions' },
+);
+PickerOnlineSessionSchema.index({ pickerId: 1, status: 1 });
+PickerOnlineSessionSchema.index({ status: 1, lastHeartbeatAt: 1 });
+
+export const PickerOnlineSession =
+  (mongoose.models.PickerOnlineSession as mongoose.Model<IPickerOnlineSession>) ||
+  mongoose.model<IPickerOnlineSession>('PickerOnlineSession', PickerOnlineSessionSchema);
+
 // ─── Push Token ───────────────────────────────────────────────────────────────
 
 export interface IPickerPushToken extends Document {

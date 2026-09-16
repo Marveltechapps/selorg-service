@@ -53,6 +53,17 @@ async function bootstrap() {
       });
       logEmailProviderStatus();
       warmSmtpConnection().catch(() => undefined);
+      // Presence timeout: clear stale ONLINE without interrupting active deliveries.
+      void import('./modules/picker/picker.config').then(({ pickerConfig }) => {
+        const intervalMs = Math.max(60_000, Math.floor(pickerConfig.onlineStaleMinutes * 30_000));
+        setInterval(() => {
+          void import('./modules/picker/picker.shift.service')
+            .then(({ sweepStaleOnlineSessions }) => sweepStaleOnlineSessions())
+            .catch((err) =>
+              logger.warn('[picker] stale online sweep failed', { error: (err as Error).message }),
+            );
+        }, intervalMs).unref?.();
+      });
     })
     .on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {

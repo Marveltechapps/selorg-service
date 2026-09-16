@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 import { PickerUser, type PickerLanguage } from './picker.models';
 import {
-  PickerPushToken, PickerCancelReason, DEFAULT_CANCEL_REASONS,
+  PickerPushToken, PickerCancelReason, DEFAULT_CANCEL_REASONS, PickerOnlineSession,
 } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
 import { pickerConfig, PICKER_LANGUAGE_CATALOG } from './picker.config';
@@ -489,10 +489,17 @@ export async function getLegalConfig() {
 
 export async function postHeartbeat(pickerId: string, batteryLevel?: number) {
   const now = new Date();
-  await PickerUser.updateOne(
-    { _id: pickerId },
-    { $set: { lastSeenAt: now, ...(batteryLevel != null ? { batteryLevel } : {}) } },
-  );
+  const userId = new mongoose.Types.ObjectId(pickerId);
+  await Promise.all([
+    PickerUser.updateOne(
+      { _id: userId },
+      { $set: { lastSeenAt: now, ...(batteryLevel != null ? { batteryLevel } : {}) } },
+    ),
+    PickerOnlineSession.updateOne(
+      { pickerId: userId, status: 'active' },
+      { $set: { lastHeartbeatAt: now } },
+    ),
+  ]);
   return { ok: true, ts: now.toISOString() };
 }
 

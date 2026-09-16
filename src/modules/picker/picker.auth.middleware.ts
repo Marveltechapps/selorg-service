@@ -69,7 +69,10 @@ async function authenticatePickerInner(
       return;
     }
 
-    if (decoded.sid && user.sessionToken && decoded.sid !== user.sessionToken) {
+    // Logout clears sessionToken to null. Tokens without a matching live sid
+    // must be rejected — previously `sessionToken == null` skipped this check
+    // and left the old JWT usable until expiry.
+    if (!decoded.sid || !user.sessionToken || decoded.sid !== user.sessionToken) {
       sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
       return;
     }

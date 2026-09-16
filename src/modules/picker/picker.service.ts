@@ -22,10 +22,13 @@ export async function updateProfile(userId: string, updates: Record<string, unkn
   ];
   const safe = Object.fromEntries(Object.entries(updates).filter(([k]) => allowed.includes(k)));
   if (typeof updates.photoUrl === 'string' && !safe.photoUri) safe.photoUri = updates.photoUrl;
+  if (typeof safe.gender === 'string') {
+    safe.gender = safe.gender.trim().toLowerCase();
+  }
   if (typeof safe.vehicleType === 'string') {
     safe.deliveryMode = deriveDeliveryMode(safe.vehicleType as string);
   }
-  return PickerUser.findByIdAndUpdate(userId, safe, { new: true }).lean();
+  return PickerUser.findByIdAndUpdate(userId, safe, { new: true, runValidators: true }).lean();
 }
 
 /** Credits a completed delivery onto the rider's payout wallet. */

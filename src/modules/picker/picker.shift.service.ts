@@ -1,13 +1,15 @@
 import mongoose from 'mongoose';
 import { PickerUser, PickerShift, PickerShiftAssignment, PickerWorkLocation, PickerActionLog } from './picker.models';
 import { Order } from '../orders/order.model';
-import { PickerBulkBatch } from './picker.rider.models';
+import { PickerBulkBatch, PickerOnlineSession } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
 import {
   timeRangeDisplay, rupees, hubDateKey, hubDayStart, hubDayEnd, parseHubDate, haversineKm, hasCoords,
 } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
+import { logger } from '../../utils/logger';
+import { normalizeRiderHubKey } from './picker.hub';
 
 /**
  * Shift booking and online presence (APIs 18–23).
@@ -553,4 +555,241 @@ export async function getActiveAssignment(pickerId: string) {
   })
     .populate('shiftId')
     .lean();
+}
+
+// ─── Shiftless 24-hour online session ─────────────────────────────────────────
+
+export interface OnlineSessionDto {
+  isOnline: boolean;
+  onlineSince: string | null;
+  mode: 'shiftless' | 'shift';
+  activeShiftId: string | null;
+  sessionId?: string | null;
+}
+
+/**
+ * Puts an ACTIVE rider online without requiring a booked shift slot.
+ * Used for 24-hour availability markets where `picker_shifts` may be empty.
+ * Existing shift start/end APIs remain for hubs that still use slots.
+ */
+export async function goOnline(
+  pickerId: string,
+  location?: { latitude: number; longitude: number },
+): Promise<OnlineSessionDto> {
+  const userId = new mongoose.Types.ObjectId(pickerId);
+  const user = (await PickerUser.findById(pickerId)
+    .select('status currentLocationId isOnline onlineSince activeShiftId')
+    .lean()) as any;
+
+  if (!user) throw AppError.notFound('Picker');
+  const status = String(user.status || '').toUpperCase();
+  if (status !== 'ACTIVE') {
+    if (status === 'PENDING') {
+      throw new AppError('Complete your onboarding before going online.', 403, 'ONBOARDING_INCOMPLETE');
+    }
+    if (status === 'SUSPENDED') {
+      throw new AppError('Your account has been suspended.', 403, 'ACCOUNT_SUSPENDED');
+    }
+    throw new AppError('Your account is inactive. Please contact your hub manager.', 403, 'ACCOUNT_INACTIVE');
+  }
+
+  if (!user.currentLocationId) {
+    throw new AppError('Select a hub / dark store before going online.', 400, 'HUB_REQUIRED');
+  }
+
+  const hubKey = await normalizeRiderHubKey(pickerId, user.currentLocationId);
+
+  // Idempotent: already online — ensure an active session row exists.
+  if (user.isOnline) {
+    const existing = await PickerOnlineSession.findOne({ pickerId: userId, status: 'active' })
+      .select('_id')
+      .lean();
+    let sessionId = existing ? String(existing._id) : null;
+    if (!sessionId) {
+      const created = await PickerOnlineSession.create({
+        pickerId: userId,
+        hubKey,
+        status: 'active',
+        startedAt: user.onlineSince || new Date(),
+        lastHeartbeatAt: new Date(),
+        lastLocation: location
+          ? { latitude: location.latitude, longitude: location.longitude, timestamp: new Date() }
+          : undefined,
+      });
+      sessionId = String(created._id);
+    }
+    return {
+      isOnline: true,
+      onlineSince: user.onlineSince ? new Date(user.onlineSince).toISOString() : new Date().toISOString(),
+      mode: user.activeShiftId ? 'shift' : 'shiftless',
+      activeShiftId: user.activeShiftId ? String(user.activeShiftId) : null,
+      sessionId,
+    };
+  }
+
+  await assertWithinGeofence(user.currentLocationId, location);
+
+  const onlineSince = new Date();
+  const session = await PickerOnlineSession.create({
+    pickerId: userId,
+    hubKey,
+    status: 'active',
+    startedAt: onlineSince,
+    lastHeartbeatAt: onlineSince,
+    lastLocation: location
+      ? { latitude: location.latitude, longitude: location.longitude, timestamp: onlineSince }
+      : undefined,
+  });
+
+  await PickerUser.updateOne(
+    { _id: userId },
+    {
+      $set: {
+        isOnline: true,
+        onlineSince,
+        onBreak: false,
+        lastSeenAt: onlineSince,
+        ...(location ? { gpsLocation: { ...location, timestamp: onlineSince } } : {}),
+      },
+    },
+  );
+
+  return {
+    isOnline: true,
+    onlineSince: onlineSince.toISOString(),
+    mode: 'shiftless',
+    activeShiftId: user.activeShiftId ? String(user.activeShiftId) : null,
+    sessionId: String(session._id),
+  };
+}
+
+/**
+ * Takes a rider offline for the 24-hour session. Refuses while an active
+ * delivery or bulk batch is in progress so customers are never stranded.
+ */
+export async function goOffline(
+  pickerId: string,
+  location?: { latitude: number; longitude: number },
+  endReason: 'manual' | 'stale' | 'logout' | 'shift_end' = 'manual',
+): Promise<OnlineSessionDto & { warnings: string[] }> {
+  const userId = new mongoose.Types.ObjectId(pickerId);
+
+  const [openOrder, openBatch, cashInHand, user] = await Promise.all([
+    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'picked_up'] } })
+      .select('_id orderNumber')
+      .lean(),
+    PickerBulkBatch.findOne({ pickerId: userId, status: { $in: ['loading', 'ready', 'dispatched', 'in_transit'] } })
+      .select('batchId')
+      .lean(),
+    getCashInHand(pickerId),
+    PickerUser.findById(pickerId).select('isOnline activeShiftId').lean() as Promise<any>,
+  ]);
+
+  // Stale timeout may clear presence, but never interrupt an active delivery.
+  if (openOrder && endReason !== 'stale') {
+    throw new AppError('Finish your active delivery before going offline.', 409, 'ACTIVE_ORDER_IN_PROGRESS', {
+      orderId: String((openOrder as any)._id),
+      orderNumber: (openOrder as any).orderNumber,
+    });
+  }
+  if (openOrder && endReason === 'stale') {
+    logger.info('[picker] stale online sweep skipped — active delivery', {
+      pickerId,
+      orderId: String((openOrder as any)._id),
+    });
+    return {
+      isOnline: true,
+      onlineSince: null,
+      mode: 'shiftless',
+      activeShiftId: user?.activeShiftId ? String(user.activeShiftId) : null,
+      sessionId: null,
+      warnings: ['ACTIVE_ORDER_PRESERVED'],
+    };
+  }
+  if (openBatch && endReason !== 'stale') {
+    throw new AppError('Finish your active bulk batch before going offline.', 409, 'ACTIVE_ORDER_IN_PROGRESS', {
+      batchId: (openBatch as any).batchId,
+    });
+  }
+  if (cashInHand > pickerConfig.codOfflineCarryLimit && endReason === 'manual') {
+    throw new AppError(
+      `Deposit your collected cash (${rupees(cashInHand)}) before going offline.`,
+      409,
+      'UNDEPOSITED_CASH',
+      { cashInHand, allowedCarry: pickerConfig.codOfflineCarryLimit },
+    );
+  }
+
+  // If a classic shift is running, complete it so assignment state stays consistent.
+  if (user?.activeShiftId && mongoose.isValidObjectId(String(user.activeShiftId)) && endReason === 'manual') {
+    try {
+      await endShift(pickerId, String(user.activeShiftId), location);
+    } catch (err) {
+      if (!(err instanceof AppError) || err.code !== 'SHIFT_NOT_STARTED') throw err;
+    }
+  }
+
+  const now = new Date();
+  await Promise.all([
+    PickerUser.updateOne(
+      { _id: userId },
+      {
+        $set: {
+          isOnline: false,
+          onlineSince: null,
+          activeShiftId: null,
+          onBreak: false,
+          lastSeenAt: now,
+          ...(location ? { gpsLocation: { ...location, timestamp: now } } : {}),
+        },
+      },
+    ),
+    PickerOnlineSession.updateMany(
+      { pickerId: userId, status: 'active' },
+      {
+        $set: {
+          status: endReason === 'stale' ? 'stale' : 'ended',
+          endedAt: now,
+          endReason,
+          lastHeartbeatAt: now,
+          ...(location
+            ? { lastLocation: { latitude: location.latitude, longitude: location.longitude, timestamp: now } }
+            : {}),
+        },
+      },
+    ),
+  ]);
+
+  return {
+    isOnline: false,
+    onlineSince: null,
+    mode: 'shiftless',
+    activeShiftId: null,
+    sessionId: null,
+    warnings: cashInHand > 0 ? ['UNDEPOSITED_CASH'] : [],
+  };
+}
+
+/**
+ * Marks ONLINE riders stale after `onlineStaleMinutes` without heartbeat.
+ * Does not touch riders with accepted/picked_up orders.
+ */
+export async function sweepStaleOnlineSessions(): Promise<{ swept: number }> {
+  const cutoff = new Date(Date.now() - pickerConfig.onlineStaleMinutes * 60_000);
+  const staleUsers = (await PickerUser.find({
+    isOnline: true,
+    lastSeenAt: { $lt: cutoff },
+  })
+    .select('_id')
+    .lean()) as Array<{ _id: mongoose.Types.ObjectId }>;
+
+  let swept = 0;
+  for (const row of staleUsers) {
+    const result = await goOffline(String(row._id), undefined, 'stale');
+    if (!result.isOnline) swept += 1;
+  }
+  if (swept > 0) {
+    logger.info('[picker] swept stale online sessions', { swept, cutoff: cutoff.toISOString() });
+  }
+  return { swept };
 }

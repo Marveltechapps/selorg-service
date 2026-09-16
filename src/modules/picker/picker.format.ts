@@ -189,10 +189,11 @@ export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: numb
 }
 
 export function hasCoords(lat: unknown, lng: unknown): boolean {
-  return (
-    typeof lat === 'number' && typeof lng === 'number' &&
-    !Number.isNaN(lat) && !Number.isNaN(lng) && !(lat === 0 && lng === 0)
-  );
+  if (typeof lat !== 'number' || typeof lng !== 'number') return false;
+  if (Number.isNaN(lat) || Number.isNaN(lng)) return false;
+  if (lat === 0 && lng === 0) return false;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+  return true;
 }
 
 /** Formats a delivery address subdocument into the single line the app renders. */

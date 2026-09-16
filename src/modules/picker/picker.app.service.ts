@@ -284,7 +284,7 @@ export async function updateAppProfile(pickerId: string, body: Record<string, un
   }
   if (emgTouched) updates.emergencyContact = emg;
 
-  await PickerUser.updateOne({ _id: user._id }, { $set: updates });
+  await PickerUser.updateOne({ _id: user._id }, { $set: updates }, { runValidators: true });
   await markOnboardingStep(pickerId, 1);
   return getAppProfile(pickerId);
 }
@@ -973,7 +973,10 @@ export async function startAppShift(pickerId: string, shiftId?: string, body?: R
   let resolved = shiftId;
   if (!resolved || !mongoose.isValidObjectId(resolved)) {
     const assignment = await resolveTodaysAssignment(pickerId);
-    if (!assignment) throw new AppError('You have no shift scheduled today.', 404, 'ASSIGNMENT_NOT_FOUND');
+    if (!assignment) {
+      // 24-hour markets: no shift catalogue — go online without a booked slot.
+      return shiftService.goOnline(pickerId, location);
+    }
     resolved = String((assignment.shiftId as any)?._id || assignment.shiftId);
     if ((assignment as any).status === 'STARTED') {
       await ensureAttendanceOnStart(pickerId, resolved, location);
@@ -993,7 +996,10 @@ export async function endAppShift(pickerId: string, shiftId?: string, body?: Rec
       userId: oid(pickerId),
       status: 'STARTED',
     }).populate('shiftId');
-    if (!assignment) throw new AppError('This shift has not been started.', 404, 'SHIFT_NOT_STARTED');
+    if (!assignment) {
+      // Shiftless online session — clear isOnline without a shift assignment.
+      return shiftService.goOffline(pickerId, location);
+    }
     resolved = String((assignment.shiftId as any)?._id || assignment.shiftId);
   }
   const attendance = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });

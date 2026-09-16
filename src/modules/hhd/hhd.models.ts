@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mongoose, { Schema, Document } from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -113,7 +114,7 @@ HHDUserSchema.pre('save', async function (next) {
 });
 
 HHDUserSchema.methods.generateOTP = function (): string {
-  return Math.floor(1000 + Math.random() * 9000).toString();
+  return String(crypto.randomInt(1000, 10000));
 };
 
 HHDUserSchema.methods.matchPassword = async function (enteredPassword: string): Promise<boolean> {

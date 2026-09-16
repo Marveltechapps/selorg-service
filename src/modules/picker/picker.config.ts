@@ -57,6 +57,21 @@ export const pickerConfig = {
   get payoutPerKm() { return num('RIDER_EARNING_PER_KM_INR', 8); },
   get minutesPerKm() { return num('RIDER_MINUTES_PER_KM', 3); },
   get minutesPerStopBuffer() { return num('RIDER_MINUTES_PER_STOP_BUFFER', 5); },
+  /**
+   * Hub→drop distances beyond this are treated as bad geo data (e.g. US seed
+   * addresses vs Chennai hubs). Nulls distance/ETA and uses base payout only.
+   * Kept larger than `orderOfferRadiusKm` so sanitize ≠ eligibility.
+   */
+  get maxServiceDistanceKm() { return num('RIDER_MAX_SERVICE_DISTANCE_KM', 40); },
+  /**
+   * Max hub→customer (or rider GPS→customer) distance for offering an order.
+   * Orders outside this radius are never returned in available lists.
+   */
+  get orderOfferRadiusKm() { return num('RIDER_ORDER_OFFER_RADIUS_KM', 5); },
+  /** Hard ceiling on a single-order rider payout (INR). */
+  get maxOrderPayoutInr() { return num('RIDER_MAX_ORDER_PAYOUT_INR', 500); },
+  /** Minutes without heartbeat before an idle ONLINE rider is marked stale offline. */
+  get onlineStaleMinutes() { return num('PICKER_ONLINE_STALE_MINUTES', 12); },
   /** Flat per-stop rate for bulk batches, on top of the batch base. */
   get bulkStopPayout() { return num('RIDER_BULK_STOP_PAYOUT_INR', 26); },
   get bulkBatchBasePayout() { return num('RIDER_BULK_BATCH_BASE_INR', 120); },

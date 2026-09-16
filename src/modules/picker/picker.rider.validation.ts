@@ -228,6 +228,23 @@ export const endShiftSchema = z.object({
   lng: longitude.optional(),
 });
 
+/** 24-hour shiftless online — no booked slot required. */
+export const goOnlineSchema = z.object({
+  location: locationPoint,
+  latitude: latitude.optional(),
+  longitude: longitude.optional(),
+  lat: latitude.optional(),
+  lng: longitude.optional(),
+});
+
+export const goOfflineSchema = z.object({
+  location: locationPoint,
+  latitude: latitude.optional(),
+  longitude: longitude.optional(),
+  lat: latitude.optional(),
+  lng: longitude.optional(),
+});
+
 // ─── Dashboard + incentives (APIs 24, 25) ─────────────────────────────────────
 
 export const dayQuerySchema = z.object({

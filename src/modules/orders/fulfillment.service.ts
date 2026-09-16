@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
@@ -34,8 +35,9 @@ function bagCodeForOrderNumber(orderNumber?: string | null): string {
   return `SG-${raw}-A`;
 }
 
+/** CSPRNG 4-digit delivery OTP — never use Math.random for auth codes. */
 function generateDeliveryOtp(): string {
-  return String(Math.floor(1000 + Math.random() * 9000));
+  return String(crypto.randomInt(1000, 10000));
 }
 
 function fireAndForget(label: string, work: () => Promise<unknown>): void {

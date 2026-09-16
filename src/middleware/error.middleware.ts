@@ -76,6 +76,8 @@ export function errorHandlerMiddleware(err: Error, req: Request, res: Response, 
     statusCode = 401;
   }
 
+  // Server logs keep full diagnostics; client payloads never include stack traces,
+  // filesystem paths, or internal error names — even in non-production.
   console.error('[ERROR]', {
     timestamp: new Date().toISOString(),
     url: req.url,
@@ -84,16 +86,14 @@ export function errorHandlerMiddleware(err: Error, req: Request, res: Response, 
     message,
     userId: req.user?.userId ?? (req as { pickerId?: string }).pickerId,
     details: err instanceof AppError ? err.details : undefined,
-    stack: isDevelopment ? err.stack : undefined,
+    stack: err.stack,
+    name: err.name,
+    isDevelopment,
   });
 
-  // Always forward AppError.details (e.g. incomplete onboarding steps) to clients.
+  // Forward safe AppError.details only (e.g. incomplete onboarding steps).
   if (err instanceof AppError && err.details != null) {
-    details = isDevelopment
-      ? { stack: err.stack, name: err.name, validationDetails: err.details }
-      : err.details;
-  } else if (isDevelopment) {
-    details = { stack: err.stack, name: err.name };
+    details = err.details;
   }
 
   // Surface the machine-readable AppError code (e.g. USER_NOT_FOUND) so clients

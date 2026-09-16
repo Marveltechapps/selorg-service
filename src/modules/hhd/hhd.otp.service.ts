@@ -8,13 +8,8 @@ const RESEND_COOLDOWN_SECONDS = 30;
 const MAX_SENDS_PER_HOUR = 5;
 const LOCKOUT_MINUTES = 15;
 
-function generateOTP(retryCount = 0): string {
-  const otp = Math.floor(1000 + Math.random() * 9000).toString();
-  if (otp.length !== 4) {
-    if (retryCount < 3) return generateOTP(retryCount + 1);
-    return otp.padStart(4, '0').slice(0, 4);
-  }
-  return otp;
+function generateOTP(_retryCount = 0): string {
+  return String(crypto.randomInt(1000, 10000));
 }
 
 export type OtpChannel = 'sms' | 'email';

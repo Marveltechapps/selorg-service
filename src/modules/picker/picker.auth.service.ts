@@ -201,10 +201,18 @@ async function issueSession(user: {
   _id: unknown;
   sessionToken?: string | null;
   workforceRole?: string | null;
+  gender?: string | null;
   save: () => Promise<unknown>;
 }): Promise<{ token: string; expiresAt: string }> {
   const sessionToken = crypto.randomUUID();
   user.sessionToken = sessionToken;
+  // Legacy rows may store "Male"/"Female"; schema enum is lowercase — coerce before save.
+  if (typeof user.gender === 'string') {
+    const g = user.gender.trim().toLowerCase();
+    if (g === 'male' || g === 'female' || g === 'other') {
+      user.gender = g;
+    }
+  }
   await user.save();
   return signToken(String(user._id), sessionToken, user.workforceRole);
 }
@@ -552,6 +560,16 @@ export async function logout(pickerId: string): Promise<{ loggedOut: boolean }> 
     { _id: pickerId },
     { $set: { sessionToken: null, isOnline: false, onlineSince: null } },
   );
+  try {
+    const { PickerOnlineSession } = await import('./picker.rider.models');
+    const mongoose = await import('mongoose');
+    await PickerOnlineSession.updateMany(
+      { pickerId: new mongoose.Types.ObjectId(pickerId), status: 'active' },
+      { $set: { status: 'ended', endedAt: new Date(), endReason: 'logout', lastHeartbeatAt: new Date() } },
+    );
+  } catch {
+    // Session table is best-effort; logout must still clear JWT binding.
+  }
   return { loggedOut: true };
 }
 
