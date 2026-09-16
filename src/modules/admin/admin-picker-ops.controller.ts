@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import * as pickerService from '../picker/picker.service';
 
 // ─── Picker Approvals & Profiles ─────────────────────────────────────────────
 
@@ -84,7 +85,14 @@ export async function getPickerById(req: Request, res: Response, next: NextFunct
 
 export async function updatePickerStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.status(200).json({ success: true, data: { pickerId: req.params.id }, message: 'Status updated' });
+    const status = String(req.body?.status || req.body?.accountStatus || '').trim();
+    if (!status) {
+      res.status(400).json({ success: false, message: 'status is required' });
+      return;
+    }
+    const updatedBy = String(req.user?.userId || req.user?.email || 'admin');
+    const updated = await pickerService.updatePickerStatus(req.params.id, status, updatedBy);
+    res.status(200).json({ success: true, data: updated, message: 'Status updated' });
   } catch (error) {
     next(error);
   }
