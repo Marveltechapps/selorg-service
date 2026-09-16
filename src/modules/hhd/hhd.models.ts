@@ -52,6 +52,8 @@ export interface IHHDUser extends Document {
   password?: string;
   isActive: boolean;
   deviceId?: string;
+  /** Active session binding — null after logout; JWT `sid` must match. */
+  sessionToken?: string | null;
   lastLogin?: Date;
   shift?: IHHDUserShift;
   accuracyStats: IHHDUserAccuracyStats;
@@ -60,6 +62,7 @@ export interface IHHDUser extends Document {
   generateOTP(): string;
   matchPassword(enteredPassword: string): Promise<boolean>;
   getSignedJwtToken(): string;
+  getSignedRefreshToken(): string;
 }
 
 const HHDUserSchema = new Schema<IHHDUser>(
@@ -84,6 +87,7 @@ const HHDUserSchema = new Schema<IHHDUser>(
     password: { type: String, select: false },
     isActive: { type: Boolean, default: true },
     deviceId: { type: String },
+    sessionToken: { type: String, default: null, index: true },
     lastLogin: { type: Date },
     shift: {
       startTime: { type: String, default: '09:00' },
@@ -126,9 +130,21 @@ HHDUserSchema.methods.getSignedJwtToken = function (): string {
   if (!secret) {
     throw new Error('JWT_SECRET is not configured');
   }
-  return jwt.sign({ id: this._id }, secret, {
-    expiresIn: (process.env.JWT_EXPIRE || '7d') as any,
-  });
+  const sid = this.sessionToken || undefined;
+  return jwt.sign(
+    { id: this._id, sid, typ: 'hhd', role: this.role || USER_ROLE.PICKER },
+    secret,
+    { expiresIn: (process.env.JWT_EXPIRE || '7d') as any },
+  );
+};
+
+HHDUserSchema.methods.getSignedRefreshToken = function (): string {
+  const sid = this.sessionToken || undefined;
+  return jwt.sign(
+    { id: this._id, sid, typ: 'hhd_refresh', role: this.role || USER_ROLE.PICKER },
+    process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET || '',
+    { expiresIn: (process.env.JWT_REFRESH_EXPIRE || '30d') as any },
+  );
 };
 
 export const HHDUser =
@@ -139,6 +155,7 @@ export const HHDUser =
 
 export interface IHHDOrder extends Document {
   orderId: string;
+  /** Null while in the available pool (status pending); set on accept. */
   userId?: mongoose.Types.ObjectId | null;
   /** Darkstore / hub key this ticket belongs to (`DS-Adyar-01`). */
   hubKey?: string | null;
@@ -174,7 +191,7 @@ export interface IHHDOrder extends Document {
 const HHDOrderSchema = new Schema<IHHDOrder>(
   {
     orderId: { type: String, required: [true, 'Please add an order ID'], unique: true, index: true },
-    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', required: false, default: null, index: true },
+    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', default: null, index: true },
     hubKey: { type: String, default: null, index: true },
     zone: { type: String, enum: Object.values(ZONE), required: true },
     priority: {

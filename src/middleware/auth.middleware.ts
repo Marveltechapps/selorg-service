@@ -82,6 +82,14 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
       return;
     }
 
+    // Shared JWT_SECRET: reject workforce/picker tokens on admin routes.
+    const typ = String(decoded.typ || decoded.tokenType || '').toLowerCase();
+    const claimRole = String(decoded.role || decoded.roleId || '').toLowerCase();
+    if (typ === 'picker' || claimRole === 'picker' || claimRole === 'workforce_picker' || (decoded.sid && !decoded.email)) {
+      sendAuthError(res, req, 403, 'AUTH_WRONG_AUDIENCE', 'Picker tokens cannot access admin APIs.');
+      return;
+    }
+
     const assignedStores: string[] = Array.isArray(decoded.assignedStores) ? decoded.assignedStores : [];
     const primaryStoreId = decoded.primaryStoreId || '';
     const defaultWarehouseKey =
@@ -162,9 +170,13 @@ export function requirePermission(...requiredPermissions: string[]) {
 
 // --- Customer (storefront) auth --------------------------------------------
 
-async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked'> {
+async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'wrong_audience'> {
   const payload = jwt.verify(token, getCustomerJwtSecret()) as jwt.JwtPayload;
-  if (hasForeignAudience(payload)) return null;
+  const typ = String(payload.typ || payload.tokenType || '').toLowerCase();
+  const role = String(payload.role || payload.roleId || '').toLowerCase();
+  if (typ === 'picker' || role === 'picker' || role === 'workforce_picker') {
+    return 'wrong_audience';
+  }
   if (!payload?.sub || !mongoose.Types.ObjectId.isValid(String(payload.sub))) return null;
 
   const result: { _id: string; profile?: Record<string, unknown> } = { _id: String(payload.sub) };
@@ -214,6 +226,10 @@ export async function authenticateCustomer(req: Request, res: Response, next: Ne
       deny(403, 'Your account has been blocked. Please contact support.', 'ACCOUNT_BLOCKED');
       return;
     }
+    if (resolved === 'wrong_audience') {
+      deny(401, 'Token is not valid for the customer API.', 'AUTH_WRONG_AUDIENCE');
+      return;
+    }
     if (!resolved) {
       deny(401, 'Invalid authentication token.', 'AUTH_TOKEN_INVALID');
       return;
@@ -242,7 +258,7 @@ export async function optionalCustomerAuth(req: Request, _res: Response, next: N
     } catch {
       return next();
     }
-    if (tokenBlocklist.has(token) || resolved === 'blocked' || !resolved) return next();
+    if (tokenBlocklist.has(token) || resolved === 'blocked' || resolved === 'wrong_audience' || !resolved) return next();
     req.customer = resolved;
     next();
   } catch (err) {
