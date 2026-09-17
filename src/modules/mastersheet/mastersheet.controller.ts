@@ -53,9 +53,157 @@ function str(v: unknown): string {
   return v !== undefined && v !== null && v !== '' ? String(v).trim() : '';
 }
 
+/** Case/space-insensitive column lookup — Master Sheets often drift on casing. */
+function cell(row: Record<string, unknown>, ...names: string[]): string {
+  const keys = Object.keys(row);
+  for (const name of names) {
+    const want = name.trim().toLowerCase();
+    const found = keys.find((k) => k.trim().toLowerCase() === want);
+    if (found !== undefined) return str(row[found]);
+  }
+  for (const name of names) {
+    const want = name.replace(/\s+/g, '').toLowerCase();
+    const found = keys.find((k) => k.replace(/\s+/g, '').toLowerCase() === want);
+    if (found !== undefined) return str(row[found]);
+  }
+  return '';
+}
+
 function skip(result: SheetResult, row: number, ref: string, reason: string) {
   result.skipped++;
   result.skippedRows.push({ row, ref, reason });
+}
+
+/** Template hint / sample rows that must never become catalog data. */
+function isTemplateHintValue(value: string): boolean {
+  const v = value.trim().toLowerCase();
+  if (!v) return true;
+  return (
+    v === 'mandatory' ||
+    v === 'optional' ||
+    v.startsWith('e.g.') ||
+    v.startsWith('eg.') ||
+    v.includes('cdn…') ||
+    v.includes('cdn...') ||
+    v === 'banner id' ||
+    v === 'section type' ||
+    v === 'clickable / static'
+  );
+}
+
+function normalizeMatchName(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/\r?\n/g, ' ')
+    .replace(/\(.*?\)/g, ' ')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\b(promotional|promo|header|banner|spl|special|title|description)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function significantTokens(value: string): string[] {
+  const stop = new Set([
+    'and', 'or', 'the', 'of', 'for', 'a', 'an',
+    'vegetables', 'vegetable', 'fruits', 'fruit', 'products', 'product',
+  ]);
+  return normalizeMatchName(value)
+    .split(' ')
+    .filter((t) => t.length > 2 && !stop.has(t));
+}
+
+function tokenMatchScore(a: string, b: string): number {
+  const ta = significantTokens(a);
+  const tb = significantTokens(b);
+  if (!ta.length || !tb.length) return 0;
+  let hits = 0;
+  for (const x of ta) {
+    if (tb.some((y) => y === x || y.startsWith(x.slice(0, Math.min(4, x.length))) || x.startsWith(y.slice(0, Math.min(4, y.length))))) {
+      hits += 1;
+    }
+  }
+  return hits / Math.max(ta.length, tb.length);
+}
+
+/** Known Master Sheet title ↔ catalog subcategory name drift. */
+const SUBCATEGORY_BANNER_ALIASES: Array<{ banner: RegExp; category: RegExp }> = [
+  { banner: /\bbanana\b/i, category: /^banana varieties$/i },
+  { banner: /\b(high\s*nutrition|highly\s*nutrit)/i, category: /^highly nutritious fruits$/i },
+  { banner: /\bmango/i, category: /^mango varieties$/i },
+  { banner: /\bessential/i, category: /^daily essentials$/i },
+  { banner: /\bclimber/i, category: /^climbers$/i },
+  { banner: /\bgreens?\b.*\bherbs?\b|\bherbs?\b.*\bgreens?\b/i, category: /^greens\s*(&|and)\s*herbs$/i },
+  { banner: /\bmillets?\b/i, category: /^millets$/i },
+  { banner: /\bghee\b/i, category: /^ghee$/i },
+  { banner: /\bpulses?\b/i, category: /^pulses$/i },
+  { banner: /\bherbs?\s*mix/i, category: /herb/i },
+];
+
+function scoreSubcategoryBannerMatch(bannerName: string, categoryName: string): number {
+  const bn = normalizeMatchName(bannerName);
+  const cn = normalizeMatchName(categoryName);
+  if (!bn || !cn) return 0;
+  if (bn === cn) return 1;
+  if (bn.includes(cn) || cn.includes(bn)) return 0.92;
+  for (const alias of SUBCATEGORY_BANNER_ALIASES) {
+    if (alias.banner.test(bannerName) && alias.category.test(categoryName)) return 0.9;
+  }
+  return tokenMatchScore(bannerName, categoryName);
+}
+
+function normalizeSheetName(name: string): string {
+  return name.toLowerCase().replace(/\s+/g, '');
+}
+
+/** Resolve sheet rows with fuzzy name match (Dashboard already fuzzy-matches). */
+function getSheetRows(
+  sheets: Map<string, Record<string, unknown>[]>,
+  expectedName: string,
+): Record<string, unknown>[] {
+  if (sheets.has(expectedName)) return sheets.get(expectedName)!;
+  const want = normalizeSheetName(expectedName);
+  for (const [name, rows] of sheets) {
+    if (normalizeSheetName(name) === want) return rows;
+  }
+  return [];
+}
+
+/** Known header tokens per sheet — prefer a row that contains these over the first non-blank. */
+const SHEET_HEADER_HINTS: Record<string, string[]> = {
+  'SKU Master': ['sku code', 'sku name'],
+  Categories: ['category', 'sub category', 'hierarchy code'],
+  'Category Display Image': ['category level', 'category name', 'display image url'],
+  'Banner Details': ['banner id', 'banner url', 'banner type', 'banner name'],
+  'Home Page Content': ['section type', 'section name', 'required details'],
+  Subcategories: ['banner id', 'sub-category banner url', 'sub-category banner name'],
+};
+
+function findHeaderIndex(aoa: unknown[][], sheetName: string): number {
+  const hints = (SHEET_HEADER_HINTS[sheetName] || []).map((h) => h.toLowerCase());
+  const isBlankCell = (c: unknown) => c == null || String(c).trim() === '';
+  const nonBlankCount = (r: unknown[]) => (r ?? []).filter((c) => !isBlankCell(c)).length;
+
+  if (hints.length >= 2) {
+    const limit = Math.min(aoa.length, 40);
+    let bestIdx = -1;
+    let bestScore = 0;
+    for (let i = 0; i < limit; i++) {
+      const cells = (aoa[i] ?? []).map((c) => String(c ?? '').trim().toLowerCase());
+      const score = hints.filter((h) => cells.some((c) => c === h || c.replace(/\s+/g, '') === h.replace(/\s+/g, ''))).length;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestScore >= 2) return bestIdx;
+  }
+
+  let headerIdx = 0;
+  while (headerIdx < aoa.length && nonBlankCount(aoa[headerIdx] ?? []) < 2) {
+    headerIdx++;
+  }
+  return headerIdx;
 }
 
 /** Parse ALL sheets from an XLSX buffer → map of sheetName → rows */
@@ -68,11 +216,7 @@ async function parseAllSheets(buffer: Buffer): Promise<Map<string, Record<string
     const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
     const isBlankCell = (c: unknown) => c == null || String(c).trim() === '';
     const isBlankRow = (r: unknown[]) => (r ?? []).every(isBlankCell);
-    const nonBlankCount = (r: unknown[]) => (r ?? []).filter((c) => !isBlankCell(c)).length;
-    let headerIdx = 0;
-    while (headerIdx < aoa.length && nonBlankCount(aoa[headerIdx] ?? []) < 2) {
-      headerIdx++;
-    }
+    const headerIdx = findHeaderIndex(aoa, name);
     const headers = (aoa[headerIdx] ?? []).map((h) => String(h ?? '').trim());
     const rows: Record<string, unknown>[] = [];
     for (let r = headerIdx + 1; r < aoa.length; r++) {
@@ -85,6 +229,88 @@ async function parseAllSheets(buffer: Buffer): Promise<Map<string, Record<string
     map.set(name, rows);
   }
   return map;
+}
+
+/** Stable sectionKey for Home Page Content rows (must match live /home keys). */
+function resolveHomeSectionKey(sectionType: string, sectionName: string, bannerCodes: string[] = []): string {
+  const t = sectionType.toLowerCase();
+  const n = sectionName.toLowerCase();
+  const nameIsUrl = /^https?:\/\//i.test(sectionName);
+  const nameIsBan = /^ban-?\d+/i.test(sectionName.trim());
+  // Prefer human section type over raw CDN URLs / Ban codes for stable keys.
+  const labelForKey = (!nameIsUrl && !nameIsBan && sectionName.trim())
+    ? sectionName
+    : (sectionType || bannerCodes[0] || 'section');
+
+  if (t.includes('hero')) {
+    if (t.includes('video')) return 'hero_video';
+    return 'hero_banner';
+  }
+  if (t.includes('categor')) return 'categories';
+  if (t.includes('lifestyle')) return 'lifestyle';
+  if (t.includes('collection') || t === 'collections') {
+    return `collections_${slugify(nameIsUrl ? sectionType || 'section' : sectionName || 'section')}`;
+  }
+  if (/best\s*seller/.test(n) || t.includes('bestseller') || t.includes('best seller')) return 'bestsellers';
+  if (/new\s*arrival/.test(n) || t.includes('new arrival')) return 'new_arrivals';
+
+  const looksLikeBanner =
+    t.includes('banner') ||
+    t.includes('promo') ||
+    t.includes('mid') ||
+    t.includes('scroll') ||
+    t.includes('moringa') ||
+    t.includes('honey') ||
+    bannerCodes.length > 0;
+  if (looksLikeBanner && !t.includes('hero')) {
+    const base = slugify(labelForKey).slice(0, 48) || 'promo';
+    // Keep one section per logical row: type+first Ban code avoids URL-key collisions.
+    if (bannerCodes.length === 1) return `banner_${base}_${slugify(bannerCodes[0]).slice(0, 12)}`;
+    if (bannerCodes.length > 1) return `banner_${base}_row`;
+    return `banner_${base}`;
+  }
+  return `${slugify(sectionType || 'section')}_${slugify(labelForKey)}`.replace(/_{2,}/g, '_');
+}
+
+/** Extract Ban-* codes from free text (Required Details, Section Name, Banner ID col). */
+function extractBannerCodes(...texts: string[]): string[] {
+  const out: string[] = [];
+  for (const text of texts) {
+    if (!text) continue;
+    for (const ref of text.split(/[,\n\r;/|]+/).map((r) => r.trim()).filter(Boolean)) {
+      if (!/^Ban-?\s*\d+/i.test(ref) && !/^Ban\d+/i.test(ref)) continue;
+      const normalizedId = ref
+        .replace(/^Ban\s*/i, 'Ban-')
+        .replace(/^Ban-+/i, 'Ban-')
+        .replace(/\s+/g, '');
+      const normRef = normalizedId
+        .replace(/^Ban-0*/i, 'Ban-')
+        .replace(/^Ban-(\d)$/, 'Ban-00$1')
+        .replace(/^Ban-(\d\d)$/, 'Ban-0$1');
+      out.push(normRef);
+    }
+  }
+  return [...new Set(out)];
+}
+
+async function resolveBannerObjectIds(codes: string[]): Promise<{ ids: unknown[]; matchedCodes: string[] }> {
+  const { Banner } = await import('../banners/banners.model');
+  const ids: unknown[] = [];
+  const matchedCodes: string[] = [];
+  for (const code of codes) {
+    const normalizedId = code.replace(/^Ban\s*/i, 'Ban-').replace(/^Ban-+/i, 'Ban-');
+    const normRef = normalizedId
+      .replace(/^Ban-0*/i, 'Ban-')
+      .replace(/^Ban-(\d)$/, 'Ban-00$1')
+      .replace(/^Ban-(\d\d)$/, 'Ban-0$1');
+    const candidates = [...new Set([code, normalizedId, normRef])];
+    const banner = await Banner.findOne({ bannerId: { $in: candidates } }).select('_id bannerId').lean();
+    if (banner) {
+      ids.push(banner._id);
+      matchedCodes.push(String(banner.bannerId || code));
+    }
+  }
+  return { ids, matchedCodes };
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -157,6 +383,10 @@ async function processSkuMaster(rows: Record<string, unknown>[]): Promise<SheetR
       result.errors.push({ row: i + 2, ref: sku, error: (err as Error).message });
     }
   }
+  try {
+    const { bumpHomeContentRevision } = await import('../home/home.service');
+    await bumpHomeContentRevision('mastersheet-sku-master');
+  } catch { /* non-fatal */ }
   return result;
 }
 
@@ -349,49 +579,59 @@ async function processCategoryDisplayImage(rows: Record<string, unknown>[]): Pro
 
 async function processBannerDetails(rows: Record<string, unknown>[]): Promise<SheetResult> {
   const { Banner } = await import('../banners/banners.model');
+  const { normalizeSelorgCdnUrl } = await import('../../utils/mediaEnrichment');
   const result = emptyResult(rows.length);
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    const bannerId = str(row['Banner ID']);
-    const bannerUrl = str(row['Banner URL']);
+    const bannerId = cell(row, 'Banner ID', 'Banner Id', 'bannerId');
+    const bannerUrlRaw = cell(row, 'Banner URL', 'Banner Url', 'Image URL', 'Image Url');
+    const bannerUrl = normalizeSelorgCdnUrl(bannerUrlRaw) || bannerUrlRaw;
 
-    if (!bannerId || bannerId.toLowerCase() === 'banner id') {
-      skip(result, i + 2, bannerId || '(blank)', bannerId.toLowerCase() === 'banner id' ? 'Header row' : 'Missing Banner ID');
+    if (!bannerId || bannerId.toLowerCase() === 'banner id' || isTemplateHintValue(bannerId)) {
+      skip(result, i + 2, bannerId || '(blank)', bannerId.toLowerCase() === 'banner id' ? 'Header row' : isTemplateHintValue(bannerId) ? 'Template hint/sample row' : 'Missing Banner ID');
       continue;
     }
-    if (!bannerUrl) {
-      skip(result, i + 2, bannerId, 'Missing Banner URL');
+    if (!bannerUrl || isTemplateHintValue(bannerUrl) || !/^https?:\/\//i.test(bannerUrl)) {
+      skip(result, i + 2, bannerId, 'Missing or invalid Banner URL');
       continue;
     }
 
-    const bannerType = str(row['Banner Type']).replace(/\s+/g, '').toLowerCase();
-    const bannerName = str(row['Banner Name']);
-    const bannerSize = str(row['Banner Size']);
-    const extraName = str(row['Name']);
+    const bannerType = cell(row, 'Banner Type').replace(/\s+/g, '').toLowerCase();
+    const bannerName = cell(row, 'Banner Name');
+    const bannerSize = cell(row, 'Banner Size');
+    const extraName = cell(row, 'Name');
     const sections: { key: string; value: string }[] = [];
     for (let s = 1; s <= 8; s++) {
-      const v = str(row[`Section ${s}`]);
+      const v = cell(row, `Section ${s}`);
       if (v) sections.push({ key: `section${s}`, value: v });
     }
     if (bannerSize) sections.push({ key: 'size', value: bannerSize });
     if (extraName) sections.push({ key: 'name', value: extraName });
 
     try {
+      const existing = await Banner.findOne({ bannerId }).lean();
+      // Preserve hero/mid slots set by Home Page Content — Banner Details defaults to mid.
+      const slot = existing && ['hero', 'large'].includes(String(existing.slot))
+        ? existing.slot
+        : ('mid' as const);
       const payload = {
         bannerId, bannerImageUrl: bannerUrl, imageUrl: bannerUrl,
         bannerType: bannerType || 'clickable', title: bannerName,
-        slot: 'mid' as const, presentationMode: 'single' as const,
+        slot, presentationMode: 'single' as const,
         isNavigable: bannerType !== 'static', isActive: true,
         inputKeyValuePairs: sections,
       };
-      const existing = await Banner.findOne({ bannerId }).lean();
       if (existing) { await Banner.updateOne({ bannerId }, { $set: payload }); result.updated++; }
       else { await Banner.create(payload); result.created++; }
     } catch (err) {
       result.errors.push({ row: i + 2, ref: bannerId, error: (err as Error).message });
     }
   }
+  try {
+    const { bumpHomeContentRevision } = await import('../home/home.service');
+    await bumpHomeContentRevision('mastersheet-banner-details');
+  } catch { /* non-fatal */ }
   return result;
 }
 
@@ -399,154 +639,358 @@ async function processHomePageContent(rows: Record<string, unknown>[]): Promise<
   const { HomeSection } = await import('../home/home.models');
   const { Banner } = await import('../banners/banners.model');
   const { Product } = await import('../products/products.model');
+  const { normalizeSelorgCdnUrl } = await import('../../utils/mediaEnrichment');
+  const { syncHomeSectionDefinitionsFromHomeSections, bumpHomeContentRevision } = await import('../home/home.service');
   const result = emptyResult(rows.length);
+  const touchedHeroBannerIds = new Set<string>();
+  const touchedSectionKeys = new Set<string>();
+  // Sheet row order is the homepage layout order (mastersheet source of truth).
+  let layoutOrder = 1;
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    const sectionType = str(row['Section Type']);
-    const sectionName = str(row['Section Name']);
+    let sectionType = cell(row, 'Section Type', 'Section type');
+    let sectionName = cell(row, 'Section Name', 'Section name');
+    const requiredDetails = cell(row, 'Required Details', 'Required details', 'Details');
+    const bannerIdCol = cell(row, 'Banner ID', 'Banner Id', 'bannerId');
+    const videoLink = cell(row, 'video link', 'Video Link', 'Video URL', 'video');
 
     if (!sectionType || sectionType.toLowerCase() === 'section type' || sectionType.toLowerCase() === 'homepage') {
       skip(result, i + 2, sectionType || '(blank)', sectionType.toLowerCase() === 'section type' ? 'Header row' : sectionType.toLowerCase() === 'homepage' ? 'Sheet title row — not a data row' : 'Missing Section Type');
       continue;
     }
-    if (!sectionName) {
-      skip(result, i + 2, sectionType, 'Missing Section Name');
+    if (isTemplateHintValue(sectionType)) {
+      skip(result, i + 2, sectionType, 'Template hint/sample row');
       continue;
     }
 
-    const requiredDetails = str(row['Required Details']);
-    const videoLink = str(row['video link']);
+    const earlyBanCodes = extractBannerCodes(requiredDetails, sectionName, bannerIdCol);
+    // Section Name is optional when Ban IDs / SKUs / video are present (Master Sheet often
+    // leaves the label blank and only fills Banner ID in Required Details).
+    if (!sectionName) {
+      if (earlyBanCodes.length > 0) {
+        sectionName = earlyBanCodes.length === 1 ? earlyBanCodes[0]! : sectionType;
+      } else if (/^(S\d+|SKU[-_]?\d+)/i.test(requiredDetails.split(/[,\n\r]+/)[0] || '')) {
+        sectionName = sectionType;
+      } else if (videoLink) {
+        sectionName = sectionType;
+      } else {
+        skip(result, i + 2, sectionType, 'Missing Section Name');
+        continue;
+      }
+    }
 
     const sectionTypeLower = sectionType.toLowerCase();
-    const isHeroSection = sectionTypeLower.includes('hero');
+    const isHeroSection = sectionTypeLower.includes('hero') && !sectionTypeLower.includes('video');
 
     try {
-      const bannerIds: unknown[] = [];
-      const importedBannerCodes: string[] = [];
-      if (requiredDetails) {
-        for (const ref of requiredDetails.split(/[,\n\r]+/).map((r) => r.trim()).filter(Boolean)) {
-          if (/^Ban-/i.test(ref)) {
-            const normRef = ref.replace(/^Ban-0*/i, 'Ban-').replace(/^Ban-(\d)$/, 'Ban-00$1').replace(/^Ban-(\d\d)$/, 'Ban-0$1');
-            const candidates = [ref, normRef];
-            importedBannerCodes.push(ref);
-            const banner = await Banner.findOne({ bannerId: { $in: candidates } }).select('_id').lean();
-            if (banner) {
-              bannerIds.push(banner._id);
-              if (isHeroSection) {
-                await Banner.updateOne({ _id: banner._id }, { $set: { slot: 'hero' } });
-              }
+      const importedBannerCodes = extractBannerCodes(requiredDetails, sectionName, bannerIdCol);
+      const { ids: bannerIds, matchedCodes } = await resolveBannerObjectIds(importedBannerCodes);
+
+      if (isHeroSection) {
+        for (const id of bannerIds) {
+          await Banner.updateOne({ _id: id }, { $set: { slot: 'hero', isActive: true } });
+          touchedHeroBannerIds.add(String(id));
+        }
+      } else if (bannerIds.length > 0) {
+        // Home mid/large/scroll promos — keep slot off hero so subcategory forks stay intact.
+        await Banner.updateMany(
+          { _id: { $in: bannerIds }, slot: { $nin: ['hero'] } },
+          { $set: { slot: 'mid', isActive: true } },
+        );
+      }
+
+      if (isHeroSection && sectionName && /^https?:\/\//i.test(sectionName)) {
+        const heroUrl = normalizeSelorgCdnUrl(sectionName) || sectionName;
+        if (bannerIds.length === 0) {
+          const heroBannerId = `Ban-hero-${slugify(sectionType).slice(0, 20)}`;
+          const existing = await Banner.findOne({ bannerId: heroBannerId }).lean();
+          const heroPayload = {
+            bannerId: heroBannerId, bannerImageUrl: heroUrl, imageUrl: heroUrl,
+            bannerType: 'clickable', title: sectionType,
+            slot: 'hero' as const, presentationMode: 'carousel' as const,
+            isNavigable: true, isActive: true,
+          };
+          if (existing) {
+            await Banner.updateOne({ bannerId: heroBannerId }, { $set: heroPayload });
+            bannerIds.push(existing._id);
+            touchedHeroBannerIds.add(String(existing._id));
+          } else {
+            const created = await Banner.create(heroPayload);
+            bannerIds.push(created._id);
+            touchedHeroBannerIds.add(String(created._id));
+          }
+        } else {
+          for (const id of bannerIds) {
+            const existing = await Banner.findById(id).select('imageUrl bannerImageUrl').lean();
+            const hasImg = Boolean(String(existing?.imageUrl || existing?.bannerImageUrl || '').trim());
+            if (!hasImg) {
+              await Banner.updateOne(
+                { _id: id },
+                { $set: { imageUrl: heroUrl, bannerImageUrl: heroUrl } },
+              );
             }
           }
         }
       }
 
-      if (isHeroSection && sectionName && /^https?:\/\//i.test(sectionName)) {
-        const heroBannerId = `Ban-hero-${slugify(sectionType).slice(0, 20)}`;
-        const existing = await Banner.findOne({ bannerId: heroBannerId }).lean();
-        const heroPayload = {
-          bannerId: heroBannerId, bannerImageUrl: sectionName, imageUrl: sectionName,
-          bannerType: 'clickable', title: sectionType,
-          slot: 'hero' as const, presentationMode: 'single' as const,
-          isNavigable: true, isActive: true,
-        };
-        if (existing) await Banner.updateOne({ bannerId: heroBannerId }, { $set: heroPayload });
-        else {
-          const created = await Banner.create(heroPayload);
-          bannerIds.push(created._id);
-        }
+      // Non-hero: Section Name URL can refresh the linked Ban-* artwork.
+      if (!isHeroSection && bannerIds.length > 0 && /^https?:\/\//i.test(sectionName)) {
+        const url = normalizeSelorgCdnUrl(sectionName) || sectionName;
+        await Banner.updateMany(
+          { _id: { $in: bannerIds } },
+          { $set: { imageUrl: url, bannerImageUrl: url, isActive: true } },
+        );
       }
 
       const productIds: unknown[] = [];
-      const importedSkus: string[] = [];
+      const importedSkuCodes: string[] = [];
       if (requiredDetails) {
-        const skuRefs = requiredDetails.split(/[,\n\r]+/).map((r) => r.trim()).filter((r) => /^S\d+$/i.test(r));
+        const skuRefs = requiredDetails
+          .split(/[,\n\r]+/)
+          .map((r) => r.trim())
+          .filter((r) => /^(S\d+|SKU[-_]?\d+)$/i.test(r))
+          .map((r) => r.replace(/^SKU[-_]?/i, 'S'));
         if (skuRefs.length > 0) {
-          importedSkus.push(...skuRefs);
+          importedSkuCodes.push(...skuRefs);
           const products = await Product.find({ sku: { $in: skuRefs } }).select('_id sku').lean();
-          const bySku = new Map(products.map((p) => [String(p.sku), p._id]));
+          const bySku = new Map(products.map((p) => [String(p.sku).toUpperCase(), p._id]));
           for (const sku of skuRefs) {
-            const id = bySku.get(sku);
+            const id = bySku.get(sku.toUpperCase());
             if (id) productIds.push(id);
           }
         }
       }
 
-      const sectionKey = `${slugify(sectionType)}_${slugify(sectionName || 'section')}`.replace(/_{2,}/g, '_');
+      const sectionKey = resolveHomeSectionKey(sectionType, sectionName, matchedCodes.length ? matchedCodes : importedBannerCodes);
+      touchedSectionKeys.add(sectionKey);
+      const displayTitle = /^https?:\/\//i.test(sectionName) || /^ban-?\d+/i.test(sectionName)
+        ? sectionType
+        : sectionName;
+      const rowOrder = isHeroSection ? 0 : layoutOrder++;
       const payload = {
-        sectionKey, title: sectionName || sectionType,
+        sectionKey,
+        title: displayTitle || sectionType,
         sectionType: sectionType.toLowerCase().replace(/\s+/g, '_'),
-        isActive: true, videoUrl: videoLink || '', bannerIds, productIds,
-        importedBannerCodes, importedSkus, rawDetail: requiredDetails || null,
+        isActive: true,
+        videoUrl: videoLink || '',
+        bannerIds,
+        productIds,
+        importedBannerCodes: matchedCodes.length ? matchedCodes : importedBannerCodes,
+        importedSkuCodes,
+        rawDetail: requiredDetails || bannerIdCol || null,
+        order: rowOrder,
       };
       const existing = await HomeSection.findOne({ sectionKey }).lean();
       if (existing) { await HomeSection.updateOne({ sectionKey }, { $set: payload }); result.updated++; }
       else { await HomeSection.create(payload); result.created++; }
+
+      if (importedBannerCodes.length > 0 && bannerIds.length === 0) {
+        result.errors.push({
+          row: i + 2,
+          ref: sectionType,
+          error: `Banner ID(s) ${importedBannerCodes.join(', ')} not found — run Banner Details sheet first`,
+        });
+      }
     } catch (err) {
       result.errors.push({ row: i + 2, ref: sectionType || sectionName, error: (err as Error).message });
     }
   }
+
+  // Deactivate hero banners that are no longer referenced by this sheet's hero rows,
+  // so the web app stops showing previous Master Sheet heroes.
+  if (touchedHeroBannerIds.size > 0) {
+    await Banner.updateMany(
+      { slot: 'hero', _id: { $nin: [...touchedHeroBannerIds] } },
+      { $set: { isActive: false } },
+    );
+    await Banner.updateMany(
+      {
+        bannerId: { $regex: /^Ban-hero-/i },
+        _id: { $nin: [...touchedHeroBannerIds] },
+      },
+      { $set: { isActive: false, slot: 'mid' } },
+    );
+  }
+
+  // Soft-hide home sections that were not present in this upload (collections/product carousels).
+  // Keep categories / lifestyle system rows — only deactivate mastersheet-managed product/banner keys.
+  if (touchedSectionKeys.size > 0) {
+    await HomeSection.updateMany(
+      {
+        isActive: true,
+        sectionKey: { $nin: [...touchedSectionKeys] },
+        $or: [
+          { sectionKey: { $regex: /^collections_/i } },
+          { sectionKey: { $regex: /^banner_/i } },
+          { sectionType: { $regex: /collection|hero|banner|deal|product|scroll|promo|moringa|honey/i } },
+        ],
+      },
+      { $set: { isActive: false } },
+    );
+  }
+
+  try {
+    await syncHomeSectionDefinitionsFromHomeSections();
+    await bumpHomeContentRevision('mastersheet-home-page-content');
+  } catch (err) {
+    result.errors.push({ row: 0, ref: 'sync-definitions', error: (err as Error).message });
+  }
+
   return result;
+}
+
+async function resolveLevel2CategoryByBannerName(bannerName: string) {
+  const { Category } = await import('../categories/categories.model');
+  const cleaned = bannerName.replace(/\s*\(.*?\)/g, '').replace(/\r?\n/g, ' ').trim();
+  if (!cleaned) return null;
+
+  const level2 = await Category.find({ level: 2, isActive: { $ne: false } })
+    .select('_id name slug bannerImage bannerId')
+    .lean();
+  if (!level2.length) return null;
+
+  // Exact (case-insensitive) on cleaned name
+  const exact = level2.find((c) => new RegExp(`^${cleaned.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i').test(String(c.name)));
+  if (exact) return exact;
+
+  // Score all level-2 categories; prefer highest score, then longest name (avoid "Native" stealing "Native Fruits").
+  const scored = level2
+    .map((c) => ({ cat: c, score: scoreSubcategoryBannerMatch(cleaned, String(c.name || '')) }))
+    .filter((x) => x.score >= 0.55)
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return String(b.cat.name).length - String(a.cat.name).length;
+    });
+  if (scored[0]) return scored[0].cat;
+
+  // Slug match fallback
+  const slug = slugify(cleaned);
+  return level2.find((c) => c.slug === slug) || null;
 }
 
 async function processSubcategories(rows: Record<string, unknown>[]): Promise<SheetResult> {
   const { Banner } = await import('../banners/banners.model');
   const { Category } = await import('../categories/categories.model');
+  const { normalizeSelorgCdnUrl } = await import('../../utils/mediaEnrichment');
+  const { bumpHomeContentRevision } = await import('../home/home.service');
   const result = emptyResult(rows.length);
+  const touchedCategoryBannerIds = new Set<string>();
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    const bannerId = str(row['Banner ID']);
+    const bannerIdRaw = cell(row, 'Banner ID', 'Banner Id');
 
-    if (!bannerId || bannerId.toLowerCase() === 'banner id') {
-      skip(result, i + 2, bannerId || '(blank)', bannerId.toLowerCase() === 'banner id' ? 'Header row' : 'Missing Banner ID');
+    if (!bannerIdRaw || bannerIdRaw.toLowerCase() === 'banner id' || isTemplateHintValue(bannerIdRaw)) {
+      skip(
+        result,
+        i + 2,
+        bannerIdRaw || '(blank)',
+        bannerIdRaw.toLowerCase() === 'banner id'
+          ? 'Header row'
+          : isTemplateHintValue(bannerIdRaw)
+            ? 'Template hint/sample row'
+            : 'Missing Banner ID',
+      );
       continue;
     }
 
-    const bannerUrl = str(row['Sub-Category Banner URL']);
-    const bannerName = str(row['Sub-Category Banner Name']);
+    const bannerUrlRaw = cell(row, 'Sub-Category Banner URL', 'Sub Category Banner URL', 'Banner URL');
+    const bannerUrl = normalizeSelorgCdnUrl(bannerUrlRaw) || bannerUrlRaw;
+    const bannerName = cell(row, 'Sub-Category Banner Name', 'Sub Category Banner Name', 'Banner Name')
+      .replace(/\r?\n/g, ' ')
+      .trim();
 
-    if (!bannerUrl) {
-      skip(result, i + 2, bannerId, 'Missing Sub-Category Banner URL');
+    if (!bannerUrl || isTemplateHintValue(bannerUrl) || !/^https?:\/\//i.test(bannerUrl)) {
+      skip(result, i + 2, bannerIdRaw, 'Missing or invalid Sub-Category Banner URL');
       continue;
     }
 
-    const videoUrl = str(row[' video'] ?? row['video'] ?? '');
-    const youtubeUrl = str(row[' youtube video link'] ?? row['youtube video link'] ?? '');
+    const videoUrl = cell(row, ' video', 'video', 'Video');
+    const youtubeUrl = cell(row, ' youtube video link', 'youtube video link', 'Youtube Video Link');
     const sections: { key: string; value: string }[] = [];
     for (let s = 2; s <= 8; s++) {
-      const v = str(row[`Section ${s}`]);
+      const v = cell(row, `Section ${s}`);
       if (v) sections.push({ key: `section${s}`, value: v });
     }
 
     try {
-      const bannerPayload = {
-        bannerId, bannerImageUrl: bannerUrl, imageUrl: bannerUrl, title: bannerName,
-        videoUrl: videoUrl || undefined, slot: 'category' as const,
-        presentationMode: 'single' as const, isNavigable: true, isActive: true,
+      // Never overwrite home hero/mid/large artwork. Subcategory banners get a dedicated
+      // document (Ban-XXX-subcat) when the same Ban-ID is already used on the home page.
+      const sourceId = bannerIdRaw.replace(/^Ban\s*/i, 'Ban-').replace(/^Ban-+/i, 'Ban-');
+      const existingHome = await Banner.findOne({ bannerId: sourceId }).lean();
+      const homeLocked = existingHome && ['hero', 'mid', 'large'].includes(String(existingHome.slot));
+      const subBannerId = homeLocked ? `${sourceId}-subcat` : sourceId;
+
+      const matchedCat = bannerName ? await resolveLevel2CategoryByBannerName(bannerName) : null;
+      const categoryId = matchedCat?._id || null;
+
+      const bannerPayload: Record<string, unknown> = {
+        bannerId: subBannerId,
+        bannerImageUrl: bannerUrl,
+        imageUrl: bannerUrl,
+        title: bannerName || sourceId,
+        videoUrl: videoUrl || undefined,
+        slot: 'category' as const,
+        presentationMode: 'single' as const,
+        isNavigable: true,
+        isActive: true,
+        categoryId,
         inputKeyValuePairs: sections,
       };
-      const existingBanner = await Banner.findOne({ bannerId }).lean();
-      if (existingBanner) await Banner.updateOne({ bannerId }, { $set: bannerPayload });
-      else await Banner.create(bannerPayload);
 
-      if (bannerName) {
-        const safeName = bannerName.replace(/\s*\(.*?\)/g, '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const catRes = await Category.updateOne(
-          { name: new RegExp(`^${safeName}`, 'i'), level: 2 },
-          { $set: { bannerImage: bannerUrl || undefined, bannerVideo: videoUrl || undefined, youtubeUrl: youtubeUrl || undefined } },
+      const existingSub = await Banner.findOne({ bannerId: subBannerId }).lean();
+      if (existingSub) {
+        await Banner.updateOne({ bannerId: subBannerId }, { $set: bannerPayload });
+      } else {
+        await Banner.create(bannerPayload);
+      }
+      const saved = await Banner.findOne({ bannerId: subBannerId }).select('_id').lean();
+      if (saved) touchedCategoryBannerIds.add(String(saved._id));
+
+      if (matchedCat) {
+        await Category.updateOne(
+          { _id: matchedCat._id },
+          {
+            $set: {
+              bannerId: subBannerId,
+              bannerImage: bannerUrl || undefined,
+              bannerVideo: videoUrl || undefined,
+              youtubeUrl: youtubeUrl || undefined,
+            },
+          },
         );
-        if (catRes.matchedCount > 0) result.updated++;
-        else {
-          result.created++;
-        }
+        result.updated++;
+      } else if (bannerName) {
+        skip(result, i + 2, bannerIdRaw, `No level-2 category matched for "${bannerName}"`);
       } else {
         result.created++;
       }
     } catch (err) {
-      result.errors.push({ row: i + 2, ref: bannerId, error: (err as Error).message });
+      result.errors.push({ row: i + 2, ref: bannerIdRaw, error: (err as Error).message });
     }
   }
+
+  // Soft-hide mastersheet category banners no longer present in this Subcategories upload.
+  // Do not touch Ban-subcat-* backfill docs — those are superseded via Category.bannerImage/bannerId.
+  if (touchedCategoryBannerIds.size > 0) {
+    await Banner.updateMany(
+      {
+        slot: 'category',
+        isActive: true,
+        _id: { $nin: [...touchedCategoryBannerIds] },
+        bannerId: { $regex: /^Ban-\d/i },
+      },
+      { $set: { isActive: false } },
+    );
+  }
+
+  try {
+    await bumpHomeContentRevision('mastersheet-subcategories');
+  } catch {
+    /* non-fatal */
+  }
+
   return result;
 }
 
@@ -599,7 +1043,7 @@ export async function processSheetByJob(req: Request, res: Response, next: NextF
     const sheetName = SHEET_NAME_MAP[sheetKey];
     if (!sheetName) throw AppError.badRequest(`Unknown sheet key: ${sheetKey}`);
 
-    const rows = job.sheets.get(sheetName) ?? [];
+    const rows = getSheetRows(job.sheets, sheetName);
 
     let result: SheetResult;
     switch (sheetKey) {

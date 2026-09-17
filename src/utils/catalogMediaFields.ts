@@ -1,9 +1,18 @@
 /** Shared helpers for Category/SubCategory media fields and MaxOrderLimit on API payloads. */
 
+import { normalizeSelorgCdnUrl } from './mediaEnrichment';
+
+function cleanMediaUrl(v: unknown): string | null {
+  const raw = String(v || '').trim();
+  if (!raw) return null;
+  return normalizeSelorgCdnUrl(raw) || raw;
+}
+
 export function pickCategoryMediaFields(doc: Record<string, unknown> = {}) {
   return {
-    bannerImage: String(doc.bannerImage || '').trim() || null,
-    bannerVideo: String(doc.bannerVideo || '').trim() || null,
+    bannerImage: cleanMediaUrl(doc.bannerImage),
+    bannerId: String(doc.bannerId || '').trim() || null,
+    bannerVideo: cleanMediaUrl(doc.bannerVideo),
     youtubeUrl: String(doc.youtubeUrl || '').trim() || null,
   };
 }

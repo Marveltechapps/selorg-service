@@ -40,7 +40,12 @@ export async function test(req: Request, res: Response, next: NextFunction): Pro
 export async function health(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const integrations = await integrationService.health();
-    res.json({ success: true, integrations });
+    // Standard envelope: `data` is the array (apiClient unwrap). Keep `integrations`
+    // for any older clients that read that key.
+    res.json({
+      ...ResponseFormatter.success(integrations),
+      integrations,
+    });
   } catch (err) {
     next(err);
   }

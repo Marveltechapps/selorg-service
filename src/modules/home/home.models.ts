@@ -20,6 +20,9 @@ export interface IHomeConfig extends Document {
   sectionVisibility: Record<string, unknown>;
   sectionDefinitions: ISectionDefinition[];
   categoryIds: mongoose.Types.ObjectId[];
+  contentRevision: number;
+  lastMastersheetSyncAt?: Date | null;
+  lastMastersheetSyncSource?: string;
 }
 
 const VALID_SECTION_KEYS = [
@@ -52,6 +55,10 @@ const homeConfigSchema = new Schema<IHomeConfig>(
     sectionVisibility: { type: Schema.Types.Mixed, default: {} },
     sectionDefinitions: { type: [sectionDefinitionSchema], default: DEFAULT_SECTION_DEFINITIONS },
     categoryIds: [{ type: Schema.Types.ObjectId, ref: 'CustomerCategory' }],
+    /** Bumped after mastersheet sync so clients can detect fresh catalog/home content. */
+    contentRevision: { type: Number, default: 0 },
+    lastMastersheetSyncAt: { type: Date, default: null },
+    lastMastersheetSyncSource: { type: String, default: '' },
   },
   { timestamps: true },
 );

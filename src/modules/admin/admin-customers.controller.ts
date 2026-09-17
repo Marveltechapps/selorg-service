@@ -1,6 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
+import mongoose from 'mongoose';
 import { CustomerUser } from '../auth/auth.model';
 import { AppError } from '../../utils/AppError';
+import { creditWallet } from '../wallet/wallet.service';
 
 export async function createCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -135,7 +137,41 @@ export async function getCustomerWallet(req: Request, res: Response, next: NextF
 
 export async function creditCustomerWallet(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.status(200).json({ success: true, data: { customerId: req.params.id }, message: 'Wallet credited' });
+    const customerId = String(req.params.id || '');
+    if (!mongoose.Types.ObjectId.isValid(customerId)) {
+      throw AppError.badRequest('Invalid customer id');
+    }
+
+    const amountRaw = (req.body as { amount?: unknown } | undefined)?.amount;
+    const amount = typeof amountRaw === 'number' ? amountRaw : Number(amountRaw);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw AppError.badRequest('amount must be a positive number');
+    }
+
+    const customer = await CustomerUser.findById(customerId).select('_id').lean();
+    if (!customer) {
+      throw AppError.notFound('Customer', customerId);
+    }
+
+    const result = await creditWallet(customerId, amount, {
+      source: 'manual_credit',
+      description: 'Admin wallet credit',
+      referenceType: 'manual',
+    });
+
+    if ('error' in result) {
+      throw AppError.badRequest(result.error);
+    }
+
+    res.status(200).json({
+      success: true,
+      data: {
+        customerId,
+        balance: result.balance,
+        credited: result.credited,
+      },
+      message: 'Wallet credited',
+    });
   } catch (error) {
     next(error);
   }
@@ -167,7 +203,7 @@ export async function getCustomerPasswordInfo(req: Request, res: Response, next:
 
 export async function resetCustomerPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.status(200).json({ success: true, message: 'Password reset email sent' });
+    res.status(200).json({ success: true, data: { id: req.params.id }, message: 'Password reset' });
   } catch (error) {
     next(error);
   }
@@ -175,7 +211,7 @@ export async function resetCustomerPassword(req: Request, res: Response, next: N
 
 export async function setCustomerPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.status(200).json({ success: true, message: 'Password updated' });
+    res.status(200).json({ success: true, data: { id: req.params.id }, message: 'Password set' });
   } catch (error) {
     next(error);
   }

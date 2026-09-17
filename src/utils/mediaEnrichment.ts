@@ -25,10 +25,41 @@ export function pickFirstNonStubString(...vals: unknown[]): string {
   return '';
 }
 
+/**
+ * Selorg's CloudFront/S3 object keys use literal `+` for spaces. Master-sheet / Excel
+ * imports often store the same path with `%20` or real spaces, which 404 on CDN.
+ * Normalize path segments so spaces become `+` while leaving other encoding intact.
+ */
+export function normalizeSelorgCdnUrl(url: string): string {
+  if (typeof url !== 'string' || !url.trim()) return '';
+  const trimmed = url.trim();
+  try {
+    const u = new URL(trimmed);
+    if (!/cloudfront\.net|amazonaws\.com/i.test(u.hostname)) return trimmed;
+    u.pathname = u.pathname
+      .split('/')
+      .map((seg) => {
+        if (!seg) return seg;
+        let decoded = seg;
+        try {
+          // Keep literal '+' in the key (do not treat path '+' as space).
+          decoded = decodeURIComponent(seg.replace(/\+/g, '%2B'));
+        } catch {
+          decoded = seg.replace(/%20/gi, ' ');
+        }
+        return encodeURIComponent(decoded).replace(/%20/g, '+').replace(/%2B/gi, '+');
+      })
+      .join('/');
+    return u.toString();
+  } catch {
+    return trimmed.replace(/%20/gi, '+');
+  }
+}
+
 /** Removes resize query params that break static CloudFront asset URLs. */
 function cleanClientImageUrl(url: string): string {
   if (typeof url !== 'string' || !url.trim()) return '';
-  const trimmed = url.trim();
+  const trimmed = normalizeSelorgCdnUrl(url.trim()) || url.trim();
   try {
     const u = new URL(trimmed);
     const path = u.pathname.toLowerCase();
@@ -50,7 +81,7 @@ function cleanClientImageUrl(url: string): string {
 export function sanitizeImageFields<T extends Record<string, unknown>>(doc: T): T {
   if (!doc || typeof doc !== 'object') return doc;
   const out: Record<string, unknown> = { ...doc };
-  for (const key of ['thumbnailUrl', 'cardImageUrl', 'imageUrl', 'bannerImageUrl']) {
+  for (const key of ['thumbnailUrl', 'cardImageUrl', 'imageUrl', 'bannerImageUrl', 'bannerImage', 'bannerVideo']) {
     if (isStubImageUrl(out[key])) {
       out[key] = '';
     } else if (typeof out[key] === 'string' && (out[key] as string).trim()) {
@@ -67,7 +98,13 @@ export function enrichCategory<T extends Record<string, unknown>>(doc: T): T {
   if (!doc || typeof doc !== 'object') return doc;
   const base = sanitizeImageFields(doc);
   const primary = pickFirstNonStubString(base.thumbnailUrl, base.cardImageUrl, base.imageUrl);
-  return { ...base, thumbnailUrl: primary, cardImageUrl: pickFirstNonStubString(base.cardImageUrl, base.thumbnailUrl, base.imageUrl) || primary };
+  const bannerImage = pickFirstNonStubString(base.bannerImage) || '';
+  return {
+    ...base,
+    thumbnailUrl: primary,
+    cardImageUrl: pickFirstNonStubString(base.cardImageUrl, base.thumbnailUrl, base.imageUrl) || primary,
+    bannerImage: bannerImage || (base.bannerImage as string) || '',
+  };
 }
 
 export function enrichProduct<T extends Record<string, unknown>>(doc: T): T {
@@ -89,5 +126,7 @@ export function enrichBanner<T extends Record<string, unknown>>(doc: T): T {
   const base = sanitizeImageFields(doc);
   const wide = pickFirstNonStubString(base.bannerImageUrl, base.thumbnailUrl, base.imageUrl);
   const thumb = pickFirstNonStubString(base.thumbnailUrl, base.bannerImageUrl, base.imageUrl);
-  return { ...base, bannerImageUrl: wide, thumbnailUrl: thumb || wide };
+  // Web home (and most clients) read `imageUrl` only — keep it populated from bannerImageUrl.
+  const imageUrl = pickFirstNonStubString(base.imageUrl, base.bannerImageUrl, base.thumbnailUrl) || wide;
+  return { ...base, imageUrl, bannerImageUrl: wide || imageUrl, thumbnailUrl: thumb || wide || imageUrl };
 }
