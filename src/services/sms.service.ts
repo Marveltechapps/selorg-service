@@ -62,6 +62,18 @@ function classifySmsError(provider: string, statusCode: number | null, body: str
   if (errMessage && /timeout/i.test(errMessage)) {
     return fail('SMS_TIMEOUT', 'SMS service is taking too long. Please try again in a moment.', `[SMS] ${provider} timeout: ${errMessage}`);
   }
+  // Twilio trial / unverified destination numbers
+  if (
+    /not\s+enabled\s+for\s+this\s+number|permission\s+to\s+send.*number|unverified\s+number|number\s+is\s+not\s+verified|cannot\s+send\s+(sms|messages?)\s+to/i.test(
+      lower,
+    )
+  ) {
+    return fail(
+      'SMS_PROVIDER_RESTRICTED',
+      'OTP delivery is not enabled for this number yet. Please contact support.',
+      `[SMS] ${provider} number not enabled status=${code} body=${raw.slice(0, 200)}`,
+    );
+  }
   // Twilio 21608: trial / missing compliance profile — not an invalid destination number.
   if (
     gatewayCode === 21608 ||
@@ -555,25 +567,31 @@ export async function sendOtpSms(phone: string, otp: string, otpExpiryMinutes = 
     let attempted: SmsResult | null = null;
 
     const cfg = loadOtpConfig();
+    // Try each provider in order; do not stop on the first failure (e.g. SpearUC out of credits).
     if (cfg.smsVendorUrl) {
       const r = await sendViaConfigSms(trimmed, otp);
-      return r.sent ? r : { ...r, provider: r.provider || 'config_smsvendor' };
+      if (r.sent) return r;
+      attempted = { ...r, provider: r.provider || 'config_smsvendor' };
+      logger.warn(`[SMS] config_smsvendor failed — trying next provider: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     if (getMsg91Config().authKey) {
       const r = await sendViaMsg91(trimmed, otp, otpExpiryMinutes);
       if (r.sent) return r;
       attempted = r;
+      logger.warn(`[SMS] MSG91 failed — trying next provider: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     if (getFast2SmsConfig().apiKey) {
       const r = await sendViaFast2SMS(trimmed, otp);
       if (r.sent) return r;
       attempted = r;
+      logger.warn(`[SMS] Fast2SMS failed — trying next provider: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     const twilioCfg = getTwilioConfig();
     if (twilioCfg.accountSid && twilioCfg.authToken && twilioCfg.phoneNumber) {
       const r = await sendViaTwilio(trimmed, otp);
       if (r.sent) return r;
       attempted = r;
+      logger.warn(`[SMS] Twilio failed: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     // A provider was configured and actually tried — surface its real failure reason
     // instead of the misleading "not configured" message below.

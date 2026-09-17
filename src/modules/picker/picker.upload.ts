@@ -21,10 +21,25 @@ function sanitizeFileName(name?: string): string {
 
 export const pickerUploadMiddleware = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_BYTES, files: 1 },
+  limits: {
+    fileSize: MAX_BYTES,
+    files: 1,
+    /** Allow Base64 as a multipart text field (Android fallback when file URI fails). */
+    fieldSize: 12 * 1024 * 1024,
+    fields: 20,
+  },
   fileFilter: (_req, file, cb) => {
     const mime = String(file.mimetype || '').toLowerCase();
-    if (ALLOWED_MIME.has(mime) || mime.startsWith('image/')) {
+    const name = String(file.originalname || '').toLowerCase();
+    const extOk = /\.(jpe?g|png|webp|heic|heif)$/i.test(name);
+    // Android often sends empty or application/octet-stream for gallery picks.
+    if (
+      !mime ||
+      mime === 'application/octet-stream' ||
+      ALLOWED_MIME.has(mime) ||
+      mime.startsWith('image/') ||
+      extOk
+    ) {
       cb(null, true);
       return;
     }

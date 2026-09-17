@@ -76,9 +76,25 @@ process.on('unhandledRejection', (err) => {
 process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EADDRINUSE') {
     logger.error('Port conflict detected', { error: err.message, port: appConfig.port });
-  } else {
-    logger.error('Uncaught Exception', { error: err.message, stack: err.stack });
+    process.exit(1);
+    return;
   }
+
+  const msg = String(err?.message || '');
+  // tesseract.js worker can emit fatal image-decode errors as uncaughtException.
+  // Do not take down the API process for OCR failures — uploads must keep working.
+  if (
+    /attempting to read image|Invalid SOS parameters|tesseract|ImageProcessor/i.test(msg) ||
+    /tesseract\.js/i.test(String(err?.stack || ''))
+  ) {
+    logger.error('Uncaught OCR/image worker exception (process kept alive)', {
+      error: msg,
+      stack: err.stack,
+    });
+    return;
+  }
+
+  logger.error('Uncaught Exception', { error: err.message, stack: err.stack });
   process.exit(1);
 });
 
