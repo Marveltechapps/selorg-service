@@ -39,13 +39,29 @@ export async function ocrKycNumber(
   image: Buffer | string,
   docType: KycOcrDocType,
 ): Promise<{ number: string | null; rawText: string }> {
+  const timeoutMs = Math.max(2000, Math.min(20000, parseInt(process.env.PICKER_OCR_TIMEOUT_MS || '8000', 10)));
+
   try {
-    const worker = await getWorker();
-    const result = await worker.recognize(image);
+    const worker = await Promise.race([
+      getWorker(),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error('OCR worker init timeout')), timeoutMs);
+      }),
+    ]);
+
+    const result = await Promise.race([
+      worker.recognize(image),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error('OCR recognize timeout')), timeoutMs);
+      }),
+    ]);
+
     const rawText = String(result.data?.text || '');
     const number = docType === 'aadhaar' ? extractAadhaar(rawText) : extractPan(rawText);
     return { number, rawText };
   } catch (err) {
+    // tesseract.js can emit fatal worker errors for corrupt/odd JPEGs — never let that
+    // bubble into an uncaughtException that kills the API process mid-upload.
     logger.warn('[PickerOCR] recognition failed', { error: (err as Error).message, docType });
     return { number: null, rawText: '' };
   }

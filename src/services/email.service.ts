@@ -15,6 +15,7 @@ export interface EmailResult {
   messageId?: string;
   userMessage?: string;
   internalError?: string;
+  errorCode?: string;
 }
 
 interface EmailPayload {
