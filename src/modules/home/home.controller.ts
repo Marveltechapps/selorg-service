@@ -498,19 +498,37 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
     }
 
     const section = await HomeSection.findOne({ sectionKey: key, isActive: true }).lean();
-    if (!section) {
+    if (section) {
+      const ids = section.productIds || [];
+      const total = ids.length;
+      const start = (page - 1) * limit;
+      const pageIds = ids.slice(start, start + limit);
+      const products = await Product.find({ _id: { $in: pageIds }, isActive: true }).lean();
+      res.status(200).json({
+        success: true,
+        data: {
+          title: section.title,
+          products,
+          pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+        },
+      });
+      return;
+    }
+
+    // No CMS configuration for this section key — serve active catalog products as fallback
+    // so the home page shows real products even before an admin curates sections.
+    const [products, total] = await Promise.all([
+      Product.find({ isActive: true }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Product.countDocuments({ isActive: true }),
+    ]);
+    if (!total) {
       res.status(404).json({ success: false, message: 'Section not found' });
       return;
     }
-    const ids = section.productIds || [];
-    const total = ids.length;
-    const start = (page - 1) * limit;
-    const pageIds = ids.slice(start, start + limit);
-    const products = await Product.find({ _id: { $in: pageIds }, isActive: true }).lean();
     res.status(200).json({
       success: true,
       data: {
-        title: section.title,
+        title: definition?.label || key.replace(/_/g, ' '),
         products,
         pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
       },

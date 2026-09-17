@@ -269,7 +269,7 @@ async function hydrateCartItemStock(items: CartLineDto[]): Promise<CartLineDto[]
   if (productIds.length === 0) return items.map((it) => ({ ...it, stock: 0, inStock: false }));
 
   const products = await Product.find({ _id: { $in: productIds } })
-    .select('stock stockQuantity isActive isSaleable isPurchasable status maxOrderLimit hierarchyCode classification')
+    .select('stock stockQuantity fixedStock isActive isSaleable isPurchasable status maxOrderLimit hierarchyCode classification')
     .lean<Record<string, unknown>[]>();
   const withInherited = await Promise.all(products.map((p) => ensureMaxOrderLimitFromStyle(p)));
   const withStock = await attachLiveSellableStock(withInherited);

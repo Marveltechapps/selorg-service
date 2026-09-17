@@ -7,6 +7,7 @@ interface ProductStockFields {
   catalogStockQuantity?: unknown;
   stockQuantity?: unknown;
   stock?: unknown;
+  fixedStock?: unknown;
   storeStock?: unknown;
   availableStock?: unknown;
   isActive?: boolean;
@@ -16,19 +17,16 @@ interface ProductStockFields {
   maxOrderLimit?: unknown;
 }
 
-/** Catalog Fixed Stock (`stockQuantity`/`stock`) from the master sheet — often 0, not the operational sellable qty. */
+/** Catalog Fixed Stock (`stockQuantity`/`stock`/`fixedStock`) from the master sheet — often 0, not the operational sellable qty. */
 export function resolveCatalogStock(product?: ProductStockFields | null): number {
   if (!product || typeof product !== 'object') return 0;
-  const qtyRaw = product.catalogStockQuantity ?? product.stockQuantity;
-  const stockRaw = product.stock;
-  let n = NaN;
-  if (qtyRaw !== undefined && qtyRaw !== null && qtyRaw !== '') {
-    n = Number(qtyRaw);
-  } else if (stockRaw !== undefined && stockRaw !== null && stockRaw !== '') {
-    n = Number(stockRaw);
+  const candidates = [product.catalogStockQuantity, product.stockQuantity, product.stock, product.fixedStock];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return Math.floor(n);
   }
-  if (!Number.isFinite(n) || n < 0) return 0;
-  return Math.floor(n);
+  return 0;
 }
 
 function sellableFromInventoryRow(row: { isAvailable?: boolean; quantity?: number; reservedQty?: number } | null): number {

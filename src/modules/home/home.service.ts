@@ -24,6 +24,9 @@ async function buildSharedHomePayload() {
     definitions = [{ key: 'categories', label: 'Shop by Category', type: 'super_category', order: 1 } as any];
     if (heroBanners.length > 0) definitions.unshift({ key: 'hero_banner', label: 'Featured Offers', type: 'banner_main', order: 0, bannerIds: heroBanners } as any);
     if (midBanners.length > 0) definitions.push({ key: 'mid_banner', label: 'Recommended for You', type: 'banner_sub', order: 2, bannerIds: midBanners } as any);
+    // Product carousel fallbacks — resolved at request time via getSectionProducts
+    definitions.push({ key: 'deals', label: 'Best Sellers', type: null, order: 3 } as any);
+    definitions.push({ key: 'new_deals', label: 'New Arrivals', type: null, order: 4 } as any);
   }
 
   const topCategories = await Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort({ order: 1 }).lean();
@@ -46,6 +49,22 @@ async function buildSharedHomePayload() {
         sections[d.key] = await Banner.find({ _id: { $in: ids }, isActive: true }).sort({ order: 1 }).lean();
       }
     }
+  }
+
+  // If no product carousel sections exist (type null or 'collections'), inject defaults
+  // so the home page always shows real products even when CMS hasn't been configured yet.
+  const hasProductSection = (definitions as any[]).some(
+    (d) => d.type === null || d.type === 'collections',
+  );
+  if (!hasProductSection) {
+    const maxOrder = (definitions as any[]).reduce(
+      (m: number, d: any) => Math.max(m, typeof d.order === 'number' ? d.order : 0),
+      definitions.length,
+    );
+    (definitions as any[]).push(
+      { key: 'deals', label: 'Best Sellers', type: null, order: maxOrder + 1 },
+      { key: 'new_deals', label: 'New Arrivals', type: null, order: maxOrder + 2 },
+    );
   }
 
   return {
