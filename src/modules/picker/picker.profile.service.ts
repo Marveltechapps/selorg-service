@@ -32,6 +32,9 @@ export interface RiderProfileDto {
   phone: string | null;
   photoUrl: string | null;
   status: ReturnType<typeof toApiAccountStatus>;
+  /** Persisted online presence — HomeScreen restores toggle from this after reload. */
+  isOnline: boolean;
+  onlineSince: string | null;
   vehicle: { type: string | null; registrationNumber: string | null; label: string | null };
   deliveryMode: 'standard' | 'bulk';
   hub: { id: string | null; name: string | null };
@@ -102,6 +105,8 @@ export async function getRiderProfile(pickerId: string): Promise<RiderProfileDto
     phone: user.phoneIsPlaceholder ? null : user.phone || null,
     photoUrl: user.photoUri || null,
     status: toApiAccountStatus(user.status),
+    isOnline: Boolean(user.isOnline),
+    onlineSince: user.onlineSince ? new Date(user.onlineSince).toISOString() : null,
     vehicle: {
       type: user.vehicleType || null,
       registrationNumber: user.vehicleRegistrationNumber || null,

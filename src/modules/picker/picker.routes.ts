@@ -55,6 +55,8 @@ router.post('/shifts/select', ...authed, validate(v.selectShiftSchema), ctrl.sel
 router.post('/shifts/deselect', ...authed, validate(v.deselectShiftSchema), ctrl.deselectShift);
 router.post('/shifts/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
 router.post('/shifts/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
+router.post('/shifts/go-online', ...active, validate(v.goOnlineSchema), ctrl.goOnline);
+router.post('/shifts/go-offline', ...active, validate(v.goOfflineSchema), ctrl.goOffline);
 router.post('/shifts/:shiftId/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
 router.post('/shifts/:shiftId/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
 router.post('/shifts/break/start', ...active, ctrl.startBreak);

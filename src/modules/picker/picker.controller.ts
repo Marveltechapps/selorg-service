@@ -175,6 +175,42 @@ export async function endShift(req: Request, res: Response, next: NextFunction):
   } catch (err) { next(err); }
 }
 
+export async function goOnline(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const location =
+      req.body?.location &&
+      typeof req.body.location.latitude === 'number' &&
+      typeof req.body.location.longitude === 'number'
+        ? {
+            latitude: req.body.location.latitude,
+            longitude: req.body.location.longitude,
+          }
+        : req.body?.latitude != null && req.body?.longitude != null
+          ? { latitude: Number(req.body.latitude), longitude: Number(req.body.longitude) }
+          : undefined;
+    const result = await shiftService.goOnline(requirePickerId(req), location);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function goOffline(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const location =
+      req.body?.location &&
+      typeof req.body.location.latitude === 'number' &&
+      typeof req.body.location.longitude === 'number'
+        ? {
+            latitude: req.body.location.latitude,
+            longitude: req.body.location.longitude,
+          }
+        : req.body?.latitude != null && req.body?.longitude != null
+          ? { latitude: Number(req.body.latitude), longitude: Number(req.body.longitude) }
+          : undefined;
+    const result = await shiftService.goOffline(requirePickerId(req), location);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
 export async function startBreak(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requirePickerId(req);
