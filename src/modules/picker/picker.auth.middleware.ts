@@ -69,9 +69,14 @@ async function authenticatePickerInner(
       return;
     }
 
-    if (decoded.sid && user.sessionToken && decoded.sid !== user.sessionToken) {
-      sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
-      return;
+    // Tokens minted with `sid` are bound to PickerUser.sessionToken. Logout clears
+    // sessionToken to null — treat missing/mismatched session as expired so the
+    // old JWT cannot keep authenticating after logout/refresh rotation.
+    if (decoded.sid) {
+      if (!user.sessionToken || decoded.sid !== user.sessionToken) {
+        sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
+        return;
+      }
     }
 
     if (user.status === 'SUSPENDED' && !opts.allowSuspended) {

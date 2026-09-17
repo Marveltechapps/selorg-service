@@ -554,3 +554,148 @@ export async function getActiveAssignment(pickerId: string) {
     .populate('shiftId')
     .lean();
 }
+
+// ─── Shiftless go-online / go-offline (HomeScreen toggle) ─────────────────────
+
+export interface GoOnlineResultDto {
+  isOnline: boolean;
+  onlineSince: string | null;
+  mode: 'shiftless' | 'shift';
+}
+
+export interface GoOfflineResultDto {
+  isOnline: boolean;
+  warnings?: string[];
+}
+
+/**
+ * Puts the rider online without a booked shift slot (24h / shiftless mode).
+ * Used by Rider HomeScreen when no ObjectId shift is selected.
+ */
+export async function goOnline(
+  pickerId: string,
+  location?: { latitude: number; longitude: number },
+): Promise<GoOnlineResultDto> {
+  const userId = new mongoose.Types.ObjectId(pickerId);
+  const user = (await PickerUser.findById(pickerId)
+    .select('status isOnline onlineSince activeShiftId currentLocationId')
+    .lean()) as any;
+  if (!user) throw AppError.notFound('Picker');
+  if (String(user.status).toUpperCase() !== 'ACTIVE') {
+    throw new AppError('Complete your onboarding before going online.', 403, 'ONBOARDING_INCOMPLETE');
+  }
+
+  // Already online — idempotent success (HomeScreen re-taps / reconnect).
+  if (user.isOnline) {
+    const active = await getActiveAssignment(pickerId);
+    return {
+      isOnline: true,
+      onlineSince: user.onlineSince
+        ? new Date(user.onlineSince).toISOString()
+        : new Date().toISOString(),
+      mode: active ? 'shift' : 'shiftless',
+    };
+  }
+
+  // Shiftless go-online is presence for dispatch across the service area.
+  // Hub geofence applies to booked shift start (`startShift`), not this toggle.
+  // GPS is optional — recorded when present, never required to go online.
+  const onlineSince = new Date();
+  await PickerUser.updateOne(
+    { _id: userId },
+    {
+      $set: {
+        isOnline: true,
+        onlineSince,
+        onBreak: false,
+        lastSeenAt: onlineSince,
+        ...(location ? { gpsLocation: { ...location, timestamp: onlineSince } } : {}),
+      },
+    },
+  );
+
+  const active = await getActiveAssignment(pickerId);
+  return {
+    isOnline: true,
+    onlineSince: onlineSince.toISOString(),
+    mode: active ? 'shift' : 'shiftless',
+  };
+}
+
+/**
+ * Takes a shiftless (or already-online) rider offline. Same delivery/cash guards
+ * as endShift so an open order cannot be abandoned.
+ */
+export async function goOffline(
+  pickerId: string,
+  location?: { latitude: number; longitude: number },
+): Promise<GoOfflineResultDto> {
+  const userId = new mongoose.Types.ObjectId(pickerId);
+  const user = (await PickerUser.findById(pickerId).select('status isOnline activeShiftId').lean()) as any;
+  if (!user) throw AppError.notFound('Picker');
+
+  if (!user.isOnline) {
+    return { isOnline: false, warnings: [] };
+  }
+
+  // If a booked shift is still STARTED, prefer ending that assignment so
+  // attendance/shift state stays consistent with endShift.
+  const active = await getActiveAssignment(pickerId);
+  if (active) {
+    const shiftId = String((active as any).shiftId?._id || (active as any).shiftId);
+    const ended = await endShift(pickerId, shiftId, location);
+    return { isOnline: ended.isOnline, warnings: ended.warnings };
+  }
+
+  const [openOrder, openBatch] = await Promise.all([
+    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'picked_up'] } })
+      .select('_id orderNumber')
+      .lean(),
+    PickerBulkBatch.findOne({
+      pickerId: userId,
+      status: { $in: ['loading', 'ready', 'dispatched', 'in_transit'] },
+    })
+      .select('batchId')
+      .lean(),
+  ]);
+  if (openOrder) {
+    throw new AppError('Finish your active delivery before going offline.', 409, 'ACTIVE_ORDER_IN_PROGRESS', {
+      orderId: String((openOrder as any)._id),
+      orderNumber: (openOrder as any).orderNumber,
+    });
+  }
+  if (openBatch) {
+    throw new AppError('Finish your active bulk batch before going offline.', 409, 'ACTIVE_ORDER_IN_PROGRESS', {
+      batchId: (openBatch as any).batchId,
+    });
+  }
+
+  const cashInHand = await getCashInHand(pickerId);
+  if (cashInHand > pickerConfig.codOfflineCarryLimit) {
+    throw new AppError(
+      `Deposit your collected cash (${rupees(cashInHand)}) before going offline.`,
+      409,
+      'UNDEPOSITED_CASH',
+      { cashInHand, allowedCarry: pickerConfig.codOfflineCarryLimit },
+    );
+  }
+
+  const now = new Date();
+  await PickerUser.updateOne(
+    { _id: userId },
+    {
+      $set: {
+        isOnline: false,
+        onlineSince: null,
+        onBreak: false,
+        lastSeenAt: now,
+        ...(location ? { gpsLocation: { ...location, timestamp: now } } : {}),
+      },
+    },
+  );
+
+  return {
+    isOnline: false,
+    warnings: cashInHand > 0 ? ['UNDEPOSITED_CASH'] : [],
+  };
+}
