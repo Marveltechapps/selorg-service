@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { Product } from './products.model';
 import { AppError } from '../../utils/AppError';
+import { normalizeSelorgCdnUrl } from '../../utils/mediaEnrichment';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 export const uploadMiddleware = upload.single('file');
@@ -416,7 +417,11 @@ export function normalizeRow(row: Record<string, unknown>): Record<string, unkno
     arsCalculationMethod: str(g(row, 'ARS Calculation Method', 'arsCalculationMethod')),
     fixedStock: num(g(row, 'Fixed Stock', 'fixedStock')),
     modelStock: num(g(row, 'Model Stock', 'modelStock')),
-    imageUrl: str(g(row, 'SKUimgURL', 'imageUrl', 'image_url')),
+    imageUrl: (() => {
+      const raw = str(g(row, 'SKUimgURL', 'imageUrl', 'image_url'));
+      if (!raw) return undefined;
+      return normalizeSelorgCdnUrl(raw) || raw;
+    })(),
     images: (() => {
       const urls = [
         str(g(row, 'SKUimgURL', 'imageUrl', 'image_url')),
@@ -424,7 +429,9 @@ export function normalizeRow(row: Record<string, unknown>): Record<string, unkno
         str(g(row, 'Image URL 3', 'imageUrl3')),
         str(g(row, 'Image URL 4', 'imageUrl4')),
         str(g(row, 'Image URL 5', 'imageUrl5')),
-      ].filter(Boolean) as string[];
+      ]
+        .filter(Boolean)
+        .map((u) => normalizeSelorgCdnUrl(u as string) || (u as string));
       return urls.length > 0 ? urls : undefined;
     })(),
     searchKeywords: keywordArr,

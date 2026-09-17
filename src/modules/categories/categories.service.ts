@@ -1,10 +1,11 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { filterCatalogLabels } from '../../utils/catalogHygiene';
-import { enrichCategory, enrichProduct } from '../../utils/mediaEnrichment';
+import { enrichBanner, enrichCategory, enrichProduct } from '../../utils/mediaEnrichment';
 import { pickCategoryMediaFields, pickMaxOrderLimit } from '../../utils/catalogMediaFields';
 import { enrichProductsWithVariants, pickImageFields } from '../products/products.variants';
 import { attachLiveSellableStock } from '../products/products.stock';
+import { Banner } from '../banners/banners.model';
 import * as categoriesRepo from './categories.repository';
 import {
   normalizeCategoryName,
@@ -130,7 +131,16 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
   if (!category) return null;
 
   const catId = category._id;
-  const [subcategories, banners] = await Promise.all([categoriesRepo.findSubcategories(catId), categoriesRepo.findCategoryBanners(catId)]);
+  const subcategories = await categoriesRepo.findSubcategories(catId);
+  let banners: any[] = [];
+  if (subCategoryId != null && String(subCategoryId).trim() !== '' && mongoose.Types.ObjectId.isValid(String(subCategoryId))) {
+    banners = await categoriesRepo.findCategoryBanners(subCategoryId);
+  } else {
+    const childIds = subcategories.map((s) => s._id);
+    banners = childIds.length
+      ? await Banner.find({ slot: 'category', categoryId: { $in: childIds }, isActive: true }).sort({ order: 1 }).lean()
+      : await categoriesRepo.findCategoryBanners(catId);
+  }
 
   const productQueryBase = { isActive: true, isSaleable: true, classification: 'Style' };
 
@@ -159,6 +169,12 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
   const products = await attachLiveSellableStock(await enrichProductsWithVariants(rawProducts));
 
   const categoryOut = enrichCategory(category);
+  const bannerBySubId = new Map<string, any>();
+  for (const b of banners) {
+    if (!b.categoryId) continue;
+    const key = String(b.categoryId);
+    if (!bannerBySubId.has(key)) bannerBySubId.set(key, enrichBanner(b as any));
+  }
   return {
     category: {
       id: String(category._id),
@@ -170,10 +186,34 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
     },
     subcategories: subcategories.map((s) => {
       const sub = enrichCategory(s);
-      const media = pickCategoryMediaFields(s);
-      return { id: String(s._id), name: s.name, slug: s.slug, imageUrl: sub.imageUrl || sub.thumbnailUrl || null, thumbnailUrl: sub.thumbnailUrl || null, cardImageUrl: sub.cardImageUrl || null, ...media };
+      const media = pickCategoryMediaFields(s as any);
+      const fromBanner = bannerBySubId.get(String(s._id));
+      return {
+        id: String(s._id),
+        name: s.name,
+        slug: s.slug,
+        imageUrl: sub.imageUrl || sub.thumbnailUrl || null,
+        thumbnailUrl: sub.thumbnailUrl || null,
+        cardImageUrl: sub.cardImageUrl || null,
+        ...media,
+        bannerImage: media.bannerImage || fromBanner?.imageUrl || fromBanner?.bannerImageUrl || null,
+        bannerId: media.bannerId || fromBanner?.bannerId || null,
+      };
     }),
-    banners: banners.map((b) => ({ id: String(b._id), imageUrl: b.imageUrl, videoUrl: b.videoUrl || null, link: b.link || null, redirectType: b.redirectType || null, redirectValue: b.redirectValue || null, title: b.title || null })),
+    banners: banners.map((b) => {
+      const enriched = enrichBanner(b as any);
+      return {
+        id: String(b._id),
+        imageUrl: enriched.imageUrl || enriched.bannerImageUrl || null,
+        videoUrl: b.videoUrl || null,
+        link: b.link || null,
+        redirectType: b.redirectType || null,
+        redirectValue: b.redirectValue || null,
+        title: b.title || null,
+        categoryId: b.categoryId ? String(b.categoryId) : null,
+        bannerId: b.bannerId || null,
+      };
+    }),
     products: products.map((p) => {
       const enriched = enrichProduct(p);
       const media = pickImageFields(enriched);
@@ -295,13 +335,29 @@ async function resolveTopCategoryBySlug(slug: string) {
 }
 
 function mapSubcategoriesWithCounts(
-  subcategories: Array<{ _id: unknown; name: string; slug: string; emoji?: string; imageUrl?: string; thumbnailUrl?: string; cardImageUrl?: string; bannerImage?: string; bannerVideo?: string; youtubeUrl?: string }>,
+  subcategories: Array<{ _id: unknown; name: string; slug: string; emoji?: string; imageUrl?: string; thumbnailUrl?: string; cardImageUrl?: string; bannerImage?: string; bannerId?: string; bannerVideo?: string; youtubeUrl?: string }>,
   countMap: Map<string, number>,
+  bannerByCategoryId?: Map<string, { imageUrl?: string; bannerId?: string }>,
 ) {
   return subcategories.map((s) => {
     const media = enrichCategory(s);
-    const catMedia = pickCategoryMediaFields(s);
-    return { _id: String(s._id), name: s.name, slug: s.slug, emoji: s.emoji || '', imageUrl: media.imageUrl || '', thumbnailUrl: media.thumbnailUrl || '', cardImageUrl: media.cardImageUrl || '', productCount: countMap.get(String(s._id)) || 0, ...catMedia };
+    const catMedia = pickCategoryMediaFields(s as any);
+    const fromBanner = bannerByCategoryId?.get(String(s._id));
+    const bannerImage = catMedia.bannerImage || fromBanner?.imageUrl || null;
+    const bannerId = catMedia.bannerId || fromBanner?.bannerId || null;
+    return {
+      _id: String(s._id),
+      name: s.name,
+      slug: s.slug,
+      emoji: s.emoji || '',
+      imageUrl: media.imageUrl || '',
+      thumbnailUrl: media.thumbnailUrl || '',
+      cardImageUrl: media.cardImageUrl || '',
+      productCount: countMap.get(String(s._id)) || 0,
+      ...catMedia,
+      bannerImage,
+      bannerId,
+    };
   });
 }
 
@@ -400,10 +456,53 @@ export async function getCategoryProductsBySlug(
     }),
   );
   const countMap = new Map(productCountEntries);
-  const mappedSubs = mapSubcategoriesWithCounts(subcategories, countMap);
+  const subIds = subcategories.map((s) => s._id);
+  const categoryBanners = subIds.length
+    ? await Banner.find({ slot: 'category', categoryId: { $in: subIds }, isActive: true })
+      .sort({ order: 1 })
+      .lean()
+    : [];
+  const bannerByCategoryId = new Map<string, { imageUrl?: string; bannerId?: string }>();
+  for (const b of categoryBanners) {
+    const key = String(b.categoryId);
+    if (bannerByCategoryId.has(key)) continue;
+    const enriched = enrichBanner(b as any);
+    bannerByCategoryId.set(key, {
+      imageUrl: enriched.imageUrl || enriched.bannerImageUrl || undefined,
+      bannerId: b.bannerId || undefined,
+    });
+  }
+  // Resolve Category.bannerId → Banner doc when categoryId link is missing on the banner.
+  const bannerIdRefs = subcategories
+    .map((s) => String((s as any).bannerId || '').trim())
+    .filter(Boolean);
+  if (bannerIdRefs.length) {
+    const byCode = await Banner.find({ bannerId: { $in: bannerIdRefs }, isActive: true }).lean();
+    const codeMap = new Map(byCode.map((b) => [String(b.bannerId), b]));
+    for (const s of subcategories) {
+      const key = String(s._id);
+      if (bannerByCategoryId.has(key)) continue;
+      const code = String((s as any).bannerId || '').trim();
+      const b = code ? codeMap.get(code) : undefined;
+      if (!b) continue;
+      const enriched = enrichBanner(b as any);
+      bannerByCategoryId.set(key, {
+        imageUrl: enriched.imageUrl || enriched.bannerImageUrl || undefined,
+        bannerId: b.bannerId || code,
+      });
+    }
+  }
+  const mappedSubs = mapSubcategoriesWithCounts(subcategories, countMap, bannerByCategoryId);
 
   return {
-    category: { _id: String(category._id), name: category.name, slug: category.slug, imageUrl: category.imageUrl || '', emoji: category.emoji || '' },
+    category: {
+      _id: String(category._id),
+      name: category.name,
+      slug: category.slug,
+      imageUrl: enrichCategory(category as any).imageUrl || category.imageUrl || '',
+      emoji: category.emoji || '',
+      bannerImage: pickCategoryMediaFields(category as any).bannerImage,
+    },
     subcategories: filterCatalogLabels(dedupeSubcategoriesByName(mappedSubs)),
     products: productsWithStock.map((p) => {
       const enriched = enrichProduct(p);

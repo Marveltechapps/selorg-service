@@ -14,6 +14,8 @@ export interface ICategory extends Document {
   thumbnailUrl: string;
   cardImageUrl: string;
   bannerImage: string;
+  /** Mastersheet Banner ID (e.g. Ban-003-subcat) linked to this subcategory. */
+  bannerId: string;
   bannerVideo: string;
   youtubeUrl: string;
   emoji: string;
@@ -37,6 +39,7 @@ const categorySchema = new Schema<ICategory>(
     thumbnailUrl: { type: String, default: '' },
     cardImageUrl: { type: String, default: '' },
     bannerImage: { type: String, default: '' },
+    bannerId: { type: String, default: '', index: true },
     bannerVideo: { type: String, default: '' },
     youtubeUrl: { type: String, default: '' },
     emoji: { type: String, default: '' },

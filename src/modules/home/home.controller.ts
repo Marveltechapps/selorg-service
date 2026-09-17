@@ -499,24 +499,41 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
 
     const section = await HomeSection.findOne({ sectionKey: key, isActive: true }).lean();
     if (section) {
+      const { enrichProduct } = await import('../../utils/mediaEnrichment');
       const ids = section.productIds || [];
       const total = ids.length;
       const start = (page - 1) * limit;
       const pageIds = ids.slice(start, start + limit);
       const products = await Product.find({ _id: { $in: pageIds }, isActive: true }).lean();
+      const byId = new Map(products.map((p) => [String(p._id), p]));
+      const ordered = pageIds.map((id) => byId.get(String(id))).filter(Boolean).map((p) => enrichProduct(p as any));
       res.status(200).json({
         success: true,
         data: {
           title: section.title,
-          products,
+          products: ordered,
           pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
         },
       });
       return;
     }
 
-    // No CMS configuration for this section key — serve active catalog products as fallback
-    // so the home page shows real products even before an admin curates sections.
+    // No CMS configuration for this section key — only serve a catalog fallback when
+    // there is no mastersheet-driven layout yet (avoids dumping unrelated products into
+    // curated collection keys that simply have an empty product list).
+    if (definition && (definition.type === null || definition.type === 'collections' || String(key).startsWith('collections_'))) {
+      res.status(200).json({
+        success: true,
+        data: {
+          title: definition.label || key.replace(/_/g, ' '),
+          products: [],
+          pagination: { page, limit, total: 0, totalPages: 1 },
+        },
+      });
+      return;
+    }
+
+    const { enrichProduct } = await import('../../utils/mediaEnrichment');
     const [products, total] = await Promise.all([
       Product.find({ isActive: true }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       Product.countDocuments({ isActive: true }),
@@ -529,7 +546,7 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
       success: true,
       data: {
         title: definition?.label || key.replace(/_/g, ' '),
-        products,
+        products: products.map((p) => enrichProduct(p as any)),
         pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
       },
     });
