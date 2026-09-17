@@ -65,7 +65,24 @@ async function parseAllSheets(buffer: Buffer): Promise<Map<string, Record<string
   const map = new Map<string, Record<string, unknown>[]>();
   for (const name of wb.SheetNames) {
     const ws = wb.Sheets[name]!;
-    map.set(name, XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' }));
+    const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+    const isBlankCell = (c: unknown) => c == null || String(c).trim() === '';
+    const isBlankRow = (r: unknown[]) => (r ?? []).every(isBlankCell);
+    const nonBlankCount = (r: unknown[]) => (r ?? []).filter((c) => !isBlankCell(c)).length;
+    let headerIdx = 0;
+    while (headerIdx < aoa.length && nonBlankCount(aoa[headerIdx] ?? []) < 2) {
+      headerIdx++;
+    }
+    const headers = (aoa[headerIdx] ?? []).map((h) => String(h ?? '').trim());
+    const rows: Record<string, unknown>[] = [];
+    for (let r = headerIdx + 1; r < aoa.length; r++) {
+      const rowArr = aoa[r] ?? [];
+      if (isBlankRow(rowArr)) continue;
+      const obj: Record<string, unknown> = {};
+      headers.forEach((h, i) => { if (h) obj[h] = rowArr[i] ?? ''; });
+      rows.push(obj);
+    }
+    map.set(name, rows);
   }
   return map;
 }
@@ -148,6 +165,7 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
   const { Product } = await import('../products/products.model');
   const result = emptyResult(rows.length);
   let currentL1Id: string | null = null;
+  let currentL2Id: string | null = null;
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
@@ -162,10 +180,7 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
       continue;
     }
 
-    if (!catName && !subCatName && !productName) {
-      skip(result, i + 2, '(blank)', 'Empty row — all columns blank');
-      continue;
-    }
+    if (!catName && !subCatName && !productName) continue;
 
     try {
       if (catName) {
@@ -180,6 +195,7 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
           currentL1Id = String(created._id);
           result.created++;
         }
+        currentL2Id = null;
       } else if (subCatName) {
         if (!currentL1Id) {
           skip(result, i + 2, subCatName, 'Sub-category row but no parent category found above it');
@@ -189,20 +205,26 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
         const existing = await Category.findOne({ slug }).lean();
         if (existing) {
           await Category.updateOne({ slug }, { $set: { name: subCatName, level: 2, parentId: currentL1Id, isActive: true } });
+          currentL2Id = String(existing._id);
           result.updated++;
         } else {
-          await Category.create({ name: subCatName, slug, level: 2, parentId: currentL1Id, isActive: true });
+          const created = await Category.create({ name: subCatName, slug, level: 2, parentId: currentL1Id, isActive: true });
+          currentL2Id = String(created._id);
           result.created++;
         }
       } else if (productName && hierarchyCode) {
-        const res = await Product.updateOne(
-          { name: new RegExp(`^${productName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
-          { $set: { hierarchyCode } },
+        const escaped = productName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const setPayload: Record<string, unknown> = { hierarchyCode };
+        if (currentL2Id) setPayload['subcategoryId'] = currentL2Id;
+        if (currentL1Id) setPayload['categoryId'] = currentL1Id;
+        const res = await Product.updateMany(
+          { name: new RegExp(`^${escaped}(\\s|-|$)`, 'i') },
+          { $set: setPayload },
         );
-        if (res.matchedCount > 0) result.updated++;
+        if (res.matchedCount > 0) result.updated += res.matchedCount;
         else skip(result, i + 2, productName, `Product "${productName}" not found in DB — hierarchy code not applied`);
-      } else {
-        skip(result, i + 2, productName || subCatName || catName, 'Row has product name but missing Hierarchy Code');
+      } else if (productName && !hierarchyCode) {
+        skip(result, i + 2, productName, 'Row has product name but missing Hierarchy Code');
       }
     } catch (err) {
       result.errors.push({ row: i + 2, ref: catName || subCatName || productName, error: (err as Error).message });
@@ -211,9 +233,54 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
   return result;
 }
 
+function normalizeCategoryTokens(name: string): string[] {
+  const STOP = new Set(['and', 'the', 'of', 'a', 'category', 'mandi']);
+  return name.toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t && !STOP.has(t))
+    .map((t) => (t.length > 3 && t.endsWith('s') ? t.slice(0, -1) : t))
+    .sort();
+}
+
+function normalizeCategoryKey(name: string): string {
+  return normalizeCategoryTokens(name).join('');
+}
+
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const dp: number[] = Array(b.length + 1).fill(0).map((_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j]!;
+      dp[j] = a[i - 1] === b[j - 1] ? prev : Math.min(prev, dp[j]!, dp[j - 1]!) + 1;
+      prev = tmp;
+    }
+  }
+  return dp[b.length]!;
+}
+
 async function processCategoryDisplayImage(rows: Record<string, unknown>[]): Promise<SheetResult> {
   const { Category } = await import('../categories/categories.model');
   const result = emptyResult(rows.length);
+
+  const catsByLevel = new Map<number, { _id: unknown; name: string; slug: string; key: string; tokens: Set<string> }[]>();
+  async function candidates(level: number) {
+    if (catsByLevel.has(level)) return catsByLevel.get(level)!;
+    const list = await Category.find({ level }).select('_id name slug').lean();
+    const mapped = list.map((c) => ({
+      _id: c._id, name: c.name, slug: c.slug,
+      key: normalizeCategoryKey(c.name),
+      tokens: new Set(normalizeCategoryTokens(c.name)),
+    }));
+    catsByLevel.set(level, mapped);
+    return mapped;
+  }
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
@@ -225,6 +292,7 @@ async function processCategoryDisplayImage(rows: Record<string, unknown>[]): Pro
       skip(result, i + 2, categoryName || '(empty)', 'Header row');
       continue;
     }
+    if (!categoryName && !imageUrl && !levelStr) continue;
     if (!categoryName) {
       skip(result, i + 2, '(blank)', 'Missing Category Name');
       continue;
@@ -236,13 +304,42 @@ async function processCategoryDisplayImage(rows: Record<string, unknown>[]): Pro
 
     try {
       const level = levelStr.toLowerCase().includes('sub') ? 2 : 1;
-      const slug = slugify(categoryName);
-      const updateRes = await Category.updateOne(
-        { $or: [{ slug }, { name: new RegExp(`^${categoryName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }], level },
-        { $set: { imageUrl, cardImageUrl: imageUrl, thumbnailUrl: imageUrl } },
-      );
-      if (updateRes.matchedCount > 0) result.updated++;
-      else skip(result, i + 2, categoryName, `No level-${level} category named "${categoryName}" found in DB`);
+      const targetTokens = normalizeCategoryTokens(categoryName);
+      const targetKey = targetTokens.join('');
+      const targetSet = new Set(targetTokens);
+      const pool = await candidates(level);
+
+      let match = pool.find((c) => c.key === targetKey) ?? null;
+      if (!match && targetSet.size > 0) {
+        let best: { c: typeof pool[number]; score: number } | null = null;
+        for (const c of pool) {
+          const inter = [...targetSet].filter((t) => c.tokens.has(t)).length;
+          if (inter === 0) continue;
+          const subsetTarget = inter === targetSet.size;
+          const subsetCand = inter === c.tokens.size;
+          if (subsetTarget || subsetCand) {
+            const score = inter / Math.max(targetSet.size, c.tokens.size);
+            if (!best || score > best.score) best = { c, score };
+          }
+        }
+        if (best && best.score >= 0.5) match = best.c;
+      }
+      if (!match) {
+        const maxDist = Math.max(3, Math.floor(targetKey.length / 6));
+        let best: { c: typeof pool[number]; d: number } | null = null;
+        for (const c of pool) {
+          const d = levenshtein(targetKey, c.key);
+          if (d <= maxDist && (!best || d < best.d)) best = { c, d };
+        }
+        match = best?.c ?? null;
+      }
+
+      if (match) {
+        await Category.updateOne({ _id: match._id }, { $set: { imageUrl, cardImageUrl: imageUrl, thumbnailUrl: imageUrl } });
+        result.updated++;
+      } else {
+        skip(result, i + 2, categoryName, `No level-${level} category matching "${categoryName}" found in DB`);
+      }
     } catch (err) {
       result.errors.push({ row: i + 2, ref: categoryName, error: (err as Error).message });
     }
@@ -301,6 +398,7 @@ async function processBannerDetails(rows: Record<string, unknown>[]): Promise<Sh
 async function processHomePageContent(rows: Record<string, unknown>[]): Promise<SheetResult> {
   const { HomeSection } = await import('../home/home.models');
   const { Banner } = await import('../banners/banners.model');
+  const { Product } = await import('../products/products.model');
   const result = emptyResult(rows.length);
 
   for (let i = 0; i < rows.length; i++) {
@@ -320,15 +418,56 @@ async function processHomePageContent(rows: Record<string, unknown>[]): Promise<
     const requiredDetails = str(row['Required Details']);
     const videoLink = str(row['video link']);
 
+    const sectionTypeLower = sectionType.toLowerCase();
+    const isHeroSection = sectionTypeLower.includes('hero');
+
     try {
       const bannerIds: unknown[] = [];
       const importedBannerCodes: string[] = [];
       if (requiredDetails) {
-        for (const ref of requiredDetails.split(',').map((r) => r.trim()).filter(Boolean)) {
-          if (ref.startsWith('Ban-')) {
+        for (const ref of requiredDetails.split(/[,\n\r]+/).map((r) => r.trim()).filter(Boolean)) {
+          if (/^Ban-/i.test(ref)) {
+            const normRef = ref.replace(/^Ban-0*/i, 'Ban-').replace(/^Ban-(\d)$/, 'Ban-00$1').replace(/^Ban-(\d\d)$/, 'Ban-0$1');
+            const candidates = [ref, normRef];
             importedBannerCodes.push(ref);
-            const banner = await Banner.findOne({ bannerId: ref }).select('_id').lean();
-            if (banner) bannerIds.push(banner._id);
+            const banner = await Banner.findOne({ bannerId: { $in: candidates } }).select('_id').lean();
+            if (banner) {
+              bannerIds.push(banner._id);
+              if (isHeroSection) {
+                await Banner.updateOne({ _id: banner._id }, { $set: { slot: 'hero' } });
+              }
+            }
+          }
+        }
+      }
+
+      if (isHeroSection && sectionName && /^https?:\/\//i.test(sectionName)) {
+        const heroBannerId = `Ban-hero-${slugify(sectionType).slice(0, 20)}`;
+        const existing = await Banner.findOne({ bannerId: heroBannerId }).lean();
+        const heroPayload = {
+          bannerId: heroBannerId, bannerImageUrl: sectionName, imageUrl: sectionName,
+          bannerType: 'clickable', title: sectionType,
+          slot: 'hero' as const, presentationMode: 'single' as const,
+          isNavigable: true, isActive: true,
+        };
+        if (existing) await Banner.updateOne({ bannerId: heroBannerId }, { $set: heroPayload });
+        else {
+          const created = await Banner.create(heroPayload);
+          bannerIds.push(created._id);
+        }
+      }
+
+      const productIds: unknown[] = [];
+      const importedSkus: string[] = [];
+      if (requiredDetails) {
+        const skuRefs = requiredDetails.split(/[,\n\r]+/).map((r) => r.trim()).filter((r) => /^S\d+$/i.test(r));
+        if (skuRefs.length > 0) {
+          importedSkus.push(...skuRefs);
+          const products = await Product.find({ sku: { $in: skuRefs } }).select('_id sku').lean();
+          const bySku = new Map(products.map((p) => [String(p.sku), p._id]));
+          for (const sku of skuRefs) {
+            const id = bySku.get(sku);
+            if (id) productIds.push(id);
           }
         }
       }
@@ -337,8 +476,8 @@ async function processHomePageContent(rows: Record<string, unknown>[]): Promise<
       const payload = {
         sectionKey, title: sectionName || sectionType,
         sectionType: sectionType.toLowerCase().replace(/\s+/g, '_'),
-        isActive: true, videoUrl: videoLink || '', bannerIds,
-        importedBannerCodes, rawDetail: requiredDetails || null,
+        isActive: true, videoUrl: videoLink || '', bannerIds, productIds,
+        importedBannerCodes, importedSkus, rawDetail: requiredDetails || null,
       };
       const existing = await HomeSection.findOne({ sectionKey }).lean();
       if (existing) { await HomeSection.updateOne({ sectionKey }, { $set: payload }); result.updated++; }
@@ -488,7 +627,7 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
 
     function addSheet(name: string, headers: string[], hints: string[], sample: (string | number)[]) {
       const ws = wb.addWorksheet(name);
-      ws.columns = headers.map((h) => ({ header: '', width: Math.max(h.length + 4, 18) }));
+      headers.forEach((h, idx) => { ws.getColumn(idx + 1).width = Math.max(h.length + 4, 18); });
       const hRow = ws.addRow(headers);
       hRow.height = 22;
       hRow.eachCell((cell) => {

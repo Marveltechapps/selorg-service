@@ -208,10 +208,43 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
 
 export async function listAllCategories() {
   const categories = await categoriesRepo.findAllCategories();
+  const { Product } = await import('../products/products.model');
+
+  const styleFilter = { classification: 'Style', isActive: true, isSaleable: true };
+  const [bySubAgg, byCatAgg] = await Promise.all([
+    Product.aggregate([
+      { $match: { ...styleFilter, subcategoryId: { $ne: null } } },
+      { $group: { _id: '$subcategoryId', count: { $sum: 1 } } },
+    ]),
+    Product.aggregate([
+      { $match: { ...styleFilter, categoryId: { $ne: null } } },
+      { $group: { _id: '$categoryId', count: { $sum: 1 } } },
+    ]),
+  ]);
+  const bySub = new Map<string, number>(bySubAgg.map((g: { _id: unknown; count: number }) => [String(g._id), g.count]));
+  const byCat = new Map<string, number>(byCatAgg.map((g: { _id: unknown; count: number }) => [String(g._id), g.count]));
+
+  const childrenByParent = new Map<string, string[]>();
+  for (const c of categories) {
+    if (c.parentId) {
+      const p = String(c.parentId);
+      if (!childrenByParent.has(p)) childrenByParent.set(p, []);
+      childrenByParent.get(p)!.push(String(c._id));
+    }
+  }
+
   return categories.map((c) => {
     const media = enrichCategory(c);
+    const id = String(c._id);
+    let products: number;
+    if (!c.parentId) {
+      products = byCat.get(id) || 0;
+      for (const childId of childrenByParent.get(id) || []) products += bySub.get(childId) || 0;
+    } else {
+      products = bySub.get(id) || 0;
+    }
     return {
-      id: String(c._id),
+      id,
       name: c.name,
       slug: c.slug,
       parentId: c.parentId ? String(c.parentId) : null,
@@ -221,6 +254,7 @@ export async function listAllCategories() {
       thumbnailUrl: media.thumbnailUrl || '',
       cardImageUrl: media.cardImageUrl || '',
       emoji: c.emoji || '',
+      products,
     };
   });
 }

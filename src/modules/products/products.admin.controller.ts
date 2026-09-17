@@ -470,6 +470,22 @@ export function normalizeRow(row: Record<string, unknown>): Record<string, unkno
     };
   }
 
+  // Extended order-limit fields (no dedicated schema field — preserved in additionalImportedFields.orderLimits)
+  const maxWeightPerOrder = str(g(row, 'Max Weight Per Order', 'maxWeightPerOrder'));
+  const cartLimitPerOrder = str(g(row, 'Cart Limit Per Order', 'cartLimitPerOrder'));
+  const maxOrderValue = str(g(row, 'Max Order Value', 'maxOrderValue'));
+  const maxCartQty = num(g(row, 'Max Cart Qty', 'maxCartQty'));
+  const maxCartWeight = str(g(row, 'Max Cart Weight', 'maxCartWeight'));
+  const allowMixedPack = bool(g(row, 'Allow Mixed Pack', 'allowMixedPack'));
+  const orderLimits: Record<string, unknown> = {};
+  if (maxWeightPerOrder !== undefined) orderLimits['maxWeightPerOrder'] = maxWeightPerOrder;
+  if (cartLimitPerOrder !== undefined) orderLimits['cartLimitPerOrder'] = cartLimitPerOrder;
+  if (maxOrderValue !== undefined) orderLimits['maxOrderValue'] = maxOrderValue;
+  if (maxCartQty !== undefined) orderLimits['maxCartQty'] = maxCartQty;
+  if (maxCartWeight !== undefined) orderLimits['maxCartWeight'] = maxCartWeight;
+  if (allowMixedPack !== undefined) orderLimits['allowMixedPack'] = allowMixedPack;
+  if (Object.keys(orderLimits).length > 0) payload['additionalImportedFields'] = { orderLimits };
+
   // Legacy short-name fallbacks (non-mastersheet uploads)
   if (payload['price'] === undefined) payload['price'] = num(g(row, 'price', 'Price'));
   if (payload['mrp'] === undefined) payload['mrp'] = num(g(row, 'mrp', 'MRP'));
