@@ -3,6 +3,15 @@ import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { AppError } from '../../utils/AppError';
 import { isMetaRow, normalizeRow } from '../products/products.admin.controller';
+import {
+  PROCESS_SHEET_ORDER,
+  emptyPendingCleanup,
+  mapToObject,
+  mergeCleanup,
+  objectToMap,
+  type PendingCleanup,
+  type SheetOutcome,
+} from './mastersheet.import.helpers';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
 export const uploadMiddleware = upload.single('file');
@@ -27,17 +36,358 @@ export type SheetKey =
   | 'home-page-content'
   | 'subcategories';
 
-/* ── In-memory job store (buffer survives across /process-sheet calls) ── */
-type Job = { sheets: Map<string, Record<string, unknown>[]>; createdAt: number };
+const JOB_TTL_MS = 60 * 60 * 1000; // 1 hour — Mongo persists across restarts
+
+/* ── Hybrid job store: memory cache + MongoDB (survives backend restart) ── */
+type Job = {
+  jobId: string;
+  sheets: Map<string, Record<string, unknown>[]>;
+  headers: Map<string, string[]>;
+  createdAt: number;
+  versionId: string;
+  fileName: string;
+  sheetOutcomes: Partial<Record<SheetKey, SheetOutcome>>;
+  pendingCleanup: PendingCleanup;
+  status: 'ready' | 'processing' | 'finalized' | 'failed' | 'expired';
+};
 const jobStore = new Map<string, Job>();
 
-// Clean up jobs older than 15 min
 setInterval(() => {
-  const cutoff = Date.now() - 15 * 60 * 1000;
+  const cutoff = Date.now() - JOB_TTL_MS;
   for (const [id, job] of jobStore) {
     if (job.createdAt < cutoff) jobStore.delete(id);
   }
 }, 5 * 60 * 1000);
+
+async function persistJob(job: Job): Promise<void> {
+  const { MastersheetJob } = await import('./mastersheet-job.model');
+  await MastersheetJob.findOneAndUpdate(
+    { jobId: job.jobId },
+    {
+      $set: {
+        jobId: job.jobId,
+        versionId: job.versionId,
+        fileName: job.fileName,
+        sheets: mapToObject(job.sheets),
+        headers: mapToObject(job.headers),
+        sheetOutcomes: job.sheetOutcomes,
+        pendingCleanup: job.pendingCleanup,
+        status: job.status,
+        expiresAt: new Date(job.createdAt + JOB_TTL_MS),
+      },
+    },
+    { upsert: true },
+  );
+}
+
+async function loadJob(jobId: string): Promise<Job | null> {
+  const cached = jobStore.get(jobId);
+  if (cached) return cached;
+
+  const { MastersheetJob } = await import('./mastersheet-job.model');
+  const doc = await MastersheetJob.findOne({ jobId }).lean();
+  if (!doc) return null;
+  if (doc.expiresAt && new Date(doc.expiresAt).getTime() < Date.now()) return null;
+
+  const job: Job = {
+    jobId: doc.jobId,
+    versionId: doc.versionId,
+    fileName: doc.fileName || 'mastersheet.xlsx',
+    sheets: objectToMap(doc.sheets as Record<string, Record<string, unknown>[]>),
+    headers: objectToMap(doc.headers as Record<string, string[]>),
+    sheetOutcomes: (doc.sheetOutcomes || {}) as Partial<Record<SheetKey, SheetOutcome>>,
+    pendingCleanup: { ...emptyPendingCleanup(), ...(doc.pendingCleanup as Partial<PendingCleanup>) },
+    createdAt: doc.createdAt ? new Date(doc.createdAt).getTime() : Date.now(),
+    status: (doc.status as Job['status']) || 'ready',
+  };
+  jobStore.set(jobId, job);
+  return job;
+}
+
+async function applyDeferredCleanup(job: Job): Promise<number | null> {
+  const { Banner } = await import('../banners/banners.model');
+  const { HomeSection } = await import('../home/home.models');
+  const { syncHomeSectionDefinitionsFromHomeSections, bumpHomeContentRevision } = await import('../home/home.service');
+  const cleanup = job.pendingCleanup;
+
+  if (cleanup.touchedHeroBannerIds.length > 0) {
+    await Banner.updateMany(
+      { slot: 'hero', _id: { $nin: cleanup.touchedHeroBannerIds } },
+      { $set: { isActive: false } },
+    );
+    await Banner.updateMany(
+      { bannerId: { $regex: /^Ban-hero-/i }, _id: { $nin: cleanup.touchedHeroBannerIds } },
+      { $set: { isActive: false, slot: 'mid' } },
+    );
+  }
+
+  if (cleanup.touchedSectionKeys.length > 0) {
+    await HomeSection.updateMany(
+      {
+        isActive: true,
+        sectionKey: { $nin: cleanup.touchedSectionKeys },
+        $or: [
+          { sectionKey: { $regex: /^collections_/i } },
+          { sectionKey: { $regex: /^banner_/i } },
+          { sectionType: { $regex: /collection|hero|banner|deal|product|scroll|promo|moringa|honey/i } },
+        ],
+      },
+      { $set: { isActive: false } },
+    );
+  }
+
+  if (cleanup.touchedCategoryBannerIds.length > 0) {
+    await Banner.updateMany(
+      {
+        slot: 'category',
+        isActive: true,
+        _id: { $nin: cleanup.touchedCategoryBannerIds },
+        bannerId: { $regex: /^Ban-\d/i },
+      },
+      { $set: { isActive: false } },
+    );
+  }
+
+  if (cleanup.needsHomeSync) {
+    await syncHomeSectionDefinitionsFromHomeSections();
+  }
+
+  if (cleanup.needsHomeSync || cleanup.needsBannerRevision || cleanup.needsSubcatRevision) {
+    const cfg = await bumpHomeContentRevision(`mastersheet-activate:${job.versionId}`);
+    return typeof cfg?.contentRevision === 'number' ? cfg.contentRevision : null;
+  }
+  return null;
+}
+
+/** Canonical tab names required in every valid master sheet. */
+const REQUIRED_SHEET_NAMES = [
+  'SKU Master',
+  'Categories',
+  'Category Display Image',
+  'Banner Details',
+  'Home Page Content',
+  'Subcategories',
+] as const;
+
+const SHEET_LABELS: Record<SheetKey, string> = {
+  'sku-master': 'SKU Master',
+  'categories': 'Categories',
+  'category-display-image': 'Category Display Image',
+  'banner-details': 'Banner Details',
+  'home-page-content': 'Home Page Content',
+  'subcategories': 'Subcategories',
+};
+
+/** Minimum columns that must exist on each sheet (case/space-insensitive). */
+const REQUIRED_COLUMNS: Record<(typeof REQUIRED_SHEET_NAMES)[number], string[]> = {
+  'SKU Master': ['SKU Code', 'SKU Name'],
+  Categories: ['Category', 'Sub Category', 'Hierarchy Code'],
+  'Category Display Image': ['Category Level', 'Category Name', 'Display Image URL'],
+  'Banner Details': ['Banner ID', 'Banner URL'],
+  'Home Page Content': ['Section Type', 'Required Details'],
+  Subcategories: ['Banner ID', 'Sub-Category Banner URL', 'Sub-Category Banner Name'],
+};
+
+function headerHasColumn(headers: string[], required: string): boolean {
+  const want = required.trim().toLowerCase();
+  const wantCompact = want.replace(/\s+/g, '');
+  return headers.some((h) => {
+    const got = h.trim().toLowerCase();
+    return got === want || got.replace(/\s+/g, '') === wantCompact;
+  });
+}
+
+function findSheetEntry(
+  sheets: Map<string, Record<string, unknown>[]>,
+  headers: Map<string, string[]>,
+  expectedName: string,
+): { name: string; rows: Record<string, unknown>[]; headers: string[] } | null {
+  const want = normalizeSheetName(expectedName);
+  for (const [name, rows] of sheets) {
+    if (normalizeSheetName(name) === want) {
+      return { name, rows, headers: headers.get(name) ?? [] };
+    }
+  }
+  return null;
+}
+
+type StructureValidationIssue = {
+  sheet: string;
+  type: 'missing_sheet' | 'missing_columns' | 'empty_sheet' | 'invalid_rows' | 'duplicate';
+  message: string;
+  missingColumns?: string[];
+};
+
+/** Validate required sheets + columns before any DB write. */
+function validateMasterSheetStructure(
+  sheets: Map<string, Record<string, unknown>[]>,
+  headers: Map<string, string[]>,
+): StructureValidationIssue[] {
+  const issues: StructureValidationIssue[] = [];
+  for (const expected of REQUIRED_SHEET_NAMES) {
+    const entry = findSheetEntry(sheets, headers, expected);
+    if (!entry) {
+      issues.push({
+        sheet: expected,
+        type: 'missing_sheet',
+        message: `Required sheet "${expected}" is missing`,
+      });
+      continue;
+    }
+    const requiredCols = REQUIRED_COLUMNS[expected];
+    const missingColumns = requiredCols.filter((col) => !headerHasColumn(entry.headers, col));
+    if (missingColumns.length > 0) {
+      issues.push({
+        sheet: expected,
+        type: 'missing_columns',
+        message: `Sheet "${entry.name}" is missing required columns: ${missingColumns.join(', ')}`,
+        missingColumns,
+      });
+    }
+  }
+  return issues;
+}
+
+/** Row-level validation (required values + duplicates) — reject before processing. */
+function validateMasterSheetContent(
+  sheets: Map<string, Record<string, unknown>[]>,
+  headers: Map<string, string[]>,
+): StructureValidationIssue[] {
+  const issues: StructureValidationIssue[] = [];
+
+  const skuSheet = findSheetEntry(sheets, headers, 'SKU Master');
+  if (skuSheet) {
+    const seenSku = new Map<string, number>();
+    let dataRows = 0;
+    for (let i = 0; i < skuSheet.rows.length; i++) {
+      const row = skuSheet.rows[i]!;
+      const sku = cell(row, 'SKU Code', 'sku', 'SKU');
+      const name = cell(row, 'SKU Name', 'name', 'Name');
+      if (isMetaRow(sku) || isTemplateHintValue(sku)) continue;
+      if (!sku && !name) continue;
+      dataRows++;
+      if (!sku) {
+        issues.push({ sheet: 'SKU Master', type: 'invalid_rows', message: `Row ${i + 2}: missing SKU Code` });
+        continue;
+      }
+      if (!name) {
+        issues.push({ sheet: 'SKU Master', type: 'invalid_rows', message: `Row ${i + 2} (${sku}): missing SKU Name` });
+      }
+      const key = sku.toUpperCase();
+      if (seenSku.has(key)) {
+        issues.push({
+          sheet: 'SKU Master',
+          type: 'duplicate',
+          message: `Duplicate SKU Code "${sku}" at rows ${seenSku.get(key)} and ${i + 2}`,
+        });
+      } else seenSku.set(key, i + 2);
+    }
+    if (dataRows === 0) {
+      issues.push({ sheet: 'SKU Master', type: 'empty_sheet', message: 'SKU Master has no data rows' });
+    }
+  }
+
+  const bannerSheet = findSheetEntry(sheets, headers, 'Banner Details');
+  if (bannerSheet) {
+    const seen = new Map<string, number>();
+    for (let i = 0; i < bannerSheet.rows.length; i++) {
+      const row = bannerSheet.rows[i]!;
+      const bannerId = cell(row, 'Banner ID', 'Banner Id', 'bannerId');
+      const bannerUrl = cell(row, 'Banner URL', 'Banner Url', 'Image URL');
+      if (!bannerId || bannerId.toLowerCase() === 'banner id' || isTemplateHintValue(bannerId)) continue;
+      if (!bannerUrl || isTemplateHintValue(bannerUrl) || !/^https?:\/\//i.test(bannerUrl)) {
+        issues.push({
+          sheet: 'Banner Details',
+          type: 'invalid_rows',
+          message: `Row ${i + 2} (${bannerId}): missing or invalid Banner URL`,
+        });
+      }
+      const key = bannerId.toUpperCase();
+      if (seen.has(key)) {
+        issues.push({
+          sheet: 'Banner Details',
+          type: 'duplicate',
+          message: `Duplicate Banner ID "${bannerId}" at rows ${seen.get(key)} and ${i + 2}`,
+        });
+      } else seen.set(key, i + 2);
+    }
+  }
+
+  const homeSheet = findSheetEntry(sheets, headers, 'Home Page Content');
+  if (homeSheet) {
+    let dataRows = 0;
+    for (let i = 0; i < homeSheet.rows.length; i++) {
+      const row = homeSheet.rows[i]!;
+      const sectionType = cell(row, 'Section Type', 'Section type');
+      if (!sectionType || sectionType.toLowerCase() === 'section type' || sectionType.toLowerCase() === 'homepage') continue;
+      if (isTemplateHintValue(sectionType)) continue;
+      dataRows++;
+    }
+    if (dataRows === 0) {
+      issues.push({ sheet: 'Home Page Content', type: 'empty_sheet', message: 'Home Page Content has no data rows' });
+    }
+  }
+
+  const catImgSheet = findSheetEntry(sheets, headers, 'Category Display Image');
+  if (catImgSheet) {
+    for (let i = 0; i < catImgSheet.rows.length; i++) {
+      const row = catImgSheet.rows[i]!;
+      const levelStr = cell(row, 'Category Level');
+      const categoryName = cell(row, 'Category Name');
+      const imageUrl = cell(row, 'Display Image URL');
+      if (levelStr.toLowerCase() === 'category level') continue;
+      if (!categoryName && !imageUrl && !levelStr) continue;
+      if (!categoryName) {
+        issues.push({ sheet: 'Category Display Image', type: 'invalid_rows', message: `Row ${i + 2}: missing Category Name` });
+      }
+      if (imageUrl && !isTemplateHintValue(imageUrl) && !/^https?:\/\//i.test(imageUrl)) {
+        issues.push({
+          sheet: 'Category Display Image',
+          type: 'invalid_rows',
+          message: `Row ${i + 2} (${categoryName || '?'}): invalid Display Image URL`,
+        });
+      }
+    }
+  }
+
+  const subSheet = findSheetEntry(sheets, headers, 'Subcategories');
+  if (subSheet) {
+    const seen = new Map<string, number>();
+    for (let i = 0; i < subSheet.rows.length; i++) {
+      const row = subSheet.rows[i]!;
+      const bannerId = cell(row, 'Banner ID', 'Banner Id');
+      if (!bannerId || bannerId.toLowerCase() === 'banner id' || isTemplateHintValue(bannerId)) continue;
+      const bannerUrl = cell(row, 'Sub-Category Banner URL', 'Sub Category Banner URL', 'Banner URL');
+      const bannerName = cell(row, 'Sub-Category Banner Name', 'Sub Category Banner Name', 'Banner Name');
+      if (!bannerUrl || (!isTemplateHintValue(bannerUrl) && !/^https?:\/\//i.test(bannerUrl))) {
+        if (bannerUrl && !isTemplateHintValue(bannerUrl)) {
+          issues.push({
+            sheet: 'Subcategories',
+            type: 'invalid_rows',
+            message: `Row ${i + 2} (${bannerId}): invalid Sub-Category Banner URL`,
+          });
+        }
+      }
+      if (!bannerName && !isTemplateHintValue(bannerId)) {
+        issues.push({
+          sheet: 'Subcategories',
+          type: 'invalid_rows',
+          message: `Row ${i + 2} (${bannerId}): missing Sub-Category Banner Name`,
+        });
+      }
+      const key = bannerId.toUpperCase();
+      if (seen.has(key)) {
+        issues.push({
+          sheet: 'Subcategories',
+          type: 'duplicate',
+          message: `Duplicate Banner ID "${bannerId}" at rows ${seen.get(key)} and ${i + 2}`,
+        });
+      } else seen.set(key, i + 2);
+    }
+  }
+
+  return issues.slice(0, 40);
+}
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */
 
@@ -47,6 +397,10 @@ function emptyResult(totalRows = 0): SheetResult {
 
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function normalizeSheetName(name: string): string {
+  return name.toLowerCase().replace(/\s+/g, '');
 }
 
 function str(v: unknown): string {
@@ -152,10 +506,6 @@ function scoreSubcategoryBannerMatch(bannerName: string, categoryName: string): 
   return tokenMatchScore(bannerName, categoryName);
 }
 
-function normalizeSheetName(name: string): string {
-  return name.toLowerCase().replace(/\s+/g, '');
-}
-
 /** Resolve sheet rows with fuzzy name match (Dashboard already fuzzy-matches). */
 function getSheetRows(
   sheets: Map<string, Record<string, unknown>[]>,
@@ -206,18 +556,22 @@ function findHeaderIndex(aoa: unknown[][], sheetName: string): number {
   return headerIdx;
 }
 
-/** Parse ALL sheets from an XLSX buffer → map of sheetName → rows */
-async function parseAllSheets(buffer: Buffer): Promise<Map<string, Record<string, unknown>[]>> {
+/** Parse ALL sheets from an XLSX buffer → rows + detected headers per sheet */
+async function parseAllSheets(buffer: Buffer): Promise<{
+  sheets: Map<string, Record<string, unknown>[]>;
+  headers: Map<string, string[]>;
+}> {
   const XLSX = await import('xlsx');
   const wb = XLSX.read(buffer, { type: 'buffer' });
-  const map = new Map<string, Record<string, unknown>[]>();
+  const sheets = new Map<string, Record<string, unknown>[]>();
+  const headersMap = new Map<string, string[]>();
   for (const name of wb.SheetNames) {
     const ws = wb.Sheets[name]!;
     const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
     const isBlankCell = (c: unknown) => c == null || String(c).trim() === '';
     const isBlankRow = (r: unknown[]) => (r ?? []).every(isBlankCell);
     const headerIdx = findHeaderIndex(aoa, name);
-    const headers = (aoa[headerIdx] ?? []).map((h) => String(h ?? '').trim());
+    const headers = (aoa[headerIdx] ?? []).map((h) => String(h ?? '').trim()).filter(Boolean);
     const rows: Record<string, unknown>[] = [];
     for (let r = headerIdx + 1; r < aoa.length; r++) {
       const rowArr = aoa[r] ?? [];
@@ -226,9 +580,10 @@ async function parseAllSheets(buffer: Buffer): Promise<Map<string, Record<string
       headers.forEach((h, i) => { if (h) obj[h] = rowArr[i] ?? ''; });
       rows.push(obj);
     }
-    map.set(name, rows);
+    sheets.set(name, rows);
+    headersMap.set(name, headers);
   }
-  return map;
+  return { sheets, headers: headersMap };
 }
 
 /** Stable sectionKey for Home Page Content rows (must match live /home keys). */
@@ -383,10 +738,6 @@ async function processSkuMaster(rows: Record<string, unknown>[]): Promise<SheetR
       result.errors.push({ row: i + 2, ref: sku, error: (err as Error).message });
     }
   }
-  try {
-    const { bumpHomeContentRevision } = await import('../home/home.service');
-    await bumpHomeContentRevision('mastersheet-sku-master');
-  } catch { /* non-fatal */ }
   return result;
 }
 
@@ -451,8 +802,16 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
           { name: new RegExp(`^${escaped}(\\s|-|$)`, 'i') },
           { $set: setPayload },
         );
-        if (res.matchedCount > 0) result.updated += res.matchedCount;
-        else skip(result, i + 2, productName, `Product "${productName}" not found in DB — hierarchy code not applied`);
+        if (res.matchedCount > 0) {
+          result.updated += res.matchedCount;
+          // Keep hierarchy codes on the L2 category for stable display-image / subcategory matching
+          if (currentL2Id) {
+            await Category.updateOne(
+              { _id: currentL2Id },
+              { $addToSet: { hierarchyCodes: hierarchyCode.toUpperCase() } },
+            );
+          }
+        } else skip(result, i + 2, productName, `Product "${productName}" not found in DB — hierarchy code not applied`);
       } else if (productName && !hierarchyCode) {
         skip(result, i + 2, productName, 'Row has product name but missing Hierarchy Code');
       }
@@ -497,87 +856,135 @@ function levenshtein(a: string, b: string): number {
 
 async function processCategoryDisplayImage(rows: Record<string, unknown>[]): Promise<SheetResult> {
   const { Category } = await import('../categories/categories.model');
+  const { Product } = await import('../products/products.model');
   const result = emptyResult(rows.length);
 
-  const catsByLevel = new Map<number, { _id: unknown; name: string; slug: string; key: string; tokens: Set<string> }[]>();
+  const catsByLevel = new Map<number, { _id: unknown; name: string; slug: string; key: string; hierarchyCodes: string[] }[]>();
   async function candidates(level: number) {
     if (catsByLevel.has(level)) return catsByLevel.get(level)!;
-    const list = await Category.find({ level }).select('_id name slug').lean();
+    const list = await Category.find({ level }).select('_id name slug hierarchyCodes').lean();
     const mapped = list.map((c) => ({
-      _id: c._id, name: c.name, slug: c.slug,
+      _id: c._id,
+      name: c.name,
+      slug: c.slug,
       key: normalizeCategoryKey(c.name),
-      tokens: new Set(normalizeCategoryTokens(c.name)),
+      hierarchyCodes: (c.hierarchyCodes || []).map((h: string) => String(h).toUpperCase()),
     }));
     catsByLevel.set(level, mapped);
     return mapped;
   }
 
+  async function resolveByHierarchyCode(code: string, level: number) {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return null;
+    const pool = await candidates(level);
+    const byCatCode = pool.filter((c) => c.hierarchyCodes.includes(normalized));
+    if (byCatCode.length === 1) return byCatCode[0]!;
+    if (byCatCode.length > 1) return { ambiguous: true as const, names: byCatCode.map((c) => c.name) };
+
+    const product = await Product.findOne({ hierarchyCode: new RegExp(`^${normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') })
+      .select('categoryId subcategoryId')
+      .lean();
+    if (!product) return null;
+    const targetId = level === 2 ? product.subcategoryId : product.categoryId;
+    if (!targetId) return null;
+    return pool.find((c) => String(c._id) === String(targetId)) ?? null;
+  }
+
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    const categoryName = str(row['Category Name']);
-    const imageUrl = str(row['Display Image URL']);
-    const levelStr = str(row['Category Level']);
+    const categoryName = cell(row, 'Category Name');
+    const imageUrl = cell(row, 'Display Image URL');
+    const levelStr = cell(row, 'Category Level');
+    const hierarchyRef = cell(row, 'Hierarchy Code Ref', 'Hierarchy Code', 'hierarchyCode');
 
     if (levelStr.toLowerCase() === 'category level') {
       skip(result, i + 2, categoryName || '(empty)', 'Header row');
       continue;
     }
-    if (!categoryName && !imageUrl && !levelStr) continue;
-    if (!categoryName) {
-      skip(result, i + 2, '(blank)', 'Missing Category Name');
+    if (!categoryName && !imageUrl && !levelStr && !hierarchyRef) continue;
+    if (!categoryName && !hierarchyRef) {
+      skip(result, i + 2, '(blank)', 'Missing Category Name and Hierarchy Code Ref');
       continue;
     }
     if (!imageUrl) {
-      skip(result, i + 2, categoryName, 'Missing Display Image URL');
+      skip(result, i + 2, categoryName || hierarchyRef, 'Missing Display Image URL');
       continue;
     }
 
     try {
       const level = levelStr.toLowerCase().includes('sub') ? 2 : 1;
-      const targetTokens = normalizeCategoryTokens(categoryName);
-      const targetKey = targetTokens.join('');
-      const targetSet = new Set(targetTokens);
       const pool = await candidates(level);
+      let match: (typeof pool)[number] | null = null;
 
-      let match = pool.find((c) => c.key === targetKey) ?? null;
-      if (!match && targetSet.size > 0) {
-        let best: { c: typeof pool[number]; score: number } | null = null;
-        for (const c of pool) {
-          const inter = [...targetSet].filter((t) => c.tokens.has(t)).length;
-          if (inter === 0) continue;
-          const subsetTarget = inter === targetSet.size;
-          const subsetCand = inter === c.tokens.size;
-          if (subsetTarget || subsetCand) {
-            const score = inter / Math.max(targetSet.size, c.tokens.size);
-            if (!best || score > best.score) best = { c, score };
-          }
+      // 1) Stable: hierarchy code
+      if (hierarchyRef) {
+        const byCode = await resolveByHierarchyCode(hierarchyRef, level);
+        if (byCode && 'ambiguous' in byCode) {
+          result.errors.push({
+            row: i + 2,
+            ref: hierarchyRef,
+            error: `Ambiguous hierarchy code "${hierarchyRef}" matches: ${byCode.names.join(', ')}`,
+          });
+          continue;
         }
-        if (best && best.score >= 0.5) match = best.c;
+        match = byCode;
       }
-      if (!match) {
-        const maxDist = Math.max(3, Math.floor(targetKey.length / 6));
-        let best: { c: typeof pool[number]; d: number } | null = null;
-        for (const c of pool) {
-          const d = levenshtein(targetKey, c.key);
-          if (d <= maxDist && (!best || d < best.d)) best = { c, d };
+
+      // 2) Exact normalized name / slug
+      if (!match && categoryName) {
+        const targetKey = normalizeCategoryKey(categoryName);
+        const targetSlug = slugify(categoryName);
+        const exact = pool.filter((c) => c.key === targetKey || c.slug === targetSlug);
+        if (exact.length === 1) match = exact[0]!;
+        else if (exact.length > 1) {
+          result.errors.push({
+            row: i + 2,
+            ref: categoryName,
+            error: `Ambiguous category name "${categoryName}" matches: ${exact.map((c) => c.name).join(', ')}`,
+          });
+          continue;
         }
-        match = best?.c ?? null;
+      }
+
+      // 3) Case-insensitive exact name only (no Levenshtein / fuzzy)
+      if (!match && categoryName) {
+        const exactName = pool.filter(
+          (c) => c.name.trim().toLowerCase() === categoryName.trim().toLowerCase(),
+        );
+        if (exactName.length === 1) match = exactName[0]!;
+        else if (exactName.length > 1) {
+          result.errors.push({
+            row: i + 2,
+            ref: categoryName,
+            error: `Ambiguous category name "${categoryName}"`,
+          });
+          continue;
+        }
       }
 
       if (match) {
-        await Category.updateOne({ _id: match._id }, { $set: { imageUrl, cardImageUrl: imageUrl, thumbnailUrl: imageUrl } });
+        await Category.updateOne(
+          { _id: match._id },
+          { $set: { imageUrl, cardImageUrl: imageUrl, thumbnailUrl: imageUrl } },
+        );
         result.updated++;
       } else {
-        skip(result, i + 2, categoryName, `No level-${level} category matching "${categoryName}" found in DB`);
+        skip(
+          result,
+          i + 2,
+          categoryName || hierarchyRef,
+          `No unique level-${level} category found for "${categoryName || hierarchyRef}" — use Hierarchy Code Ref`,
+        );
       }
     } catch (err) {
-      result.errors.push({ row: i + 2, ref: categoryName, error: (err as Error).message });
+      result.errors.push({ row: i + 2, ref: categoryName || hierarchyRef, error: (err as Error).message });
     }
   }
   return result;
 }
 
-async function processBannerDetails(rows: Record<string, unknown>[]): Promise<SheetResult> {
+async function processBannerDetails(rows: Record<string, unknown>[], job?: Job): Promise<SheetResult> {
   const { Banner } = await import('../banners/banners.model');
   const { normalizeSelorgCdnUrl } = await import('../../utils/mediaEnrichment');
   const result = emptyResult(rows.length);
@@ -628,19 +1035,17 @@ async function processBannerDetails(rows: Record<string, unknown>[]): Promise<Sh
       result.errors.push({ row: i + 2, ref: bannerId, error: (err as Error).message });
     }
   }
-  try {
-    const { bumpHomeContentRevision } = await import('../home/home.service');
-    await bumpHomeContentRevision('mastersheet-banner-details');
-  } catch { /* non-fatal */ }
+  if (job) {
+    job.pendingCleanup = mergeCleanup(job.pendingCleanup, { needsBannerRevision: true });
+  }
   return result;
 }
 
-async function processHomePageContent(rows: Record<string, unknown>[]): Promise<SheetResult> {
+async function processHomePageContent(rows: Record<string, unknown>[], job?: Job): Promise<SheetResult> {
   const { HomeSection } = await import('../home/home.models');
   const { Banner } = await import('../banners/banners.model');
   const { Product } = await import('../products/products.model');
   const { normalizeSelorgCdnUrl } = await import('../../utils/mediaEnrichment');
-  const { syncHomeSectionDefinitionsFromHomeSections, bumpHomeContentRevision } = await import('../home/home.service');
   const result = emptyResult(rows.length);
   const touchedHeroBannerIds = new Set<string>();
   const touchedSectionKeys = new Set<string>();
@@ -797,83 +1202,123 @@ async function processHomePageContent(rows: Record<string, unknown>[]): Promise<
     }
   }
 
-  // Deactivate hero banners that are no longer referenced by this sheet's hero rows,
-  // so the web app stops showing previous Master Sheet heroes.
-  if (touchedHeroBannerIds.size > 0) {
-    await Banner.updateMany(
-      { slot: 'hero', _id: { $nin: [...touchedHeroBannerIds] } },
-      { $set: { isActive: false } },
-    );
-    await Banner.updateMany(
-      {
-        bannerId: { $regex: /^Ban-hero-/i },
-        _id: { $nin: [...touchedHeroBannerIds] },
-      },
-      { $set: { isActive: false, slot: 'mid' } },
-    );
-  }
-
-  // Soft-hide home sections that were not present in this upload (collections/product carousels).
-  // Keep categories / lifestyle system rows — only deactivate mastersheet-managed product/banner keys.
-  if (touchedSectionKeys.size > 0) {
-    await HomeSection.updateMany(
-      {
-        isActive: true,
-        sectionKey: { $nin: [...touchedSectionKeys] },
-        $or: [
-          { sectionKey: { $regex: /^collections_/i } },
-          { sectionKey: { $regex: /^banner_/i } },
-          { sectionType: { $regex: /collection|hero|banner|deal|product|scroll|promo|moringa|honey/i } },
-        ],
-      },
-      { $set: { isActive: false } },
-    );
-  }
-
-  try {
-    await syncHomeSectionDefinitionsFromHomeSections();
-    await bumpHomeContentRevision('mastersheet-home-page-content');
-  } catch (err) {
-    result.errors.push({ row: 0, ref: 'sync-definitions', error: (err as Error).message });
+  // Defer soft-deletes + definition sync until finalize activates this version.
+  // Failed imports must not hide previous live heroes/sections.
+  if (job) {
+    job.pendingCleanup = mergeCleanup(job.pendingCleanup, {
+      touchedHeroBannerIds: [...touchedHeroBannerIds],
+      touchedSectionKeys: [...touchedSectionKeys],
+      needsHomeSync: true,
+    });
+  } else {
+    // Legacy path (no job): apply immediately for backward compatibility
+    const { Banner: BannerModel } = await import('../banners/banners.model');
+    const { HomeSection: HomeSectionModel } = await import('../home/home.models');
+    const { syncHomeSectionDefinitionsFromHomeSections } = await import('../home/home.service');
+    if (touchedHeroBannerIds.size > 0) {
+      await BannerModel.updateMany(
+        { slot: 'hero', _id: { $nin: [...touchedHeroBannerIds] } },
+        { $set: { isActive: false } },
+      );
+      await BannerModel.updateMany(
+        { bannerId: { $regex: /^Ban-hero-/i }, _id: { $nin: [...touchedHeroBannerIds] } },
+        { $set: { isActive: false, slot: 'mid' } },
+      );
+    }
+    if (touchedSectionKeys.size > 0) {
+      await HomeSectionModel.updateMany(
+        {
+          isActive: true,
+          sectionKey: { $nin: [...touchedSectionKeys] },
+          $or: [
+            { sectionKey: { $regex: /^collections_/i } },
+            { sectionKey: { $regex: /^banner_/i } },
+            { sectionType: { $regex: /collection|hero|banner|deal|product|scroll|promo|moringa|honey/i } },
+          ],
+        },
+        { $set: { isActive: false } },
+      );
+    }
+    try {
+      await syncHomeSectionDefinitionsFromHomeSections();
+    } catch (err) {
+      result.errors.push({ row: 0, ref: 'sync-definitions', error: (err as Error).message });
+    }
   }
 
   return result;
 }
 
-async function resolveLevel2CategoryByBannerName(bannerName: string) {
+/**
+ * Resolve L2 category by stable identifiers first; name match only when unique.
+ * Returns { cat } | { ambiguous, names } | null
+ */
+async function resolveLevel2Category(opts: {
+  bannerName?: string;
+  hierarchyCode?: string;
+  categoryId?: string;
+}): Promise<
+  | { cat: { _id: unknown; name: string; slug: string } }
+  | { ambiguous: true; names: string[] }
+  | null
+> {
   const { Category } = await import('../categories/categories.model');
-  const cleaned = bannerName.replace(/\s*\(.*?\)/g, '').replace(/\r?\n/g, ' ').trim();
+  const { Product } = await import('../products/products.model');
+
+  if (opts.categoryId && /^[a-f\d]{24}$/i.test(opts.categoryId)) {
+    const byId = await Category.findOne({ _id: opts.categoryId, level: 2 }).select('_id name slug').lean();
+    if (byId) return { cat: byId };
+  }
+
+  if (opts.hierarchyCode) {
+    const code = opts.hierarchyCode.trim().toUpperCase();
+    const byCodes = await Category.find({
+      level: 2,
+      hierarchyCodes: { $elemMatch: { $regex: new RegExp(`^${code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+    })
+      .select('_id name slug')
+      .lean();
+    if (byCodes.length === 1) return { cat: byCodes[0]! };
+    if (byCodes.length > 1) return { ambiguous: true, names: byCodes.map((c) => String(c.name)) };
+
+    const product = await Product.findOne({
+      hierarchyCode: new RegExp(`^${code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+    })
+      .select('subcategoryId')
+      .lean();
+    if (product?.subcategoryId) {
+      const cat = await Category.findOne({ _id: product.subcategoryId, level: 2 }).select('_id name slug').lean();
+      if (cat) return { cat };
+    }
+  }
+
+  const cleaned = (opts.bannerName || '').replace(/\s*\(.*?\)/g, '').replace(/\r?\n/g, ' ').trim();
   if (!cleaned) return null;
 
   const level2 = await Category.find({ level: 2, isActive: { $ne: false } })
-    .select('_id name slug bannerImage bannerId')
+    .select('_id name slug')
     .lean();
   if (!level2.length) return null;
 
-  // Exact (case-insensitive) on cleaned name
-  const exact = level2.find((c) => new RegExp(`^${cleaned.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i').test(String(c.name)));
-  if (exact) return exact;
+  const exact = level2.filter((c) =>
+    new RegExp(`^${cleaned.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i').test(String(c.name)),
+  );
+  if (exact.length === 1) return { cat: exact[0]! };
+  if (exact.length > 1) return { ambiguous: true, names: exact.map((c) => String(c.name)) };
 
-  // Score all level-2 categories; prefer highest score, then longest name (avoid "Native" stealing "Native Fruits").
-  const scored = level2
-    .map((c) => ({ cat: c, score: scoreSubcategoryBannerMatch(cleaned, String(c.name || '')) }))
-    .filter((x) => x.score >= 0.55)
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return String(b.cat.name).length - String(a.cat.name).length;
-    });
-  if (scored[0]) return scored[0].cat;
-
-  // Slug match fallback
   const slug = slugify(cleaned);
-  return level2.find((c) => c.slug === slug) || null;
+  const bySlug = level2.filter((c) => c.slug === slug);
+  if (bySlug.length === 1) return { cat: bySlug[0]! };
+  if (bySlug.length > 1) return { ambiguous: true, names: bySlug.map((c) => String(c.name)) };
+
+  // Do not fuzzy-link — report as unmatched so operators fix the sheet
+  return null;
 }
 
-async function processSubcategories(rows: Record<string, unknown>[]): Promise<SheetResult> {
+async function processSubcategories(rows: Record<string, unknown>[], job?: Job): Promise<SheetResult> {
   const { Banner } = await import('../banners/banners.model');
   const { Category } = await import('../categories/categories.model');
   const { normalizeSelorgCdnUrl } = await import('../../utils/mediaEnrichment');
-  const { bumpHomeContentRevision } = await import('../home/home.service');
   const result = emptyResult(rows.length);
   const touchedCategoryBannerIds = new Set<string>();
 
@@ -900,6 +1345,8 @@ async function processSubcategories(rows: Record<string, unknown>[]): Promise<Sh
     const bannerName = cell(row, 'Sub-Category Banner Name', 'Sub Category Banner Name', 'Banner Name')
       .replace(/\r?\n/g, ' ')
       .trim();
+    const hierarchyCode = cell(row, 'Hierarchy Code', 'Hierarchy Code Ref', 'hierarchyCode');
+    const categoryIdCol = cell(row, 'Category ID', 'Category Id', 'categoryId');
 
     if (!bannerUrl || isTemplateHintValue(bannerUrl) || !/^https?:\/\//i.test(bannerUrl)) {
       skip(result, i + 2, bannerIdRaw, 'Missing or invalid Sub-Category Banner URL');
@@ -922,7 +1369,20 @@ async function processSubcategories(rows: Record<string, unknown>[]): Promise<Sh
       const homeLocked = existingHome && ['hero', 'mid', 'large'].includes(String(existingHome.slot));
       const subBannerId = homeLocked ? `${sourceId}-subcat` : sourceId;
 
-      const matchedCat = bannerName ? await resolveLevel2CategoryByBannerName(bannerName) : null;
+      const resolved = await resolveLevel2Category({
+        bannerName,
+        hierarchyCode,
+        categoryId: categoryIdCol,
+      });
+      if (resolved && 'ambiguous' in resolved) {
+        result.errors.push({
+          row: i + 2,
+          ref: bannerIdRaw,
+          error: `Ambiguous category match for "${bannerName || hierarchyCode}": ${resolved.names.join(', ')} — use Hierarchy Code`,
+        });
+        continue;
+      }
+      const matchedCat = resolved?.cat ?? null;
       const categoryId = matchedCat?._id || null;
 
       const bannerPayload: Record<string, unknown> = {
@@ -961,8 +1421,13 @@ async function processSubcategories(rows: Record<string, unknown>[]): Promise<Sh
           },
         );
         result.updated++;
-      } else if (bannerName) {
-        skip(result, i + 2, bannerIdRaw, `No level-2 category matched for "${bannerName}"`);
+      } else if (bannerName || hierarchyCode) {
+        skip(
+          result,
+          i + 2,
+          bannerIdRaw,
+          `No unique level-2 category for "${bannerName || hierarchyCode}" — use Hierarchy Code or exact name`,
+        );
       } else {
         result.created++;
       }
@@ -971,9 +1436,12 @@ async function processSubcategories(rows: Record<string, unknown>[]): Promise<Sh
     }
   }
 
-  // Soft-hide mastersheet category banners no longer present in this Subcategories upload.
-  // Do not touch Ban-subcat-* backfill docs — those are superseded via Category.bannerImage/bannerId.
-  if (touchedCategoryBannerIds.size > 0) {
+  if (job) {
+    job.pendingCleanup = mergeCleanup(job.pendingCleanup, {
+      touchedCategoryBannerIds: [...touchedCategoryBannerIds],
+      needsSubcatRevision: true,
+    });
+  } else if (touchedCategoryBannerIds.size > 0) {
     await Banner.updateMany(
       {
         slot: 'category',
@@ -983,12 +1451,6 @@ async function processSubcategories(rows: Record<string, unknown>[]): Promise<Sh
       },
       { $set: { isActive: false } },
     );
-  }
-
-  try {
-    await bumpHomeContentRevision('mastersheet-subcategories');
-  } catch {
-    /* non-fatal */
   }
 
   return result;
@@ -1002,19 +1464,110 @@ export async function prepareUpload(req: Request, res: Response, next: NextFunct
   try {
     if (!req.file) throw AppError.badRequest('No file uploaded');
     const ext = req.file.originalname.split('.').pop()?.toLowerCase();
-    if (!['xlsx', 'xls'].includes(ext ?? '')) throw AppError.badRequest('Only .xlsx and .xls files are supported');
+    if (!['xlsx', 'xls'].includes(ext ?? '')) {
+      throw AppError.badRequest('Invalid Excel file — only .xlsx and .xls files are supported');
+    }
+    if (!req.file.buffer?.length) {
+      throw AppError.badRequest('Invalid Excel file — uploaded file is empty');
+    }
 
-    const sheets = await parseAllSheets(req.file.buffer);
+    let sheets: Map<string, Record<string, unknown>[]>;
+    let headers: Map<string, string[]>;
+    try {
+      ({ sheets, headers } = await parseAllSheets(req.file.buffer));
+    } catch (parseErr) {
+      throw AppError.badRequest(
+        `Invalid Excel file — could not parse workbook: ${(parseErr as Error).message}`,
+      );
+    }
+
+    if (sheets.size === 0) {
+      throw AppError.badRequest('Invalid Excel file — no sheets found in workbook');
+    }
+
+    const structureIssues = validateMasterSheetStructure(sheets, headers);
+    const contentIssues = validateMasterSheetContent(sheets, headers);
+    // Reject broken structure, empty critical sheets, duplicates, and invalid required values.
+    const blockingIssues = [
+      ...structureIssues,
+      ...contentIssues.filter((i) =>
+        i.type === 'empty_sheet' || i.type === 'duplicate' || i.type === 'invalid_rows',
+      ),
+    ];
+    const warnings: StructureValidationIssue[] = [];
+
+    if (blockingIssues.length > 0) {
+      const missingSheets = blockingIssues.filter((i) => i.type === 'missing_sheet').map((i) => i.sheet);
+      const columnIssues = blockingIssues.filter((i) => i.type === 'missing_columns');
+      const otherIssues = blockingIssues.filter(
+        (i) => i.type !== 'missing_sheet' && i.type !== 'missing_columns',
+      );
+      const parts: string[] = [];
+      if (missingSheets.length) parts.push(`Missing required sheet(s): ${missingSheets.join(', ')}`);
+      if (columnIssues.length) parts.push(columnIssues.map((i) => i.message).join('; '));
+      if (otherIssues.length) parts.push(otherIssues.map((i) => i.message).join('; '));
+      throw AppError.validation(
+        `Master sheet validation failed. ${parts.join(' | ')}`,
+        { issues: blockingIssues.slice(0, 40), warnings, sheetsFound: [...sheets.keys()] },
+      );
+    }
+
+    const versionId = randomUUID();
     const jobId = randomUUID();
-    jobStore.set(jobId, { sheets, createdAt: Date.now() });
-
+    const fileName = req.file.originalname || 'mastersheet.xlsx';
     const sheetsFound = [...sheets.keys()];
     const sheetRowCounts: Record<string, number> = {};
     for (const [name, rows] of sheets) {
       sheetRowCounts[name] = rows.length;
     }
 
-    res.status(200).json({ success: true, data: { jobId, sheetsFound, sheetRowCounts } });
+    const { MastersheetVersion } = await import('./mastersheet-version.model');
+    await MastersheetVersion.create({
+      versionId,
+      jobId,
+      status: 'importing',
+      fileName,
+      sheetsFound,
+      sheetRowCounts,
+      sheets: (Object.keys(SHEET_LABELS) as SheetKey[]).map((sheetKey) => ({
+        sheetKey,
+        label: SHEET_LABELS[sheetKey],
+        status: 'pending',
+      })),
+      uploadedById: req.user?.userId ?? '',
+      uploadedByName: req.user?.name ?? 'Admin',
+      uploadedByEmail: req.user?.email ?? '',
+    });
+
+    const job: Job = {
+      jobId,
+      sheets,
+      headers,
+      createdAt: Date.now(),
+      versionId,
+      fileName,
+      sheetOutcomes: {},
+      pendingCleanup: emptyPendingCleanup(),
+      status: 'ready',
+    };
+    jobStore.set(jobId, job);
+    await persistJob(job);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        jobId,
+        versionId,
+        sheetsFound,
+        sheetRowCounts,
+        validation: {
+          ok: true,
+          requiredSheets: [...REQUIRED_SHEET_NAMES],
+          warnings: warnings.slice(0, 40),
+          warningCount: warnings.length,
+        },
+      },
+    });
   } catch (err) { next(err); }
 }
 
@@ -1037,24 +1590,91 @@ export async function processSheetByJob(req: Request, res: Response, next: NextF
     const sheetKey = req.params['sheet'] as SheetKey;
 
     if (!jobId) throw AppError.badRequest('Missing jobId query parameter');
-    const job = jobStore.get(jobId);
+    const job = await loadJob(jobId);
     if (!job) throw AppError.badRequest('Job not found or expired — please re-upload the file');
+    if (job.status === 'finalized' || job.status === 'failed') {
+      throw AppError.badRequest(`Job already ${job.status} — please re-upload to start a new import`);
+    }
 
     const sheetName = SHEET_NAME_MAP[sheetKey];
     if (!sheetName) throw AppError.badRequest(`Unknown sheet key: ${sheetKey}`);
 
-    const rows = getSheetRows(job.sheets, sheetName);
-
-    let result: SheetResult;
-    switch (sheetKey) {
-      case 'sku-master':            result = await processSkuMaster(rows); break;
-      case 'categories':            result = await processCategories(rows); break;
-      case 'category-display-image': result = await processCategoryDisplayImage(rows); break;
-      case 'banner-details':        result = await processBannerDetails(rows); break;
-      case 'home-page-content':     result = await processHomePageContent(rows); break;
-      case 'subcategories':         result = await processSubcategories(rows); break;
-      default: throw AppError.badRequest(`Unknown sheet: ${sheetKey}`);
+    // Import-order dependency: refuse sheets whose prerequisites failed
+    const sheetIndex = PROCESS_SHEET_ORDER.indexOf(sheetKey);
+    for (let i = 0; i < sheetIndex; i++) {
+      const prev = PROCESS_SHEET_ORDER[i]!;
+      const outcome = job.sheetOutcomes[prev];
+      if (outcome && outcome.ok === false) {
+        throw AppError.validation(
+          `Cannot process "${sheetName}" — prerequisite "${SHEET_LABELS[prev]}" failed: ${outcome.error || 'error'}`,
+        );
+      }
     }
+
+    // Home / Subcategories require Banner Details to have succeeded
+    if (
+      (sheetKey === 'home-page-content' || sheetKey === 'subcategories') &&
+      job.sheetOutcomes['banner-details']?.ok === false
+    ) {
+      throw AppError.validation(
+        `Cannot process "${sheetName}" — Banner Details must succeed first so Ban-* references resolve`,
+      );
+    }
+
+    const rows = getSheetRows(job.sheets, sheetName);
+    if (rows.length === 0 && !findSheetEntry(job.sheets, job.headers, sheetName)) {
+      job.sheetOutcomes[sheetKey] = { ok: false, error: `Required sheet "${sheetName}" not found in upload`, missing: true };
+      job.status = 'processing';
+      await persistJob(job);
+      throw AppError.validation(`Required sheet "${sheetName}" not found in upload`);
+    }
+
+    job.status = 'processing';
+    let result: SheetResult;
+    try {
+      switch (sheetKey) {
+        case 'sku-master':            result = await processSkuMaster(rows); break;
+        case 'categories':            result = await processCategories(rows); break;
+        case 'category-display-image': result = await processCategoryDisplayImage(rows); break;
+        case 'banner-details':        result = await processBannerDetails(rows, job); break;
+        case 'home-page-content':     result = await processHomePageContent(rows, job); break;
+        case 'subcategories':         result = await processSubcategories(rows, job); break;
+        default: throw AppError.badRequest(`Unknown sheet: ${sheetKey}`);
+      }
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      job.sheetOutcomes[sheetKey] = { ok: false, error: (err as Error).message };
+      await persistJob(job);
+      const { MastersheetVersion } = await import('./mastersheet-version.model');
+      await MastersheetVersion.updateOne(
+        { versionId: job.versionId, 'sheets.sheetKey': sheetKey },
+        {
+          $set: {
+            'sheets.$.status': 'error',
+            'sheets.$.errorMessage': (err as Error).message,
+          },
+        },
+      );
+      throw err;
+    }
+
+    job.sheetOutcomes[sheetKey] = { ok: true, result };
+    await persistJob(job);
+
+    const { MastersheetVersion } = await import('./mastersheet-version.model');
+    await MastersheetVersion.updateOne(
+      { versionId: job.versionId, 'sheets.sheetKey': sheetKey },
+      {
+        $set: {
+          'sheets.$.status': 'processed',
+          'sheets.$.totalRows': result.totalRows,
+          'sheets.$.created': result.created,
+          'sheets.$.updated': result.updated,
+          'sheets.$.skipped': result.skipped,
+          'sheets.$.errorCount': result.errors.length,
+        },
+      },
+    );
 
     res.status(200).json({ success: true, data: result });
   } catch (err) { next(err); }
@@ -1137,8 +1757,8 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
     addSheet(
       'Category Display Image',
       ['Category Level','Category Name','Display Image URL','Hierarchy Code Ref'],
-      ['Category / Sub Category','e.g. Fruits','https://cdn…/image.webp','Optional ref'],
-      ['Category','Fruits','https://cdn.selorg.com/fruits.webp',''],
+      ['Category / Sub Category','e.g. Fruits','https://cdn…/image.webp','Prefer hierarchy code (stable)'],
+      ['Category','Fruits','https://cdn.selorg.com/fruits.webp','A01'],
     );
 
     addSheet(
@@ -1151,15 +1771,15 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
     addSheet(
       'Home Page Content',
       ['Section Type','Section Name','Required Details','video link'],
-      ['e.g. Hero Video','Label or URL','Banner ID or link','https://youtube.com/…'],
+      ['e.g. Hero Video','Label or URL','Banner ID or SKU codes','https://youtube.com/…'],
       ['hero section banner','https://cdn.selorg.com/hero.webp','Ban-051',''],
     );
 
     addSheet(
       'Subcategories',
-      ['Banner ID','Sub-Category Banner URL','Sub-Category Banner Name',' video',' youtube video link','Section 2','Section 3','Section 4','Section 5','Section 6','Section 7','Section 8'],
-      ['e.g. Ban-001','https://cdn…/img.webp','Sub-category name','https://cdn…/video.mp4','https://youtube.com/…','','','','','','',''],
-      ['Ban-001','https://cdn.selorg.com/native-fruits.webp','Native Fruits','https://cdn.selorg.com/native.mp4','https://youtube.com/shorts/xxx','','','','','','',''],
+      ['Banner ID','Sub-Category Banner URL','Sub-Category Banner Name','Hierarchy Code',' video',' youtube video link','Section 2','Section 3','Section 4','Section 5','Section 6','Section 7','Section 8'],
+      ['e.g. Ban-001','https://cdn…/img.webp','Exact L2 category name','Prefer hierarchy code','https://cdn…/video.mp4','https://youtube.com/…','','','','','','',''],
+      ['Ban-001','https://cdn.selorg.com/native-fruits.webp','Native Fruits','A01','https://cdn.selorg.com/native.mp4','https://youtube.com/shorts/xxx','','','','','','',''],
     );
 
     const buf = Buffer.from(await wb.xlsx.writeBuffer());
@@ -1170,17 +1790,277 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
 }
 
 /* ══════════════════════════════════════════════════════════════════════
-   HISTORY — save after all sheets done, fetch for the history panel
+   FINALIZE / ACTIVATE — only successful imports become active master data
 ══════════════════════════════════════════════════════════════════════ */
 
-const SHEET_LABELS: Record<SheetKey, string> = {
-  'sku-master': 'SKU Master',
-  'categories': 'Categories',
-  'category-display-image': 'Category Display Image',
-  'banner-details': 'Banner Details',
-  'home-page-content': 'Home Page Content',
-  'subcategories': 'Subcategories',
-};
+interface FinalizeBody {
+  jobId: string;
+  fileName?: string;
+  sheets?: {
+    sheetKey: SheetKey;
+    totalRows: number;
+    created: number;
+    updated: number;
+    skipped: number;
+    errorCount: number;
+    status?: 'done' | 'error' | 'missing';
+    error?: string;
+  }[];
+}
+
+/**
+ * Activates a mastersheet version only when all required sheets processed
+ * without sheet-level failures. Failed imports remain non-active and do not
+ * bump HomeConfig.contentRevision (Web App keeps serving last good revision metadata).
+ */
+export async function finalizeImport(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const body = req.body as FinalizeBody;
+    const jobId = body.jobId;
+    if (!jobId) throw AppError.badRequest('Missing jobId');
+
+    const job = await loadJob(jobId);
+    const { MastersheetVersion } = await import('./mastersheet-version.model');
+    const { MastersheetHistory } = await import('./mastersheet-history.model');
+    const { MastersheetJob } = await import('./mastersheet-job.model');
+
+    const versionId = job?.versionId;
+    if (!job || !versionId) {
+      throw AppError.badRequest('Job not found or expired — cannot finalize. Re-upload the file.');
+    }
+
+    const version = await MastersheetVersion.findOne({ versionId });
+    if (!version) throw AppError.notFound('Mastersheet version', versionId);
+    if (version.status === 'active') {
+      res.status(200).json({
+        success: true,
+        data: {
+          versionId,
+          status: 'active',
+          activated: true,
+          message: 'Version already active',
+        },
+      });
+      return;
+    }
+
+    const sheetSummaries = body.sheets ?? [];
+    const criticalKeys: SheetKey[] = [
+      'sku-master',
+      'categories',
+      'banner-details',
+      'home-page-content',
+      'subcategories',
+      'category-display-image',
+    ];
+
+    const failedSheets: string[] = [];
+    for (const key of criticalKeys) {
+      const fromClient = sheetSummaries.find((s) => s.sheetKey === key);
+      const fromJob = job.sheetOutcomes[key];
+      const clientFailed = fromClient?.status === 'error' || fromClient?.status === 'missing';
+      const jobFailed = fromJob && fromJob.ok === false;
+      const neverProcessed = !fromJob && (!fromClient || fromClient.status !== 'done');
+      if (clientFailed || jobFailed || neverProcessed) {
+        failedSheets.push(SHEET_LABELS[key]);
+      }
+    }
+
+    // Catastrophic: a processed sheet with rows but every row errored and nothing written.
+    for (const s of sheetSummaries) {
+      if (
+        s.status === 'done' &&
+        s.totalRows > 0 &&
+        s.created === 0 &&
+        s.updated === 0 &&
+        s.errorCount > 0 &&
+        s.errorCount >= s.totalRows
+      ) {
+        failedSheets.push(`${SHEET_LABELS[s.sheetKey]} (all rows failed)`);
+      }
+    }
+
+    const uniqueFailed = [...new Set(failedSheets)];
+    const activate = uniqueFailed.length === 0;
+
+    const totals = sheetSummaries.reduce(
+      (acc, s) => {
+        acc.created += s.created ?? 0;
+        acc.updated += s.updated ?? 0;
+        acc.skipped += s.skipped ?? 0;
+        acc.errors += s.errorCount ?? 0;
+        return acc;
+      },
+      { created: 0, updated: 0, skipped: 0, errors: 0 },
+    );
+
+    if (sheetSummaries.length) {
+      for (const s of sheetSummaries) {
+        await MastersheetVersion.updateOne(
+          { versionId, 'sheets.sheetKey': s.sheetKey },
+          {
+            $set: {
+              'sheets.$.status':
+                s.status === 'missing' ? 'missing' : s.status === 'error' ? 'error' : 'processed',
+              'sheets.$.totalRows': s.totalRows,
+              'sheets.$.created': s.created,
+              'sheets.$.updated': s.updated,
+              'sheets.$.skipped': s.skipped,
+              'sheets.$.errorCount': s.errorCount,
+              'sheets.$.errorMessage': s.error ?? '',
+            },
+          },
+        );
+      }
+    }
+
+    let contentRevisionAfter: number | null = null;
+
+    if (activate) {
+      await MastersheetVersion.updateMany(
+        { status: 'active', versionId: { $ne: versionId } },
+        { $set: { status: 'superseded' } },
+      );
+
+      // Soft-deactivate superseded banners/sections + bump contentRevision only on success
+      try {
+        contentRevisionAfter = await applyDeferredCleanup(job);
+        if (contentRevisionAfter == null) {
+          const { bumpHomeContentRevision } = await import('../home/home.service');
+          const cfg = await bumpHomeContentRevision(`mastersheet-version:${versionId}`);
+          contentRevisionAfter =
+            typeof cfg?.contentRevision === 'number' ? cfg.contentRevision : null;
+        }
+      } catch {
+        /* non-fatal — row data already in DB */
+      }
+
+      await MastersheetVersion.updateOne(
+        { versionId },
+        {
+          $set: {
+            status: 'active',
+            activatedAt: new Date(),
+            failureReason: '',
+            contentRevisionAfter,
+            fileName: body.fileName || job.fileName || version.fileName,
+            totalCreated: totals.created,
+            totalUpdated: totals.updated,
+            totalSkipped: totals.skipped,
+            totalErrors: totals.errors,
+            totalRecords: totals.created + totals.updated,
+          },
+        },
+      );
+      job.status = 'finalized';
+    } else {
+      const failureReason = `Import not activated — failed/missing sheets: ${uniqueFailed.join(', ')}. Previous active master data remains the source of truth for contentRevision.`;
+      await MastersheetVersion.updateOne(
+        { versionId },
+        {
+          $set: {
+            status: 'failed',
+            failedAt: new Date(),
+            failureReason,
+            fileName: body.fileName || job.fileName || version.fileName,
+            totalCreated: totals.created,
+            totalUpdated: totals.updated,
+            totalSkipped: totals.skipped,
+            totalErrors: totals.errors,
+          },
+        },
+      );
+      job.status = 'failed';
+    }
+
+    await MastersheetHistory.create({
+      versionId,
+      uploadedAt: new Date(),
+      uploadedById: req.user?.userId ?? '',
+      uploadedByName: req.user?.name ?? 'Admin',
+      uploadedByEmail: req.user?.email ?? '',
+      fileName: body.fileName || job.fileName || version.fileName,
+      status: activate ? 'active' : 'failed',
+      isActive: activate,
+      sheetsProcessed: sheetSummaries.filter((s) => s.status === 'done').length,
+      totalCreated: totals.created,
+      totalUpdated: totals.updated,
+      totalSkipped: totals.skipped,
+      totalErrors: totals.errors,
+      totalRecords: totals.created + totals.updated + totals.skipped,
+      failureReason: activate ? '' : `Failed/missing: ${uniqueFailed.join(', ')}`,
+      sheets: sheetSummaries.map((s) => ({
+        sheetKey: s.sheetKey,
+        label: SHEET_LABELS[s.sheetKey] ?? s.sheetKey,
+        status: s.status === 'missing' ? 'missing' : s.status === 'error' ? 'error' : 'processed',
+        totalRows: s.totalRows,
+        created: s.created,
+        updated: s.updated,
+        skipped: s.skipped,
+        errorCount: s.errorCount,
+        errorMessage: s.error ?? '',
+      })),
+    });
+
+    if (activate) {
+      await MastersheetHistory.updateMany(
+        { isActive: true, versionId: { $ne: versionId } },
+        { $set: { isActive: false, status: 'superseded' } },
+      );
+    }
+
+    await persistJob(job);
+    jobStore.delete(jobId);
+    await MastersheetJob.deleteOne({ jobId }).catch(() => {});
+
+    res.status(activate ? 200 : 422).json({
+      success: activate,
+      data: {
+        versionId,
+        status: activate ? 'active' : 'failed',
+        activated: activate,
+        contentRevision: contentRevisionAfter,
+        totals,
+        failedSheets: uniqueFailed,
+        message: activate
+          ? 'Master sheet import activated — Web App will serve this database data.'
+          : `Import stored as failed and was not activated. ${uniqueFailed.join(', ')}`,
+      },
+      ...(activate
+        ? {}
+        : {
+            message: `Import not activated — failed/missing sheets: ${uniqueFailed.join(', ')}`,
+          }),
+    });
+  } catch (err) { next(err); }
+}
+
+export async function getActiveVersion(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { MastersheetVersion } = await import('./mastersheet-version.model');
+    const active = await MastersheetVersion.findOne({ status: 'active' })
+      .sort({ activatedAt: -1 })
+      .lean();
+    res.status(200).json({
+      success: true,
+      data: active
+        ? {
+            versionId: active.versionId,
+            status: active.status,
+            fileName: active.fileName,
+            activatedAt: active.activatedAt,
+            contentRevisionAfter: active.contentRevisionAfter,
+            sheets: active.sheets,
+            uploadedByName: active.uploadedByName,
+          }
+        : null,
+    });
+  } catch (err) { next(err); }
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   HISTORY — save after all sheets done, fetch for the history panel
+══════════════════════════════════════════════════════════════════════ */
 
 interface SaveHistoryBody {
   fileName: string;
