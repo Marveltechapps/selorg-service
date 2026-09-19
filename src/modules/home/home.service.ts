@@ -1,6 +1,8 @@
 import { Banner } from '../banners/banners.model';
 import { Category } from '../categories/categories.model';
 import { enrichBanner, enrichCategory } from '../../utils/mediaEnrichment';
+import { filterCatalogLabels } from '../../utils/catalogHygiene';
+import { dedupeTopCategoriesByFingerprint } from '../categories/categories.taxonomy';
 import { HomeConfig, HomeSectionDefinition, HomeSection, LifestyleItem, PromoBlock } from './home.models';
 
 // ── Home payload ──────────────────────────────────────────────────────────────
@@ -138,8 +140,13 @@ async function buildSharedHomePayload() {
   // Bridge mastersheet HomeSection rows → live layout definitions.
   definitions = await mergeHomeSectionsIntoDefinitions(definitions);
 
-  const topCategories = (await Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort({ order: 1 }).lean())
-    .map((c) => enrichCategory(c as any));
+  // Keep the home category rail consistent with GET /customer/categories:
+  // same hygiene filter (drops smoke/test rows) and same L1 twin dedupe.
+  const topCategories = filterCatalogLabels(
+    dedupeTopCategoriesByFingerprint(
+      await Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort({ order: 1 }).lean() as any,
+    ) as any[],
+  ).map((c: any) => enrichCategory(c));
   const heroBanners = (await Banner.find({ slot: 'hero', isActive: true }).sort({ order: 1 }).lean())
     .map((b) => enrichBanner(b as any));
   const lifestyleItems = await LifestyleItem.find({ isActive: true }).sort({ order: 1 }).lean();

@@ -85,6 +85,11 @@ export interface IOrder extends Document {
     longitude?: number;
   };
   deliveryNotes: string;
+  deliveryMode?: 'express' | 'scheduled';
+  deliverySlotId?: string;
+  deliverySlotLabel?: string;
+  scheduledWindowStart?: Date | null;
+  scheduledWindowEnd?: Date | null;
   paymentMethodId: string;
   paymentMethod: {
     methodType: 'card' | 'upi' | 'cash' | 'wallet' | 'digital';
@@ -174,6 +179,11 @@ const orderSchema = new Schema<IOrder>(
       longitude: Number,
     },
     deliveryNotes: { type: String, default: '' },
+    deliveryMode: { type: String, enum: ['express', 'scheduled'], default: 'express' },
+    deliverySlotId: { type: String, default: '' },
+    deliverySlotLabel: { type: String, default: '' },
+    scheduledWindowStart: { type: Date, default: null },
+    scheduledWindowEnd: { type: Date, default: null },
     paymentMethodId: { type: String, default: '' },
     paymentMethod: {
       methodType: { type: String, enum: ['card', 'upi', 'cash', 'wallet', 'digital'], default: 'cash' },

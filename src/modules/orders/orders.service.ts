@@ -174,9 +174,25 @@ function formatOrderForApp(o: Record<string, unknown> & { _worldlinePayment?: Re
         }
       : {},
     deliveryNotes: o.deliveryNotes || '',
+    deliveryMode: o.deliveryMode || 'express',
+    deliverySlotId: o.deliverySlotId || '',
+    deliverySlotLabel: o.deliverySlotLabel || '',
+    scheduledWindowStart: o.scheduledWindowStart
+      ? new Date(o.scheduledWindowStart as string).toISOString()
+      : null,
+    scheduledWindowEnd: o.scheduledWindowEnd
+      ? new Date(o.scheduledWindowEnd as string).toISOString()
+      : null,
     paymentMethod: paymentMethodPayload,
     paymentMethodDisplay: paymentPresentation.detailDisplay || paymentPresentation.display,
-    estimatedDeliveryMessage: buildEstimatedDeliveryMessage(o as { status?: string }),
+    estimatedDeliveryMessage: buildEstimatedDeliveryMessage(o as {
+      status?: string;
+      deliveryMode?: string;
+      deliverySlotLabel?: string;
+      scheduledWindowStart?: Date | string | null;
+      scheduledWindowEnd?: Date | string | null;
+      estimatedDelivery?: Date | string | null;
+    }),
     itemTotal: o.itemTotal,
     adjustedTotal: o.adjustedTotal,
     totalTax: o.totalTax || 0,
@@ -450,6 +466,8 @@ interface CreateOrderBody {
   customerName?: string;
   customerEmail?: string;
   customerPhone?: string;
+  deliverySlotOptionId?: string;
+  deliveryMode?: 'express' | 'scheduled';
 }
 
 export async function createOrder(userId: string, body: CreateOrderBody): Promise<Record<string, unknown> | { error: string }> {
@@ -458,6 +476,20 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
 
   const address = await CustomerAddress.findOne({ _id: addressId, userId }).lean();
   if (!address) return { error: 'Address not found' };
+
+  const { resolveDeliverySlotOption } = await import('../delivery/delivery.service');
+  const slotOptionId = String(body.deliverySlotOptionId || (body.deliveryMode === 'scheduled' ? '' : 'now')).trim() || 'now';
+  const resolvedSlot = await resolveDeliverySlotOption(slotOptionId);
+  if ('error' in resolvedSlot) return { error: resolvedSlot.error };
+
+  const deliveryMode = resolvedSlot.mode;
+  const deliverySlotId = resolvedSlot.slotId || '';
+  const deliverySlotLabel =
+    deliveryMode === 'scheduled'
+      ? `${resolvedSlot.title}${resolvedSlot.sub ? ` (${resolvedSlot.sub})` : ''}`
+      : 'Express';
+  const scheduledWindowStart = resolvedSlot.windowStart ? new Date(resolvedSlot.windowStart) : null;
+  const scheduledWindowEnd = resolvedSlot.windowEnd ? new Date(resolvedSlot.windowEnd) : null;
 
   let deliveryLatitude = address.latitude;
   let deliveryLongitude = address.longitude;
@@ -540,7 +572,14 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
 
   const orderNumber = await orderRepo.generateOrderNumber();
   const slaMinutes = Math.max(10, Number(process.env.DEFAULT_DELIVERY_SLA_MINUTES) || 30);
-  const estimatedDelivery = new Date(Date.now() + slaMinutes * 60 * 1000);
+  const estimatedDelivery =
+    deliveryMode === 'scheduled' && scheduledWindowEnd
+      ? scheduledWindowEnd
+      : new Date(Date.now() + slaMinutes * 60 * 1000);
+  const etaMinutes =
+    deliveryMode === 'scheduled' && scheduledWindowEnd
+      ? Math.max(1, Math.round((scheduledWindowEnd.getTime() - Date.now()) / 60000))
+      : slaMinutes;
   // Route order to nearest active darkstore whose service radius covers the delivery point.
   // Falls back to legacy Adyar constant only if lat/lng are unavailable (e.g. geocoding failed).
   let matchedStoreObjectId: mongoose.Types.ObjectId | null = null;
@@ -677,6 +716,11 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
               longitude: deliveryLongitude,
             },
             deliveryNotes: body.deliveryNotes || '',
+            deliveryMode,
+            deliverySlotId,
+            deliverySlotLabel,
+            scheduledWindowStart,
+            scheduledWindowEnd,
             paymentMethodId: storedPaymentMethodId,
             paymentMethod: { methodType: storedMethodType, last4: '' },
             paymentStatus,
@@ -690,6 +734,7 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
             onlineAmountDue,
             totalBill,
             estimatedDelivery,
+            etaMinutes,
             pricingSnapshot: usePricingEngineForOrders ? engineResult : undefined,
             fulfillmentReleased: false,
             checkoutCouponCode: checkoutCouponCode || '',

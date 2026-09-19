@@ -621,7 +621,9 @@ function resolveHomeSectionKey(sectionType: string, sectionName: string, bannerC
     const base = slugify(labelForKey).slice(0, 48) || 'promo';
     // Keep one section per logical row: type+first Ban code avoids URL-key collisions.
     if (bannerCodes.length === 1) return `banner_${base}_${slugify(bannerCodes[0]).slice(0, 12)}`;
-    if (bannerCodes.length > 1) return `banner_${base}_row`;
+    // Multiple rows can share one Section Name (e.g. two "Scroll Banner" rows) —
+    // key on the first Ban code too so each row stays its own section.
+    if (bannerCodes.length > 1) return `banner_${base}_${slugify(bannerCodes[0]).slice(0, 12)}_row`;
     return `banner_${base}`;
   }
   return `${slugify(sectionType || 'section')}_${slugify(labelForKey)}`.replace(/_{2,}/g, '_');
@@ -1060,9 +1062,26 @@ async function processHomePageContent(rows: Record<string, unknown>[], job?: Job
     const bannerIdCol = cell(row, 'Banner ID', 'Banner Id', 'bannerId');
     const videoLink = cell(row, 'video link', 'Video Link', 'Video URL', 'video');
 
-    if (!sectionType || sectionType.toLowerCase() === 'section type' || sectionType.toLowerCase() === 'homepage') {
-      skip(result, i + 2, sectionType || '(blank)', sectionType.toLowerCase() === 'section type' ? 'Header row' : sectionType.toLowerCase() === 'homepage' ? 'Sheet title row — not a data row' : 'Missing Section Type');
+    const sectionTypeLowerRaw = sectionType.toLowerCase();
+    if (sectionTypeLowerRaw === 'section type' || sectionTypeLowerRaw === 'homepage') {
+      skip(result, i + 2, sectionType, sectionTypeLowerRaw === 'section type' ? 'Header row' : 'Sheet title row — not a data row');
       continue;
+    }
+    if (!sectionType) {
+      // The Master Sheet lays out home banner rows as continuation rows under a
+      // merged Section Type cell — the type cell is blank even though the row
+      // carries a Section Name and Ban-* codes / video link (e.g. Moringa Banner,
+      // Honey Banner, Scroll Banner). Infer the type from the row content so these
+      // rows import; skipping them also makes finalize soft-deactivate live sections.
+      const rowBannerCodes = extractBannerCodes(requiredDetails, sectionName, bannerIdCol);
+      if (sectionName && (rowBannerCodes.length > 0 || videoLink)) {
+        sectionType = sectionName;
+      } else if (rowBannerCodes.length > 0 || videoLink) {
+        sectionType = 'Banner';
+      } else {
+        skip(result, i + 2, '(blank)', 'Missing Section Type');
+        continue;
+      }
     }
     if (isTemplateHintValue(sectionType)) {
       skip(result, i + 2, sectionType, 'Template hint/sample row');

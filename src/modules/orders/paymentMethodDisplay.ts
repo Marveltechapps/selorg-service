@@ -290,10 +290,38 @@ export function inferInstrumentFieldsFromWorldline(worldlinePayment: Record<stri
   return { instrument, displayLabel, paymentMode: hints.paymentMode || '' };
 }
 
-export function buildEstimatedDeliveryMessage(order: { status?: string }): string {
+export function buildEstimatedDeliveryMessage(order: {
+  status?: string;
+  deliveryMode?: string;
+  deliverySlotLabel?: string;
+  scheduledWindowStart?: Date | string | null;
+  scheduledWindowEnd?: Date | string | null;
+  estimatedDelivery?: Date | string | null;
+}): string {
   const status = String(order?.status || '').toLowerCase();
   if (['delivered', 'completed'].includes(status)) return 'Your order has been delivered.';
   if (['cancelled', 'canceled'].includes(status)) return '';
+
+  if (String(order?.deliveryMode || '') === 'scheduled') {
+    if (order.deliverySlotLabel) {
+      return `Scheduled delivery: ${order.deliverySlotLabel}`;
+    }
+    const start = order.scheduledWindowStart ? new Date(order.scheduledWindowStart) : null;
+    const end = order.scheduledWindowEnd ? new Date(order.scheduledWindowEnd) : null;
+    if (start && end && !Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime())) {
+      const fmt = (d: Date) =>
+        d.toLocaleString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          weekday: 'short',
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        });
+      return `Scheduled delivery: ${fmt(start)} – ${fmt(end)}`;
+    }
+    return 'Scheduled delivery';
+  }
+
   const slaMinutes = Math.max(10, Number(process.env.DEFAULT_DELIVERY_SLA_MINUTES) || 30);
   return `Estimated delivery: Within ${slaMinutes} minutes`;
 }
