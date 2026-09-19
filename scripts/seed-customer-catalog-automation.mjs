@@ -5,8 +5,8 @@
  * Usage (from selorg-service):
  *   node scripts/seed-customer-catalog-automation.mjs
  *
- * Names/slugs intentionally avoid smoke|dummy|mock|fake|test prefixes
- * (filtered by catalogHygiene).
+ * Category/product labels use dummy-* prefixes so catalogHygiene hides them from
+ * customer-facing webapp/home APIs. Prefer real Master Sheet data for demos.
  */
 import mongoose from "mongoose";
 import dotenv from "dotenv";
@@ -25,8 +25,8 @@ const MONGO_URI = process.env.MONGO_URI;
 if (!MONGO_URI) throw new Error("MONGO_URI is not set in selorg-service/.env");
 
 const STORE_CODE = "AUTO-CHN-CENTRAL-01";
-const CAT_SLUG = "organic-staples";
-const SUB_SLUG = "fresh-dairy";
+const CAT_SLUG = "dummy-organic-staples";
+const SUB_SLUG = "dummy-fresh-dairy";
 const PRODUCT_SKU = "AUTO-MILK-1L";
 
 // Matches Playwright Chennai fixture coords (13.0827, 80.2707).
@@ -104,12 +104,12 @@ await categories.updateOne(
   { slug: CAT_SLUG },
   {
     $set: {
-      name: "Organic Staples",
+      name: "Dummy Organic Staples",
       slug: CAT_SLUG,
-      description: "Automation catalog category",
+      description: "Automation catalog category (hidden from customers)",
       level: 1,
       parentId: null,
-      isActive: true,
+      isActive: false,
       order: 1,
       hierarchyCodes: ["ORG"],
       imageUrl: "",
@@ -129,12 +129,12 @@ await categories.updateOne(
   { slug: SUB_SLUG },
   {
     $set: {
-      name: "Fresh Dairy",
+      name: "Dummy Fresh Dairy",
       slug: SUB_SLUG,
-      description: "Automation catalog subcategory",
+      description: "Automation catalog subcategory (hidden from customers)",
       level: 2,
       parentId: categoryId,
-      isActive: true,
+      isActive: false,
       order: 1,
       hierarchyCodes: ["ORG-DAIRY"],
       imageUrl: "",
@@ -154,12 +154,12 @@ await products.updateOne(
   { sku: PRODUCT_SKU },
   {
     $set: {
-      name: "Farm Fresh Milk 1L",
+      name: "Dummy Farm Fresh Milk 1L",
       sku: PRODUCT_SKU,
       classification: "Style",
-      isActive: true,
-      isSaleable: true,
-      isPurchasable: true,
+      isActive: false,
+      isSaleable: false,
+      isPurchasable: false,
       isStocked: true,
       status: "active",
       price: 62,

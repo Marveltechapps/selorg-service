@@ -28,6 +28,9 @@ export const createOrderSchema = z.object({
   customerName: z.string().trim().optional(),
   customerEmail: z.string().trim().optional(),
   customerPhone: z.string().trim().optional(),
+  /** `now` = express; `today:slot-1` / `tomorrow:slot-2` = scheduled. */
+  deliverySlotOptionId: z.string().trim().optional(),
+  deliveryMode: z.enum(['express', 'scheduled']).optional(),
 });
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
 

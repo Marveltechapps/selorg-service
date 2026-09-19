@@ -144,3 +144,202 @@ export async function calculateDeliveryFee(
     },
   };
 }
+
+// ── Schedule delivery slots (from admin system-config.delivery.slots) ─────────
+
+export interface ConfigDeliverySlot {
+  id: string;
+  name: string;
+  startTime: string;
+  endTime: string;
+  days: string[];
+  maxOrders?: number;
+  isActive?: boolean;
+  surgeMultiplier?: number;
+}
+
+export interface DeliverySlotOptionDto {
+  id: string;
+  mode: 'express' | 'scheduled';
+  slotId: string | null;
+  title: string;
+  sub: string;
+  windowStart: string | null;
+  windowEnd: string | null;
+  surgeMultiplier: number;
+  available: boolean;
+}
+
+const IST = 'Asia/Kolkata';
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
+
+function parseHhMm(value: string): { h: number; m: number } | null {
+  const m = String(value || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h > 23 || min > 59) return null;
+  return { h, m: min };
+}
+
+function formatClock(hhmm: string): string {
+  const p = parseHhMm(hhmm);
+  if (!p) return hhmm;
+  const suffix = p.h >= 12 ? 'PM' : 'AM';
+  const h12 = p.h % 12 || 12;
+  return `${h12}:${String(p.m).padStart(2, '0')} ${suffix}`;
+}
+
+function istNowParts(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: IST,
+    weekday: 'long',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '';
+  const year = Number(get('year'));
+  const month = Number(get('month'));
+  const day = Number(get('day'));
+  const hour = Number(get('hour'));
+  const minute = Number(get('minute'));
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    weekday: get('weekday'),
+    minutesSinceMidnight: hour * 60 + minute,
+  };
+}
+
+/** Build a UTC Date for an IST calendar day + HH:mm (IST = UTC+5:30, no DST). */
+function istLocalToUtc(year: number, month: number, day: number, hhmm: string): Date | null {
+  const p = parseHhMm(hhmm);
+  if (!p) return null;
+  const utcMs = Date.UTC(year, month - 1, day, p.h, p.m, 0) - (5 * 60 + 30) * 60 * 1000;
+  return new Date(utcMs);
+}
+
+function addCalendarDays(year: number, month: number, day: number, delta: number) {
+  const d = new Date(Date.UTC(year, month - 1, day + delta));
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    weekday: DAY_NAMES[d.getUTCDay()]!,
+  };
+}
+
+async function loadConfigSlots(): Promise<ConfigDeliverySlot[]> {
+  try {
+    const { getSection } = await import('../admin/system-config.service');
+    const delivery = (await getSection('delivery')) as { slots?: ConfigDeliverySlot[] };
+    const slots = Array.isArray(delivery?.slots) ? delivery.slots : [];
+    return slots.filter((s) => s && s.isActive !== false && s.id && s.startTime && s.endTime);
+  } catch {
+    return [];
+  }
+}
+
+function windowForDay(
+  slot: ConfigDeliverySlot,
+  cal: { year: number; month: number; day: number },
+): { start: Date; end: Date } | null {
+  const start = istLocalToUtc(cal.year, cal.month, cal.day, slot.startTime);
+  let end = istLocalToUtc(cal.year, cal.month, cal.day, slot.endTime);
+  if (!start || !end) return null;
+  if (end.getTime() <= start.getTime()) {
+    const next = addCalendarDays(cal.year, cal.month, cal.day, 1);
+    end = istLocalToUtc(next.year, next.month, next.day, slot.endTime);
+    if (!end) return null;
+  }
+  return { start, end };
+}
+
+/**
+ * Customer-facing delivery options: Express (now) + scheduled windows for
+ * today / tomorrow from admin system-config delivery.slots.
+ */
+export async function listAvailableDeliverySlots(opts?: {
+  expressPromiseText?: string;
+}): Promise<{ options: DeliverySlotOptionDto[]; timezone: string }> {
+  const now = new Date();
+  const ist = istNowParts(now);
+  const configSlots = await loadConfigSlots();
+
+  const options: DeliverySlotOptionDto[] = [
+    {
+      id: 'now',
+      mode: 'express',
+      slotId: null,
+      title: 'Express',
+      sub: opts?.expressPromiseText || 'As soon as possible',
+      windowStart: null,
+      windowEnd: null,
+      surgeMultiplier: 1,
+      available: true,
+    },
+  ];
+
+  for (const { offset, label } of [
+    { offset: 0, label: 'Today' },
+    { offset: 1, label: 'Tomorrow' },
+  ] as const) {
+    const cal = addCalendarDays(ist.year, ist.month, ist.day, offset);
+    for (const slot of configSlots) {
+      const days = Array.isArray(slot.days) ? slot.days.map((d) => String(d)) : [];
+      if (days.length && !days.some((d) => d.toLowerCase() === cal.weekday.toLowerCase())) continue;
+
+      const win = windowForDay(slot, cal);
+      if (!win) continue;
+
+      // Cut off once within 30 minutes of window start (or past it).
+      if (offset === 0 && now.getTime() >= win.start.getTime() - 30 * 60 * 1000) continue;
+
+      options.push({
+        id: `${offset === 0 ? 'today' : 'tomorrow'}:${slot.id}`,
+        mode: 'scheduled',
+        slotId: slot.id,
+        title: `${label} · ${slot.name}`,
+        sub: `${formatClock(slot.startTime)} – ${formatClock(slot.endTime)}`,
+        windowStart: win.start.toISOString(),
+        windowEnd: win.end.toISOString(),
+        surgeMultiplier: typeof slot.surgeMultiplier === 'number' ? slot.surgeMultiplier : 1,
+        available: true,
+      });
+    }
+  }
+
+  return { options, timezone: IST };
+}
+
+/** Re-resolve a client-selected option id against live config (rejects stale/past slots). */
+export async function resolveDeliverySlotOption(
+  optionId: string,
+): Promise<DeliverySlotOptionDto | { error: string }> {
+  const id = String(optionId || '').trim() || 'now';
+  if (id === 'now') {
+    return {
+      id: 'now',
+      mode: 'express',
+      slotId: null,
+      title: 'Express',
+      sub: 'As soon as possible',
+      windowStart: null,
+      windowEnd: null,
+      surgeMultiplier: 1,
+      available: true,
+    };
+  }
+
+  const { options } = await listAvailableDeliverySlots();
+  const found = options.find((o) => o.id === id && o.available);
+  if (!found) return { error: 'Selected delivery slot is no longer available. Please pick another.' };
+  return found;
+}
