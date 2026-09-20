@@ -14,6 +14,8 @@ import { ResponseFormatter } from '../../utils/response';
  *    makes logout and refresh invalidate outstanding tokens.
  */
 
+export const PICKER_TOKEN_TYP = 'picker';
+
 function sendAuthError(res: Response, status: number, appCode: string, message: string): void {
   res.status(status).json(ResponseFormatter.error(message, status, null, { appCode }));
 }
@@ -54,6 +56,21 @@ async function authenticatePickerInner(
       sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'This token is not valid for this app.');
       return;
     }
+    // Reject tokens clearly minted for other audiences (shared JWT_SECRET environments).
+    const typ = String(decoded.typ || decoded.tokenType || '').toLowerCase();
+    const role = String(decoded.role || decoded.roleId || '').toLowerCase();
+    if (
+      (typ && typ !== PICKER_TOKEN_TYP) ||
+      (role && !['picker', 'workforce_picker'].includes(role))
+    ) {
+      sendAuthError(res, 401, 'AUTH_WRONG_AUDIENCE', 'Token is not valid for the picker API.');
+      return;
+    }
+    // Legacy picker tokens may omit typ/role — require sid (session) claim instead of admin email tokens.
+    if (!typ && !role && decoded.email && !decoded.sid) {
+      sendAuthError(res, 401, 'AUTH_WRONG_AUDIENCE', 'Token is not valid for the picker API.');
+      return;
+    }
 
     const userId = decoded.userId || decoded.sub || decoded.id;
     if (!userId || !/^[a-f\d]{24}$/i.test(String(userId))) {
@@ -77,6 +94,10 @@ async function authenticatePickerInner(
         sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
         return;
       }
+    } else if (user.sessionToken) {
+      // Token without sid while a session exists → force re-login (old unsigned tokens).
+      sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
+      return;
     }
 
     if (user.status === 'SUSPENDED' && !opts.allowSuspended) {

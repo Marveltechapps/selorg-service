@@ -1,5 +1,6 @@
 import './config/env';
 import express, { type Request, type Response } from 'express';
+import path from 'path';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
@@ -154,8 +155,9 @@ export function createApp() {
   app.use(compression({ threshold: 1024, level: 6 }));
 
   app.use(cookieParser());
-  app.use(express.json({ limit: '10mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+  app.use(express.json({ limit: '12mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '12mb' }));
+  app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
 
   // Normalizes any raw `res.json({...})` call to the standard success/error envelope.
   app.use(apiEnvelopeMiddleware);

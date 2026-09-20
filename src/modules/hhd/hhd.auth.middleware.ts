@@ -5,8 +5,11 @@ import { logger } from '../../utils/logger';
 import { HHDUser, IHHDUser } from './hhd.models';
 import { UserRole } from './hhd.constants';
 
-interface HHDJwtPayload {
+export interface HHDJwtPayload {
   id: string;
+  sid?: string;
+  typ?: string;
+  role?: string;
 }
 
 function requireJwtSecret(): string {
@@ -20,7 +23,7 @@ function requireJwtSecret(): string {
 
 /**
  * HHD-specific JWT protect middleware.
- * Verifies the Bearer token, loads the HHD user and attaches it to req.hhdUser.
+ * Verifies Bearer token, audience (`typ=hhd`), session binding (`sid`), loads user.
  */
 export async function protect(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -45,6 +48,20 @@ export async function protect(req: Request, res: Response, next: NextFunction): 
       return next(new AppError('Not authorized to access this route', 401, 'AUTH_REQUIRED'));
     }
 
+    const typ = String(decoded.typ || '').toLowerCase();
+    const role = String(decoded.role || '').toLowerCase();
+
+    // Reject non-HHD audiences (picker / refresh tokens / etc.)
+    if (typ === 'hhd_refresh') {
+      return next(new AppError('Refresh token cannot access HHD APIs', 401, 'AUTH_REQUIRED'));
+    }
+    if (typ === 'picker' || role === 'workforce_picker') {
+      return next(new AppError('Picker tokens cannot access HHD APIs', 403, 'AUTH_WRONG_AUDIENCE'));
+    }
+    if (typ && typ !== 'hhd') {
+      return next(new AppError('Wrong token audience for HHD APIs', 403, 'AUTH_WRONG_AUDIENCE'));
+    }
+
     const user = await HHDUser.findById(decoded.id).select('-password').lean<IHHDUser>();
     if (!user) {
       return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
@@ -52,6 +69,14 @@ export async function protect(req: Request, res: Response, next: NextFunction): 
 
     if (user.isActive === false) {
       return next(new AppError('User account is inactive', 403, 'USER_INACTIVE'));
+    }
+    if (user.isActive === false) {
+      return next(new AppError('Account is inactive', 403, 'ACCESS_DENIED'));
+    }
+
+    // Session binding: after logout sessionToken is null → prior JWTs rejected.
+    if (!user.sessionToken || !decoded.sid || decoded.sid !== user.sessionToken) {
+      return next(new AppError('Session expired. Please log in again.', 401, 'AUTH_SESSION_EXPIRED'));
     }
 
     req.hhdUser = {

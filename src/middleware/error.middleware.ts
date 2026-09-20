@@ -29,7 +29,13 @@ export function errorHandlerMiddleware(err: Error, req: Request, res: Response, 
   const isDevelopment = !appConfig.isProduction;
 
   let message = err.message || 'Internal server error';
-  let statusCode = err instanceof AppError ? err.statusCode : 500;
+  const plainStatus =
+    typeof (err as Error & { statusCode?: unknown }).statusCode === 'number'
+      ? (err as Error & { statusCode: number }).statusCode
+      : typeof (err as Error & { status?: unknown }).status === 'number'
+        ? (err as Error & { status: number }).status
+        : undefined;
+  let statusCode = err instanceof AppError ? err.statusCode : plainStatus && plainStatus >= 400 && plainStatus < 600 ? plainStatus : 500;
   let details: unknown = null;
 
   const msg = String(err.message || '');
@@ -87,13 +93,11 @@ export function errorHandlerMiddleware(err: Error, req: Request, res: Response, 
     stack: isDevelopment ? err.stack : undefined,
   });
 
-  // Always forward AppError.details (e.g. incomplete onboarding steps) to clients.
+  // Never leak stack traces to API clients (log only). Surface AppError.details when safe.
   if (err instanceof AppError && err.details != null) {
-    details = isDevelopment
-      ? { stack: err.stack, name: err.name, validationDetails: err.details }
-      : err.details;
-  } else if (isDevelopment) {
-    details = { stack: err.stack, name: err.name };
+    details = err.details;
+  } else if (isDevelopment && statusCode >= 500) {
+    details = { name: err.name };
   }
 
   // Surface the machine-readable AppError code (e.g. USER_NOT_FOUND) so clients

@@ -14,7 +14,8 @@ export type OtpErrorCode =
   | 'SMS_GATEWAY_ERROR'
   | 'SMS_GATEWAY_CONTRACT_ERROR'
   | 'SMS_SENDER_NOT_PROVISIONED'
-  | 'SMS_EMPTY_BODY';
+  | 'SMS_EMPTY_BODY'
+  | 'SMS_PROVIDER_RESTRICTED';
 
 export interface SmsResult {
   sent: boolean;
@@ -42,30 +43,64 @@ function classifySmsError(provider: string, statusCode: number | null, body: str
   const raw = (body || '').trim();
   const lower = raw.toLowerCase();
   const code = statusCode || 0;
+  let gatewayCode: string | number | undefined;
+  try {
+    const parsed = JSON.parse(raw) as { code?: string | number };
+    gatewayCode = parsed?.code;
+  } catch {
+    // Not JSON.
+  }
+
+  const fail = (errorCode: OtpErrorCode, userMessage: string, internalLog: string): SmsResult => ({
+    sent: false,
+    provider,
+    errorCode,
+    userMessage,
+    internalLog,
+  });
 
   if (errMessage && /timeout/i.test(errMessage)) {
-    return {
-      sent: false,
-      errorCode: 'SMS_TIMEOUT',
-      userMessage: 'SMS service is taking too long. Please try again in a moment.',
-      internalLog: `[SMS] ${provider} timeout: ${errMessage}`,
-    };
+    return fail('SMS_TIMEOUT', 'SMS service is taking too long. Please try again in a moment.', `[SMS] ${provider} timeout: ${errMessage}`);
+  }
+  // Twilio trial / unverified destination numbers
+  if (
+    /not\s+enabled\s+for\s+this\s+number|permission\s+to\s+send.*number|unverified\s+number|number\s+is\s+not\s+verified|cannot\s+send\s+(sms|messages?)\s+to/i.test(
+      lower,
+    )
+  ) {
+    return fail(
+      'SMS_PROVIDER_RESTRICTED',
+      'OTP delivery is not enabled for this number yet. Please contact support.',
+      `[SMS] ${provider} number not enabled status=${code} body=${raw.slice(0, 200)}`,
+    );
+  }
+  // Twilio 21608: trial / missing compliance profile — not an invalid destination number.
+  if (
+    gatewayCode === 21608 ||
+    gatewayCode === '21608' ||
+    /\b21608\b/.test(raw) ||
+    /trial accounts cannot send/i.test(lower) ||
+    /approved primary compliance profile/i.test(lower)
+  ) {
+    return fail(
+      'SMS_PROVIDER_RESTRICTED',
+      'SMS could not be sent. Configure an India SMS provider (MSG91 or Fast2SMS) or upgrade the Twilio account.',
+      `[SMS] ${provider} recipient restricted status=${code} gatewayCode=${gatewayCode ?? ''} body=${raw.slice(0, 200)}`,
+    );
   }
   if (/number\s*is\s*required|atleast\s*one\s*number|at\s+least\s+one\s+number|required\s+to\s+send\s+message/i.test(lower)) {
-    return {
-      sent: false,
-      errorCode: 'SMS_GATEWAY_CONTRACT_ERROR',
-      userMessage: 'SMS gateway expects different parameters. Check SMS_PARAM_MOBILE / SMS_PARAM_MESSAGE.',
-      internalLog: `[SMS] ${provider} contract error status=${code} body=${raw.slice(0, 200)}`,
-    };
+    return fail(
+      'SMS_GATEWAY_CONTRACT_ERROR',
+      'SMS gateway expects different parameters. Check SMS_PARAM_MOBILE / SMS_PARAM_MESSAGE.',
+      `[SMS] ${provider} contract error status=${code} body=${raw.slice(0, 200)}`,
+    );
   }
   if (code === 401 || /unauthorized|invalid\s*(auth)?\s*key|authentication\s*failed|auth\s*failed/i.test(lower)) {
-    return {
-      sent: false,
-      errorCode: 'SMS_AUTH_FAILURE',
-      userMessage: 'SMS service configuration error. Please contact support.',
-      internalLog: `[SMS] ${provider} auth failure status=${code} body=${raw.slice(0, 200)}`,
-    };
+    return fail(
+      'SMS_AUTH_FAILURE',
+      'SMS service configuration error. Please contact support.',
+      `[SMS] ${provider} auth failure status=${code} body=${raw.slice(0, 200)}`,
+    );
   }
   // The sender itself isn't cleared to reach this destination: Twilio trial accounts
   // reject every number that isn't on the console's verified list (21608), and accounts
@@ -97,51 +132,41 @@ function classifySmsError(provider: string, statusCode: number | null, body: str
     /(valid\s*(mobile|number|phone)\s*(is\s*)?required|enter\s*a?\s*valid\s*(mobile|number|phone))/i.test(lower) ||
     (code >= 400 && code < 500 && /\b(mobile|number|phone)\b/i.test(lower));
   if (invalidNumberFailure) {
-    return {
-      sent: false,
-      errorCode: 'SMS_INVALID_NUMBER',
-      userMessage: 'SMS could not be sent to this number. Please check the number and try again.',
-      internalLog: `[SMS] ${provider} invalid number status=${code} body=${raw.slice(0, 200)}`,
-    };
+    return fail(
+      'SMS_INVALID_NUMBER',
+      'SMS could not be sent to this number. Please check the number and try again.',
+      `[SMS] ${provider} invalid number status=${code} body=${raw.slice(0, 200)}`,
+    );
   }
   if (/dlt|template\s*not\s*approved|entity\s*id|template\s*id|pe\s*id|principal\s*entity|template\s*not\s*registered/i.test(lower)) {
-    return {
-      sent: false,
-      errorCode: 'SMS_DLT_NOT_APPROVED',
-      userMessage: 'OTP service is not fully set up for this sender. Please contact support.',
-      internalLog: `[SMS] ${provider} DLT/template issue status=${code} body=${raw.slice(0, 200)}`,
-    };
+    return fail(
+      'SMS_DLT_NOT_APPROVED',
+      'OTP service is not fully set up for this sender. Please contact support.',
+      `[SMS] ${provider} DLT/template issue status=${code} body=${raw.slice(0, 200)}`,
+    );
   }
   if (/insufficient|low\s*balance|balance\s*is\s*zero|no\s*credit|out\s*of\s*balance|recharge|top\s*up/i.test(lower)) {
-    return {
-      sent: false,
-      errorCode: 'SMS_INSUFFICIENT_BALANCE',
-      userMessage: 'SMS service temporarily unavailable. Please try again later.',
-      internalLog: `[SMS] ${provider} insufficient balance status=${code} body=${raw.slice(0, 200)}`,
-    };
+    return fail(
+      'SMS_INSUFFICIENT_BALANCE',
+      'SMS service temporarily unavailable. Please try again later.',
+      `[SMS] ${provider} insufficient balance status=${code} body=${raw.slice(0, 200)}`,
+    );
   }
   if (/daily\s*limit|limit\s*exceeded|quota\s*exceeded|max\s*sms|per\s*day\s*limit/i.test(lower)) {
-    return {
-      sent: false,
-      errorCode: 'SMS_DAILY_LIMIT',
-      userMessage: 'SMS limit reached. Please try again tomorrow.',
-      internalLog: `[SMS] ${provider} daily limit status=${code} body=${raw.slice(0, 200)}`,
-    };
+    return fail('SMS_DAILY_LIMIT', 'SMS limit reached. Please try again tomorrow.', `[SMS] ${provider} daily limit status=${code} body=${raw.slice(0, 200)}`);
   }
   if (/ndnc|blocked|carrier|rejected\s*by\s*operator|operator\s*reject|dnd|do\s*not\s*disturb/i.test(lower)) {
-    return {
-      sent: false,
-      errorCode: 'SMS_CARRIER_BLOCK',
-      userMessage: 'SMS could not be delivered to this number. Try another number or contact support.',
-      internalLog: `[SMS] ${provider} carrier/block status=${code} body=${raw.slice(0, 200)}`,
-    };
+    return fail(
+      'SMS_CARRIER_BLOCK',
+      'SMS could not be delivered to this number. Try another number or contact support.',
+      `[SMS] ${provider} carrier/block status=${code} body=${raw.slice(0, 200)}`,
+    );
   }
-  return {
-    sent: false,
-    errorCode: 'SMS_GATEWAY_ERROR',
-    userMessage: 'Unable to send OTP. Please try again in a few minutes.',
-    internalLog: `[SMS] ${provider} gateway error status=${code} err=${errMessage || ''} body=${raw.slice(0, 200)}`,
-  };
+  return fail(
+    'SMS_GATEWAY_ERROR',
+    'Unable to send OTP. Please try again in a few minutes.',
+    `[SMS] ${provider} gateway error status=${code} err=${errMessage || ''} body=${raw.slice(0, 200)}`,
+  );
 }
 
 function setLastSmsError(provider: string, statusCode: number | null, body: string, errMessage?: string | null) {
@@ -248,10 +273,20 @@ function httpRequestWithRedirects(
   });
 }
 
+function sanitizeSmsLog(text: string): string {
+  return String(text || '')
+    .replace(/pass=[^&\s"']+/gi, 'pass=REDACTED')
+    .replace(/user=[^&\s"']+/gi, 'user=REDACTED')
+    .replace(/auth(?:key|token)?=[^&\s"']+/gi, 'auth=REDACTED')
+    .replace(/\b\d{10,13}\b/g, '****NUM****')
+    .slice(0, 300);
+}
+
 function isConfigVendorSuccess(statusCode: number, body: string): boolean {
   if (statusCode < 200 || statusCode >= 300) return false;
   const raw = (body || '').trim();
   const lower = raw.toLowerCase();
+  if (!raw) return false;
   try {
     const j = JSON.parse(raw);
     const s = String(j?.status ?? j?.result ?? j?.Status ?? j?.Result ?? j?.data?.status ?? '').toLowerCase();
@@ -262,13 +297,14 @@ function isConfigVendorSuccess(statusCode: number, body: string): boolean {
   } catch {
     // Not JSON — fall through to text heuristics.
   }
-  if (raw === '') return true;
-  if (/\b(success|sent|ok|delivered|message\s+sent)\b/.test(lower)) return true;
   if (/^\s*{\s*"?(status|result)"?\s*:\s*"(fail|error)"\s*}/.test(lower)) return false;
   if (/^(error|invalid|failed|denied):\s*/im.test(raw)) return false;
   if (/\b(status|result)\s*[=:]\s*["']?(fail|error)["']?\b/.test(lower)) return false;
-  if (raw.length < 80 && /\b(fail|error|invalid|denied|reject|insufficient|balance)\b/.test(lower)) return false;
-  return true;
+  if (/\b(fail|error|invalid|denied|reject|insufficient|balance)\b/.test(lower) && !/\b(success|sent|delivered)\b/.test(lower)) {
+    return false;
+  }
+  if (/\b(success|sent|ok|delivered|message\s+sent)\b/.test(lower)) return true;
+  return false;
 }
 
 /** Generic HTTP SMS gateway configured via SMS_VENDOR_URL (param names via SMS_PARAM_MOBILE/MESSAGE).
@@ -306,15 +342,26 @@ async function sendViaConfigSms(phone: string, otp: string): Promise<SmsResult> 
       ? await httpRequestWithRedirects('POST', buildUrl(mobile), buildBody(mobile))
       : await httpRequestWithRedirects('GET', buildUrl(mobile), null);
 
-    if (isConfigVendorSuccess(r.statusCode, r.body)) {
+    const ok = isConfigVendorSuccess(r.statusCode, r.body);
+    let host = 'unknown';
+    try {
+      host = new URL(baseClean).hostname;
+    } catch {
+      // ignore
+    }
+    logger.info(`[SMS] config_smsvendor host=${host} http=${r.statusCode} sent=${ok} digits=${digits.length}`, {
+      body: sanitizeSmsLog(r.body),
+    });
+
+    if (ok) {
       lastSmsResult = { sent: true, provider: 'config_smsvendor', channel: 'sms' };
       return { sent: true, provider: 'config_smsvendor', channel: 'sms' };
     }
     setLastSmsError('config_smsvendor', r.statusCode, r.body);
-    return { ...(lastSmsResult as SmsResult) };
+    return { ...(lastSmsResult as SmsResult), provider: 'config_smsvendor' };
   } catch (err) {
     setLastSmsError('config_smsvendor', null, '', (err as Error)?.message);
-    return { ...(lastSmsResult as SmsResult) };
+    return { ...(lastSmsResult as SmsResult), provider: 'config_smsvendor' };
   }
 }
 
@@ -520,26 +567,31 @@ export async function sendOtpSms(phone: string, otp: string, otpExpiryMinutes = 
     let attempted: SmsResult | null = null;
 
     const cfg = loadOtpConfig();
+    // Try each provider in order; do not stop on the first failure (e.g. SpearUC out of credits).
     if (cfg.smsVendorUrl) {
       const r = await sendViaConfigSms(trimmed, otp);
       if (r.sent) return r;
-      attempted = r;
+      attempted = { ...r, provider: r.provider || 'config_smsvendor' };
+      logger.warn(`[SMS] config_smsvendor failed — trying next provider: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     if (getMsg91Config().authKey) {
       const r = await sendViaMsg91(trimmed, otp, otpExpiryMinutes);
       if (r.sent) return r;
       attempted = r;
+      logger.warn(`[SMS] MSG91 failed — trying next provider: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     if (getFast2SmsConfig().apiKey) {
       const r = await sendViaFast2SMS(trimmed, otp);
       if (r.sent) return r;
       attempted = r;
+      logger.warn(`[SMS] Fast2SMS failed — trying next provider: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     const twilioCfg = getTwilioConfig();
     if (twilioCfg.accountSid && twilioCfg.authToken && twilioCfg.phoneNumber) {
       const r = await sendViaTwilio(trimmed, otp);
       if (r.sent) return r;
       attempted = r;
+      logger.warn(`[SMS] Twilio failed: ${r.userMessage || r.errorCode || 'unknown'}`);
     }
     // A provider was configured and actually tried — surface its real failure reason
     // instead of the misleading "not configured" message below.
