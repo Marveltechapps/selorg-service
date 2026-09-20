@@ -1663,6 +1663,166 @@ export async function getPerformanceView(pickerId: string) {
   };
 }
 
+// ─── Admin: Roster ────────────────────────────────────────────────────────────
+
+export async function getAdminRoster(dateStr?: string) {
+  const targetDate = dateStr ? new Date(dateStr) : new Date();
+  const dayStart = hubDayStart(targetDate);
+  const dayEnd = hubDayEnd(targetDate);
+
+  const [shifts, assignments, attendances] = await Promise.all([
+    PickerShift.find({
+      status: { $in: ['SCHEDULED', 'ACTIVE'] },
+      $or: [{ date: { $gte: dayStart, $lte: dayEnd } }, { date: null }, { date: { $exists: false } }],
+    }).lean() as Promise<any[]>,
+    PickerShiftAssignment.find({ date: { $gte: dayStart, $lte: dayEnd } })
+      .populate('userId', 'name')
+      .lean() as Promise<any[]>,
+    PickerAttendance.find({ punchIn: { $gte: dayStart, $lte: dayEnd } }).lean() as Promise<any[]>,
+  ]);
+
+  const attendedUserIds = new Set(attendances.map((a) => String(a.userId)));
+
+  const entries = shifts.map((shift) => {
+    const shiftAssignments = assignments.filter((a) => String(a.shiftId) === String(shift._id));
+    const confirmed = shiftAssignments.filter((a) => attendedUserIds.has(String(a.userId))).length;
+    const noShows = shiftAssignments.filter((a) => a.status === 'NO_SHOW').length;
+    const assigned = shiftAssignments.length;
+    const target = shift.capacity || 1;
+    const gap = Math.max(0, target - confirmed);
+    const fillPct = target > 0 ? confirmed / target : 0;
+    const statusLabel = gap === 0 ? 'Full' : fillPct < 0.5 ? 'Under-staffed' : 'Partial';
+    const tone = gap === 0 ? 'green' : fillPct < 0.5 ? 'red' : 'amber';
+
+    return {
+      id: String(shift._id),
+      shift: shift.name,
+      location: shift.warehouseKey || shift.site || '—',
+      assigned: String(assigned),
+      target: String(target),
+      confirmed: String(confirmed),
+      noShows: String(noShows),
+      gap: String(gap),
+      starts: shift.startTime || '—',
+      hours: shift.duration || '—',
+      status: { label: statusLabel, tone },
+      tab: 'Today',
+      pickers: shiftAssignments.map((a) => ({ id: String(a.userId?._id || a.userId), name: a.userId?.name || '—' })),
+      pickerNames: shiftAssignments.map((a) => a.userId?.name || '—'),
+    };
+  });
+
+  const totAssigned = entries.reduce((s, e) => s + parseInt(e.assigned, 10), 0);
+  const totConfirmed = entries.reduce((s, e) => s + parseInt(e.confirmed, 10), 0);
+  const totTarget = entries.reduce((s, e) => s + parseInt(e.target, 10), 0);
+  const totNoShows = entries.reduce((s, e) => s + parseInt(e.noShows || '0', 10), 0);
+
+  return {
+    entries,
+    kpis: {
+      rosteredToday: totAssigned,
+      confirmed: totConfirmed,
+      unfilled: Math.max(0, totTarget - totConfirmed),
+      noShows: totNoShows,
+      swapRequests: 0,
+      fillRate: totTarget > 0 ? Math.round((totConfirmed / totTarget) * 100) : 0,
+    },
+  };
+}
+
+export async function getAvailablePickersForShift(shiftName: string, dateStr?: string) {
+  const targetDate = dateStr ? new Date(dateStr) : new Date();
+  const dayStart = hubDayStart(targetDate);
+  const dayEnd = hubDayEnd(targetDate);
+
+  const [pickers, assignments] = await Promise.all([
+    PickerUser.find({ status: 'ACTIVE' }).select('name phone phoneIsPlaceholder currentLocationId').lean() as Promise<any[]>,
+    PickerShiftAssignment.find({
+      date: { $gte: dayStart, $lte: dayEnd },
+      status: { $in: ['ASSIGNED', 'STARTED'] },
+    }).populate('shiftId', 'name').lean() as Promise<any[]>,
+  ]);
+
+  return pickers.map((p) => {
+    const assignment = assignments.find((a) => String(a.userId) === String(p._id));
+    const assignedShiftName = assignment ? (assignment.shiftId as any)?.name || null : null;
+    return {
+      id: String(p._id),
+      name: p.name || '—',
+      phone: p.phoneIsPlaceholder ? null : (p.phone || null),
+      location: p.currentLocationId || '—',
+      alreadyAssigned: assignedShiftName === shiftName,
+      currentShift: assignedShiftName,
+    };
+  });
+}
+
+export async function assignPickerToRoster(
+  pickerId: string,
+  shiftName: string,
+  shiftTime?: string,
+  rosterDate?: string,
+) {
+  const targetDate = rosterDate ? new Date(rosterDate) : new Date();
+  const dayStart = hubDayStart(targetDate);
+  const shift = await PickerShift.findOne({ name: shiftName }).lean() as any;
+  if (!shift) throw AppError.notFound('Shift');
+  await PickerShiftAssignment.findOneAndUpdate(
+    { userId: oid(pickerId), shiftId: shift._id, date: dayStart },
+    { $setOnInsert: { status: 'ASSIGNED', warehouseKey: shift.warehouseKey } },
+    { upsert: true, new: true },
+  );
+  return { assigned: true, pickerId, shiftName, shiftTime: shiftTime || shift.startTime };
+}
+
+export async function removePickerFromRoster(pickerId: string, shiftName: string) {
+  const shift = await PickerShift.findOne({ name: shiftName }).lean() as any;
+  if (!shift) throw AppError.notFound('Shift');
+  const dayStart = hubDayStart();
+  await PickerShiftAssignment.findOneAndUpdate(
+    { userId: oid(pickerId), shiftId: shift._id, date: { $gte: dayStart } },
+    { status: 'CANCELLED', cancelledAt: new Date() },
+  );
+  return { removed: true, pickerId, shiftName };
+}
+
+// ─── Admin: Earnings ──────────────────────────────────────────────────────────
+
+export async function getAdminPickerEarnings() {
+  const [withdrawals, pickers] = await Promise.all([
+    PickerWithdrawalRequest.find({}).sort({ createdAt: -1 }).limit(100).lean() as Promise<any[]>,
+    PickerUser.find({}).select('name phone phoneIsPlaceholder').lean() as Promise<any[]>,
+  ]);
+
+  const pickerMap = new Map(pickers.map((p) => [String(p._id), p]));
+
+  return withdrawals.map((w) => {
+    const picker = pickerMap.get(String(w.userId));
+    const statusLabel = w.status === 'PENDING' ? 'Pending approval'
+      : w.status === 'APPROVED' ? 'Approved'
+      : w.status === 'PAID' ? 'Paid'
+      : 'Rejected';
+    const tone = w.status === 'PAID' ? 'green'
+      : w.status === 'PENDING' ? 'amber'
+      : w.status === 'APPROVED' ? 'blue'
+      : 'red';
+    return {
+      id: String(w._id),
+      kind: 'picker' as const,
+      ref: `WD-${String(w._id).slice(-6).toUpperCase()}`,
+      person: picker?.name || '—',
+      personLine: picker?.phoneIsPlaceholder ? null : (picker?.phone || null),
+      metrics: [
+        { label: 'Amount', value: rupees(w.amount) },
+        { label: 'Currency', value: w.currency || 'INR' },
+      ],
+      net: rupees(w.amount),
+      status: { label: statusLabel, tone },
+      tab: w.status === 'PENDING' ? 'Pending' : w.status === 'PAID' ? 'Paid' : 'All',
+    };
+  });
+}
+
 function settle<T, F>(label: string, promise: Promise<T>, fallback: F): Promise<T | F> {
   return promise.catch((err) => {
     console.error(`[getHomeSummary] ${label}`, err);

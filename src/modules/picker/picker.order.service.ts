@@ -322,11 +322,9 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
     },
     customer: {
       name: customer?.name || 'Customer',
+      // Real phone is never sent to the rider app — masked call endpoint handles it.
       maskedPhone: maskPhone(customer?.mobile || customer?.phone),
       phoneMasked: maskPhone(customer?.mobile || customer?.phone),
-      phone: ['accepted', 'picked_up'].includes(String(order.riderStage || ''))
-        ? dialablePhone(customer?.mobile || customer?.phone)
-        : undefined,
     },
     delivery: {
       address: formatAddressLine(order.deliveryAddress),

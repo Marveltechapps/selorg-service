@@ -112,11 +112,11 @@ router.put('/settings/preferences', ...authed, validate(v.updatePreferencesSchem
 router.post('/bank/verify', ...authed, validate(v.verifyBankSchema), ctrl.verifyBankAccount);
 router.get('/bank/accounts', ...authed, ctrl.listBankAccounts);
 router.post('/bank/accounts', ...authed, validate(v.addBankAccountSchema), ctrl.addBankAccount);
-router.put('/bank/accounts/:accountId', ...authed, ctrl.updateBankAccount);
+router.put('/bank/accounts/:accountId', ...authed, validate(v.addBankAccountSchema), ctrl.updateBankAccount);
 router.put('/bank/accounts/:accountId/set-default', ...authed, ctrl.setBankAccountDefault);
 router.post('/bank/accounts/:accountId/delete', ...authed, ctrl.deleteBankAccount);
 router.get('/bank-accounts', ...authed, ctrl.listBankAccounts);
-router.post('/bank-accounts', ...authed, ctrl.addBankAccount);
+router.post('/bank-accounts', ...authed, validate(v.addBankAccountSchema), ctrl.addBankAccount);
 
 // ─── Training ─────────────────────────────────────────────────────────────────
 router.get('/training/videos', ctrl.listTrainingVideos);
@@ -171,6 +171,7 @@ router.post('/approval/verify-location-otp', ...authed, ctrl.verifyLocationOtp);
 router.post('/heartbeat', ...authed, ctrl.postHeartbeat);
 router.post('/presence/ping', ...authed, ctrl.postPresencePing);
 router.post('/push-token', ...authed, validate(v.registerPushTokenSchema), ctrl.registerPushToken);
+router.delete('/push-token', ...authed, ctrl.unregisterPushToken);
 
 // ─── Account ──────────────────────────────────────────────────────────────────
 router.post('/account/delete-request', ...authed, validate(v.deleteAccountSchema), ctrl.requestAccountDeletion);
@@ -222,6 +223,11 @@ router.post('/support/tickets', ...authed, validate(v.createTicketSchema), ctrl.
 router.get('/support/chat/messages', ...authed, validate(v.chatMessagesQuerySchema, 'query'), ctrl.getChatMessages);
 router.post('/support/chat/messages', ...authed, validate(v.sendChatMessageSchema), ctrl.sendChatMessage);
 
+// ─── Delivery Chat (rider ↔ customer) ─────────────────────────────────────────
+router.get('/shared-orders/:orderId/chat', ...active, ctrl.getDeliveryChatMessages);
+router.post('/shared-orders/:orderId/chat', ...active, ctrl.sendDeliveryChatMessage);
+router.post('/shared-orders/:orderId/call-customer', ...active, validate(v.orderIdParamSchema, 'params'), ctrl.callCustomer);
+
 export const pickerRouter = router;
 
 // ─── Admin Routes ─────────────────────────────────────────────────────────────
@@ -253,6 +259,15 @@ adminRouter.get('/payout-verifications', authenticateAdmin, ctrl.adminListPayout
 // Withdrawals
 adminRouter.get('/withdrawals', authenticateAdmin, ctrl.adminListWithdrawals);
 adminRouter.put('/withdrawals/:requestId/process', authenticateAdmin, ctrl.adminProcessWithdrawal);
+
+// Roster
+adminRouter.get('/roster/available-pickers', authenticateAdmin, ctrl.adminGetAvailablePickers);
+adminRouter.post('/roster/assign', authenticateAdmin, ctrl.adminAssignRoster);
+adminRouter.post('/roster/remove', authenticateAdmin, ctrl.adminRemoveRoster);
+adminRouter.get('/roster', authenticateAdmin, ctrl.adminGetRoster);
+
+// Earnings
+adminRouter.get('/earnings', authenticateAdmin, ctrl.adminGetPickerEarnings);
 
 // Attendance
 adminRouter.get('/attendance/export', authenticateAdmin, ctrl.adminExportAttendance);

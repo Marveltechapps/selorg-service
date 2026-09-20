@@ -95,7 +95,7 @@ function toStopDto(stop: IBulkBatchStop) {
     failureReason: stop.failureReason || null,
     deliveredAt: stop.deliveredAt ? new Date(stop.deliveredAt).toISOString() : null,
     maskedPhone: maskPhone(stop.phone),
-    phone: dialablePhone(stop.phone),
+    // Real phone is never sent to the app — masked call endpoint handles it.
     paymentMode: stop.paymentMode,
     codAmount: stop.codAmount ?? null,
   };

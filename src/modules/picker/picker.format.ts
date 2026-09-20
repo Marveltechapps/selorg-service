@@ -160,11 +160,11 @@ export function hubMonthBounds(date: Date = new Date()): { from: Date; to: Date 
   };
 }
 
-/** Masks a 10-digit Indian mobile to `"+91 98XXX XX210"`. */
+/** Masks a 10-digit Indian mobile — shows only last 4 digits: `"+91 XXXXXX4321"`. */
 export function maskPhone(phone?: string | null): string | null {
   const digits = String(phone || '').replace(/\D/g, '').slice(-10);
   if (digits.length !== 10) return null;
-  return `+91 ${digits.slice(0, 2)}XXX XX${digits.slice(7)}`;
+  return `+91 XXXXXX${digits.slice(-4)}`;
 }
 
 /** Dialable E.164 number for assigned riders (Call / Chat). */
