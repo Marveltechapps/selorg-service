@@ -751,3 +751,43 @@ export const HHDAssignOrder =
   (mongoose.models.HHDAssignOrder as mongoose.Model<IHHDAssignOrder>) ||
   mongoose.model<IHHDAssignOrder>('HHDAssignOrder', HHDAssignOrderSchema);
 
+// ─── HHD Assignment Log ───────────────────────────────────────────────────────
+
+export type AssignmentAction = 'assigned' | 'auto_assigned' | 'reassigned' | 'auto_reassigned' | 'unassigned';
+
+export interface IHHDAssignmentLog extends Document {
+  orderId: string;
+  hubKey?: string;
+  action: AssignmentAction;
+  fromPickerId?: mongoose.Types.ObjectId | null;
+  fromPickerName?: string;
+  toPickerId?: mongoose.Types.ObjectId | null;
+  toPickerName?: string;
+  adminId?: string;
+  note?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const HHDAssignmentLogSchema = new Schema<IHHDAssignmentLog>(
+  {
+    orderId:        { type: String, required: true, index: true },
+    hubKey:         { type: String },
+    action:         { type: String, enum: ['assigned', 'auto_assigned', 'reassigned', 'auto_reassigned', 'unassigned'], required: true },
+    fromPickerId:   { type: Schema.Types.ObjectId, ref: 'HHDUser', default: null },
+    fromPickerName: { type: String },
+    toPickerId:     { type: Schema.Types.ObjectId, ref: 'HHDUser', default: null },
+    toPickerName:   { type: String },
+    adminId:        { type: String },
+    note:           { type: String },
+  },
+  { timestamps: true, collection: 'hhd_assignment_logs' },
+);
+
+HHDAssignmentLogSchema.index({ orderId: 1, createdAt: -1 });
+HHDAssignmentLogSchema.index({ hubKey: 1, createdAt: -1 });
+
+export const HHDAssignmentLog =
+  (mongoose.models.HHDAssignmentLog as mongoose.Model<IHHDAssignmentLog>) ||
+  mongoose.model<IHHDAssignmentLog>('HHDAssignmentLog', HHDAssignmentLogSchema);
+

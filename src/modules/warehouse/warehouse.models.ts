@@ -1450,8 +1450,12 @@ export const WarehouseTraining =
 
 export interface IWarehouseStaffMapping extends Document {
   warehouseId: mongoose.Types.ObjectId;
-  userId: string;
+  userId?: string;
+  name: string;
+  email: string;
+  phone?: string;
   role: 'manager' | 'picker' | 'delivery_boy';
+  shift: 'morning' | 'afternoon' | 'evening' | 'night' | 'full_day';
   status: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -1459,15 +1463,19 @@ export interface IWarehouseStaffMapping extends Document {
 
 const WarehouseStaffMappingSchema = new Schema<IWarehouseStaffMapping>(
   {
-    warehouseId: { type: Schema.Types.ObjectId, ref: 'Store', required: true, index: true },
-    userId: { type: String, required: true, trim: true, index: true },
+    warehouseId: { type: Schema.Types.ObjectId, ref: 'WarehouseLocation', required: true, index: true },
+    userId: { type: String, trim: true, index: true, sparse: true },
+    name: { type: String, required: true, trim: true },
+    email: { type: String, required: true, trim: true, lowercase: true, index: true },
+    phone: { type: String, trim: true, default: '' },
     role: { type: String, required: true, enum: ['manager', 'picker', 'delivery_boy'], index: true },
+    shift: { type: String, required: true, enum: ['morning', 'afternoon', 'evening', 'night', 'full_day'] },
     status: { type: Boolean, required: true, default: true },
   },
   { timestamps: true, collection: 'warehouse_staff_mappings' },
 );
 
-WarehouseStaffMappingSchema.index({ warehouseId: 1, userId: 1 }, { unique: true });
+WarehouseStaffMappingSchema.index({ warehouseId: 1, email: 1 }, { unique: true });
 
 export const WarehouseStaffMapping =
   (mongoose.models.WarehouseStaffMapping as mongoose.Model<IWarehouseStaffMapping>) ||

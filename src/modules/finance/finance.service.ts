@@ -292,7 +292,8 @@ export async function getRefundsSummary(entityId?: string) {
 }
 
 export async function getRefundQueue(filters: Record<string, string> = {}, entityId?: string) {
-  const query: any = { status: 'pending' };
+  const query: any = {};
+  if (filters.status && filters.status !== 'all') query.status = filters.status;
   if (entityId) query.entityId = entityId;
   const page = parseInt(filters.page) || 1;
   const limit = parseInt(filters.limit) || 50;

@@ -6,6 +6,10 @@ import { CustomerUser } from '../auth/auth.model';
 import { CustomerAddress } from '../addresses/addresses.model';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
+import { ResponseFormatter } from '../../utils/response';
+import { DarkStore } from '../store/dark-store.model';
+import { HHDOrder, HHDUser, HHDItem, HHDBag, HHDPhoto, HHDAssignOrder, HHDAssignmentLog } from '../hhd/hhd.models';
+import type { AssignmentAction } from '../hhd/hhd.models';
 
 
 export async function listAdminOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -15,6 +19,10 @@ export async function listAdminOrders(req: Request, res: Response, next: NextFun
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     if (req.query.customerId) filter.userId = req.query.customerId;
+    if (req.query.storeId) {
+      const sid = String(req.query.storeId);
+      filter.storeId = mongoose.Types.ObjectId.isValid(sid) ? new mongoose.Types.ObjectId(sid) : sid;
+    }
     if (req.query.date) {
       // Interpret date as IST (UTC+5:30) — orders stored in UTC
       const day = String(req.query.date);
@@ -76,6 +84,111 @@ export async function getAdminOrder(req: Request, res: Response, next: NextFunct
   }
 }
 
+/** Resolve a dark store's hubKey from its ObjectId. */
+async function resolveHubKey(storeId: string): Promise<string | null> {
+  const store = await DarkStore.findById(storeId).select('code').lean();
+  return (store as unknown as { code?: string } | null)?.code ?? null;
+}
+
+export async function listDarkstoreOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { storeId } = req.params;
+    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
+
+    // Resolve hubKey from storeId so we can query hhd_orders by hubKey
+    const hubKey = await resolveHubKey(storeId);
+
+    const filter: Record<string, unknown> = {};
+    // Match hubKey OR fall back to matching storeId directly on HHD orders
+    if (hubKey) {
+      filter.hubKey = hubKey;
+    } else {
+      // store not found — return empty
+      res.status(200).json({ success: true, data: [], meta: { total: 0, page, limit } });
+      return;
+    }
+
+    if (req.query.status) filter.status = req.query.status;
+
+    const [orders, total] = await Promise.all([
+      HHDOrder.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      HHDOrder.countDocuments(filter),
+    ]);
+
+    // Enrich with picker name from hhd_users
+    const pickerIds = [...new Set(orders.map((o) => o.userId?.toString()).filter(Boolean))] as string[];
+    const pickers = pickerIds.length
+      ? await HHDUser.find({ _id: { $in: pickerIds.map((id) => new mongoose.Types.ObjectId(id)) } })
+          .select('name mobile role')
+          .lean()
+      : [];
+    const pickerMap = new Map(pickers.map((u) => [u._id.toString(), u]));
+
+    const enriched = orders.map((o) => {
+      const picker = o.userId ? pickerMap.get(o.userId.toString()) : null;
+      return {
+        _id: o._id,
+        orderId: o.orderId,
+        orderNumber: o.orderId,
+        status: o.status,
+        priority: o.priority,
+        zone: o.zone,
+        itemCount: o.itemCount,
+        bagId: o.bagId,
+        rackLocation: o.rackLocation,
+        riderName: o.riderName,
+        hubKey: o.hubKey,
+        assignedAt: o.assignedAt,
+        startedAt: o.startedAt,
+        completedAt: o.completedAt,
+        createdAt: o.createdAt,
+        picker_name: (picker as unknown as { name?: string } | null)?.name ?? '—',
+        picker_mobile: (picker as unknown as { mobile?: string } | null)?.mobile ?? '',
+        // Aliases expected by the frontend
+        totalBill: 0,
+        itemTotal: 0,
+        paymentStatus: '—',
+        customer_name: (picker as unknown as { name?: string } | null)?.name ?? '—',
+        customer_phone: (picker as unknown as { mobile?: string } | null)?.mobile ?? '',
+      };
+    });
+
+    // Wrap via ResponseFormatter so handleResponse in apiClient unwraps to { data, meta }
+    res.status(200).json(ResponseFormatter.success({ data: enriched, meta: { total, page, limit } }));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getDarkstoreOrderKpis(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { storeId } = req.params;
+    const hubKey = await resolveHubKey(storeId);
+
+    if (!hubKey) {
+      res.status(200).json({ success: true, data: { totalOrders: 0, totalRevenue: 0, byStatus: {} } });
+      return;
+    }
+
+    const counts = await HHDOrder.aggregate([
+      { $match: { hubKey } },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]);
+
+    const kpis: Record<string, number> = {};
+    let totalOrders = 0;
+    for (const row of counts) {
+      kpis[String(row._id)] = row.count;
+      totalOrders += row.count;
+    }
+
+    res.status(200).json(ResponseFormatter.success({ totalOrders, totalRevenue: 0, byStatus: kpis }));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function getAdminOrderLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { id } = req.params;
@@ -96,6 +209,251 @@ export async function getAdminOrderLogs(req: Request, res: Response, next: NextF
   } catch (err) {
     next(err);
   }
+}
+
+export async function getDarkstoreOrderDetail(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { orderId } = req.params;
+
+    const hhdOrder = await HHDOrder.findOne({ orderId }).lean();
+    if (!hhdOrder) {
+      res.status(404).json({ success: false, error: 'Order not found' });
+      return;
+    }
+
+    // Picker details (HHD user)
+    const picker = hhdOrder.userId
+      ? await HHDUser.findById(hhdOrder.userId).select('name mobile role deviceId shift lastLogin').lean()
+      : null;
+
+    // Items picked for this HHD order
+    const items = await HHDItem.find({ orderId }).sort({ createdAt: 1 }).lean();
+
+    // Bag assigned
+    const bag = await HHDBag.findOne({ orderId }).lean();
+
+    // Photos taken
+    const photos = await HHDPhoto.find({ orderId }).lean();
+
+    // Resolve the linked customer order via multiple strategies
+    type CU = { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } };
+    async function enrichCustomerOrder(co: Record<string, unknown>): Promise<Record<string, unknown>> {
+      const cu = co.userId
+        ? await CustomerUser.findById(co.userId as string).select('name phoneNumber savedCheckoutContact').lean() as CU | null
+        : null;
+      return {
+        ...co,
+        customer_name: cu?.name || cu?.savedCheckoutContact?.fullName || '',
+        customer_phone: cu?.phoneNumber || cu?.savedCheckoutContact?.phone || '',
+      };
+    }
+
+    let customerOrder: Record<string, unknown> | null = null;
+    try {
+      // Strategy 1: HHD orderId matches customer orderNumber (real fulfillment flow)
+      let co = await Order.findOne({ orderNumber: orderId }).lean() as Record<string, unknown> | null;
+
+      // Strategy 2: HHD orderId is a valid ObjectId — direct _id lookup
+      if (!co && mongoose.Types.ObjectId.isValid(orderId)) {
+        co = await Order.findById(orderId).lean() as Record<string, unknown> | null;
+      }
+
+      // Strategy 3: via HHDAssignOrder which carries customerOrderId
+      if (!co) {
+        const assign = await HHDAssignOrder.findOne({ orderId }).lean();
+        if (assign?.customerOrderId) {
+          co = await Order.findById(assign.customerOrderId).lean() as Record<string, unknown> | null;
+        }
+      }
+
+      if (co) {
+        customerOrder = await enrichCustomerOrder(co);
+      }
+    } catch {
+      // no customer order found — not an error
+    }
+
+    const detail = {
+      order: hhdOrder,
+      picker,
+      items,
+      bag,
+      photos,
+      customerOrder,
+    };
+
+    res.status(200).json(ResponseFormatter.success(detail));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Shared helper: find least-busy picker from a list */
+async function findLeastBusyPicker(pickerIds: mongoose.Types.ObjectId[]) {
+  const activeCounts = await HHDOrder.aggregate([
+    { $match: { userId: { $in: pickerIds }, status: { $in: ['received', 'picking', 'bag_scanned', 'photo_verified', 'rack_assigned'] } } },
+    { $group: { _id: '$userId', count: { $sum: 1 } } },
+  ]);
+  const countMap = new Map(activeCounts.map((r) => [String(r._id), r.count as number]));
+  return { countMap };
+}
+
+/** Shared helper: write an assignment audit log entry */
+async function logAssignment(entry: {
+  orderId: string;
+  hubKey?: string;
+  action: AssignmentAction;
+  fromPickerId?: mongoose.Types.ObjectId | null;
+  fromPickerName?: string;
+  toPickerId?: mongoose.Types.ObjectId | null;
+  toPickerName?: string;
+  adminId?: string;
+  note?: string;
+}) {
+  await HHDAssignmentLog.create(entry);
+}
+
+export async function listDarkstorePickersForStore(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { storeId } = req.params;
+    const hubKey = await resolveHubKey(storeId);
+    if (!hubKey) { res.status(200).json(ResponseFormatter.success([])); return; }
+
+    const pickers = await HHDUser.find({
+      darkstore: hubKey,
+      isActive: true,
+      role: { $in: ['picker', 'supervisor'] },
+    }).select('name mobile role deviceId shift lastLogin').lean();
+
+    const pickerIds = pickers.map((p) => p._id) as mongoose.Types.ObjectId[];
+    const { countMap } = await findLeastBusyPicker(pickerIds);
+
+    const enriched = pickers.map((p) => ({
+      ...p,
+      activeOrders: countMap.get(String(p._id)) ?? 0,
+    }));
+    // Sort: free pickers first, then by name
+    enriched.sort((a, b) => a.activeOrders - b.activeOrders || (a.name ?? '').localeCompare(b.name ?? ''));
+
+    res.status(200).json(ResponseFormatter.success(enriched));
+  } catch (err) { next(err); }
+}
+
+export async function assignPickerToOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { storeId, orderId } = req.params;
+    const { pickerId, note } = req.body as { pickerId: string; note?: string };
+    if (!pickerId) { res.status(400).json({ success: false, error: 'pickerId is required' }); return; }
+
+    const [picker, currentOrder] = await Promise.all([
+      HHDUser.findById(pickerId).lean(),
+      HHDOrder.findOne({ orderId }).lean(),
+    ]);
+    if (!picker) { res.status(404).json({ success: false, error: 'Picker not found' }); return; }
+    if (!currentOrder) { res.status(404).json({ success: false, error: 'Order not found' }); return; }
+
+    const hubKey = await resolveHubKey(storeId);
+    const isReassign = !!currentOrder.userId;
+    const prevPickerId = currentOrder.userId ?? null;
+
+    // Fetch previous picker name if reassigning
+    let prevPickerName: string | undefined;
+    if (prevPickerId) {
+      const prev = await HHDUser.findById(prevPickerId).select('name').lean();
+      prevPickerName = (prev as unknown as { name?: string } | null)?.name;
+    }
+
+    await HHDOrder.findOneAndUpdate(
+      { orderId },
+      { $set: { userId: picker._id, status: 'received', assignedAt: new Date() } },
+    );
+
+    await logAssignment({
+      orderId,
+      hubKey: hubKey ?? undefined,
+      action: isReassign ? 'reassigned' : 'assigned',
+      fromPickerId: prevPickerId as mongoose.Types.ObjectId | null,
+      fromPickerName: prevPickerName,
+      toPickerId: picker._id as mongoose.Types.ObjectId,
+      toPickerName: (picker as unknown as { name?: string }).name,
+      adminId: req.user?.userId,
+      note,
+    });
+
+    res.status(200).json(ResponseFormatter.success({
+      orderId,
+      action: isReassign ? 'reassigned' : 'assigned',
+      pickerName: (picker as unknown as { name?: string }).name,
+      status: 'received',
+    }));
+  } catch (err) { next(err); }
+}
+
+export async function autoAssignPickerToOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { storeId, orderId } = req.params;
+    const hubKey = await resolveHubKey(storeId);
+    if (!hubKey) { res.status(404).json({ success: false, error: 'Store not found' }); return; }
+
+    const [pickers, currentOrder] = await Promise.all([
+      HHDUser.find({ darkstore: hubKey, isActive: true, role: 'picker' }).select('_id name mobile').lean(),
+      HHDOrder.findOne({ orderId }).lean(),
+    ]);
+    if (!currentOrder) { res.status(404).json({ success: false, error: 'Order not found' }); return; }
+    if (pickers.length === 0) { res.status(409).json({ success: false, error: 'No active pickers at this store' }); return; }
+
+    const pickerIds = pickers.map((p) => p._id) as mongoose.Types.ObjectId[];
+    const { countMap } = await findLeastBusyPicker(pickerIds);
+
+    // Sort by fewest active orders, then alphabetically to break ties deterministically
+    const sorted = [...pickers].sort((a, b) =>
+      (countMap.get(String(a._id)) ?? 0) - (countMap.get(String(b._id)) ?? 0) ||
+      ((a as unknown as { name?: string }).name ?? '').localeCompare((b as unknown as { name?: string }).name ?? '')
+    );
+    const best = sorted[0];
+
+    const isReassign = !!currentOrder.userId;
+    const prevPickerId = currentOrder.userId ?? null;
+    let prevPickerName: string | undefined;
+    if (prevPickerId) {
+      const prev = await HHDUser.findById(prevPickerId).select('name').lean();
+      prevPickerName = (prev as unknown as { name?: string } | null)?.name;
+    }
+
+    await HHDOrder.findOneAndUpdate(
+      { orderId },
+      { $set: { userId: best._id, status: 'received', assignedAt: new Date() } },
+    );
+
+    await logAssignment({
+      orderId,
+      hubKey,
+      action: isReassign ? 'auto_reassigned' : 'auto_assigned',
+      fromPickerId: prevPickerId as mongoose.Types.ObjectId | null,
+      fromPickerName: prevPickerName,
+      toPickerId: best._id as mongoose.Types.ObjectId,
+      toPickerName: (best as unknown as { name?: string }).name,
+      adminId: req.user?.userId,
+      note: `Auto-assigned (${countMap.get(String(best._id)) ?? 0} active orders at time of assignment)`,
+    });
+
+    res.status(200).json(ResponseFormatter.success({
+      orderId,
+      action: isReassign ? 'auto_reassigned' : 'auto_assigned',
+      pickerName: (best as unknown as { name?: string }).name,
+      pickerMobile: (best as unknown as { mobile?: string }).mobile,
+      activeOrders: countMap.get(String(best._id)) ?? 0,
+      status: 'received',
+    }));
+  } catch (err) { next(err); }
+}
+
+export async function getDarkstoreOrderAssignmentLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { orderId } = req.params;
+    const logs = await HHDAssignmentLog.find({ orderId }).sort({ createdAt: -1 }).lean();
+    res.status(200).json(ResponseFormatter.success(logs));
+  } catch (err) { next(err); }
 }
 
 export async function placeOrderOnBehalf(req: Request, res: Response, next: NextFunction): Promise<void> {

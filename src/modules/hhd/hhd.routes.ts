@@ -70,7 +70,7 @@ import {
   postHeartbeat,
 } from './hhd.user.controller';
 import { getDashboard } from './hhd.dashboard.controller';
-import { linkPickerUserToHhd } from './hhd.admin.controller';
+import { linkPickerUserToHhd, adminListBags, adminAssignRack } from './hhd.admin.controller';
 import { getCurrentDevice } from './hhd.devices.controller';
 import {
   createScannedItem,
@@ -215,6 +215,8 @@ adminRouter.put(
   validate(assignOrderBodySchema),
   assignOrder,
 );
+adminRouter.get('/bags', adminListBags);
+adminRouter.patch('/bags/:orderId/rack', adminAssignRack);
 
 // ── Device routes (/devices) ──────────────────────────────────────────────────
 const deviceRouter = Router();

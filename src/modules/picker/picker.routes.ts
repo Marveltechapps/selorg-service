@@ -45,6 +45,7 @@ router.put('/profile', ...authed, validate(v.updateProfileSchema), ctrl.updateRi
 // ─── Onboarding ───────────────────────────────────────────────────────────────
 router.get('/onboarding/state', authenticatePickerAllowSuspended, ctrl.getOnboardingState);
 router.post('/onboarding/submit', ...authed, validate(v.submitOnboardingSchema), ctrl.submitOnboarding);
+router.post('/onboarding/resubmit', ...authed, ctrl.resubmitForReview);
 router.post('/onboarding/kit-ack', ...authed, validate(v.kitAckSchema), ctrl.acknowledgeKit);
 
 // ─── Shifts ───────────────────────────────────────────────────────────────────

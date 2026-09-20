@@ -593,6 +593,18 @@ export async function submitOnboarding(req: Request, res: Response, next: NextFu
   } catch (err) { next(err); }
 }
 
+export async function resubmitForReview(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const pickerId = requirePickerId(req);
+    const { PickerUser } = await import('../picker/picker.models');
+    const picker = await PickerUser.findById(pickerId).select('status').lean() as any;
+    if (!picker) { res.status(404).json(ResponseFormatter.error('Picker not found', 404)); return; }
+    if (picker.status !== 'DOCS_REQUIRED') { res.status(400).json(ResponseFormatter.error('Not in docs_required state', 400)); return; }
+    await PickerUser.findByIdAndUpdate(pickerId, { $set: { status: 'PENDING' }, $unset: { infoRequest: 1 } });
+    res.json(ResponseFormatter.success({ resubmitted: true }));
+  } catch (err) { next(err); }
+}
+
 export async function acknowledgeKit(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     res.json(ResponseFormatter.success(await profileService.acknowledgeKit(requirePickerId(req), req.body)));

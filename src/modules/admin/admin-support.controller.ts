@@ -21,6 +21,7 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
     if (req.query.category) filter.category = req.query.category;
     if (req.query.priority) filter.priority = req.query.priority;
     if (req.query.assignedTo) filter.assignedTo = req.query.assignedTo;
+    if (req.query.channel) filter.channel = req.query.channel;
     if (req.query.q) {
       const re = new RegExp(String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       filter.$or = [{ subject: re }, { ticketNumber: re }, { customerName: re }, { customerEmail: re }];

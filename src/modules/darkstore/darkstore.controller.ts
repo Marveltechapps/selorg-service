@@ -4,6 +4,8 @@ import { ResponseFormatter } from '../../utils/response';
 import * as svc from './darkstore.service';
 import { WDTransferRequest, WDTransferLog } from '../warehouse/warehouse.models';
 import { WarehouseInventory, StoreInventory } from '../products/store-inventory.model';
+import { Product as CustomerProduct } from '../products/products.model';
+import { DarkStore } from '../store/dark-store.model';
 
 function storeId(req: Request): string {
   return (req.query.storeId || req.query.store_id || req.body?.store_id || process.env.DEFAULT_STORE_ID || 'DS-Adyar-01') as string;
@@ -959,24 +961,46 @@ export async function receiveWDTransferRequest(req: Request, res: Response, next
       received_qty: itemMap.has(item.sku) ? itemMap.get(item.sku)! : item.packed_qty,
     })) as typeof request.items;
 
+    // Resolve DarkStore ObjectId from string code (StoreInventory.storeId is ObjectId)
+    const darkStoreQuery = mongoose.isValidObjectId(request.dark_store_id)
+      ? { _id: request.dark_store_id }
+      : { code: request.dark_store_id };
+    const darkStoreDoc = await DarkStore.findOne(darkStoreQuery).select('_id').lean();
+    if (!darkStoreDoc) {
+      res.status(400).json(ResponseFormatter.error(`Dark store "${request.dark_store_id}" not found. Ensure the dark store exists in the system.`, 400)); return;
+    }
+    const darkStoreObjectId = darkStoreDoc._id as mongoose.Types.ObjectId;
+
+    // Build a SKU → productId map for items missing product_id
+    const missingSku = request.items
+      .filter((item) => !item.product_id && item.sku)
+      .map((item) => item.sku);
+    const skuMap = new Map<string, mongoose.Types.ObjectId>();
+    if (missingSku.length > 0) {
+      const products = await CustomerProduct.find({ sku: { $in: missingSku } }).select('_id sku').lean();
+      for (const p of products) skuMap.set(p.sku as string, p._id as mongoose.Types.ObjectId);
+    }
+
     // Update stock: decrease warehouse, increase darkstore
     const session = await mongoose.startSession();
     session.startTransaction();
     try {
       for (const item of request.items) {
         const qty = (item as any).received_qty as number;
-        if (!item.product_id || qty <= 0) continue;
+        if (qty <= 0) continue;
+        const productId = item.product_id ?? skuMap.get(item.sku);
+        if (!productId) continue;
 
         // Decrease warehouse stock
         await WarehouseInventory.findOneAndUpdate(
-          { warehouseId: request.warehouse_id, productId: item.product_id },
+          { warehouseId: request.warehouse_id, productId },
           { $inc: { quantity: -qty } },
           { session },
         );
 
-        // Increase darkstore stock (upsert)
+        // Increase darkstore stock (upsert using ObjectId storeId)
         await StoreInventory.findOneAndUpdate(
-          { storeId: request.dark_store_id, productId: item.product_id },
+          { storeId: darkStoreObjectId, productId },
           { $inc: { quantity: qty }, $setOnInsert: { isAvailable: true, reservedQty: 0, lowStockThreshold: 5 } },
           { upsert: true, new: true, session },
         );

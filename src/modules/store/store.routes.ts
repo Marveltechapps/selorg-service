@@ -12,6 +12,15 @@ import {
   getStoreInventoryHistoryAdmin,
   triggerStoreReplenishmentAdmin,
 } from './store.controller';
+import {
+  listDarkstoreOrders,
+  getDarkstoreOrderKpis,
+  getDarkstoreOrderDetail,
+  listDarkstorePickersForStore,
+  assignPickerToOrder,
+  autoAssignPickerToOrder,
+  getDarkstoreOrderAssignmentLogs,
+} from '../admin/admin-orders.controller';
 
 const router = Router();
 
@@ -40,5 +49,12 @@ adminDarkstoreRouter.put('/:storeId/inventory', updateStoreInventoryAdmin);
 adminDarkstoreRouter.get('/:storeId/inventory', getStoreInventoryHistoryAdmin);
 adminDarkstoreRouter.post('/:storeId/inventory/sync', syncStoreInventoryAdmin);
 adminDarkstoreRouter.post('/:storeId/replenish', triggerStoreReplenishmentAdmin);
+adminDarkstoreRouter.get('/:storeId/orders', listDarkstoreOrders);
+adminDarkstoreRouter.get('/:storeId/orders/kpis', getDarkstoreOrderKpis);
+adminDarkstoreRouter.get('/:storeId/pickers', listDarkstorePickersForStore);
+adminDarkstoreRouter.get('/:storeId/orders/:orderId', getDarkstoreOrderDetail);
+adminDarkstoreRouter.post('/:storeId/orders/:orderId/assign', assignPickerToOrder);
+adminDarkstoreRouter.post('/:storeId/orders/:orderId/auto-assign', autoAssignPickerToOrder);
+adminDarkstoreRouter.get('/:storeId/orders/:orderId/assignment-logs', getDarkstoreOrderAssignmentLogs);
 
 export default router;

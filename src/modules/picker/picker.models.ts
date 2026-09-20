@@ -51,7 +51,8 @@ export type PickerUserStatus =
   | 'REJECTED'
   | 'SUSPENDED'
   | 'BLOCKED'
-  | 'DELETION_PENDING';
+  | 'DELETION_PENDING'
+  | 'DOCS_REQUIRED';
 
 /** Discriminator for the shared `/api/v1/picker` namespace. Unset on legacy rows. */
 export type WorkforceRole = 'picker' | 'rider';
@@ -91,6 +92,7 @@ export interface IPickerUser extends Document {
   rejectedAt?: Date;
   approvedAt?: Date;
   approvedBy?: mongoose.Types.ObjectId;
+  infoRequest?: { items: string[]; message?: string; requestedAt: Date };
   email?: string;
   /**
    * True when `phone` holds a synthetic placeholder generated for an email-only
@@ -129,7 +131,7 @@ export interface IPickerUser extends Document {
   totalTrips: number;
   acceptedTermsVersion?: string;
   acceptedPrivacyVersion?: string;
-  selectedShifts: Array<{ id: string; name: string; time: string }>;
+  selectedShifts: Array<{ id: string; name: string; time: string; date?: string }>;
   trainingProgress: Record<string, number>;
   trainingCompleted: boolean;
   trainingCompletedAt?: Date;
@@ -177,6 +179,11 @@ const PickerUserSchema = new Schema<IPickerUser>(
     rejectedAt: { type: Date },
     approvedAt: { type: Date },
     approvedBy: { type: Schema.Types.ObjectId },
+    infoRequest: {
+      items: [{ type: String }],
+      message: { type: String },
+      requestedAt: { type: Date },
+    },
     email: { type: String },
     phoneIsPlaceholder: { type: Boolean, default: false },
     loginMethod: { type: String, enum: ['mobile', 'whatsapp', 'email'] },
@@ -226,7 +233,7 @@ const PickerUserSchema = new Schema<IPickerUser>(
     totalTrips: { type: Number, default: 0 },
     acceptedTermsVersion: { type: String },
     acceptedPrivacyVersion: { type: String },
-    selectedShifts: [{ id: String, name: String, time: String, _id: false }],
+    selectedShifts: [{ id: String, name: String, time: String, date: String, _id: false }],
     trainingProgress: { type: Schema.Types.Mixed, default: () => ({ video1: 0, video2: 0, video3: 0, video4: 0 }) },
     trainingCompleted: { type: Boolean, default: false },
     trainingCompletedAt: { type: Date },
