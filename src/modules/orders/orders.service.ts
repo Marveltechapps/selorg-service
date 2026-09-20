@@ -583,6 +583,7 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
   // Route order to nearest active darkstore whose service radius covers the delivery point.
   // Falls back to legacy Adyar constant only if lat/lng are unavailable (e.g. geocoding failed).
   let matchedStoreObjectId: mongoose.Types.ObjectId | null = null;
+  let matchedStoreCode: string | null = null;
   if (deliveryLatitude != null && deliveryLongitude != null) {
     const nearest = await DarkStore.findOne({
       isActive: true,
@@ -605,6 +606,7 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
       const distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
       if (distanceKm <= (nearest.serviceRadius || 5)) {
         matchedStoreObjectId = nearest._id as mongoose.Types.ObjectId;
+        matchedStoreCode = nearest.code || null;
       } else {
         return { error: 'Delivery address is outside our service area' };
       }
@@ -613,6 +615,7 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
     }
   } else {
     matchedStoreObjectId = await resolveStoreId(ADYAR_STORE_ID);
+    matchedStoreCode = ADYAR_STORE_ID;
   }
 
   // --- Selorg Wallet checkout (full or partial) ---
@@ -705,6 +708,7 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
             timeline: [{ status: 'pending', timestamp: new Date(), note: timelineNote, actor: 'customer' }],
             addressId: address._id,
             storeId: matchedStoreObjectId || undefined,
+            offerHubKey: matchedStoreCode || fulfillment.DEFAULT_HUB_KEY,
             deliveryAddress: {
               line1: address.line1,
               line2: address.line2,

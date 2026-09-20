@@ -500,3 +500,89 @@ const MaintenanceTaskSchema = new Schema<IMaintenanceTask>(
 );
 
 export const MaintenanceTask = mongoose.models.MaintenanceTask || mongoose.model<IMaintenanceTask>('MaintenanceTask', MaintenanceTaskSchema);
+
+// ─── Rider Application (Onboarding / Approval) ───────────────────────────────
+
+export type RiderAppStatus =
+  | 'pending'
+  | 'under_review'
+  | 'vehicle_check'
+  | 'docs_required'
+  | 'sla_breached'
+  | 'approved'
+  | 'rejected';
+
+export interface IRiderAppDocument {
+  _id: string;
+  type: string;
+  side?: 'front' | 'back';
+  url?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  rejectionReason?: string | null;
+  createdAt: Date;
+}
+
+export interface IRiderApplication extends Document {
+  name: string;
+  phone: string;
+  email?: string;
+  zone: string;
+  kycStatus: string;
+  vehicleStatus: string;
+  reviewer: string;
+  status: RiderAppStatus;
+  notes: string[];
+  documents: IRiderAppDocument[];
+  faceImageUrl?: string | null;
+  faceVerificationStatus: string;
+  approvedAt?: Date | null;
+  rejectedAt?: Date | null;
+  rejectedReason?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const RiderAppDocumentSchema = new Schema<IRiderAppDocument>(
+  {
+    type: { type: String, required: true },
+    side: { type: String, enum: ['front', 'back'], default: null },
+    url: { type: String, default: null },
+    status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+    rejectionReason: { type: String, default: null },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: true },
+);
+
+const RiderApplicationSchema = new Schema<IRiderApplication>(
+  {
+    name: { type: String, required: true, trim: true },
+    phone: { type: String, required: true, trim: true },
+    email: { type: String, default: null, lowercase: true, trim: true },
+    zone: { type: String, default: '—' },
+    kycStatus: { type: String, default: 'Pending' },
+    vehicleStatus: { type: String, default: 'Pending' },
+    reviewer: { type: String, default: '—' },
+    status: {
+      type: String,
+      enum: ['pending', 'under_review', 'vehicle_check', 'docs_required', 'sla_breached', 'approved', 'rejected'],
+      default: 'pending',
+      index: true,
+    },
+    notes: [{ type: String }],
+    documents: [RiderAppDocumentSchema],
+    faceImageUrl: { type: String, default: null },
+    faceVerificationStatus: { type: String, default: 'pending' },
+    approvedAt: { type: Date, default: null },
+    rejectedAt: { type: Date, default: null },
+    rejectedReason: { type: String, default: null },
+  },
+  { timestamps: true, collection: 'rider_applications' },
+);
+
+RiderApplicationSchema.index({ createdAt: -1 });
+RiderApplicationSchema.index({ status: 1, createdAt: -1 });
+
+export const RiderApplication =
+  mongoose.models.RiderApplication ||
+  mongoose.model<IRiderApplication>('RiderApplication', RiderApplicationSchema);

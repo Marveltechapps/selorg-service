@@ -44,7 +44,7 @@ const NOTIFICATION_STYLE: Record<string, { icon: string; color: string; bg: stri
   system: { icon: 'bell', color: '#5E6E63', bg: '#EFF3EE' },
 };
 
-export type AppOnboardingState = 'ONBOARDING' | 'ACTIVE' | 'REJECTED' | 'BLOCKED' | 'SUSPENDED';
+export type AppOnboardingState = 'ONBOARDING' | 'ACTIVE' | 'REJECTED' | 'BLOCKED' | 'SUSPENDED' | 'DOCS_REQUIRED';
 
 function oid(id: string) {
   return new mongoose.Types.ObjectId(id);
@@ -88,6 +88,7 @@ function mapAccountStatus(status?: string | null): AppOnboardingState {
     case 'BLOCKED':
     case 'INACTIVE':
     case 'DELETION_PENDING': return 'BLOCKED';
+    case 'DOCS_REQUIRED': return 'DOCS_REQUIRED';
     default: return 'ONBOARDING';
   }
 }
@@ -496,6 +497,8 @@ export async function getAppOnboardingState(pickerId: string) {
     bankDetailsComplete,
     deviceCollected,
     canReapply: false,
+    requiredItems: state === 'DOCS_REQUIRED' ? (user.infoRequest?.items ?? []) : undefined,
+    infoRequestMessage: state === 'DOCS_REQUIRED' ? (user.infoRequest?.message ?? null) : undefined,
   };
 }
 

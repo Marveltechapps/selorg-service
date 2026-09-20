@@ -606,12 +606,18 @@ export async function notifyPaymentOutcome(
 async function notifyHubRiders(order: IOrder, title: string, body: string): Promise<void> {
   const hubKey = order.offerHubKey || DEFAULT_HUB_KEY;
   const { resolveWarehouseKey } = await import('../picker/picker.hub');
-  const candidates = await PickerUser.find({
+
+  // Base query: active riders. Filter by homeStoreId when the order has a matched store.
+  const baseQuery: Record<string, unknown> = {
     status: 'ACTIVE',
     $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
-  })
+  };
+  if (order.storeId) {
+    baseQuery.homeStoreId = order.storeId;
+  }
+
+  const candidates = await PickerUser.find(baseQuery)
     .select('_id currentLocationId')
-    .limit(100)
     .lean();
 
   const matched: mongoose.Types.ObjectId[] = [];

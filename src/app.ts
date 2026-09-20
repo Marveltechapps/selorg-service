@@ -67,6 +67,8 @@ import merchRoutes from './modules/merch/merch.routes';
 import productionRoutes from './modules/production/production.routes';
 import adminProductsRoutes from './modules/products/products.admin.routes';
 import mastersheetRoutes from './modules/mastersheet/mastersheet.routes';
+import stagingRacksRouter from './modules/store/staging-racks.routes';
+import hhdAdminRouter from './modules/hhd/hhd.admin.routes';
 import { registerEventListeners } from './events/registerListeners';
 
 export function createApp() {
@@ -238,6 +240,8 @@ export function createApp() {
   app.use('/api/v1/customer/store', customerStoreRoutes);
   app.use('/api/v1/customer/admin/merch', customerMerchAdminRoutes);
   app.use('/api/v1/admin/darkstores', adminDarkstoreRouter);
+  app.use('/api/v1/admin/staging-racks', stagingRacksRouter);
+  app.use('/api/v1/admin/hhd', hhdAdminRouter);
   app.use('/api/v1/customer/admin/cancellation-policies', cancellationPolicyAdminRouter);
   app.use('/api/v1/customer/search', searchRoutes);
   app.use('/api/v1/shared', sharedRoutes);

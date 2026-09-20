@@ -84,3 +84,47 @@ DarkStoreStaffSchema.index({ darkStoreId: 1, role: 1 });
 export const DarkStoreStaff =
   (mongoose.models.DarkStoreStaff as mongoose.Model<IDarkStoreStaff>) ||
   mongoose.model<IDarkStoreStaff>('DarkStoreStaff', DarkStoreStaffSchema, 'darkstore_staff');
+
+// ─── Staging Rack ─────────────────────────────────────────────────────────────
+
+export interface IStagingRack extends Document {
+  rackId: string;
+  name: string;
+  rackIdentifier: string;
+  darkStoreId: mongoose.Types.ObjectId;
+  darkStoreName: string;
+  darkStoreCode: string;
+  zone: string;
+  bagSlots: number;
+  status: 'active' | 'inactive';
+  barcode: string;
+  labelPrinted: boolean;
+  occupiedSlots: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const StagingRackSchema = new Schema<IStagingRack>(
+  {
+    rackId: { type: String, required: true, unique: true, index: true },
+    name: { type: String, required: true, trim: true },
+    rackIdentifier: { type: String, required: true, trim: true, uppercase: true },
+    darkStoreId: { type: Schema.Types.ObjectId, ref: 'DarkStore', required: true, index: true },
+    darkStoreName: { type: String, required: true, trim: true },
+    darkStoreCode: { type: String, required: true, trim: true },
+    zone: { type: String, required: true, trim: true },
+    bagSlots: { type: Number, required: true, min: 1, max: 50, default: 10 },
+    status: { type: String, enum: ['active', 'inactive'], default: 'active', index: true },
+    barcode: { type: String, required: true, unique: true, index: true },
+    labelPrinted: { type: Boolean, default: false },
+    occupiedSlots: { type: Number, default: 0, min: 0 },
+  },
+  { timestamps: true, collection: 'staging_racks' },
+);
+
+StagingRackSchema.index({ darkStoreId: 1, status: 1 });
+StagingRackSchema.index({ rackIdentifier: 1, darkStoreId: 1 }, { unique: true });
+
+export const StagingRack =
+  (mongoose.models.StagingRack as mongoose.Model<IStagingRack>) ||
+  mongoose.model<IStagingRack>('StagingRack', StagingRackSchema, 'staging_racks');

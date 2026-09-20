@@ -159,16 +159,24 @@ export async function deleteStaff(req: Request, res: Response, next: NextFunctio
 
 export async function listWarehouseUsers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
+    const { WarehouseStaffMapping, WarehouseLocation } = await import('../warehouse/warehouse.models');
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, parseInt(req.query.limit as string, 10) || 20);
+    const limit = Math.min(100, parseInt(req.query.limit as string, 10) || 50);
     const filter: Record<string, unknown> = {};
     if (req.query.warehouseId) filter.warehouseId = req.query.warehouseId;
     const [items, total] = await Promise.all([
       WarehouseStaffMapping.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       WarehouseStaffMapping.countDocuments(filter),
     ]);
-    res.json(ResponseFormatter.success({ items, total, page, limit }));
+    const warehouseIds = [...new Set(items.map((i) => String(i.warehouseId)))];
+    const warehouses = await WarehouseLocation.find({ _id: { $in: warehouseIds } }).select('name code').lean();
+    const whMap = Object.fromEntries(warehouses.map((w) => [String(w._id), w]));
+    const enriched = items.map((i) => ({
+      ...i,
+      warehouseName: whMap[String(i.warehouseId)]?.name ?? null,
+      warehouseCode: whMap[String(i.warehouseId)]?.code ?? null,
+    }));
+    res.json(ResponseFormatter.success({ items: enriched, total, page, limit }));
   } catch (err) { next(err); }
 }
 
@@ -184,12 +192,24 @@ export async function getWarehouseUser(req: Request, res: Response, next: NextFu
 export async function createWarehouseUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
-    const { warehouseId, userId, role, status } = req.body as { warehouseId: string; userId: string; role: string; status?: boolean };
-    if (!warehouseId || !userId || !role) {
-      res.status(400).json({ success: false, message: 'warehouseId, userId and role are required' });
-      return;
+    const { warehouseId, userId, name, email, phone, role, shift, status } = req.body as {
+      warehouseId: string; userId?: string; name: string; email: string; phone?: string;
+      role: string; shift: string; status?: boolean;
+    };
+    if (!warehouseId || !name || !email || !role || !shift) {
+      res.status(400).json({ success: false, message: 'warehouseId, name, email, role and shift are required' }); return;
     }
-    const item = await WarehouseStaffMapping.create({ warehouseId, userId, role, status: status ?? true });
+    const duplicate = await WarehouseStaffMapping.findOne({ warehouseId, email: email.toLowerCase().trim() }).lean();
+    if (duplicate) {
+      res.status(409).json({ success: false, message: 'A staff member with this email already exists in this warehouse' }); return;
+    }
+    if (role === 'manager') {
+      const managerExists = await WarehouseStaffMapping.findOne({ warehouseId, role: 'manager' }).lean();
+      if (managerExists) {
+        res.status(409).json({ success: false, message: 'This warehouse already has a manager. Only one manager is allowed per warehouse.' }); return;
+      }
+    }
+    const item = await WarehouseStaffMapping.create({ warehouseId, userId: userId ?? undefined, name, email, phone: phone ?? '', role, shift, status: status ?? true });
     res.status(201).json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }

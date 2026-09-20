@@ -14,6 +14,7 @@ import * as pickerOpsCtrl from './admin-picker-ops.controller';
 import * as trainingVideosCtrl from './admin-training-videos.controller';
 import * as pickerConfigCtrl from './admin-picker-config.controller';
 import * as pickerActionLogsCtrl from './admin-picker-action-logs.controller';
+import * as workforceConfigCtrl from './admin-workforce-config.controller';
 import * as adminOrdersCtrl from './admin-orders.controller';
 import masterDataRoutes from './master-data.routes';
 import storeWarehouseRoutes from './store-warehouse.routes';
@@ -125,12 +126,27 @@ protectedRouter.use('/fraud', fraudRoutes);
 protectedRouter.use('/notifications', notificationCampaignRoutes);
 protectedRouter.use('/analytics', analyticsRoutes);
 
-// ─── Rider Master Data ────────────────────────────────────────────────────────
+// ─── Rider Directory (workforce) ─────────────────────────────────────────────
 const riderMasterDataRouter = Router();
-riderMasterDataRouter.get('/', riderCtrl.listRiders);
-riderMasterDataRouter.get('/:id', riderCtrl.getRiderById);
+riderMasterDataRouter.get('/',           riderCtrl.listRiders);
+riderMasterDataRouter.get('/:id',        riderCtrl.getRiderById);
+riderMasterDataRouter.patch('/:id',      riderCtrl.updateRider);
 riderMasterDataRouter.patch('/:id/status', riderCtrl.updateRiderStatus);
 protectedRouter.use('/riders', riderMasterDataRouter);
+
+// ─── Rider Applications (onboarding / approval) ───────────────────────────────
+const riderAppRouter = Router();
+riderAppRouter.get('/',                                       riderCtrl.listRiderApplications);
+riderAppRouter.get('/:id',                                    riderCtrl.getRiderById);
+riderAppRouter.patch('/:id',                                  riderCtrl.updateRider);
+riderAppRouter.patch('/:id/status',                           riderCtrl.updateRiderStatus);
+riderAppRouter.get('/:id/documents',                          riderCtrl.getRiderDocuments);
+riderAppRouter.patch('/:id/documents/:docId/review',          riderCtrl.reviewRiderDocument);
+riderAppRouter.patch('/:id/face-verification/override',       riderCtrl.overrideRiderFaceVerification);
+riderAppRouter.get('/:id/action-logs',                        riderCtrl.getRiderActionLogs);
+riderAppRouter.get('/:id/available-reviewers',                riderCtrl.getRiderAvailableReviewers);
+riderAppRouter.post('/:id/request-info',                      riderCtrl.requestRiderInformation);
+protectedRouter.use('/rider-applications', riderAppRouter);
 
 // ─── Support ──────────────────────────────────────────────────────────────────
 const supportRouter = Router();
@@ -189,14 +205,21 @@ protectedRouter.use('/orders', adminOrdersRouter);
 // ─── Picker Ops ───────────────────────────────────────────────────────────────
 const pickerOpsRouter = Router();
 pickerOpsRouter.get('/approvals', pickerOpsCtrl.listPickerApprovals);
+pickerOpsRouter.get('/earnings', pickerOpsCtrl.listPickerEarnings);
 pickerOpsRouter.get('/pickers/:id/action-logs', pickerOpsCtrl.getPickerActionLogs);
 pickerOpsRouter.get('/pickers/:id/training-progress', pickerOpsCtrl.getPickerTrainingProgress);
 pickerOpsRouter.get('/pickers/:id/face-verification', pickerOpsCtrl.getPickerFaceVerification);
+pickerOpsRouter.get('/pickers/:id/documents', pickerOpsCtrl.getPickerDocuments);
+pickerOpsRouter.get('/pickers/:id/available-reviewers', pickerOpsCtrl.getPickerAvailableReviewers);
+pickerOpsRouter.post('/pickers/:id/request-info', pickerOpsCtrl.requestPickerInformation);
+pickerOpsRouter.post('/pickers/:id/resubmit', pickerOpsCtrl.resubmitForReview);
 pickerOpsRouter.post('/pickers/:id/link-hhd', pickerOpsCtrl.linkPickerHhd);
 pickerOpsRouter.delete('/pickers/:id/link-hhd', pickerOpsCtrl.unlinkPickerHhd);
-pickerOpsRouter.patch('/pickers/:id/documents/review', pickerOpsCtrl.reviewPickerDocument);
+pickerOpsRouter.patch('/pickers/:id/documents/:docId/review', pickerOpsCtrl.reviewPickerDocument);
 pickerOpsRouter.patch('/pickers/:id/bank/:accountId/review', pickerOpsCtrl.reviewPickerBankAccount);
 pickerOpsRouter.patch('/pickers/:id/face-verification/override', pickerOpsCtrl.overridePickerFaceVerification);
+pickerOpsRouter.put('/pickers/:id/approve', pickerOpsCtrl.approvePickerApplication);
+pickerOpsRouter.put('/pickers/:id/reject', pickerOpsCtrl.rejectPickerApplication);
 pickerOpsRouter.get('/pickers/:id', pickerOpsCtrl.getPickerById);
 pickerOpsRouter.patch('/pickers/:id/status', pickerOpsCtrl.updatePickerStatus);
 pickerOpsRouter.get('/pickers', pickerOpsCtrl.listPickers);
@@ -214,6 +237,10 @@ pickerOpsRouter.get('/shift-change-requests', pickerOpsCtrl.listShiftChangeReque
 pickerOpsRouter.post('/shift-change-requests/:requestId/decision', pickerOpsCtrl.decideShiftChangeRequest);
 pickerOpsRouter.get('/attendance', pickerOpsCtrl.listAttendance);
 pickerOpsRouter.get('/attendance/export', pickerOpsCtrl.exportAttendance);
+pickerOpsRouter.get('/roster', pickerOpsCtrl.listPickerRoster);
+pickerOpsRouter.get('/roster/available-pickers', pickerOpsCtrl.listAvailablePickersForShift);
+pickerOpsRouter.post('/roster/assign', pickerOpsCtrl.assignPickerToShift);
+pickerOpsRouter.post('/roster/remove', pickerOpsCtrl.removePickerFromShift);
 protectedRouter.use('/picker', pickerOpsRouter);
 
 // Legacy path alias: /pickers/* → the pickerApprovals subset (same handlers as /picker/pickers/*)
@@ -224,9 +251,13 @@ pickerApprovalsAlias.patch('/:id', pickerOpsCtrl.updatePickerStatus);
 pickerApprovalsAlias.get('/:id/action-logs', pickerOpsCtrl.getPickerActionLogs);
 pickerApprovalsAlias.get('/:id/training-progress', pickerOpsCtrl.getPickerTrainingProgress);
 pickerApprovalsAlias.get('/:id/face-verification', pickerOpsCtrl.getPickerFaceVerification);
+pickerApprovalsAlias.get('/:id/documents', pickerOpsCtrl.getPickerDocuments);
+pickerApprovalsAlias.get('/:id/available-reviewers', pickerOpsCtrl.getPickerAvailableReviewers);
+pickerApprovalsAlias.post('/:id/request-info', pickerOpsCtrl.requestPickerInformation);
+pickerApprovalsAlias.post('/:id/resubmit', pickerOpsCtrl.resubmitForReview);
 pickerApprovalsAlias.post('/:id/link-hhd', pickerOpsCtrl.linkPickerHhd);
 pickerApprovalsAlias.delete('/:id/link-hhd', pickerOpsCtrl.unlinkPickerHhd);
-pickerApprovalsAlias.patch('/:id/documents/review', pickerOpsCtrl.reviewPickerDocument);
+pickerApprovalsAlias.patch('/:id/documents/:docId/review', pickerOpsCtrl.reviewPickerDocument);
 pickerApprovalsAlias.patch('/:id/bank/:accountId/review', pickerOpsCtrl.reviewPickerBankAccount);
 pickerApprovalsAlias.patch('/:id/face-verification/override', pickerOpsCtrl.overridePickerFaceVerification);
 protectedRouter.use('/pickers', pickerApprovalsAlias);
@@ -251,6 +282,23 @@ protectedRouter.use('/picker-config', pickerConfigRouter);
 const pickerActionLogsRouter = Router();
 pickerActionLogsRouter.get('/', pickerActionLogsCtrl.listPickerActionLogs);
 protectedRouter.use('/picker-action-logs', pickerActionLogsRouter);
+
+// ─── Workforce Config: Earning Rules & Shift Templates ───────────────────────
+const earningRulesRouter = Router();
+earningRulesRouter.get('/', workforceConfigCtrl.listEarningRules);
+earningRulesRouter.post('/', workforceConfigCtrl.createEarningRule);
+earningRulesRouter.put('/:id', workforceConfigCtrl.updateEarningRule);
+earningRulesRouter.delete('/:id', workforceConfigCtrl.deleteEarningRule);
+protectedRouter.use('/config/earning-rules', earningRulesRouter);
+
+const shiftTemplatesRouter = Router();
+shiftTemplatesRouter.get('/', workforceConfigCtrl.listShiftTemplates);
+shiftTemplatesRouter.post('/', workforceConfigCtrl.createShiftTemplate);
+shiftTemplatesRouter.post('/:id/activate', workforceConfigCtrl.activateShiftTemplate);
+shiftTemplatesRouter.post('/:id/duplicate', workforceConfigCtrl.duplicateShiftTemplate);
+shiftTemplatesRouter.put('/:id', workforceConfigCtrl.updateShiftTemplate);
+shiftTemplatesRouter.delete('/:id', workforceConfigCtrl.deleteShiftTemplate);
+protectedRouter.use('/config/shift-templates', shiftTemplatesRouter);
 
 // ─── System Tools (server-status, instances, logs, perf, cache, endpoints, migrations) ──────────────────
 protectedRouter.get('/system/server-status', requirePermission(PERMISSIONS.ADMIN_CONFIG_READ), async (_req, res, next) => {
