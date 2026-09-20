@@ -172,6 +172,21 @@ export async function registerPushToken(
   return { registered: true, tokenId: String(created._id) };
 }
 
+export async function unregisterPushToken(
+  pickerId: string,
+  input: { token?: string; deviceId?: string },
+) {
+  const pickerOid = new mongoose.Types.ObjectId(pickerId);
+  const filter: Record<string, unknown> = { pickerId: pickerOid };
+  if (input.token) {
+    filter.token = input.token;
+  } else if (input.deviceId) {
+    filter.deviceId = input.deviceId;
+  }
+  await PickerPushToken.updateMany(filter, { $set: { isActive: false } });
+  return { removed: true };
+}
+
 // ─── API 52 ───────────────────────────────────────────────────────────────────
 
 export function getPublicConfig(query: { platform?: string; appVersion?: string } = {}) {

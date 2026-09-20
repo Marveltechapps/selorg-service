@@ -10,6 +10,7 @@ import * as bulkService from './picker.bulk.service';
 import * as dashboardService from './picker.dashboard.service';
 import * as supportService from './picker.support.service';
 import * as appService from './picker.app.service';
+import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
 import { parseWorkforceRole } from './picker.models';
 import { readIdempotencyKey, withIdempotency } from './picker.idempotency';
 
@@ -971,6 +972,12 @@ export async function registerPushToken(req: Request, res: Response, next: NextF
   } catch (err) { next(err); }
 }
 
+export async function unregisterPushToken(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(ResponseFormatter.success(await supportService.unregisterPushToken(requirePickerId(req), req.body)));
+  } catch (err) { next(err); }
+}
+
 // ─── Account ──────────────────────────────────────────────────────────────────
 
 export async function requestAccountDeletion(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -1151,6 +1158,95 @@ export async function sendChatMessage(req: Request, res: Response, next: NextFun
   try {
     const result = await supportService.sendChatMessage(requirePickerId(req), req.body);
     res.status(201).json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function getDeliveryChatMessages(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { orderId } = req.params;
+    const q = req.query as { limit?: string; before?: string };
+    const messages = await deliveryChatService.listMessages(orderId, {
+      limit: q.limit ? Number(q.limit) : 50,
+      before: q.before,
+    });
+    res.json(ResponseFormatter.success(messages));
+  } catch (err) { next(err); }
+}
+
+export async function sendDeliveryChatMessage(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { orderId } = req.params;
+    const { body, clientMessageId } = req.body as { body: string; clientMessageId?: string };
+    const result = await deliveryChatService.sendMessage({
+      orderId,
+      senderType: 'rider',
+      senderId: requirePickerId(req),
+      body,
+      clientMessageId,
+    });
+    res.status(result.duplicate ? 200 : 201).json(ResponseFormatter.success(result.message));
+  } catch (err) { next(err); }
+}
+
+export async function callCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { orderId } = req.params;
+    const pickerId = requirePickerId(req);
+
+    // Verify this rider is assigned to the order and fetch customer phone.
+    const { Order } = await import('../orders/order.model');
+    const order = await Order.findOne({
+      $or: [{ _id: orderId }, { orderNumber: orderId }],
+      $or: [{ pickerId }, { riderId: pickerId }],
+    })
+      .populate<{ userId: { mobile?: string; phone?: string } }>(
+        'userId',
+        'mobile phone',
+      )
+      .lean();
+
+    if (!order) {
+      res.status(404).json(ResponseFormatter.error('Order not found or not assigned to you', 404));
+      return;
+    }
+
+    const customer = order.userId as { mobile?: string; phone?: string } | null;
+    const customerPhone =
+      customer?.mobile || customer?.phone || (order as any).customerPhone || '';
+
+    if (!customerPhone) {
+      res.status(422).json(ResponseFormatter.error('Customer phone not available for this order', 422));
+      return;
+    }
+
+    // Fetch rider's own phone number.
+    const { PickerUser } = await import('./picker.models');
+    const rider = await PickerUser.findById(pickerId).select('phone phoneIsPlaceholder').lean();
+    if (!rider?.phone || rider.phoneIsPlaceholder) {
+      res.status(422).json(ResponseFormatter.error('Rider phone number not registered', 422));
+      return;
+    }
+
+    // Normalise both numbers to E.164.
+    const { dialablePhone } = await import('./picker.format');
+    const riderE164 = dialablePhone(rider.phone);
+    const customerE164 = dialablePhone(customerPhone);
+
+    if (!riderE164 || !customerE164) {
+      res.status(422).json(ResponseFormatter.error('Could not parse phone numbers', 422));
+      return;
+    }
+
+    const { initiateCall, isExotelConfigured } = await import('./call-masking.service');
+
+    if (!isExotelConfigured()) {
+      // Exotel not set up — return a clear error so the app can show a fallback.
+      res.status(503).json(ResponseFormatter.error('Masked calling not configured', 503, 'CALL_MASKING_UNAVAILABLE'));
+      return;
+    }
+
+    const result = await initiateCall(riderE164, customerE164);
+    res.json(ResponseFormatter.success({ callSid: result.callSid, status: result.status }));
   } catch (err) { next(err); }
 }
 
@@ -1414,6 +1510,51 @@ export async function adminGetAttendanceByMonth(req: Request, res: Response, nex
   try {
     const { month, year, warehouseKey } = req.query as Record<string, string>;
     res.json(ResponseFormatter.success({ month, year, warehouseKey, attendance: [] }));
+  } catch (err) { next(err); }
+}
+
+// ─── Admin: Roster ────────────────────────────────────────────────────────────
+
+export async function adminGetRoster(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const result = await appService.getAdminRoster(req.query.date as string | undefined);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function adminGetAvailablePickers(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { shift, date } = req.query as Record<string, string>;
+    if (!shift) { res.status(400).json(ResponseFormatter.error('shift is required', 400)); return; }
+    const result = await appService.getAvailablePickersForShift(shift, date);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function adminAssignRoster(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { pickerId, shiftName, shiftTime, rosterDate } = req.body;
+    if (!pickerId || !shiftName) { res.status(400).json(ResponseFormatter.error('pickerId and shiftName are required', 400)); return; }
+    const result = await appService.assignPickerToRoster(pickerId, shiftName, shiftTime, rosterDate);
+    res.status(201).json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function adminRemoveRoster(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { pickerId, shiftName } = req.body;
+    if (!pickerId || !shiftName) { res.status(400).json(ResponseFormatter.error('pickerId and shiftName are required', 400)); return; }
+    const result = await appService.removePickerFromRoster(pickerId, shiftName);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+// ─── Admin: Earnings ──────────────────────────────────────────────────────────
+
+export async function adminGetPickerEarnings(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const result = await appService.getAdminPickerEarnings();
+    res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
 

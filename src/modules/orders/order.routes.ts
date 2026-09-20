@@ -3,6 +3,9 @@ import { validate } from '../../middleware/validate.middleware';
 import { authenticateCustomer, authenticateAdmin } from '../../middleware/auth.middleware';
 import * as orderController from './order.controller';
 import { cancelOrderSchema, createOrderSchema, listOrdersQuerySchema, rateOrderSchema, updateOrderStatusSchema, verifyOrderOtpSchema } from './order.validation';
+import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
+import { ResponseFormatter } from '../../utils/response';
+import type { Request, Response, NextFunction } from 'express';
 
 const router = Router();
 
@@ -19,6 +22,33 @@ router.post('/:id/verify-otp', authenticateCustomer, validate(verifyOrderOtpSche
 // Dashboard/rider status transition — admin-authenticated, matches legacy `authenticateToken` on this route.
 router.put('/:id/update-status', authenticateAdmin, validate(updateOrderStatusSchema), orderController.updateStatus);
 router.post('/:id/reorder', authenticateCustomer, orderController.reorder);
+
+// ─── Delivery Chat (customer side) ───────────────────────────────────────────
+router.get('/:id/chat', authenticateCustomer, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const q = req.query as { limit?: string; before?: string };
+    const messages = await deliveryChatService.listMessages(req.params.id, {
+      limit: q.limit ? Number(q.limit) : 50,
+      before: q.before,
+    });
+    res.json(ResponseFormatter.success(messages));
+  } catch (err) { next(err); }
+});
+
+router.post('/:id/chat', authenticateCustomer, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const customerId = (req as Request & { customer?: { _id: string } }).customer?._id || '';
+    const { body, clientMessageId } = req.body as { body: string; clientMessageId?: string };
+    const result = await deliveryChatService.sendMessage({
+      orderId: req.params.id,
+      senderType: 'customer',
+      senderId: customerId,
+      body,
+      clientMessageId,
+    });
+    res.status(result.duplicate ? 200 : 201).json(ResponseFormatter.success(result.message));
+  } catch (err) { next(err); }
+});
 
 // ─── Admin-authenticated sub-router ──────────────────────────────────────────
 // Mounted separately at /api/v1/admin/orders (see app.ts).
