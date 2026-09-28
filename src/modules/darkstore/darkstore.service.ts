@@ -10,11 +10,22 @@ import {
   CycleCountMetrics, CycleCountHeatmap, CycleCountVariance, LabelPrintJob,
   OutboundTransferRequest, Incident, BulkUpload, Truck, Restock, DarkstoreDispatch,
 } from './darkstore.models';
+import { AppError } from '../../utils/AppError';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+/**
+ * Every query in this module is scoped by store, and the store always arrives from
+ * `requireScope('darkstore')` via the controller. There is deliberately no DEFAULT_STORE_ID
+ * fallback: an empty id here means a route is missing the scope middleware, which would
+ * otherwise silently read across stores. Fail loudly instead.
+ */
 function resolveStoreId(storeId?: string): string {
-  return storeId || process.env.DEFAULT_STORE_ID || 'DS-Adyar-01';
+  const sid = String(storeId ?? '').trim();
+  if (!sid) {
+    throw AppError.internal('resolveStoreId called without a store id — scope middleware is missing on this route.');
+  }
+  return sid;
 }
 
 function generateId(prefix: string): string {

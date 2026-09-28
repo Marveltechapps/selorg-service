@@ -49,7 +49,7 @@ function riderEmailFrom(): string | undefined {
 }
 
 export const PICKER_TOKEN_AUDIENCE = 'picker';
-const TOKEN_TTL_DAYS = 7;
+const TOKEN_TTL_DAYS = 365;
 
 export type PickerNextScreen = 'main' | 'onboarding' | 'pending_review' | 'rejected' | 'suspended';
 
@@ -440,6 +440,7 @@ export async function sendOtpEmail(email: unknown): Promise<PickerAuthResult> {
       expiresInMinutes: OTP_EXPIRE_MINUTES,
       appName: RIDER_APP_NAME,
       from: riderEmailFrom(),
+      template: 'rider',
     }),
   );
 

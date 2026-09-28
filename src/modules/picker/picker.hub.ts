@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { PickerWorkLocation, PickerUser } from '../picker/picker.models';
+import { Store } from '../store/store.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { logger } from '../../utils/logger';
 
@@ -39,6 +40,12 @@ export async function resolveWarehouseKey(
       .select('warehouseKey')
       .lean()) as { warehouseKey?: string } | null;
     if (byId?.warehouseKey) return String(byId.warehouseKey);
+
+    // Also check admin-managed Store darkstores — their ObjectId is used as warehouseKey.
+    const adminStore = (await Store.findOne({ _id: value, type: 'dark_store', status: 'active' })
+      .select('_id')
+      .lean()) as { _id: mongoose.Types.ObjectId } | null;
+    if (adminStore) return String(adminStore._id);
   }
 
   // Operational order hub may exist before it is seeded into work locations.

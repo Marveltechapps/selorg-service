@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
+import { requireScope } from '../../middleware/scope.middleware';
 import {
   getWarehouseMetrics,
   getOrderFlow,
@@ -175,8 +176,13 @@ router.get('/health', (_req, res) => {
   res.json({ success: true, module: 'warehouse', status: 'ok', ts: new Date().toISOString() });
 });
 
-// All warehouse routes require admin auth
+// Every warehouse route: authenticated, held to a warehouse-facing role, and confined to the
+// caller's own warehouse. `requireScope` resolves `req.locationKey` from the token's scope; a
+// caller-supplied warehouseKey may only narrow it. Applied with `use` rather than per-route so
+// the core dashboard routes below are covered too — they previously had no role guard at all.
 router.use(authenticateAdmin);
+router.use(requireRole('warehouse', 'warehouse_ops', 'admin', 'super_admin'));
+router.use(requireScope('warehouse'));
 
 // ─── Core dashboard routes ────────────────────────────────────────────────────
 router.get('/metrics', getWarehouseMetrics);

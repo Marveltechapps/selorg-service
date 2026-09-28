@@ -90,6 +90,7 @@ export const updateProfileSchema = z
   .object({
     name: z.string().trim().min(2, 'Name must be at least 2 characters').max(100),
     email: z.string().trim().toLowerCase().email('Please enter a valid email address'),
+    phone: z.string().trim().min(10).max(15),
     photoUrl: z.string().trim().url('photoUrl must be a valid URL'),
     vehicleType: z.enum(PICKER_VEHICLE_TYPES),
     vehicleRegistrationNumber: registrationNumber,
@@ -264,7 +265,7 @@ export const orderIdParamSchema = z.object({
 
 export const updateOrderStatusSchema = z
   .object({
-    status: z.enum(['accepted', 'picked_up', 'cancelled']),
+    status: z.enum(['accepted', 'at_store', 'picked_up', 'cancelled']),
     reason: z.enum(RIDER_CANCEL_REASONS).optional(),
     note: z.string().trim().max(500).optional(),
     itemsVerified: flexibleBoolean.optional(),

@@ -16,6 +16,7 @@ import { assertOrderTransition } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
+import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 
 interface ParsedRackQR {
   rackIdentifier: string;
@@ -289,6 +290,10 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
           hubKey: hub || DEFAULT_HUB_KEY,
           offerHubKey: hub || DEFAULT_HUB_KEY,
         });
+
+        // Racking is the "ready for pickup" signal — mirror it to the customer
+        // order so the waiting rider sees the bag is collectable.
+        void syncHsdStatusToOrder(orderId, ORDER_STATUS.RACK_ASSIGNED);
 
         const body = {
           rack: {

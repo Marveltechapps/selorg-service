@@ -15,9 +15,9 @@ export type OrderStatus = 'pending' | 'confirmed' | 'getting-packed' | 'on-the-w
  * `accepted`/`picked_up` states have no equivalent in the customer-facing `status` enum,
  * and a rider cancellation returns the order to the hub rather than cancelling it.
  */
-export type OrderRiderStage = 'offered' | 'accepted' | 'picked_up' | 'delivered' | 'cancelled';
+export type OrderRiderStage = 'offered' | 'accepted' | 'at_store' | 'picked_up' | 'delivered' | 'cancelled';
 
-export const ORDER_RIDER_STAGES: readonly OrderRiderStage[] = ['offered', 'accepted', 'picked_up', 'delivered', 'cancelled'];
+export const ORDER_RIDER_STAGES: readonly OrderRiderStage[] = ['offered', 'accepted', 'at_store', 'picked_up', 'delivered', 'cancelled'];
 
 /** Reason ids sent by `CancelOrderSheet`. Stored enumerated so ops can report on them. */
 export const RIDER_CANCEL_REASONS = ['unreachable', 'refused', 'address', 'asked', 'vehicle', 'other'] as const;
@@ -36,6 +36,12 @@ const timelineEventSchema = new Schema(
       enum: [
         'pending', 'confirmed', 'getting-packed', 'on-the-way', 'arrived', 'delivered', 'cancelled',
         'accepted', 'picked_up', 'rider_cancelled', 'delivery_failed',
+        // Rider reached the darkstore.
+        'rider_at_store',
+        // Darkstore preparation progress mirrored from the HSD device — these
+        // must stay in sync with PREPARATION_STAGES in hsdSync.service.ts.
+        'darkstore_awaiting_picker', 'darkstore_picking', 'darkstore_packed',
+        'darkstore_ready_for_pickup', 'darkstore_handed_over',
       ],
       required: true,
     },
@@ -130,6 +136,12 @@ export interface IOrder extends Document {
   riderStage?: OrderRiderStage | null;
   offerHubKey?: string | null;
   offerExpiresAt?: Date | null;
+  /** How many times this order has been broadcast to hub riders. */
+  offerRounds?: number;
+  /** When the rider marked themselves present at the darkstore. */
+  arrivedAtStoreAt?: Date | null;
+  /** Darkstore preparation progress, mirrored from the HSD device. */
+  preparationStage?: string | null;
   assignedAt?: Date | null;
   acceptedAt?: Date | null;
   pickedUpAt?: Date | null;
@@ -220,6 +232,9 @@ const orderSchema = new Schema<IOrder>(
     riderStage: { type: String, enum: [...ORDER_RIDER_STAGES, null], default: null, index: true },
     offerHubKey: { type: String, default: null },
     offerExpiresAt: { type: Date, default: null },
+    offerRounds: { type: Number, default: 0 },
+    arrivedAtStoreAt: { type: Date, default: null },
+    preparationStage: { type: String, default: null, index: true },
     assignedAt: { type: Date, default: null },
     acceptedAt: { type: Date, default: null },
     pickedUpAt: { type: Date, default: null },

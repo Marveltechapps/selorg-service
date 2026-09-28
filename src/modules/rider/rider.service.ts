@@ -1,5 +1,6 @@
 import { Rider, RiderHR, Training, Compliance, Contract } from './rider.models';
 import cacheService from '../../utils/cache';
+import { PickerUser } from '../picker/picker.models';
 
 function generateAvatarInitials(name: string): string {
   const parts = name.trim().split(/\s+/);
@@ -97,8 +98,23 @@ export async function createRider(data: { name: string; phone?: string; email?: 
   const newId = await generateRiderId();
   const avatarInitials = generateAvatarInitials(name);
 
+  // Link the dispatch-board rider to the app account with the same phone or
+  // email, so assignments from the board can reach their device. Riders created
+  // before their app signup stay unlinked until the notifier repairs it lazily.
+  let pickerUserId: unknown = null;
+  const phoneDigits = String(phone ?? '').replace(/\D/g, '').slice(-10);
+  const emailKey = String(email ?? '').trim().toLowerCase();
+  if (phoneDigits || emailKey) {
+    const or: Record<string, unknown>[] = [];
+    if (phoneDigits) or.push({ phone: { $regex: `${phoneDigits}$` } });
+    if (emailKey) or.push({ email: emailKey });
+    const match = (await PickerUser.findOne({ $or: or }).select('_id').lean()) as { _id?: unknown } | null;
+    pickerUserId = match?._id ?? null;
+  }
+
   const rider = new Rider({
     id: newId,
+    pickerUserId,
     name: name.trim(),
     avatarInitials,
     status: status || 'offline',

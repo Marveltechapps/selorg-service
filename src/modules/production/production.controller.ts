@@ -44,19 +44,27 @@ import {
   ProductionIncident,
 } from './production.models';
 import { logger } from '../../utils/logger';
+import { AppError } from '../../utils/AppError';
 
-const DEFAULT_FACTORY =
-  process.env.DASHBOARD_HUB_KEY || process.env.DEFAULT_FACTORY_ID || 'chennai-hub';
-
+/**
+ * The factory/hub this request operates on.
+ *
+ * Resolved by `requireScope('warehouse')` from the authenticated user's assigned locations —
+ * never from the query string or body. Reading it from the request let any `production` user
+ * pass `?factoryId=` and read another factory's lines, jobs and incidents.
+ *
+ * Factories share the hub key space with warehouses (`chennai-hub` appears as `warehouseKey`,
+ * `hubKey` and `factory_id` alike), so they are scoped as the warehouse location class rather
+ * than getting a third one.
+ */
 function getStoreId(req: Request): string {
-  return (
-    (req.query?.storeId as string) ||
-    (req.query?.factoryId as string) ||
-    (req.body?.storeId as string) ||
-    (req.body?.factoryId as string) ||
-    process.env.DEFAULT_STORE_ID ||
-    DEFAULT_FACTORY
-  );
+  const key = req.locationKey;
+  if (!key) {
+    throw AppError.badRequest('factoryId is required for this endpoint. Select a factory first.', {
+      code: 'FACTORY_NOT_SELECTED',
+    });
+  }
+  return key;
 }
 
 function transformLine(l: Record<string, unknown>) {
@@ -83,7 +91,7 @@ async function nextLineId(factoryId: string): Promise<string> {
 
 export async function getOverview(req: Request, res: Response): Promise<void> {
   try {
-    const factoryId = (req.query.factoryId as string) || (req.query.storeId as string) || DEFAULT_FACTORY;
+    const factoryId = getStoreId(req);
     const lines = await ProductionLine.find({ factory_id: factoryId }).lean();
     const totalOutput = lines.reduce((s, l) => s + (l.output || 0), 0);
     const totalTarget = lines.reduce((s, l) => s + (l.target || 0), 0);
@@ -118,8 +126,8 @@ export async function getOverview(req: Request, res: Response): Promise<void> {
 
 export async function startBatch(req: Request, res: Response): Promise<void> {
   try {
-    const { lineId, product, targetQuantity, factoryId: bodyFactoryId } = req.body;
-    const factoryId = bodyFactoryId || (req.query.factoryId as string) || (req.query.storeId as string);
+    const { lineId, product, targetQuantity } = req.body;
+    const factoryId = getStoreId(req);
     if (!lineId || !product || !targetQuantity || targetQuantity < 1) {
       res.status(400).json({ success: false, error: 'lineId, product, and targetQuantity (positive) are required' });
       return;
@@ -144,8 +152,8 @@ export async function startBatch(req: Request, res: Response): Promise<void> {
 export async function updateLine(req: Request, res: Response): Promise<void> {
   try {
     const { lineId } = req.params;
-    const { action, factoryId: bodyFactoryId } = req.body;
-    const factoryId = bodyFactoryId || (req.query.factoryId as string) || (req.query.storeId as string);
+    const { action } = req.body;
+    const factoryId = getStoreId(req);
     if (!action || !['pause', 'resume', 'stop'].includes(action)) {
       res.status(400).json({ success: false, error: 'action must be pause, resume, or stop' }); return;
     }
@@ -253,7 +261,7 @@ export async function deleteLine(req: Request, res: Response): Promise<void> {
 
 export async function listFactories(req: Request, res: Response): Promise<void> {
   try {
-    const factoryId = (req.query.factoryId as string) || (req.query.storeId as string) || DEFAULT_FACTORY;
+    const factoryId = getStoreId(req);
     const factories = await Factory.find({ factory_id: factoryId }).lean();
     res.status(200).json({
       success: true,

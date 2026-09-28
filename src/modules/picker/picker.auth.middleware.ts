@@ -131,6 +131,88 @@ export async function authenticatePickerAllowSuspended(req: Request, res: Respon
 }
 
 /**
+ * Middleware for the /auth/refresh endpoint only.
+ * Accepts expired JWTs (ignoreExpiration) so a token that expired while the
+ * app was backgrounded can still be refreshed — the signature + sid check
+ * against the DB still provides the same security guarantee.
+ */
+export async function authenticatePickerForRefresh(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const token = readToken(req);
+    if (!token) {
+      sendAuthError(res, 401, 'AUTH_TOKEN_REQUIRED', 'Access token required.');
+      return;
+    }
+
+    let decoded: jwt.JwtPayload;
+    try {
+      decoded = jwt.verify(token, PICKER_JWT_SECRET, { ignoreExpiration: true }) as jwt.JwtPayload;
+    } catch {
+      sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'Invalid token.');
+      return;
+    }
+
+    const audiences = decoded.aud ? ([] as string[]).concat(decoded.aud as string | string[]) : [];
+    if (audiences.length > 0 && !audiences.includes(PICKER_TOKEN_AUDIENCE)) {
+      sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'This token is not valid for this app.');
+      return;
+    }
+
+    const typ = String(decoded.typ || decoded.tokenType || '').toLowerCase();
+    const role = String(decoded.role || decoded.roleId || '').toLowerCase();
+    if (
+      (typ && typ !== PICKER_TOKEN_TYP) ||
+      (role && !['picker', 'workforce_picker'].includes(role))
+    ) {
+      sendAuthError(res, 401, 'AUTH_WRONG_AUDIENCE', 'Token is not valid for the picker API.');
+      return;
+    }
+    if (!typ && !role && decoded.email && !decoded.sid) {
+      sendAuthError(res, 401, 'AUTH_WRONG_AUDIENCE', 'Token is not valid for the picker API.');
+      return;
+    }
+
+    const userId = decoded.userId || decoded.sub || decoded.id;
+    if (!userId || !/^[a-f\d]{24}$/i.test(String(userId))) {
+      sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'Invalid token payload.');
+      return;
+    }
+
+    const user = (await PickerUser.findById(userId)
+      .select('_id sessionToken status deliveryMode currentLocationId activeShiftId isOnline workforceRole')
+      .lean()) as any;
+    if (!user) {
+      sendAuthError(res, 401, 'AUTH_USER_NOT_FOUND', 'User not found.');
+      return;
+    }
+
+    if (decoded.sid) {
+      if (!user.sessionToken || decoded.sid !== user.sessionToken) {
+        sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
+        return;
+      }
+    } else if (user.sessionToken) {
+      sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
+      return;
+    }
+
+    req.pickerId = String(user._id);
+    req.picker = {
+      id: String(user._id),
+      status: user.status,
+      deliveryMode: user.deliveryMode || 'standard',
+      currentLocationId: user.currentLocationId ?? null,
+      activeShiftId: user.activeShiftId ? String(user.activeShiftId) : null,
+      isOnline: Boolean(user.isOnline),
+      workforceRole: user.workforceRole === 'picker' || user.workforceRole === 'rider' ? user.workforceRole : null,
+    };
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * Additionally requires an approved account. Used by the operational endpoints
  * (orders, bulk, cash, shifts) which a rider still in onboarding must not reach —
  * `authenticatePicker` alone deliberately admits `PENDING` riders so they can

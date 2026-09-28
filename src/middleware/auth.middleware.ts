@@ -6,7 +6,8 @@ import { getDefaultPermissionsForRole, userHasAllPermissions } from '../config/p
 import { logger } from '../utils/logger';
 import { ResponseFormatter } from '../utils/response';
 import { CustomerUser } from '../modules/auth/auth.model';
-import type { AdminAuthUser } from '../types/express';
+import { parseScopeClaim } from '../modules/admin/admin-scope.service';
+import type { AdminAuthUser, AdminScope } from '../types/express';
 
 /** Throws on startup if JWT_SECRET is missing or too weak. Call once during bootstrap. */
 export function validateJWTSecret(): void {
@@ -92,21 +93,27 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
 
     const assignedStores: string[] = Array.isArray(decoded.assignedStores) ? decoded.assignedStores : [];
     const primaryStoreId = decoded.primaryStoreId || '';
-    const defaultWarehouseKey =
-      String(process.env.DASHBOARD_WAREHOUSE_KEY || '').trim() ||
-      String(process.env.DASHBOARD_HUB_KEY || '').trim() ||
-      'chennai-hub';
-    const warehouseKey =
-      String(decoded.warehouseKey || '').trim() ||
-      String(decoded.hubKey || '').trim() ||
-      String(primaryStoreId || '').trim() ||
-      String(assignedStores[0] || '').trim() ||
-      defaultWarehouseKey;
-    const hubKey =
-      String(decoded.hubKey || '').trim() ||
-      String(primaryStoreId || '').trim() ||
-      String(assignedStores[0] || '').trim() ||
-      '';
+
+    /**
+     * Location scope comes from the signed `scope` claim only — it is resolved at login from the
+     * user's stored assignment (admin-scope.service.ts). There is deliberately no fallback to a
+     * default warehouse: a token without a scope gets an empty one, and `requireScope` then
+     * refuses the request with SCOPE_NOT_ASSIGNED. Tokens issued before this claim existed
+     * therefore need a fresh login, which is the safe direction to fail.
+     */
+    const scope: AdminScope =
+      parseScopeClaim(decoded.scope) ?? {
+        mode: 'location',
+        types: [],
+        warehouseKeys: [],
+        storeIds: [],
+        primary: null,
+      };
+
+    // Kept for the many handlers that still read `warehouseKey`/`hubKey` directly; both are
+    // derived from the scope, never from an env default.
+    const warehouseKey = scope.primary?.type === 'warehouse' ? scope.primary.key : undefined;
+    const hubKey = scope.primary?.key;
 
     let permissions: string[] = Array.isArray(decoded.permissions) ? [...decoded.permissions] : [];
     if (permissions.length === 0) {
@@ -124,6 +131,7 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
       primaryStoreId,
       warehouseKey,
       hubKey,
+      scope,
     };
     req.user = user;
     next();

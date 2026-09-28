@@ -290,6 +290,12 @@ export async function listDocuments(req: Request, res: Response, next: NextFunct
   } catch (err) { next(err); }
 }
 
+export async function getKycStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(ResponseFormatter.success(await profileService.getKycStatus(requirePickerId(req))));
+  } catch (err) { next(err); }
+}
+
 export async function uploadDocument(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const body = req.body || {};
@@ -1195,9 +1201,15 @@ export async function callCustomer(req: Request, res: Response, next: NextFuncti
 
     // Verify this rider is assigned to the order and fetch customer phone.
     const { Order } = await import('../orders/order.model');
+    // Both clauses must hold: the right order AND assigned to this rider.
+    // These were two `$or` keys in one object literal, so the second silently
+    // replaced the first — the orderId was ignored entirely and the query
+    // matched any order belonging to the rider.
     const order = await Order.findOne({
-      $or: [{ _id: orderId }, { orderNumber: orderId }],
-      $or: [{ pickerId }, { riderId: pickerId }],
+      $and: [
+        { $or: [{ _id: orderId }, { orderNumber: orderId }] },
+        { $or: [{ pickerId }, { riderId: pickerId }] },
+      ],
     })
       .populate<{ userId: { mobile?: string; phone?: string } }>(
         'userId',
@@ -1584,6 +1596,108 @@ export async function adminListStoreShiftSlots(req: Request, res: Response, next
 
 export async function adminCreateStoreShiftSlot(req: Request, res: Response, next: NextFunction): Promise<void> {
   try { res.status(201).json(ResponseFormatter.success({ storeId: req.params.storeId, ...req.body })); } catch (err) { next(err); }
+}
+
+// ─── Admin: PickerShift slot management ──────────────────────────────────────
+
+export async function adminListPickerShifts(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { date, warehouseKey, status } = req.query as Record<string, string>;
+    const query: Record<string, unknown> = {};
+    if (warehouseKey) query.warehouseKey = warehouseKey;
+    if (status) query.status = status;
+    if (date) {
+      const day = new Date(date);
+      const from = new Date(day); from.setHours(0, 0, 0, 0);
+      const to = new Date(day); to.setHours(23, 59, 59, 999);
+      query.$or = [{ date: { $gte: from, $lte: to } }, { date: null }, { date: { $exists: false } }];
+    }
+    const { PickerShift, PickerShiftAssignment } = await import('./picker.models');
+    const shifts = await PickerShift.find(query).sort({ startTime: 1 }).lean();
+    const ids = shifts.map((s: any) => s._id);
+    const counts = ids.length
+      ? await PickerShiftAssignment.aggregate([
+          { $match: { shiftId: { $in: ids }, status: { $in: ['ASSIGNED', 'STARTED'] } } },
+          { $group: { _id: '$shiftId', count: { $sum: 1 } } },
+        ])
+      : [];
+    const countMap = new Map(counts.map((r: any) => [String(r._id), r.count]));
+    const slots = shifts.map((s: any) => ({
+      id: String(s._id),
+      name: s.name,
+      date: s.date ? new Date(s.date).toISOString().slice(0, 10) : null,
+      startTime: s.startTime,
+      endTime: s.endTime,
+      warehouseKey: s.warehouseKey,
+      capacity: s.capacity,
+      bookedCount: countMap.get(String(s._id)) || 0,
+      basePay: s.basePay,
+      hasIncentive: s.hasIncentive,
+      isSurge: s.isSurge,
+      status: s.status,
+    }));
+    res.json(ResponseFormatter.success({ shifts: slots, total: slots.length }));
+  } catch (err) { next(err); }
+}
+
+export async function adminCreatePickerShift(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { name, date, startTime, endTime, warehouseKey, capacity, basePay, hasIncentive, isSurge } = req.body;
+    if (!name || !startTime || !endTime) {
+      res.status(400).json(ResponseFormatter.error('name, startTime, endTime are required', 400));
+      return;
+    }
+    const { PickerShift } = await import('./picker.models');
+    const shift = await PickerShift.create({
+      name,
+      date: date ? new Date(date) : undefined,
+      startTime,
+      endTime,
+      warehouseKey: warehouseKey || undefined,
+      capacity: capacity ?? 10,
+      basePay: basePay ?? null,
+      hasIncentive: hasIncentive ?? true,
+      isSurge: isSurge ?? false,
+      status: 'SCHEDULED',
+      breakDuration: 0,
+    });
+    res.status(201).json(ResponseFormatter.success({
+      id: String(shift._id),
+      name: shift.name,
+      date: shift.date ? new Date(shift.date).toISOString().slice(0, 10) : null,
+      startTime: shift.startTime,
+      endTime: shift.endTime,
+      warehouseKey: shift.warehouseKey,
+      capacity: shift.capacity,
+      status: shift.status,
+    }));
+  } catch (err) { next(err); }
+}
+
+export async function adminUpdatePickerShift(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { PickerShift } = await import('./picker.models');
+    const shift = await PickerShift.findByIdAndUpdate(
+      req.params.shiftId,
+      { $set: req.body },
+      { new: true },
+    );
+    if (!shift) { res.status(404).json(ResponseFormatter.error('Shift not found', 404)); return; }
+    res.json(ResponseFormatter.success({ id: String(shift._id), status: shift.status, capacity: shift.capacity }));
+  } catch (err) { next(err); }
+}
+
+export async function adminDeletePickerShift(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { PickerShift } = await import('./picker.models');
+    const shift = await PickerShift.findByIdAndUpdate(
+      req.params.shiftId,
+      { $set: { status: 'CANCELLED' } },
+      { new: true },
+    );
+    if (!shift) { res.status(404).json(ResponseFormatter.error('Shift not found', 404)); return; }
+    res.json(ResponseFormatter.success({ cancelled: true, id: String(shift._id) }));
+  } catch (err) { next(err); }
 }
 
 export async function adminListOtRequests(req: Request, res: Response, next: NextFunction): Promise<void> {

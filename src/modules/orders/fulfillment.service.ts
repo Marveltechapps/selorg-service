@@ -11,12 +11,19 @@ import { HHDOrder, HHDItem, HHDAssignOrder, HHDUser } from '../hhd/hhd.models';
 import { ORDER_STATUS, ORDER_PRIORITY, ZONE, ITEM_STATUS } from '../hhd/hhd.constants';
 import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { PickerLocationPing } from '../picker/picker.rider.models';
+import { notifyRiderAssigned, broadcastOfferToHub } from '../../services/riderAssignment.notifier';
 import { Notification, PushToken } from '../notifications/notifications.model';
 import { CATEGORIES } from '../notifications/notifications.constants';
 
 export const DEFAULT_HUB_KEY = 'DS-Adyar-01';
 
-const HANDED_OVER_STAGES: OrderRiderStage[] = ['offered', 'accepted', 'picked_up', 'delivered'];
+/** How long an open offer stays claimable before the sweeper re-offers it. */
+const OFFER_TTL_MS = Math.max(
+  15_000,
+  Number(process.env.RIDER_OFFER_TTL_SECONDS || 60) * 1000,
+);
+
+const HANDED_OVER_STAGES: OrderRiderStage[] = ['offered', 'accepted', 'at_store', 'picked_up', 'delivered'];
 const PICKING_HHD_STATUSES = new Set<string>([
   ORDER_STATUS.RECEIVED,
   ORDER_STATUS.BAG_SCANNED,
@@ -256,6 +263,88 @@ async function confirmAndTagOrder(orderId: string): Promise<IOrder | null> {
   return Order.findById(orderId);
 }
 
+async function tryAutoAssignRiderForOrder(order: IOrder): Promise<void> {
+  const hubKey = order.offerHubKey || DEFAULT_HUB_KEY;
+  const { resolveWarehouseKey } = await import('../picker/picker.hub');
+
+  // Find online active riders at this hub.
+  const baseQuery: Record<string, unknown> = {
+    status: 'ACTIVE',
+    isOnline: true,
+    $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
+  };
+
+  // `homeStoreId` is a PREFERENCE, not a requirement. It was previously ANDed
+  // into this query, which matched zero riders whenever the field was unset —
+  // and it is unset on every rider in practice — so no order was ever offered.
+  // Hub membership is decided below by `currentLocationId`, which riders
+  // actually populate.
+  const candidates = (await PickerUser.find(baseQuery)
+    .select('_id currentLocationId homeStoreId')
+    .lean()) as Array<{ _id: mongoose.Types.ObjectId; currentLocationId?: unknown; homeStoreId?: unknown }>;
+
+  // Filter to riders who are at this hub.
+  const matched: mongoose.Types.ObjectId[] = [];
+  for (const rider of candidates) {
+    const raw = rider.currentLocationId ? String(rider.currentLocationId) : '';
+    if (!raw || raw === hubKey) {
+      matched.push(rider._id as mongoose.Types.ObjectId);
+      continue;
+    }
+    const resolved = await resolveWarehouseKey(raw, { fallbackToDefault: false });
+    if (resolved === hubKey) {
+      matched.push(rider._id as mongoose.Types.ObjectId);
+    }
+  }
+
+  // Mark the order offered even when nobody is online right now. Returning
+  // early used to leave `riderStage: null`, which fails `availableOrdersFilter`
+  // — so the order stayed invisible to every rider forever, including riders
+  // who came online seconds later. Marked as offered, the sweeper re-broadcasts
+  // it and it shows up in the rider's Orders tab in the meantime.
+  const offerExpiresAt = new Date(Date.now() + OFFER_TTL_MS);
+  await Order.findByIdAndUpdate(order._id, {
+    $set: { riderStage: 'offered', offerHubKey: hubKey, offerExpiresAt },
+  });
+
+  if (!matched.length) {
+    logger.warn('[fulfillment] no riders online at hub — order left open for the sweeper', {
+      hubKey,
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+    });
+    return;
+  }
+
+  // Open-offer model: the order is shown to EVERY online rider at this hub and
+  // the first to accept claims it via the conditional update in `acceptOrder`.
+  // `pickerId` stays null on purpose — pre-assigning here would defeat the race
+  // and leave the order stuck if that one rider ignored it.
+  const addr = order.deliveryAddress;
+  const deliverLabel = [addr?.line1, addr?.line2, addr?.city].filter(Boolean).join(', ') || '';
+  const itemCount = Array.isArray(order.items) ? order.items.length : 0;
+  // Socket reaches awake apps instantly; the FCM multicast is what reaches the
+  // ones that are backgrounded, killed, or in Doze.
+  const result = await broadcastOfferToHub(hubKey, matched.map(String), String(order._id), {
+    orderNum: order.orderNumber,
+    pickup: hubKey,
+    deliver: deliverLabel,
+    payout: order.deliveryFee ?? 0,
+    distance: '',
+    time: String(order.etaMinutes ?? 30),
+    items: itemCount,
+  });
+
+  logger.info('[fulfillment] offered order to hub riders', {
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    hubKey,
+    ridersOnline: result.riders,
+    devicesPushed: result.pushed,
+    offerExpiresAt,
+  });
+}
+
 export async function runPostOrderIntegrations(
   _userId: string,
   response: Record<string, unknown>,
@@ -294,6 +383,9 @@ export async function runPostOrderIntegrations(
     fireAndForget('notify-confirmed', () =>
       notifyCustomerOrderLifecycle(confirmed, 'confirmed', { actor: 'system' }),
     );
+
+    // Push the order to an available rider at this hub.
+    fireAndForget('auto-assign-rider', () => tryAutoAssignRiderForOrder(confirmed));
   } catch (err) {
     logger.error('[fulfillment] runPostOrderIntegrations failed', {
       orderId,
@@ -506,7 +598,7 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
     }
   }
 
-  if (order.riderStage && ['offered', 'accepted'].includes(order.riderStage) && order.riderStage !== 'picked_up') {
+  if (order.riderStage && ['offered', 'accepted', 'at_store'].includes(order.riderStage) && order.riderStage !== 'picked_up') {
     await Order.updateOne(
       { _id: order._id },
       { $set: { pickerId: null, riderStage: 'cancelled' } },

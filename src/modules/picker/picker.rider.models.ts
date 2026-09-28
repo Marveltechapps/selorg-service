@@ -247,6 +247,10 @@ export interface IPickerOnboardingApplication extends Document {
   acceptedPrivacyVersion?: string;
   /** Snapshot of which steps were complete at submission, for the review queue. */
   stepsAtSubmission: Record<string, boolean>;
+  vehicleCheckStatus?: 'pending' | 'approved' | 'rejected';
+  faceVerificationStatus?: 'pending' | 'overridden_approved' | 'overridden_rejected';
+  docsRequiredItems?: string[];
+  docsRequiredMessage?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -264,6 +268,10 @@ const PickerOnboardingApplicationSchema = new Schema<IPickerOnboardingApplicatio
     acceptedTermsVersion: { type: String },
     acceptedPrivacyVersion: { type: String },
     stepsAtSubmission: { type: Schema.Types.Mixed, default: () => ({}) },
+    vehicleCheckStatus: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+    faceVerificationStatus: { type: String, enum: ['pending', 'overridden_approved', 'overridden_rejected'], default: 'pending' },
+    docsRequiredItems: { type: [String], default: [] },
+    docsRequiredMessage: { type: String, default: '' },
   },
   { timestamps: true, collection: 'picker_onboarding_applications' },
 );

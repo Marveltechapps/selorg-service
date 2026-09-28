@@ -1,11 +1,16 @@
 import { Router } from 'express';
-import { authenticateAdmin } from '../../middleware/auth.middleware';
+import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
+import { requireScope } from '../../middleware/scope.middleware';
 import * as ctrl from './darkstore.controller';
 
 const router = Router();
 
-// All darkstore routes require admin auth
+// Every darkstore route: authenticated, held to a dark-store-facing role, and confined to the
+// caller's own store. `requireScope` resolves `req.locationKey`, which the controller's
+// `storeId()` reads; a caller-supplied storeId may only narrow that scope, never widen it.
 router.use(authenticateAdmin);
+router.use(requireRole('darkstore', 'store_manager', 'admin', 'super_admin'));
+router.use(requireScope('darkstore'));
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 router.get('/dashboard/summary', ctrl.getDashboardSummary);

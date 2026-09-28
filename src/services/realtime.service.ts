@@ -3,8 +3,12 @@ import { Server as IOServer, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
 import { getRedisClient } from '../database/redis';
+import { eventBus } from '../events/eventBus';
+import { EVENT_TYPES } from '../events/eventTypes';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'insecure-default';
+// Picker tokens may use a separate secret — fall back to the shared JWT_SECRET.
+const PICKER_JWT_SECRET = process.env.PICKER_JWT_SECRET || JWT_SECRET;
 const RIDER_GPS_TTL_SECONDS = 60;
 
 // Rooms:
@@ -13,7 +17,7 @@ const RIDER_GPS_TTL_SECONDS = 60;
 //   rider:{riderId}    — the rider's own personal channel
 
 interface AuthedSocket extends Socket {
-  data: { userId: string; role: 'customer' | 'picker' | 'admin' };
+  data: { userId: string; role: 'customer' | 'picker' | 'admin'; workforceRole?: string };
 }
 
 let io: IOServer | null = null;
@@ -27,22 +31,30 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     },
   });
 
-  // JWT handshake: client passes token in `auth.token`. Role is inferred from the
-  // JWT payload shape used by picker vs admin auth (they share the same secret
-  // but differ in claims — kept lenient here, downstream code checks role).
+  // JWT handshake: tries the shared secret first, then the picker-specific secret.
+  // Role is inferred from JWT payload shape (picker tokens carry `aud: 'picker'`).
   io.use((socket: Socket, next) => {
     const token = (socket.handshake.auth?.token || socket.handshake.query?.token) as string | undefined;
     if (!token) return next(new Error('Missing auth token'));
-    try {
-      const payload = jwt.verify(token, JWT_SECRET) as Record<string, unknown>;
-      const userId = String(payload.sub || payload.userId || payload.id || '');
-      if (!userId) return next(new Error('Invalid token: no user id'));
-      const role = (payload.role as string) || (payload.adminId ? 'admin' : payload.sid ? 'picker' : 'customer');
-      (socket as AuthedSocket).data = { userId, role: role as AuthedSocket['data']['role'] };
-      return next();
-    } catch (err) {
-      return next(new Error(`Auth failed: ${(err as Error).message}`));
+    let payload: Record<string, unknown> | null = null;
+    for (const secret of [JWT_SECRET, PICKER_JWT_SECRET]) {
+      try {
+        payload = jwt.verify(token, secret) as Record<string, unknown>;
+        break;
+      } catch {
+        // try next secret
+      }
     }
+    if (!payload) return next(new Error('Auth failed: invalid token'));
+    const userId = String(payload.sub || payload.userId || payload.id || '');
+    if (!userId) return next(new Error('Invalid token: no user id'));
+    const aud = payload.aud;
+    const isPickerAud = aud === 'picker' || (Array.isArray(aud) && aud.includes('picker'));
+    const role = (payload.role as string) || (isPickerAud ? 'picker' : payload.adminId ? 'admin' : payload.sid ? 'picker' : 'customer');
+    // workforceRole distinguishes 'rider' from 'picker' within the picker auth audience
+    const workforceRole = String(payload.workforceRole || '');
+    (socket as AuthedSocket).data = { userId, role: role as AuthedSocket['data']['role'], workforceRole };
+    return next();
   });
 
   io.on('connection', (socket: Socket) => {
@@ -51,7 +63,13 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     logger.info(`[realtime] connected role=${role} user=${userId} sid=${s.id}`);
 
     if (role === 'admin') s.join('admin');
-    if (role === 'picker') s.join(`rider:${userId}`);
+    if (role === 'picker') {
+      s.join(`rider:${userId}`);
+      // Emit the actual workforce role ('rider' or 'picker') so the app and
+      // debug panel see the correct label instead of the JWT audience name.
+      const displayRole = s.data.workforceRole || role;
+      s.emit('realtime:ready', { role: displayRole, userId });
+    }
 
     // Customers/admin can subscribe to a specific order feed.
     s.on('order:subscribe', (orderId: string) => {
@@ -60,6 +78,25 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     s.on('order:unsubscribe', (orderId: string) => {
       if (typeof orderId === 'string' && orderId) s.leave(`order:${orderId}`);
     });
+
+    // Riders subscribe to a hub room to receive broadcast order events.
+    s.on('subscribe:hub', (hubKey: string) => {
+      if (role === 'picker' && typeof hubKey === 'string' && hubKey) {
+        s.join(`hub:${hubKey}`);
+      }
+    });
+
+    // Application-level heartbeat — rider app sends ping, expects pong within 8s.
+    s.on('ping', () => s.emit('pong'));
+
+    // Dev/script helper: admin sockets can push order:assigned directly to a rider room.
+    if (role === 'admin') {
+      s.on('admin:push_order', (data: { riderId: string; payload: Record<string, unknown> }) => {
+        if (!data?.riderId) return;
+        logger.info(`[realtime] admin:push_order riderId=${data.riderId}`);
+        io!.to(`rider:${data.riderId}`).emit('order:assigned', { ...data.payload, ts: Date.now() });
+      });
+    }
 
     // Rider live GPS push (alternative to HTTP heartbeat).
     s.on('rider:gps', async (payload: { lat: number; lng: number }) => {
@@ -71,6 +108,31 @@ export function initRealtime(httpServer: HttpServer): IOServer {
 
     s.on('disconnect', () => {
       logger.info(`[realtime] disconnected user=${userId} sid=${s.id}`);
+    });
+  });
+
+  // Bridge order lifecycle events from the event bus to connected rider sockets.
+  // These events are emitted by fulfillment.service and need to reach riders
+  // watching hub rooms and their personal rider:{id} rooms.
+  const RIDER_EVENTS: string[] = [
+    EVENT_TYPES.ORDER_HANDED_OVER,
+    EVENT_TYPES.ORDER_HHD_SCANNED,
+    EVENT_TYPES.ORDER_PICKED,
+    EVENT_TYPES.ORDER_RIDER_ACCEPTED,
+    EVENT_TYPES.ORDER_OUT_FOR_DELIVERY,
+    EVENT_TYPES.ORDER_DISPATCHED,
+  ];
+  RIDER_EVENTS.forEach(event => {
+    eventBus.on(event, (payload: Record<string, unknown> = {}) => {
+      if (!io) return;
+      const body = { event, ...payload, ts: Date.now() };
+      const hubKey = String(payload.hubKey || payload.offerHubKey || '');
+      if (hubKey) io.to(`hub:${hubKey}`).emit(event, body);
+      if (payload.pickerId) io.to(`rider:${String(payload.pickerId)}`).emit(event, body);
+      // Also emit as order:status so the app's generic status handler fires.
+      if (payload.orderId) {
+        io.to(`order:${String(payload.orderId)}`).emit('order:status', body);
+      }
     });
   });
 
@@ -98,6 +160,28 @@ export function emitOrderAssigned(orderId: string, riderId: string, payload: Rec
   io.to('admin').emit('order:assigned', { orderId, riderId, ...payload, ts: Date.now() });
 }
 
+/**
+ * Broadcasts to every rider socket subscribed to a hub.
+ *
+ * Used for the open-offer model: one order is shown to all online riders at the
+ * darkstore, and the first to accept claims it.
+ */
+export function emitToHubRiders(hubKey: string, event: string, payload: Record<string, unknown>): void {
+  if (!io || !hubKey) return;
+  io.to(`hub:${hubKey}`).emit(event, { ...payload, ts: Date.now() });
+}
+
+/**
+ * Tells every rider at the hub that an offer is gone, so the losing riders'
+ * cards and alerts disappear instead of sitting there until they expire.
+ */
+export function emitOrderTaken(hubKey: string, orderId: string, takenBy: string): void {
+  if (!io) return;
+  const body = { orderId, takenBy, ts: Date.now() };
+  if (hubKey) io.to(`hub:${hubKey}`).emit('order:taken', body);
+  io.to('admin').emit('order:taken', body);
+}
+
 export function emitRiderLocation(riderId: string, lat: number, lng: number): void {
   if (!io) return;
   io.to('admin').emit('rider:location', { riderId, lat, lng, ts: Date.now() });
@@ -121,6 +205,26 @@ export async function storeRiderPosition(riderId: string, lat: number, lng: numb
     }
   }
   memoryPositions.set(riderId, record);
+}
+
+/**
+ * One rider's last known position, or null when they have not pinged inside the
+ * TTL. Used to show the rider how far they are from the pickup hub.
+ */
+export async function getRiderPosition(
+  riderId: string,
+): Promise<{ lat: number; lng: number; ts: number } | null> {
+  const redis = getRedisClient();
+  if (redis) {
+    try {
+      const raw = await redis.get(`rider:pos:${riderId}`);
+      if (!raw) return null;
+      return JSON.parse(raw) as { lat: number; lng: number; ts: number };
+    } catch (err) {
+      logger.warn(`[realtime] redis get failed, using memory fallback: ${(err as Error).message}`);
+    }
+  }
+  return memoryPositions.get(riderId) ?? null;
 }
 
 export async function listActiveRiderPositions(): Promise<Array<{ riderId: string; lat: number; lng: number; ts: number }>> {

@@ -16,6 +16,8 @@ import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { normalizeRiderHubKey } from './picker.hub';
 import { HHDOrder } from '../hhd/hhd.models';
+import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../services/realtime.service';
+import { withdrawOffer } from '../../services/riderAssignment.notifier';
 
 /**
  * Standard (single-drop) delivery flow: APIs 26–31 and 45.
@@ -126,6 +128,12 @@ export interface AvailableOrderDto {
   deliver: string;
   distanceKm: number | null;
   distance: string | null;
+  /** Rider → pickup hub, from the rider's last GPS ping. Null when unknown. */
+  pickupDistanceKm: number | null;
+  pickupDistance: string | null;
+  /** Drop coordinates, so the rider's map can pin instantly without a detail fetch. */
+  deliverLatitude: number | null;
+  deliverLongitude: number | null;
   etaMinutes: number | null;
   time: string | null;
   items: number;
@@ -135,12 +143,25 @@ export interface AvailableOrderDto {
   assignedToMe: boolean;
   riderStage: string;
   expiresAt: string | null;
+  /** When the customer placed the order — shown on the rider's Accept screen. */
+  placedAt: string | null;
 }
 
-async function toAvailableOrderDto(order: any, pickerId: string, hubName: string): Promise<AvailableOrderDto> {
+async function toAvailableOrderDto(
+  order: any,
+  pickerId: string,
+  hub: { name: string; latitude: number | null; longitude: number | null },
+  riderPos: { lat: number; lng: number } | null = null,
+): Promise<AvailableOrderDto> {
   const { num, raw } = orderDisplayNumbers(order.orderNumber, String(order._id));
-  const distanceKm = order.distanceKm ?? null;
+  // Fall back to computing from hub/drop coordinates exactly like `getOrderDetail`
+  // and `acceptOrder` do. Reading only the persisted field meant an order that had
+  // not been accepted yet showed a blank distance and the bare base payout, then
+  // jumped (e.g. blank/₹25 → 10.0 km/₹105) the moment the rider accepted it.
+  const distanceKm = order.distanceKm ?? computeDistanceKm(hub, order.deliveryAddress);
   const etaMinutes = order.etaMinutes ?? computeEtaMinutes(distanceKm);
+  // Leg 1 of the offer card: how far the rider is from the pickup hub right now.
+  const pickupDistanceKm = computeDistanceKm(hub, riderPos ? { latitude: riderPos.lat, longitude: riderPos.lng } : null);
   const bay = await resolveDispatchBay(order);
 
   return {
@@ -148,11 +169,15 @@ async function toAvailableOrderDto(order: any, pickerId: string, hubName: string
     num,
     raw,
     payout: Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
-    pickup: hubName,
+    pickup: hub.name,
     bay,
     deliver: formatAddressLine(order.deliveryAddress),
     distanceKm,
     distance: distanceDisplay(distanceKm),
+    pickupDistanceKm,
+    pickupDistance: distanceDisplay(pickupDistanceKm),
+    deliverLatitude: order.deliveryAddress?.latitude ?? null,
+    deliverLongitude: order.deliveryAddress?.longitude ?? null,
     etaMinutes,
     time: durationDisplay(etaMinutes),
     items: Array.isArray(order.items) ? order.items.length : 0,
@@ -162,6 +187,11 @@ async function toAvailableOrderDto(order: any, pickerId: string, hubName: string
     assignedToMe: String(order.pickerId || '') === pickerId,
     riderStage: order.riderStage || 'offered',
     expiresAt: order.offerExpiresAt ? new Date(order.offerExpiresAt).toISOString() : null,
+    placedAt: order.placedAt
+      ? new Date(order.placedAt).toISOString()
+      : order.createdAt
+        ? new Date(order.createdAt).toISOString()
+        : null,
   };
 }
 
@@ -180,6 +210,29 @@ function riderHubClause(hubKey: string): Record<string, unknown> {
     clause.push({ offerHubKey: null }, { offerHubKey: { $exists: false } });
   }
   return { $or: clause };
+}
+
+/**
+ * The single definition of "an offer this rider may accept right now".
+ *
+ * Both the Live Orders feed and the Home "N new orders available" badge must use
+ * this, or the two screens disagree — the badge counted expired offers while the
+ * feed filtered them out, so Home showed 2 while Orders showed 0.
+ */
+export function availableOrdersFilter(
+  riderHubKey: string,
+  deliveryMode: string | null | undefined,
+): Record<string, unknown> {
+  return {
+    pickerId: null,
+    riderStage: 'offered',
+    status: { $in: OFFERABLE_ORDER_STATUSES },
+    deliveryType: deliveryMode === 'bulk' ? 'bulk' : 'standard',
+    $and: [
+      riderHubClause(riderHubKey),
+      { $or: [{ offerExpiresAt: null }, { offerExpiresAt: { $gt: new Date() } }] },
+    ],
+  };
 }
 
 export async function listAvailableOrders(
@@ -206,17 +259,8 @@ export async function listAvailableOrders(
     params = { ...params, scope: 'mine' };
   }
 
-  const mineFilter = { pickerId: userId, riderStage: { $in: ['accepted', 'picked_up'] } };
-  const availableFilter = {
-    pickerId: null,
-    riderStage: 'offered',
-    status: { $in: OFFERABLE_ORDER_STATUSES },
-    deliveryType: user.deliveryMode === 'bulk' ? 'bulk' : 'standard',
-    $and: [
-      riderHubClause(riderHubKey),
-      { $or: [{ offerExpiresAt: null }, { offerExpiresAt: { $gt: new Date() } }] },
-    ],
-  };
+  const mineFilter = { pickerId: userId, riderStage: { $in: ['offered', 'accepted', 'at_store', 'picked_up'] } };
+  const availableFilter = availableOrdersFilter(riderHubKey, user.deliveryMode);
 
   let query: Record<string, unknown>;
   if (params.scope === 'mine') query = mineFilter;
@@ -251,13 +295,33 @@ export async function listAvailableOrders(
   });
 
   const hubKeys = Array.from(new Set((rows as any[]).map((o) => o.offerHubKey).filter(Boolean)));
-  const hubs = (await PickerWorkLocation.find({ warehouseKey: { $in: hubKeys } }).select('warehouseKey name').lean()) as Array<{ warehouseKey: string; name: string }>;
-  const hubNameByKey = new Map(hubs.map((h) => [h.warehouseKey, h.name]));
+  // `coordinates` is selected so the DTO can compute distance/payout for offers
+  // that have not been accepted yet (nothing persists `distanceKm` before accept).
+  const hubs = (await PickerWorkLocation.find({ warehouseKey: { $in: hubKeys } })
+    .select('warehouseKey name coordinates')
+    .lean()) as Array<{ warehouseKey: string; name: string; coordinates?: { latitude?: number; longitude?: number } }>;
+  const hubByKey = new Map(hubs.map((h) => [h.warehouseKey, h]));
+  const FALLBACK_HUB = { name: 'Selorg Darkstore', latitude: null, longitude: null };
+
+  // One lookup for the whole page — every card measures from the same position.
+  const riderPos = await getRiderPosition(pickerId);
 
   const orders = await Promise.all(
-    (rows as any[]).map((order) =>
-      toAvailableOrderDto(order, pickerId, hubNameByKey.get(order.offerHubKey) || 'Selorg Darkstore'),
-    ),
+    (rows as any[]).map((order) => {
+      const hub = hubByKey.get(order.offerHubKey);
+      return toAvailableOrderDto(
+        order,
+        pickerId,
+        hub
+          ? {
+              name: hub.name,
+              latitude: hub.coordinates?.latitude ?? null,
+              longitude: hub.coordinates?.longitude ?? null,
+            }
+          : FALLBACK_HUB,
+        riderPos,
+      );
+    }),
   );
 
   return { orders, total, page: params.page, limit: params.limit, totalPages: Math.max(1, Math.ceil(total / params.limit)) };
@@ -289,6 +353,13 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
 
   const distanceKm = order.distanceKm ?? computeDistanceKm(hub, order.deliveryAddress);
   const etaMinutes = order.etaMinutes ?? computeEtaMinutes(distanceKm);
+  // The offers screen restores a card from this endpoint after a cold start or
+  // a resume, so it must carry the same pickup leg the list does.
+  const riderPos = await getRiderPosition(pickerId);
+  const pickupDistanceKm = computeDistanceKm(
+    hub,
+    riderPos ? { latitude: riderPos.lat, longitude: riderPos.lng } : null,
+  );
   const { num, raw } = orderDisplayNumbers(order.orderNumber, String(order._id));
 
   const customer = (await mongoose.connection
@@ -336,7 +407,15 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
     paymentMode: paymentModeOf(order),
     codAmount: codAmountOf(order),
     distanceKm,
+    distance: distanceDisplay(distanceKm),
+    pickupDistanceKm,
+    pickupDistance: distanceDisplay(pickupDistanceKm),
     etaMinutes,
+    placedAt: (order as any).placedAt
+      ? new Date((order as any).placedAt).toISOString()
+      : (order as any).createdAt
+        ? new Date((order as any).createdAt).toISOString()
+        : null,
   };
 }
 
@@ -348,7 +427,10 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
  */
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
   offered: ['accepted'],
-  accepted: ['picked_up', 'cancelled'],
+  // `at_store` is optional: a rider who never taps "I've arrived" can still go
+  // straight from accepted to picked_up.
+  accepted: ['at_store', 'picked_up', 'cancelled'],
+  at_store: ['picked_up', 'cancelled'],
   picked_up: ['cancelled'],
   delivered: [],
   cancelled: [],
@@ -366,7 +448,7 @@ export async function updateOrderStatus(
   pickerId: string,
   orderId: string,
   input: {
-    status: 'accepted' | 'picked_up' | 'cancelled';
+    status: 'accepted' | 'at_store' | 'picked_up' | 'cancelled';
     reason?: RiderCancelReason;
     note?: string;
     itemsVerified?: boolean;
@@ -374,8 +456,67 @@ export async function updateOrderStatus(
   },
 ): Promise<OrderStatusResultDto> {
   if (input.status === 'accepted') return acceptOrder(pickerId, orderId);
+  if (input.status === 'at_store') return markArrivedAtStore(pickerId, orderId);
   if (input.status === 'picked_up') return confirmPickup(pickerId, orderId, input);
   return cancelOrder(pickerId, orderId, input);
+}
+
+/**
+ * Rider marks themselves present at the darkstore.
+ *
+ * This is what lets the picker on the HSD device see that the rider is waiting,
+ * and it starts the rider's wait-time clock. Only the rider holding the order
+ * may set it, and only from `accepted` — arriving before accepting is not a
+ * thing, and re-sending after pickup must not walk the stage backwards.
+ */
+async function markArrivedAtStore(pickerId: string, orderId: string): Promise<OrderStatusResultDto> {
+  const userId = new mongoose.Types.ObjectId(pickerId);
+  const arrivedAt = new Date();
+
+  const updated = await Order.findOneAndUpdate(
+    { _id: orderId, pickerId: userId, riderStage: 'accepted' },
+    {
+      $set: { riderStage: 'at_store', arrivedAtStoreAt: arrivedAt },
+      $push: {
+        timeline: { status: 'rider_at_store', timestamp: arrivedAt, actor: 'rider', note: 'Rider arrived at the darkstore' },
+      },
+    },
+    { new: true },
+  );
+
+  if (!updated) {
+    // Either not this rider's order, or it has already moved past `accepted`.
+    const current = await Order.findById(orderId).select('pickerId riderStage updatedAt status').lean() as any;
+    if (!current) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+    if (String(current.pickerId || '') !== pickerId) {
+      throw new AppError('This order is not assigned to you.', 403, 'NOT_ASSIGNED_TO_RIDER');
+    }
+    if (current.riderStage === 'at_store') {
+      // Idempotent replay of the Arrived tap.
+      return { id: orderId, riderStage: 'at_store', status: current.status, updatedAt: new Date(current.updatedAt).toISOString() };
+    }
+    throw AppError.conflict('Order is not in a state where arrival can be marked.', 'INVALID_TRANSITION');
+  }
+
+  // Tell the darkstore (HSD) and the customer apps that the rider is waiting.
+  emitOrderStatus(orderId, {
+    status: updated.status,
+    riderStage: 'at_store',
+    orderNumber: updated.orderNumber,
+    arrivedAtStoreAt: arrivedAt.toISOString(),
+  });
+  emitToHubRiders(String(updated.offerHubKey || ''), 'order:rider_at_store', {
+    orderId,
+    orderNumber: updated.orderNumber,
+    riderId: pickerId,
+  });
+
+  return {
+    id: orderId,
+    riderStage: 'at_store',
+    status: updated.status,
+    updatedAt: new Date(updated.updatedAt).toISOString(),
+  };
 }
 
 /**
@@ -385,11 +526,30 @@ export async function updateOrderStatus(
  * is what makes it safe under contention: exactly one of two concurrent riders
  * matches, and the loser gets `409 ORDER_ALREADY_ASSIGNED`.
  */
+const MAX_CONCURRENT_ORDERS = Math.max(
+  1,
+  Number(process.env.RIDER_MAX_CONCURRENT_ORDERS || 3),
+);
+
 async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStatusResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
 
   const user = (await PickerUser.findById(pickerId).select('isOnline status currentLocationId').lean()) as any;
   if (!user?.isOnline) throw new AppError('Go online before accepting orders.', 403, 'RIDER_OFFLINE');
+
+  // A rider may hold several orders at once, but not without limit — an
+  // unbounded queue means orders sit with someone who cannot deliver them.
+  const held = await Order.countDocuments({
+    pickerId: userId,
+    riderStage: { $in: ['accepted', 'at_store', 'picked_up'] },
+  });
+  if (held >= MAX_CONCURRENT_ORDERS) {
+    throw new AppError(
+      `You are already carrying ${held} orders. Finish one before accepting another.`,
+      409,
+      'RIDER_AT_CAPACITY',
+    );
+  }
 
   const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey distanceKm deliveryAddress').lean();
   if (!existing) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
@@ -445,6 +605,23 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   if (!claimed) throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
 
   await PickerUser.updateOne({ _id: userId }, { $set: { activeOrderId: String(claimed._id) } });
+
+  // Every other rider at the hub was shown this offer, so withdraw it now —
+  // otherwise they keep a dead card on screen until its timer runs out and tap
+  // Accept straight into a 409. Fire-and-forget: the claim is already committed.
+  void (async () => {
+    const hub = String((existing as any).offerHubKey || orderHub);
+    const others = (await PickerUser.find({
+      status: 'ACTIVE',
+      isOnline: true,
+      _id: { $ne: userId },
+      $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
+    })
+      .select('_id')
+      .lean()) as Array<{ _id: unknown }>;
+    await withdrawOffer(hub, orderId, pickerId, others.map((o) => String(o._id)));
+  })();
+
   void fulfillment.notifyRiderAccepted(claimed);
 
   return {

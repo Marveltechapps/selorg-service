@@ -99,7 +99,7 @@ function toPickerShape(p: any) {
 
 export async function listPickerApprovals(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const pickers = await PickerUser.find({ status: { $in: ['PENDING', 'ACTIVE', 'REJECTED', 'SUSPENDED', 'UNDER_REVIEW', 'DOCS_REQUIRED'] } })
+    const pickers = await PickerUser.find({ status: { $in: ['PENDING', 'ACTIVE', 'REJECTED', 'SUSPENDED', 'UNDER_REVIEW', 'DOCS_REQUIRED'] }, workforceRole: { $ne: 'rider' } })
       .sort({ createdAt: -1 })
       .limit(200)
       .lean();

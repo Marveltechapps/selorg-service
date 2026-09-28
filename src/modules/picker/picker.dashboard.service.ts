@@ -55,23 +55,19 @@ async function liveOnlineMinutes(user: { isOnline?: boolean; onlineSince?: Date 
   return Math.max(0, Math.round((Date.now() - start.getTime()) / 60000));
 }
 
+/**
+ * Home's "N new orders available" badge. It deliberately reuses the Live Orders
+ * feed's own filter (`availableOrdersFilter`) so the badge can never count an
+ * offer the Orders screen would hide — notably expired ones, which this used to
+ * include because it had its own hand-rolled copy of the query.
+ */
 async function countAvailableOrders(pickerId: string): Promise<number> {
   const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode').lean()) as any;
   if (!user?.isOnline) return 0;
   const { normalizeRiderHubKey } = await import('./picker.hub');
-  const { DEFAULT_HUB_KEY } = await import('../orders/fulfillment.service');
+  const { availableOrdersFilter } = await import('./picker.order.service');
   const riderHubKey = await normalizeRiderHubKey(pickerId, user.currentLocationId);
-  const hubClause: Record<string, unknown>[] = [{ offerHubKey: riderHubKey }];
-  if (riderHubKey === DEFAULT_HUB_KEY) {
-    hubClause.push({ offerHubKey: null }, { offerHubKey: { $exists: false } });
-  }
-  return Order.countDocuments({
-    pickerId: null,
-    riderStage: 'offered',
-    status: { $in: ['confirmed', 'getting-packed'] },
-    deliveryType: user.deliveryMode === 'bulk' ? 'bulk' : 'standard',
-    $or: hubClause,
-  });
+  return Order.countDocuments(availableOrdersFilter(riderHubKey, user.deliveryMode));
 }
 
 // ─── API 24 ───────────────────────────────────────────────────────────────────
@@ -98,7 +94,7 @@ export async function getTodayDashboard(pickerId: string, date?: string) {
     onlineHoursInRange(pickerId, from, to, liveMinutes),
     PickerShiftAssignment.countDocuments({ userId, status: 'COMPLETED', completedAt: { $gte: from, $lte: to } }),
     countAvailableOrders(pickerId),
-    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'picked_up'] } }).select('_id').lean(),
+    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'at_store', 'picked_up'] } }).select('_id').lean(),
     PickerBulkBatch.findOne({ pickerId: userId, status: { $in: ['assigned', 'loading', 'ready', 'dispatched', 'in_transit'] } })
       .select('batchId').lean(),
     getActiveAssignment(pickerId),

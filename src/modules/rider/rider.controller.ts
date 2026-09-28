@@ -5,6 +5,7 @@ import * as riderService from './rider.service';
 import * as dispatchService from './dispatch.service';
 import * as shiftService from './shift.service';
 import { Compliance, Contract, Training, Vehicle, MaintenanceTask, RiderDashboardNotification, RiderHR } from './rider.models';
+import { PickerUser } from '../picker/picker.models';
 import { listActiveRiderPositions } from '../../services/realtime.service';
 
 const CACHE_TTL = 30; // seconds
@@ -90,6 +91,14 @@ export async function getRiderDistribution(req: Request, res: Response, next: Ne
 }
 
 // ─── Dispatch ─────────────────────────────────────────────────────────────────
+
+export async function listLiveOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { tab, search, page, limit } = req.query as Record<string, string>;
+    const result = await dispatchService.listLiveOrders({ tab, search, page: parseInt(page) || 1, limit: parseInt(limit) || 100 });
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
 
 export async function listUnassignedOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -679,13 +688,24 @@ export async function getDashboardCounts(req: Request, res: Response, next: Next
 export async function getFleetSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const summary = await cached('fleet:summary', async () => {
-      const [total, active, maintenance, inactive] = await Promise.all([
+      const [total, active, maintenance, inactive, onlineCount, totalRiders] = await Promise.all([
         Vehicle.countDocuments({}),
         Vehicle.countDocuments({ status: 'active' }),
         Vehicle.countDocuments({ status: 'maintenance' }),
         Vehicle.countDocuments({ status: 'inactive' }),
+        PickerUser.countDocuments({ workforceRole: 'rider', isOnline: true }),
+        PickerUser.countDocuments({ workforceRole: 'rider', status: { $in: ['ACTIVE', 'active'] } }),
       ]);
-      return { total, active, maintenance, inactive };
+      return {
+        total, active, maintenance, inactive,
+        online: onlineCount,
+        onDelivery: 0,
+        available: onlineCount,
+        delayed: 0,
+        unassignedOrders: 0,
+        onTimePercent: '—',
+        totalRiders,
+      };
     });
     res.json(ResponseFormatter.success(summary));
   } catch (err) { next(err); }

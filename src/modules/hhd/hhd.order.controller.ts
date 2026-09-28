@@ -27,6 +27,7 @@ import { assertOrderTransition, isValidOrderStatus } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
 import { claimHhdOrder, listAvailableHhdOrders } from './hhd.claim';
+import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 
 const ACTIVE_CURRENT_STATUSES: OrderStatus[] = [
   ORDER_STATUS.PENDING,
@@ -680,6 +681,11 @@ export async function updateAssignOrderStatus(
           status: targetStatus,
           completedAt,
         });
+
+        // Mirror onto the customer order so the rider and the customer apps see
+        // picking/packing progress. The emit above carries no hubKey/pickerId,
+        // so on its own it reaches no rider socket.
+        void syncHsdStatusToOrder(orderId, targetStatus);
 
         return {
           body: {
