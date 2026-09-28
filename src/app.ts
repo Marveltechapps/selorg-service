@@ -19,6 +19,7 @@ import { swaggerSpec } from './config/swagger';
 import { logger } from './utils/logger';
 import { ResponseFormatter } from './utils/response';
 import { apiEnvelopeMiddleware, errorHandlerMiddleware, notFoundMiddleware } from './middleware/error.middleware';
+import { authenticateAdmin } from './middleware/auth.middleware';
 import { getConnectionPoolHealth } from './database/mongoose';
 
 import authRoutes from './modules/auth/auth.routes';
@@ -53,6 +54,7 @@ import hhdRoutes from './modules/hhd/hhd.routes';
 import logisticsRoutes from './modules/logistics/logistics.routes';
 import bootstrapRoutes from './modules/bootstrap/bootstrap.routes';
 import deliveryRoutes from './modules/delivery/delivery.routes';
+import { stallAppRouter } from './modules/delivery-stalls/ops.routes';
 import locationsRoutes from './modules/locations/locations.routes';
 import collectionsRoutes, { adminRouter as collectionsAdminRoutes } from './modules/collections/collections.routes';
 import pagesRoutes, { adminRouter as pagesAdminRoutes } from './modules/pages/pages.routes';
@@ -205,6 +207,7 @@ export function createApp() {
   app.use('/api/v1/customer/support', supportRoutes);
   app.use('/api/v1/support', publicSupportRoutes);
   app.use('/api/v1/admin', adminRoutes);
+  app.use('/api/v1/stall-app', authenticateAdmin, stallAppRouter);
   app.use('/api/v1/rider', riderRoutes);
   app.use('/api/v1/picker', pickerRoutes);
   app.use('/api/v1/admin/picker', pickerAdminRouter);

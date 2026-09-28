@@ -70,9 +70,6 @@ export async function protect(req: Request, res: Response, next: NextFunction): 
     if (user.isActive === false) {
       return next(new AppError('User account is inactive', 403, 'USER_INACTIVE'));
     }
-    if (user.isActive === false) {
-      return next(new AppError('Account is inactive', 403, 'ACCESS_DENIED'));
-    }
 
     // Session binding: after logout sessionToken is null → prior JWTs rejected.
     if (!user.sessionToken || !decoded.sid || decoded.sid !== user.sessionToken) {

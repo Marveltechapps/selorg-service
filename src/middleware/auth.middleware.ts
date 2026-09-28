@@ -83,11 +83,22 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    // Shared JWT_SECRET: reject workforce/picker tokens on admin routes.
+    // Shared JWT_SECRET: reject workforce/picker AND customer-storefront tokens on admin routes.
     const typ = String(decoded.typ || decoded.tokenType || '').toLowerCase();
     const claimRole = String(decoded.role || decoded.roleId || '').toLowerCase();
     if (typ === 'picker' || claimRole === 'picker' || claimRole === 'workforce_picker' || (decoded.sid && !decoded.email)) {
       sendAuthError(res, req, 403, 'AUTH_WRONG_AUDIENCE', 'Picker tokens cannot access admin APIs.');
+      return;
+    }
+    const isCustomerShaped =
+      !decoded.email &&
+      !claimRole &&
+      !!(decoded.sub || decoded.phoneNumber) &&
+      !decoded.userId &&
+      !decoded.id;
+    if (isCustomerShaped || typ === 'customer' || claimRole === 'customer') {
+      logger.warn('Rejected customer token at admin auth', { requestId: req.id, path: req.path });
+      sendAuthError(res, req, 403, 'AUTH_WRONG_AUDIENCE', 'Customer tokens cannot access admin APIs.');
       return;
     }
 

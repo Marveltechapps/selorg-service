@@ -7,7 +7,9 @@ import { EVENT_TYPES } from '../events/eventTypes';
 import { getCustomerJwtSecret } from '../utils/auth';
 import { PICKER_JWT_SECRET, PICKER_TOKEN_AUDIENCE } from '../modules/picker/picker.auth.service';
 import { DEFAULT_HUB_KEY } from '../modules/orders/fulfillment.service';
+import mongoose from 'mongoose';
 import { isAllowedOrigin } from '../config/cors';
+import { Order } from '../modules/orders/order.model';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
 
@@ -57,6 +59,12 @@ function riderRoom(pickerId: string): string {
 
 function orderRoom(orderId: string): string {
   return `order:${orderId}`;
+}
+
+async function customerOwnsOrder(userId: string, orderId: string): Promise<boolean> {
+  if (!mongoose.isValidObjectId(orderId) || !mongoose.isValidObjectId(userId)) return false;
+  const doc = await Order.exists({ _id: orderId, userId });
+  return Boolean(doc);
 }
 
 function corsOriginCheck(origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) {
@@ -247,8 +255,20 @@ export function initOrderRealtime(httpServer: HttpServer): void {
 
   attachAuth(customerIo, authCustomer, (socket, data) => {
     socket.join(customerRoom(data.userId));
-    socket.on('subscribe:order', (orderId: string) => {
-      if (orderId) socket.join(orderRoom(String(orderId)));
+    socket.on('subscribe:order', (orderId: unknown) => {
+      const id = String(orderId || '').trim();
+      if (!id) return;
+      void customerOwnsOrder(data.userId, id)
+        .then((owns) => {
+          if (owns) socket.join(orderRoom(id));
+        })
+        .catch((err) => {
+          logger.warn('[realtime] subscribe:order rejected', { err });
+        });
+    });
+    socket.on('unsubscribe:order', (orderId: unknown) => {
+      const id = String(orderId || '').trim();
+      if (id) socket.leave(orderRoom(id));
     });
   });
 
@@ -268,5 +288,53 @@ export const orderRealtime = {
   },
   notifyCustomer(userId: string | null | undefined, event: string, payload: OrderEventPayload): void {
     emitToCustomer(userId, event, payload);
+  },
+  publishInboxNotification(
+    userId: string | null | undefined,
+    doc: {
+      _id?: unknown;
+      title?: string;
+      body?: string;
+      read?: boolean;
+      category?: string;
+      data?: Record<string, unknown>;
+      createdAt?: Date | string;
+      deliveryStatus?: string;
+    },
+  ): void {
+    if (!customerIo || !userId || !doc?._id) return;
+    const createdAt =
+      doc.createdAt instanceof Date
+        ? doc.createdAt.toISOString()
+        : doc.createdAt || new Date().toISOString();
+    customerIo.to(customerRoom(String(userId))).emit('notification:created', {
+      id: String(doc._id),
+      title: doc.title || '',
+      body: doc.body || '',
+      read: Boolean(doc.read),
+      category: doc.category || 'system',
+      data: doc.data || {},
+      createdAt,
+      deliveryStatus: doc.deliveryStatus,
+    });
+  },
+  emitRiderGps(input: {
+    orderId: string;
+    userId?: string | null;
+    latitude: number;
+    longitude: number;
+    heading?: number | null;
+  }): void {
+    if (!customerIo || !input.orderId) return;
+    const body = {
+      event: 'rider:location',
+      orderId: input.orderId,
+      latitude: input.latitude,
+      longitude: input.longitude,
+      heading: input.heading ?? null,
+      at: new Date().toISOString(),
+    };
+    customerIo.to(orderRoom(input.orderId)).emit('rider:location', body);
+    if (input.userId) customerIo.to(customerRoom(String(input.userId))).emit('rider:location', body);
   },
 };

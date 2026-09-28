@@ -66,8 +66,15 @@ export function adminList(filter: AdminCouponFilter, skip: number, limit: number
   ]);
 }
 
+/** Dashboard pause/activate sends the coupon code; ObjectId still works for direct admin calls. */
+function couponLookup(idOrCode: string): { _id: string } | { code: string } {
+  const key = String(idOrCode || '').trim();
+  if (/^[a-fA-F0-9]{24}$/.test(key)) return { _id: key };
+  return { code: key.toUpperCase() };
+}
+
 export function findById(id: string) {
-  return PricingCoupon.findById(id).lean();
+  return PricingCoupon.findOne(couponLookup(id)).lean();
 }
 
 export function create(payload: Record<string, unknown>) {
@@ -75,11 +82,11 @@ export function create(payload: Record<string, unknown>) {
 }
 
 export function updateById(id: string, payload: Record<string, unknown>) {
-  return PricingCoupon.findByIdAndUpdate(id, payload, { new: true, runValidators: true }).lean();
+  return PricingCoupon.findOneAndUpdate(couponLookup(id), payload, { new: true, runValidators: true }).lean();
 }
 
 export function deleteById(id: string) {
-  return PricingCoupon.findByIdAndDelete(id);
+  return PricingCoupon.findOneAndDelete(couponLookup(id));
 }
 
 export async function stats() {

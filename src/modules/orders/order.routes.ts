@@ -6,13 +6,14 @@ import { cancelOrderSchema, createOrderSchema, listOrdersQuerySchema, rateOrderS
 import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
 import { ResponseFormatter } from '../../utils/response';
 import type { Request, Response, NextFunction } from 'express';
+import { rejectClientPriceEdits } from './order-pricing-guard';
 
 const router = Router();
 
 router.get('/active', authenticateCustomer, orderController.active);
 router.get('/', authenticateCustomer, validate(listOrdersQuerySchema, 'query'), orderController.list);
 router.get('/:id', authenticateCustomer, orderController.getDetail);
-router.post('/', authenticateCustomer, validate(createOrderSchema), orderController.create);
+router.post('/', authenticateCustomer, rejectClientPriceEdits, validate(createOrderSchema), orderController.create);
 router.post('/:id/cancel', authenticateCustomer, validate(cancelOrderSchema), orderController.cancel);
 router.get('/:id/can-cancel', authenticateCustomer, orderController.canCancel);
 router.get('/:id/status', authenticateCustomer, orderController.status);

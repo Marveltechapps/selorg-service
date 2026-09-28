@@ -317,7 +317,7 @@ export async function uploadDocument(req: Request, res: Response, next: NextFunc
 
 export async function uploadFile(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const stored = await appService.uploadGenericFile(requirePickerId(req), req.file, req.body?.purpose);
+    const stored = await appService.uploadGenericFile(requirePickerId(req), req.file, req.body);
     res.status(201).json(ResponseFormatter.success(stored));
   } catch (err) { next(err); }
 }
@@ -1233,7 +1233,9 @@ export async function callCustomer(req: Request, res: Response, next: NextFuncti
 
     // Fetch rider's own phone number.
     const { PickerUser } = await import('./picker.models');
-    const rider = await PickerUser.findById(pickerId).select('phone phoneIsPlaceholder').lean();
+    const rider = await PickerUser.findById(pickerId)
+      .select('phone phoneIsPlaceholder')
+      .lean<{ phone?: string; phoneIsPlaceholder?: boolean } | null>();
     if (!rider?.phone || rider.phoneIsPlaceholder) {
       res.status(422).json(ResponseFormatter.error('Rider phone number not registered', 422));
       return;

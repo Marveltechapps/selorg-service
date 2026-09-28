@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import * as ordersService from './orders.service';
+import { statusCodeOf } from './order-pricing-guard';
 import { Order } from './order.model';
 import type { CreateOrderInput, RateOrderInput, VerifyOrderOtpInput, UpdateOrderStatusInput } from './order.validation';
 import {
@@ -59,7 +60,8 @@ export async function create(req: Request, res: Response, next: NextFunction): P
     const order = await ordersService.createOrder(userId, req.body as CreateOrderInput);
     const err = errorOf(order);
     if (err) {
-      res.status(400).json(ResponseFormatter.error(err, 400));
+      const statusCode = statusCodeOf(order, 400);
+      res.status(statusCode).json(ResponseFormatter.error(err, statusCode));
       return;
     }
     if (idempotencyKey) {

@@ -14,6 +14,7 @@ import { PickerLocationPing } from '../picker/picker.rider.models';
 import { notifyRiderAssigned, broadcastOfferToHub } from '../../services/riderAssignment.notifier';
 import { Notification, PushToken } from '../notifications/notifications.model';
 import { CATEGORIES } from '../notifications/notifications.constants';
+import { orderRealtime } from '../../realtime/orderRealtime';
 
 export const DEFAULT_HUB_KEY = 'DS-Adyar-01';
 
@@ -573,6 +574,8 @@ export async function completeHandover(input: {
         ? `Order ${claimed.orderNumber} ready at ${dispatchBay}`
         : `Order ${claimed.orderNumber} is ready for pickup`,
     );
+    const { tryFormBulkBatch } = await import('../delivery/bulk-detect.service');
+    await tryFormBulkBatch(claimed.offerHubKey || DEFAULT_HUB_KEY);
   });
 
   return {
@@ -630,7 +633,7 @@ export async function notifyCustomerOrderLifecycle(
 
   const dedupeKey = `order:${orderId}:${status}:${_opts?.note || 'default'}`;
   try {
-    await Notification.create({
+    const created = await Notification.create({
       userId: new mongoose.Types.ObjectId(userId),
       title: copy.title,
       body: copy.body,
@@ -640,6 +643,7 @@ export async function notifyCustomerOrderLifecycle(
       dedupeKey,
       deliveryStatus: 'pending',
     });
+    orderRealtime.publishInboxNotification(userId, created);
   } catch (err) {
     const code = (err as { code?: number })?.code;
     if (code !== 11000) {
@@ -824,6 +828,37 @@ export async function attachTrackingDetails(
   }
 
   return formatted;
+}
+
+/** Push the latest rider fix to the customer watching this order. */
+export async function broadcastRiderGps(
+  pickerId: string,
+  latitude: number,
+  longitude: number,
+  orderId?: string | null,
+  heading?: number | null,
+): Promise<void> {
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+  let id = orderId && mongoose.isValidObjectId(orderId) ? String(orderId) : '';
+  let userId: string | null = null;
+  if (id) {
+    const order = await Order.findById(id).select('userId status').lean();
+    if (!order || order.status === 'delivered' || order.status === 'cancelled') return;
+    userId = order.userId ? String(order.userId) : null;
+  } else if (mongoose.isValidObjectId(pickerId)) {
+    const order = await Order.findOne({
+      pickerId: new mongoose.Types.ObjectId(pickerId),
+      status: { $in: ['confirmed', 'getting-packed', 'on-the-way', 'arrived'] },
+    })
+      .sort({ updatedAt: -1 })
+      .select('_id userId')
+      .lean();
+    if (!order) return;
+    id = String(order._id);
+    userId = order.userId ? String(order.userId) : null;
+  }
+  if (!id) return;
+  orderRealtime.emitRiderGps({ orderId: id, userId, latitude, longitude, heading });
 }
 
 export async function notifyRiderAccepted(order: IOrder): Promise<void> {
