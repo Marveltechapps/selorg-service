@@ -196,6 +196,8 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
           role: dashboardRole,
           assignedStores: input.assignedStores || [],
           primaryStoreId: input.primaryStoreId || '',
+          // The login row's own copy of the location, used to build the JWT scope at login.
+          hubKey: input.primaryStoreId || input.assignedStores?.[0] || '',
         },
         { upsert: true },
       );
@@ -326,7 +328,13 @@ export async function updateUser(id: string, input: UpdateUserInput) {
     try {
       await repo.upsertDashboardLogin(
         user.email,
-        { name: user.name, role: dashboardRole, assignedStores: user.assignedStores || [], primaryStoreId: user.primaryStoreId || '' },
+        {
+          name: user.name,
+          role: dashboardRole,
+          assignedStores: user.assignedStores || [],
+          primaryStoreId: user.primaryStoreId || '',
+          hubKey: user.primaryStoreId || user.assignedStores?.[0] || '',
+        },
         { upsert: false },
       );
     } catch (err) {

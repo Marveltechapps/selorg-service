@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { PickerUser, PickerShift, PickerShiftAssignment, PickerWorkLocation, PickerActionLog } from './picker.models';
+import { PickerOnboardingApplication } from './picker.rider.models';
 import { Order } from '../orders/order.model';
 import { PickerBulkBatch } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
@@ -365,8 +366,16 @@ export async function startShift(
 
   const user = (await PickerUser.findById(pickerId).select('status currentLocationId').lean()) as any;
   if (!user) throw AppError.notFound('Picker');
-  if (String(user.status).toUpperCase() !== 'ACTIVE') {
+  const userStatus = String(user.status).toUpperCase();
+  if (userStatus !== 'ACTIVE' && userStatus !== 'PENDING') {
     throw new AppError('Complete your onboarding before going online.', 403, 'ONBOARDING_INCOMPLETE');
+  }
+  // PENDING riders are allowed only if their onboarding application has been submitted (under_review or approved)
+  if (userStatus === 'PENDING') {
+    const app = await PickerOnboardingApplication.findOne({ pickerId: userId }).lean() as any;
+    if (!app || app.status === 'draft') {
+      throw new AppError('Complete your onboarding before going online.', 403, 'ONBOARDING_INCOMPLETE');
+    }
   }
 
   const alreadyStarted = await PickerShiftAssignment.findOne({ userId, status: 'STARTED' }).populate('shiftId');
@@ -476,7 +485,7 @@ export async function endShift(
   if (!assignment) throw new AppError('This shift has not been started.', 404, 'SHIFT_NOT_STARTED');
 
   const [openOrder, openBatch] = await Promise.all([
-    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'picked_up'] } }).select('_id orderNumber').lean(),
+    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'at_store', 'picked_up'] } }).select('_id orderNumber').lean(),
     PickerBulkBatch.findOne({ pickerId: userId, status: { $in: ['loading', 'ready', 'dispatched', 'in_transit'] } })
       .select('batchId').lean(),
   ]);
@@ -581,8 +590,15 @@ export async function goOnline(
     .select('status isOnline onlineSince activeShiftId currentLocationId')
     .lean()) as any;
   if (!user) throw AppError.notFound('Picker');
-  if (String(user.status).toUpperCase() !== 'ACTIVE') {
+  const goOnlineStatus = String(user.status).toUpperCase();
+  if (goOnlineStatus !== 'ACTIVE' && goOnlineStatus !== 'PENDING') {
     throw new AppError('Complete your onboarding before going online.', 403, 'ONBOARDING_INCOMPLETE');
+  }
+  if (goOnlineStatus === 'PENDING') {
+    const app = await PickerOnboardingApplication.findOne({ pickerId: userId }).lean() as any;
+    if (!app || app.status === 'draft') {
+      throw new AppError('Complete your onboarding before going online.', 403, 'ONBOARDING_INCOMPLETE');
+    }
   }
 
   // Already online — idempotent success (HomeScreen re-taps / reconnect).
@@ -648,7 +664,7 @@ export async function goOffline(
   }
 
   const [openOrder, openBatch] = await Promise.all([
-    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'picked_up'] } })
+    Order.findOne({ pickerId: userId, riderStage: { $in: ['accepted', 'at_store', 'picked_up'] } })
       .select('_id orderNumber')
       .lean(),
     PickerBulkBatch.findOne({

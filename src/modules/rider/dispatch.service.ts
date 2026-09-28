@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import { Rider, AutoAssignRule, Cluster } from './rider.models';
+import { PickerUser, PickerWorkLocation } from '../picker/picker.models';
 import { logger } from '../../utils/logger';
+import { notifyDispatchRiderAssigned } from '../../services/riderAssignment.notifier';
 
 // Shared Order model (warehouse orders)
 const WarehouseOrderModel = mongoose.models.WarehouseOrder || (() => {
@@ -118,6 +120,74 @@ function scoreRider(rider: Record<string, unknown>, order: Record<string, unknow
 
 // ─── Exported Service Functions ───────────────────────────────────────────────
 
+const DELIVERY_STATUS_MAP: Record<string, string> = {
+  pending: 'Pending', new: 'Pending', processing: 'Pending',
+  assigned: 'Assigned',
+  picking: 'Picked up', picked: 'Picked up', packed: 'Picked up', ready_for_dispatch: 'Picked up',
+  out_for_delivery: 'Out for delivery', in_transit: 'Out for delivery', ASSIGNED: 'Assigned', PICKED: 'Picked up',
+  delivered: 'Delivered', completed: 'Delivered',
+  failed: 'Exception', exception: 'Exception', cancelled: 'Exception',
+};
+
+export async function listLiveOrders(filters: { tab?: string; search?: string; page?: number; limit?: number } = {}) {
+  const { tab = 'All', search, page = 1, limit = 100 } = filters;
+
+  const LIVE_STATUSES = ['pending', 'new', 'processing', 'assigned', 'picking', 'picked', 'packed',
+    'ready_for_dispatch', 'out_for_delivery', 'in_transit', 'delivered', 'completed', 'failed', 'exception',
+    'ASSIGNED', 'PICKED', 'cancelled'];
+
+  const query: Record<string, unknown> = { status: { $in: LIVE_STATUSES } };
+  if (search) {
+    query.$or = [
+      { id: { $regex: search, $options: 'i' } },
+      { order_id: { $regex: search, $options: 'i' } },
+      { customerName: { $regex: search, $options: 'i' } },
+      { customer_name: { $regex: search, $options: 'i' } },
+    ];
+  }
+
+  const rawOrders = (await WarehouseOrderModel.find(query).sort({ createdAt: -1 }).limit(500).lean()) as Record<string, unknown>[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let orders: any[] = rawOrders.map((raw) => {
+    const o = normalizeOrder(raw);
+    const statusKey = String(raw.status ?? '');
+    const displayStatus = DELIVERY_STATUS_MAP[statusKey] ?? 'Pending';
+    const assignedAt = raw.assignedAt ?? raw.assigned_at ?? null;
+    const eta = raw.estimatedDeliveryTime ?? raw.eta ?? null;
+    return {
+      id: o.id,
+      customerName: o.customerName,
+      riderId: o.riderId ?? null,
+      riderName: raw.riderName ?? raw.rider_name ?? null,
+      store: String(raw.store ?? raw.darkstoreId ?? raw.store_id ?? o.pickupLocation ?? '—'),
+      zone: String(o.zone ?? '—'),
+      assignedAt: assignedAt ? new Date(assignedAt as string).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—',
+      eta: eta ? new Date(eta as string).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—',
+      status: displayStatus,
+      rawStatus: statusKey,
+    };
+  }).filter((o) => o.id);
+
+  if (tab !== 'All') {
+    orders = orders.filter((o) => o.status === tab);
+  }
+
+  const counts = { Active: 0, Assigned: 0, 'Picked up': 0, 'Out for delivery': 0, Delivered: 0, Exception: 0 };
+  rawOrders.forEach((raw) => {
+    const s = DELIVERY_STATUS_MAP[String(raw.status ?? '')] ?? 'Pending';
+    if (s === 'Assigned') counts.Assigned++;
+    else if (s === 'Picked up') counts['Picked up']++;
+    else if (s === 'Out for delivery') counts['Out for delivery']++;
+    else if (s === 'Delivered') counts.Delivered++;
+    else if (s === 'Exception') counts.Exception++;
+    if (s !== 'Delivered') counts.Active++;
+  });
+
+  const total = orders.length;
+  const skip = (page - 1) * limit;
+  return { orders: orders.slice(skip, skip + limit), total, counts, page, limit };
+}
+
 export async function listUnassignedOrders(filters: { priority?: string; zone?: string; search?: string; sortBy?: string; sortOrder?: string; page?: number; limit?: number } = {}) {
   const { priority = 'all', zone, search, sortBy = 'priority', sortOrder = 'asc', page = 1, limit = 50 } = filters;
 
@@ -203,11 +273,58 @@ export async function getMapRiders(filters: { status?: string; zone?: string } =
   const query: Record<string, unknown> = {};
   if (filters.status) query.status = filters.status;
   if (filters.zone) query.zone = filters.zone;
-  const riders = (await Rider.find(query).lean()) as Record<string, unknown>[];
+
+  // Legacy Rider model
+  const legacyRiders = (await Rider.find(query).lean()) as Record<string, unknown>[];
   const counts: Record<string, number> = {};
-  riders.forEach((r) => { counts[r.status as string] = (counts[r.status as string] || 0) + 1; });
+  legacyRiders.forEach((r) => { counts[r.status as string] = (counts[r.status as string] || 0) + 1; });
+
+  // Picker-flow riders (PickerUser with isOnline: true)
+  const pickerQuery: Record<string, unknown> = { workforceRole: 'rider', isOnline: true };
+  if (filters.zone) pickerQuery.zone = filters.zone;
+  const pickerRiders = (await PickerUser.find(pickerQuery)
+    .select('_id name phone vehicleType vehicleRegistrationNumber gpsLocation isOnline onlineSince currentLocationId activeOrderId zone ratingSum ratingCount')
+    .lean()) as Record<string, unknown>[];
+
+  // Batch-lookup hub names from warehouseKey
+  const hubKeys = [...new Set(pickerRiders.map((p: any) => p.currentLocationId).filter(Boolean))];
+  const hubDocs = hubKeys.length
+    ? await PickerWorkLocation.find({ warehouseKey: { $in: hubKeys } }).select('warehouseKey name').lean()
+    : [];
+  const hubNameMap: Record<string, string> = Object.fromEntries(
+    (hubDocs as any[]).map((h) => [h.warehouseKey, h.name])
+  );
+
+  const pickerMapped = pickerRiders.map((p: any) => {
+    const hubName = p.currentLocationId ? (hubNameMap[p.currentLocationId] ?? p.currentLocationId) : '—';
+    return {
+      id: String(p._id),
+      name: p.name ?? 'Rider',
+      status: 'online',
+      location: p.gpsLocation ? { lat: p.gpsLocation.lat, lng: p.gpsLocation.lng } : null,
+      zone: hubName,
+      capacity: { currentLoad: 0, maxLoad: 3 },
+      hub: hubName,
+      currentOrder: p.activeOrderId ? String(p.activeOrderId) : '—',
+      eta: '—',
+      vehicle: p.vehicleType
+        ? (p.vehicleRegistrationNumber ? `${p.vehicleType} · ${p.vehicleRegistrationNumber}` : p.vehicleType)
+        : '—',
+      rating: p.ratingCount >= 5
+        ? String(Math.round((p.ratingSum / p.ratingCount) * 10) / 10)
+        : '—',
+      phone: p.phone ?? '—',
+    };
+  });
+  counts.online = (counts.online || 0) + pickerRiders.length;
+
+  const legacyMapped = legacyRiders
+    .filter((r) => isValidCoord((r.location as { lat: number; lng: number } | null)?.lat, (r.location as { lat: number; lng: number } | null)?.lng))
+    .map((r) => ({ id: r.id, name: r.name, status: r.status, location: r.location, zone: r.zone, capacity: r.capacity }));
+
   return {
-    riders: riders.filter((r) => isValidCoord((r.location as { lat: number; lng: number } | null)?.lat, (r.location as { lat: number; lng: number } | null)?.lng)).map((r) => ({ id: r.id, name: r.name, status: r.status, location: r.location, zone: r.zone, capacity: r.capacity })),
+    // Include all online picker riders; map component shows pin only when location is valid
+    riders: [...legacyMapped, ...pickerMapped],
     statusCounts: { online: counts.online || 0, busy: counts.busy || 0, idle: counts.idle || 0, offline: counts.offline || 0 },
   };
 }
@@ -279,6 +396,15 @@ export async function assignOrder(orderId: string, riderId: string, overrideSla 
   rider.capacity.currentLoad += 1;
 
   await Promise.all([orderDoc.save(), rider.save()]);
+
+  // Socket + FCM to the rider's app account. Fire-and-forget: a notification
+  // failure must not undo an assignment that is already persisted.
+  void notifyDispatchRiderAssigned(rider.id, orderId, {
+    orderNum: String((orderDoc as Record<string, unknown>).orderNumber ?? orderId),
+    deliver: String((orderDoc as Record<string, unknown>).deliveryAddress ?? ''),
+    time: '15',
+  });
+
   return { orderId, riderId: rider.id, riderName: rider.name, status: 'assigned', etaMinutes: 15, assignedAt: new Date() };
 }
 

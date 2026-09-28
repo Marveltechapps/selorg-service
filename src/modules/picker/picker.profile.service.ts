@@ -4,6 +4,7 @@ import {
   PICKER_DOCUMENT_TYPES, PICKER_TWO_SIDED_DOCUMENT_TYPES, deriveDeliveryMode,
   type PickerDocumentType,
 } from './picker.models';
+import { DarkStore } from '../store/dark-store.model';
 import {
   PickerOnboardingApplication, PickerKitAcknowledgement, KIT_ITEMS,
   ONBOARDING_STEP_KEYS, ONBOARDING_STEP_LABELS, type OnboardingStepKey,
@@ -133,7 +134,7 @@ export async function getRiderProfile(pickerId: string): Promise<RiderProfileDto
 export async function updateRiderProfile(
   pickerId: string,
   input: {
-    name?: string; email?: string; photoUrl?: string; vehicleType?: string;
+    name?: string; email?: string; phone?: string; photoUrl?: string; vehicleType?: string;
     vehicleRegistrationNumber?: string; hubId?: string; age?: number;
     gender?: string; upiId?: string; upiName?: string; locationType?: string;
   },
@@ -142,6 +143,7 @@ export async function updateRiderProfile(
 
   if (input.name !== undefined) updates.name = input.name;
   if (input.email !== undefined) updates.email = input.email;
+  if (input.phone !== undefined) updates.phone = input.phone;
   if (input.photoUrl !== undefined) updates.photoUri = input.photoUrl;
   if (input.age !== undefined) updates.age = input.age;
   if (input.gender !== undefined) updates.gender = String(input.gender).trim().toLowerCase();
@@ -240,32 +242,96 @@ const DEFAULT_DARKSTORES: Array<{
   },
 ];
 
-/** Bootstraps Bangalore darkstores when the collection is empty (local/dev), and always ensures Adyar. */
+/**
+ * Bootstraps Bangalore darkstores only in non-production environments when the
+ * collection is empty, and always ensures the Adyar operational hub exists.
+ */
 async function ensureDefaultHubs(): Promise<void> {
-  const count = await PickerWorkLocation.countDocuments();
-  if (count === 0) {
-    await PickerWorkLocation.insertMany(DEFAULT_DARKSTORES, { ordered: false }).catch(() => undefined);
+  if (process.env.NODE_ENV !== 'production') {
+    const count = await PickerWorkLocation.countDocuments();
+    if (count === 0) {
+      await PickerWorkLocation.insertMany(DEFAULT_DARKSTORES, { ordered: false }).catch(() => undefined);
+    }
   }
   await ensureOperationalHubs();
 }
 
 /**
- * Active hubs, sorted by proximity when the caller supplies coordinates.
- * Distance is Haversine in application code (hub count is small). `geo` is
- * also indexed 2dsphere for any future `$near` queries.
+ * Syncs admin-managed darkstores (DarkStore collection, dark_stores) into
+ * PickerWorkLocation so downstream routing (resolveWarehouseKey, order assignment)
+ * continues to work unchanged. Uses the DarkStore ObjectId string as warehouseKey.
+ */
+async function syncAdminDarkstores(): Promise<void> {
+  const stores = await DarkStore.find({ isActive: true })
+    .select('_id name address location')
+    .lean();
+
+  for (const s of stores) {
+    const key = String(s._id);
+    const [lng, lat] = s.location?.coordinates ?? [];
+    const addrObj = s.address as { line1?: string; city?: string; state?: string } | undefined;
+    const addressStr = addrObj
+      ? [addrObj.line1, addrObj.city, addrObj.state].filter(Boolean).join(', ')
+      : null;
+    const update: Record<string, unknown> = {
+      name: s.name,
+      address: addressStr,
+      type: 'darkstore',
+      isActive: true,
+    };
+    if (lat != null && lng != null) {
+      update.coordinates = { latitude: lat, longitude: lng };
+      update.geo = { type: 'Point', coordinates: [lng, lat] };
+    }
+    await PickerWorkLocation.updateOne({ warehouseKey: key }, { $set: update }, { upsert: true });
+  }
+}
+
+/**
+ * Returns active hubs for the rider app.
+ * Sources: admin-managed darkstores (Store collection) only in production.
+ * Sorted by proximity when the caller supplies coordinates.
  */
 export async function listHubs(params: {
   type?: string; lat?: number; lng?: number; radiusKm?: number;
 }): Promise<HubDto[]> {
   await ensureDefaultHubs();
+  await syncAdminDarkstores();
 
-  const query: Record<string, unknown> = { isActive: true };
-  if (params.type) query.type = params.type;
+  // In production, return only admin-managed darkstores (Store collection).
+  // In dev/test, fall back to PickerWorkLocation seeds when no admin stores exist.
+  const adminDarkStores = await DarkStore.find({ isActive: true })
+    .select('_id name address location')
+    .lean();
 
-  const locations = (await PickerWorkLocation.find(query).lean()) as Array<{
+  let locations: Array<{
     warehouseKey: string; name: string; address?: string; type: 'warehouse' | 'darkstore';
     isActive: boolean; coordinates?: { latitude?: number; longitude?: number }; dispatchBays?: number;
   }>;
+
+  if (adminDarkStores.length > 0) {
+    // Use admin-configured darkstores (dark_stores collection) as the source of truth.
+    locations = adminDarkStores.map((s) => {
+      const [lng, lat] = s.location?.coordinates ?? [];
+      const addrObj = s.address as { line1?: string; city?: string; state?: string } | undefined;
+      const address = addrObj
+        ? [addrObj.line1, addrObj.city, addrObj.state].filter(Boolean).join(', ')
+        : undefined;
+      return {
+        warehouseKey: String(s._id),
+        name: s.name,
+        address,
+        type: 'darkstore' as const,
+        isActive: true,
+        coordinates: lat != null && lng != null ? { latitude: lat, longitude: lng } : undefined,
+      };
+    });
+  } else {
+    // No admin-managed darkstores — fall back to PickerWorkLocation (dev seeds).
+    const query: Record<string, unknown> = { isActive: true };
+    if (params.type) query.type = params.type;
+    locations = (await PickerWorkLocation.find(query).lean()) as typeof locations;
+  }
 
   const hasOrigin = params.lat != null && params.lng != null;
 
@@ -281,7 +347,6 @@ export async function listHubs(params: {
     return {
       id: loc.warehouseKey,
       name: loc.name,
-      // Picker app card fields (additive — Rider ignores unused keys)
       title: loc.name,
       sub: [distance, address].filter(Boolean).join(' · ') || loc.name,
       address,
@@ -298,8 +363,6 @@ export async function listHubs(params: {
 
   const radius = params.radiusKm ?? 25;
   return hubs
-    // Hubs without coordinates cannot be excluded by radius without hiding them
-    // entirely, so they are kept and sorted last.
     .filter((h) => h.distanceKm == null || h.distanceKm <= radius)
     .sort((a, b) => {
       if (a.distanceKm == null) return 1;
@@ -446,6 +509,36 @@ export async function listKycDocuments(pickerId: string): Promise<DocumentDto[]>
     .sort({ createdAt: -1 })
     .lean();
   return (docs as any[]).map(toDocumentDto);
+}
+
+export async function getKycStatus(pickerId: string): Promise<{
+  documents: DocumentDto[];
+  faceVerificationStatus: string;
+  vehicleCheckStatus: string;
+}> {
+  const oid = new mongoose.Types.ObjectId(pickerId);
+  const [docs, user, pickerApp] = await Promise.all([
+    PickerDocument.find({ userId: oid, supersededBy: null }).sort({ createdAt: -1 }).lean(),
+    PickerUser.findById(pickerId).select('faceVerificationStatus').lean() as Promise<any>,
+    PickerOnboardingApplication.findOne({ pickerId: oid }).select('vehicleCheckStatus faceVerificationStatus').lean() as Promise<any>,
+  ]);
+
+  // Face status: prefer PickerUser (set during onboarding selfie + admin override),
+  // fall back to PickerOnboardingApplication override if PickerUser hasn't been updated yet.
+  const userFaceStatus: string = user?.faceVerificationStatus ?? 'pending';
+  const appFaceStatus: string = pickerApp?.faceVerificationStatus ?? 'pending';
+  const VERIFIED = new Set(['verified', 'overridden_approved']);
+  const faceVerificationStatus = VERIFIED.has(userFaceStatus)
+    ? userFaceStatus
+    : VERIFIED.has(appFaceStatus)
+    ? appFaceStatus
+    : userFaceStatus;
+
+  return {
+    documents: (docs as any[]).map(toDocumentDto),
+    faceVerificationStatus,
+    vehicleCheckStatus: pickerApp?.vehicleCheckStatus ?? 'pending',
+  };
 }
 
 // ─── Kit acknowledgement (API 16) ─────────────────────────────────────────────

@@ -1,47 +1,54 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
-const DEFAULT_WAREHOUSE_KEY =
-  (process.env.DASHBOARD_WAREHOUSE_KEY && String(process.env.DASHBOARD_WAREHOUSE_KEY).trim()) ||
-  (process.env.DASHBOARD_HUB_KEY && String(process.env.DASHBOARD_HUB_KEY).trim()) ||
-  'chennai-hub';
+/**
+ * The warehouse a query is scoped to. Always supplied by `requireScope('warehouse')` via
+ * `req.locationKey`, which is one of three things:
+ *
+ *   - a key      → a location-scoped caller; match that warehouse exactly
+ *   - `null`     → a global caller (super admin) that named no warehouse; read across all
+ *   - `undefined` → the route is missing `requireScope`; a bug, and it throws
+ *
+ * That third case is the point. The previous DASHBOARD_WAREHOUSE_KEY → 'chennai-hub' fallback
+ * meant a token carrying no warehouse silently read a real warehouse's data, and
+ * `warehouseKeyMatch` additionally matched rows with no `warehouseKey` at all, exposing unkeyed
+ * legacy rows to whoever held the default. Unfiltered access is now reachable only by a caller
+ * the scope middleware has actually authorised for it.
+ */
+export type ScopedWarehouseKey = string | null | undefined;
+
+const MISSING_SCOPE = 'warehouseKey is missing — requireScope(\'warehouse\') is not mounted on this route.';
 
 export function normalizeWarehouseKey(warehouseKey?: string | null): string {
-  const k =
-    warehouseKey && typeof warehouseKey === 'string'
-      ? warehouseKey.trim()
-      : warehouseKey == null
-        ? ''
-        : String(warehouseKey).trim();
-  return k || DEFAULT_WAREHOUSE_KEY;
+  const k = String(warehouseKey ?? '').trim();
+  if (!k) throw new Error(MISSING_SCOPE);
+  return k;
 }
 
-export function warehouseKeyMatch(warehouseKey?: string | null): Record<string, unknown> {
-  const k = normalizeWarehouseKey(warehouseKey);
-  if (k === DEFAULT_WAREHOUSE_KEY) {
-    return {
-      $or: [
-        { warehouseKey: DEFAULT_WAREHOUSE_KEY },
-        { warehouseKey: { $exists: false } },
-        { warehouseKey: null },
-      ],
-    };
-  }
-  return { warehouseKey: k };
+/** Filter fragment for the scoped warehouse. `null` (global caller) yields no constraint. */
+export function warehouseKeyMatch(warehouseKey: ScopedWarehouseKey): Record<string, unknown> {
+  if (warehouseKey === null) return {};
+  return { warehouseKey: normalizeWarehouseKey(warehouseKey) };
 }
 
 export function mergeWarehouseFilter(
   baseFilter: Record<string, unknown>,
-  warehouseKey?: string | null,
+  warehouseKey: ScopedWarehouseKey,
 ): Record<string, unknown> {
-  const base =
-    baseFilter && typeof baseFilter === 'object' ? { ...baseFilter } : {};
-  if (Object.keys(base).length === 0) {
-    return warehouseKeyMatch(warehouseKey);
-  }
-  return { $and: [base, warehouseKeyMatch(warehouseKey)] };
+  const base = baseFilter && typeof baseFilter === 'object' ? { ...baseFilter } : {};
+  const scope = warehouseKeyMatch(warehouseKey);
+  if (Object.keys(scope).length === 0) return base;
+  if (Object.keys(base).length === 0) return scope;
+  return { $and: [base, scope] };
 }
 
-export function warehouseFieldsForCreate(warehouseKey?: string | null): { warehouseKey: string } {
+/**
+ * Fields stamped on every insert. Unlike a read, a write must name one warehouse — a global
+ * caller has to pick which warehouse the row belongs to, so `null` is an error here.
+ */
+export function warehouseFieldsForCreate(warehouseKey: ScopedWarehouseKey): { warehouseKey: string } {
+  if (warehouseKey === null) {
+    throw new Error('A warehouse must be selected before creating warehouse records.');
+  }
   return { warehouseKey: normalizeWarehouseKey(warehouseKey) };
 }
 

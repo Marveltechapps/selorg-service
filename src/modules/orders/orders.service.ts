@@ -9,7 +9,8 @@ import { calculatePricing, compareWithLegacy } from '../../services/pricing.serv
 import * as cartService from '../cart/cart.service';
 import { resolveStoreId } from '../store/store.repository';
 import { DarkStore } from '../store/dark-store.model';
-import { emitOrderStatus, emitOrderAssigned } from '../../services/realtime.service';
+import { emitOrderStatus } from '../../services/realtime.service';
+import { notifyRiderAssigned } from '../../services/riderAssignment.notifier';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { assertStockAllowsAsync } from '../products/products.stock';
 import { buildPaymentMethodPresentation, buildEstimatedDeliveryMessage, inferInstrumentFieldsFromWorldline } from './paymentMethodDisplay';
@@ -855,7 +856,17 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   await order.save();
   notifyOrderStatus(order, newStatus, { actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
   emitOrderStatus(String(order._id), { status: newStatus, orderNumber: order.orderNumber, note: note || '' });
-  if (riderId) emitOrderAssigned(String(order._id), String(riderId), { orderNumber: order.orderNumber, status: newStatus });
+  // Manual assignment (admin sets riderId on a status change) must notify the
+  // rider on both channels, exactly like auto-assign does.
+  if (riderId) {
+    void notifyRiderAssigned(String(riderId), String(order._id), {
+      orderNum: order.orderNumber,
+      deliver: [order.deliveryAddress?.line1, order.deliveryAddress?.city].filter(Boolean).join(', '),
+      payout: order.deliveryFee ?? 0,
+      time: String(order.etaMinutes ?? 30),
+      items: Array.isArray(order.items) ? order.items.length : 0,
+    });
+  }
   return formatOrderForApp(order.toObject());
 }
 

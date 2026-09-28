@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { authenticateAdmin } from '../../middleware/auth.middleware';
 import { validate } from '../../middleware/validate.middleware';
-import { authenticatePicker, authenticatePickerAllowSuspended, requireActivePicker } from './picker.auth.middleware';
+import { authenticatePicker, authenticatePickerAllowSuspended, authenticatePickerForRefresh, requireActivePicker } from './picker.auth.middleware';
 import { pickerDocumentUpload, pickerPhotoUpload, pickerUploadErrorHandler } from './picker.upload.middleware';
 import * as v from './picker.rider.validation';
 import * as ctrl from './picker.controller';
@@ -18,7 +18,7 @@ router.post('/auth/send-otp-email', validate(v.sendOtpEmailSchema), ctrl.sendOtp
 router.post('/auth/resend-otp-email', validate(v.sendOtpEmailSchema), ctrl.resendOtpEmail);
 router.post('/auth/verify-otp-email', validate(v.verifyOtpEmailSchema), ctrl.verifyOtpEmail);
 router.post('/auth/logout', ...authed, ctrl.logout);
-router.post('/auth/refresh', ...authed, ctrl.refreshToken);
+router.post('/auth/refresh', authenticatePickerForRefresh, ctrl.refreshToken);
 
 // ─── Config / legal / FAQ (public) ────────────────────────────────────────────
 router.get('/config', validate(v.appConfigQuerySchema, 'query'), ctrl.getPublicConfig);
@@ -56,8 +56,8 @@ router.post('/shifts/select', ...authed, validate(v.selectShiftSchema), ctrl.sel
 router.post('/shifts/deselect', ...authed, validate(v.deselectShiftSchema), ctrl.deselectShift);
 router.post('/shifts/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
 router.post('/shifts/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
-router.post('/shifts/go-online', ...active, validate(v.goOnlineSchema), ctrl.goOnline);
-router.post('/shifts/go-offline', ...active, validate(v.goOfflineSchema), ctrl.goOffline);
+router.post('/shifts/go-online', ...authed, validate(v.goOnlineSchema), ctrl.goOnline);
+router.post('/shifts/go-offline', ...authed, validate(v.goOfflineSchema), ctrl.goOffline);
 router.post('/shifts/:shiftId/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
 router.post('/shifts/:shiftId/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
 router.post('/shifts/break/start', ...active, ctrl.startBreak);
@@ -71,11 +71,13 @@ router.post('/attendance/punch-out', ...active, ctrl.punchOut);
 router.get('/attendance', ...authed, validate(v.attendanceQuerySchema, 'query'), ctrl.getAttendance);
 
 // ─── Dashboard / incentives ───────────────────────────────────────────────────
-// Home is the landing tab for any signed-in picker (including PENDING users the
-// app routes to Main). Shift start / punch-in still require an ACTIVE account.
+// Home is the landing tab for any signed-in picker (including PENDING/UNDER_REVIEW
+// riders the app routes to Main). Read-only dashboard data is accessible to all
+// authenticated riders so the home screen loads correctly before approval.
+// Shift start / go-online / punch-in still require an ACTIVE account.
 router.get('/home/summary', ...authed, validate(v.homeSummaryQuerySchema, 'query'), ctrl.getHomeSummary);
-router.get('/dashboard/today', ...active, validate(v.dayQuerySchema, 'query'), ctrl.getDashboardToday);
-router.get('/incentives/today', ...active, validate(v.dayQuerySchema, 'query'), ctrl.getIncentivesToday);
+router.get('/dashboard/today', ...authed, validate(v.dayQuerySchema, 'query'), ctrl.getDashboardToday);
+router.get('/incentives/today', ...authed, validate(v.dayQuerySchema, 'query'), ctrl.getIncentivesToday);
 
 // ─── Wallet ───────────────────────────────────────────────────────────────────
 router.get('/wallet/balance', ...authed, ctrl.getWalletBalance);
@@ -96,6 +98,7 @@ router.post('/cash/deposits', ...active, validate(v.recordDepositSchema), ctrl.r
 // ─── Documents ────────────────────────────────────────────────────────────────
 router.post('/documents/upload', ...authed, pickerDocumentUpload, pickerUploadErrorHandler, ctrl.uploadDocument);
 router.get('/documents', ...authed, ctrl.listDocuments);
+router.get('/kyc-status', ...authed, ctrl.getKycStatus);
 router.post('/documents', ...authed, pickerDocumentUpload, pickerUploadErrorHandler, validate(v.uploadDocumentSchema), ctrl.uploadDocument);
 router.post('/uploads', ...authed, pickerDocumentUpload, pickerUploadErrorHandler, ctrl.uploadFile);
 
@@ -302,6 +305,12 @@ adminRouter.post('/shift-change-requests/:requestId/decision', authenticateAdmin
 
 // Shift reassign
 adminRouter.post('/shifts/:shiftId/reassign', authenticateAdmin, ctrl.adminReassignPickerShift);
+
+// Picker shift slot CRUD (admin creates daily bookable slots for riders)
+adminRouter.get('/shifts', authenticateAdmin, ctrl.adminListPickerShifts);
+adminRouter.post('/shifts', authenticateAdmin, ctrl.adminCreatePickerShift);
+adminRouter.patch('/shifts/:shiftId', authenticateAdmin, ctrl.adminUpdatePickerShift);
+adminRouter.delete('/shifts/:shiftId', authenticateAdmin, ctrl.adminDeletePickerShift);
 
 export { adminRouter as pickerAdminRouter };
 export default pickerRouter;

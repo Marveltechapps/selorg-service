@@ -187,12 +187,21 @@ export async function getAppProfile(pickerId: string) {
   const user = await PickerUser.findById(pickerId).lean() as any;
   if (!user) throw AppError.notFound('User');
   const hub = await resolveHub(user.currentLocationId);
+
+  // For PENDING riders, check if their onboarding application is docs_required
+  // so the app shows the correct banner instead of "under review".
+  let effectiveStatus = mapPickerStatus(user.status);
+  if (effectiveStatus === 'PENDING') {
+    const app = await PickerOnboardingApplication.findOne({ pickerId: user._id }).select('status').lean() as any;
+    if (app?.status === 'docs_required') effectiveStatus = 'docs_required';
+  }
+
   return {
     id: user.employment?.employeeId || String(user._id).slice(-4),
     name: user.name || null,
     phone: user.phoneIsPlaceholder ? null : formatPhoneDisplay(user.phone),
     email: user.email || null,
-    status: mapPickerStatus(user.status),
+    status: effectiveStatus,
     memberSince: user.createdAt ? memberSinceDisplay(new Date(user.createdAt)) : null,
     hub: hub?.name || null,
     role: pickerDisplayRole(user),

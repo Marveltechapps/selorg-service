@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
+import { requireScope } from '../../middleware/scope.middleware';
 import * as ctrl from './production.controller';
 
 
@@ -10,7 +11,8 @@ router.get('/health', (_req, res) => {
 });
 
 const protected_ = Router();
-protected_.use(authenticateAdmin, requireRole('production', 'admin', 'super_admin'));
+// Factories are scoped as the warehouse location class — they share the hub key space.
+protected_.use(authenticateAdmin, requireRole('production', 'admin', 'super_admin'), requireScope('warehouse'));
 
 // ─── Overview / Lines ─────────────────────────────────────────────────────────
 

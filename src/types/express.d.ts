@@ -1,5 +1,25 @@
 import 'express';
 
+export type LocationType = 'warehouse' | 'darkstore';
+
+/**
+ * The location boundary an admin identity is confined to, resolved server-side at login from
+ * the user's assigned locations and carried in the JWT. `mode: 'global'` bypasses location
+ * filtering entirely; `mode: 'location'` is constrained to the listed keys, and an empty key
+ * list means *no access* — never a default location.
+ */
+export interface AdminScope {
+  mode: 'global' | 'location';
+  /** Which location classes this role may touch at all. */
+  types: LocationType[];
+  /** Canonical warehouse keys this user may read/write. */
+  warehouseKeys: string[];
+  /** Canonical dark-store keys this user may read/write. */
+  storeIds: string[];
+  /** Default landing location for the UI. */
+  primary: { type: LocationType; key: string } | null;
+}
+
 export interface AdminAuthUser {
   userId: string;
   email?: string;
@@ -9,8 +29,10 @@ export interface AdminAuthUser {
   permissions: string[];
   assignedStores: string[];
   primaryStoreId?: string;
+  /** Derived from `scope.primary` for convenience; `scope` is the authority. */
   warehouseKey?: string;
   hubKey?: string;
+  scope: AdminScope;
 }
 
 export interface CustomerAuthUser {
@@ -53,6 +75,14 @@ declare global {
       pickerId?: string;
       /** Set alongside `pickerId`; the rider's authorization-relevant state. */
       picker?: PickerAuthUser;
+      /**
+       * Effective location key for this request, set by scope.middleware.ts `requireScope`.
+       * `null` means an unfiltered (global-scope) read. Handlers must use this instead of any
+       * caller-supplied storeId/warehouseKey.
+       */
+      locationKey?: string | null;
+      /** Which location class `locationKey` belongs to. */
+      locationType?: LocationType;
       rawBody?: Buffer;
     }
   }

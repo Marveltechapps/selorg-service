@@ -24,6 +24,13 @@ export interface IRider extends Document {
   rating: number;
   zone: string | null;
   homeStoreId: mongoose.Types.ObjectId | null;
+  /**
+   * Links this dispatch-board rider to the PickerUser account they log into the
+   * rider app with. Push tokens and the Socket.IO room are both keyed by that
+   * id, so without this link the dispatch board cannot notify the rider at all.
+   * Nullable because legacy riders predate the field.
+   */
+  pickerUserId: mongoose.Types.ObjectId | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -44,6 +51,7 @@ const RiderSchema = new Schema<IRider>(
     rating: { type: Number, required: true, min: 0, max: 5, default: 0 },
     zone: { type: String, default: null, index: true },
     homeStoreId: { type: Schema.Types.ObjectId, ref: 'DarkStore', default: null, index: true },
+    pickerUserId: { type: Schema.Types.ObjectId, ref: 'PickerUser', default: null, index: true, sparse: true },
   },
   { timestamps: true, collection: 'riders', id: false },
 );

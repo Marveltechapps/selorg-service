@@ -3,6 +3,7 @@ import { ResponseFormatter } from '../../utils/response';
 import { AppError } from '../../utils/AppError';
 import * as authService from './admin-auth.service';
 import type { AdminLoginInput } from './admin.validation';
+import { locationsForKeys, toScopeKey } from '../locations/location-registry.service';
 
 function requesterIp(req: Request): string | undefined {
   return req.ip || req.socket?.remoteAddress || String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
@@ -19,12 +20,13 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
       });
     }
 
-    const result = await authService.login(email, password, role || 'admin');
+    // No role in the payload means "authenticate against this account's own role".
+    const result = await authService.login(email, password, role || '');
     if (!result) {
       authService.recordFailedLogin(email);
       await authService.logAuthEvent({
         action: 'login_failure',
-        details: { email: `${email.slice(0, 3)}***`, role: role || 'admin' },
+        details: { email: `${email.slice(0, 3)}***`, role: role || '(unspecified)' },
         ip: requesterIp(req),
         userAgent: req.get('user-agent'),
       });
@@ -73,6 +75,51 @@ export function logout(req: Request, res: Response, next: NextFunction): void {
     });
 
     res.status(200).json(ResponseFormatter.success(null, 'Logged out successfully.'));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * The authenticated identity, its permissions and its location scope.
+ *
+ * The dashboard calls this after login and on every app mount so role and scope come from the
+ * signed token rather than from `localStorage`, where a user could edit them. `locations`
+ * resolves the scope's keys to display names where the registry knows them; keys it does not
+ * know are still returned, since scope keys are the operational values and need not exist in
+ * the registry to be valid.
+ */
+export async function me(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const user = req.user!;
+    const scope = user.scope;
+    const keys = [...scope.warehouseKeys, ...scope.storeIds];
+    const known = await locationsForKeys(keys);
+
+    const locations = keys.map((key) => {
+      const hit = known.find((l) => toScopeKey(l.key) === toScopeKey(key));
+      return {
+        key,
+        code: hit?.code ?? key,
+        name: hit?.name ?? key,
+        type: hit?.type ?? (scope.warehouseKeys.includes(key) ? 'warehouse' : 'darkstore'),
+      };
+    });
+
+    res.json(
+      ResponseFormatter.success({
+        user: {
+          id: user.userId,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          roleId: user.roleId,
+        },
+        permissions: user.permissions,
+        scope,
+        locations,
+      }),
+    );
   } catch (err) {
     next(err);
   }

@@ -1,7 +1,7 @@
 {
   "name": "selorg-service",
   "version": "1.0.0",
-  "description": "Selorg backend — modular TypeScript rewrite of selorg-backend-v1.2",
+  "description": "Selorg backend \u2014 modular TypeScript rewrite of selorg-backend-v1.2",
   "main": "dist/server.js",
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only -r tsconfig-paths/register src/server.ts",
@@ -9,7 +9,9 @@
     "start": "npm run build && node -r tsconfig-paths/register dist/server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --ext .ts",
-    "test": "jest"
+    "test": "jest",
+    "test:e2e:dispatch": "ts-node --transpile-only src/scripts/e2e-dispatch-flow.ts",
+    "audit:location-scope": "ts-node --transpile-only src/scripts/audit-location-scope.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1113.0",
@@ -34,6 +36,7 @@
     "node-fetch": "^2.7.0",
     "nodemailer": "^6.10.1",
     "socket.io": "^4.8.3",
+    "socket.io-client": "^4.8.3",
     "swagger-jsdoc": "^6.2.8",
     "swagger-ui-express": "^5.0.1",
     "tesseract.js": "^5.1.1",

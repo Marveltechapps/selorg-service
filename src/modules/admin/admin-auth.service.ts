@@ -5,6 +5,7 @@ import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
 import * as repo from './admin.repository';
 import * as lockout from './admin-login-lockout';
+import { buildScopeForUser, scopeIsUnassigned } from './admin-scope.service';
 import { recordAuditLog } from '../../services/audit.service';
 
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '1d';
@@ -19,7 +20,13 @@ export interface AdminLoginResult {
  * shared `DashboardLoginUser` ("users") collection, NOT the admin employee directory —
  * that's the legacy behavior (confirmed: `authService.js` requires `vendor/models/User`).
  */
-export async function login(email: string, password: string, requestedRole = 'admin'): Promise<AdminLoginResult | null> {
+/**
+ * `requestedRole` is optional and defaults to *no role filter*. The dashboard no longer asks
+ * users to pick their own role at sign-in — the server already knows it — so a login that names
+ * no role authenticates against whatever role the account actually holds. It previously
+ * defaulted to 'admin', which made the strict equality check below reject every non-admin.
+ */
+export async function login(email: string, password: string, requestedRole = ''): Promise<AdminLoginResult | null> {
   const normalizedEmail = email.toLowerCase().trim();
   const user = await repo.findDashboardLoginByEmail(normalizedEmail);
   if (!user) return null;
@@ -54,6 +61,25 @@ export async function login(email: string, password: string, requestedRole = 'ad
   const primaryStoreId = user.primaryStoreId || assignedStores[0] || '';
   const roleNormalized = user.role ? user.role.toLowerCase().trim() : '';
 
+  // Location scope is resolved here, from the stored assignment, and signed into the token.
+  // Nothing downstream can widen it (see middleware/scope.middleware.ts).
+  const scope = await buildScopeForUser({
+    role: roleNormalized,
+    assignedStores,
+    primaryStoreId,
+    hubKey: user.hubKey || '',
+  });
+
+  // A location role with no resolvable location is refused outright rather than being dropped
+  // onto a default warehouse, which is what the old DASHBOARD_WAREHOUSE_KEY fallback did.
+  if (scopeIsUnassigned(scope)) {
+    logger.warn('Login refused: no location assigned', { email: user.email, role: roleNormalized });
+    throw AppError.forbidden(
+      'Your account is not assigned to a warehouse or dark store. Ask an administrator to assign one.',
+      'SCOPE_NOT_ASSIGNED',
+    );
+  }
+
   const token = jwt.sign(
     {
       id: user._id.toString(),
@@ -65,6 +91,8 @@ export async function login(email: string, password: string, requestedRole = 'ad
       permissions,
       assignedStores,
       primaryStoreId,
+      hubKey: user.hubKey || '',
+      scope,
     },
     getAdminJwtSecret(),
     { expiresIn: JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'] },
@@ -72,6 +100,8 @@ export async function login(email: string, password: string, requestedRole = 'ad
 
   const userObj = user.toObject() as Record<string, unknown>;
   delete userObj.password;
+  userObj.permissions = permissions;
+  userObj.scope = scope;
   return { token, user: userObj };
 }
 

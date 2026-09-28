@@ -10,6 +10,49 @@ import { ResponseFormatter } from '../../utils/response';
 import { DarkStore } from '../store/dark-store.model';
 import { HHDOrder, HHDUser, HHDItem, HHDBag, HHDPhoto, HHDAssignOrder, HHDAssignmentLog } from '../hhd/hhd.models';
 import type { AssignmentAction } from '../hhd/hhd.models';
+import { PickerUser } from '../picker/picker.models';
+import { scopeKeys } from '../../middleware/scope.middleware';
+import { identifiersForKeys } from '../locations/location-registry.service';
+
+/**
+ * Constrain an order filter to the caller's own stores.
+ *
+ * `storeId` used to be a purely optional query filter, so a location-scoped user who simply
+ * omitted it saw every store's orders. For a scoped caller the store set is now imposed
+ * regardless of what the request asks for; a global caller keeps the old narrowing behaviour.
+ *
+ * Orders reference a store by ObjectId while scopes carry codes, and the same store can appear
+ * in `stores` and `dark_stores` under different _ids, so the filter matches any identifier that
+ * can denote one of the caller's stores.
+ */
+async function applyStoreScope(req: Request, filter: Record<string, unknown>): Promise<void> {
+  const keys = scopeKeys(req, 'darkstore');
+
+  if (keys === null) {
+    // Global caller: may narrow to one store if it asks to.
+    if (req.query.storeId) {
+      const sid = String(req.query.storeId);
+      filter.storeId = mongoose.Types.ObjectId.isValid(sid) ? new mongoose.Types.ObjectId(sid) : sid;
+    }
+    return;
+  }
+
+  const { ids, values } = await identifiersForKeys(keys);
+  const candidates: unknown[] = [
+    ...ids.filter((id) => mongoose.Types.ObjectId.isValid(id)).map((id) => new mongoose.Types.ObjectId(id)),
+    ...values,
+  ];
+
+  if (req.query.storeId) {
+    const requested = String(req.query.storeId);
+    const permitted = ids.includes(requested) || values.some((v) => v.toLowerCase() === requested.toLowerCase());
+    if (!permitted) throw AppError.forbidden('You do not have access to this location.', 'SCOPE_VIOLATION');
+    filter.storeId = mongoose.Types.ObjectId.isValid(requested) ? new mongoose.Types.ObjectId(requested) : requested;
+    return;
+  }
+
+  filter.storeId = { $in: candidates };
+}
 
 
 export async function listAdminOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -19,10 +62,7 @@ export async function listAdminOrders(req: Request, res: Response, next: NextFun
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     if (req.query.customerId) filter.userId = req.query.customerId;
-    if (req.query.storeId) {
-      const sid = String(req.query.storeId);
-      filter.storeId = mongoose.Types.ObjectId.isValid(sid) ? new mongoose.Types.ObjectId(sid) : sid;
-    }
+    await applyStoreScope(req, filter);
     if (req.query.date) {
       // Interpret date as IST (UTC+5:30) — orders stored in UTC
       const day = String(req.query.date);
@@ -125,8 +165,38 @@ export async function listDarkstoreOrders(req: Request, res: Response, next: Nex
       : [];
     const pickerMap = new Map(pickers.map((u) => [u._id.toString(), u]));
 
+    // Enrich with the delivery rider, which lives on the customer order
+    // (`pickerId`, set when a rider accepts the offer) rather than on the HHD
+    // pick ticket. Two batched lookups: orders → riders.
+    const orderNumbers = orders.map((o) => o.orderId).filter(Boolean) as string[];
+    const customerOrders = orderNumbers.length
+      ? ((await Order.find({ orderNumber: { $in: orderNumbers } })
+          .select('orderNumber pickerId riderId riderStage')
+          .lean()) as Array<{ orderNumber: string; pickerId?: unknown; riderId?: string | null; riderStage?: string | null }>)
+      : [];
+    const riderIds = [
+      ...new Set(
+        customerOrders
+          .map((co) => (co.pickerId ? String(co.pickerId) : co.riderId || ''))
+          .filter((id) => id && mongoose.Types.ObjectId.isValid(id)),
+      ),
+    ];
+    const riders = riderIds.length
+      ? ((await PickerUser.find({ _id: { $in: riderIds.map((id) => new mongoose.Types.ObjectId(id)) } })
+          .select('name')
+          .lean()) as Array<{ _id: mongoose.Types.ObjectId; name?: string }>)
+      : [];
+    const riderNameById = new Map(riders.map((r) => [String(r._id), r.name]));
+    const riderByOrderNumber = new Map(
+      customerOrders.map((co) => {
+        const id = co.pickerId ? String(co.pickerId) : co.riderId || '';
+        return [co.orderNumber, { id, name: riderNameById.get(id) || null, stage: co.riderStage ?? null }];
+      }),
+    );
+
     const enriched = orders.map((o) => {
       const picker = o.userId ? pickerMap.get(o.userId.toString()) : null;
+      const rider = o.orderId ? riderByOrderNumber.get(o.orderId) : null;
       return {
         _id: o._id,
         orderId: o.orderId,
@@ -137,7 +207,9 @@ export async function listDarkstoreOrders(req: Request, res: Response, next: Nex
         itemCount: o.itemCount,
         bagId: o.bagId,
         rackLocation: o.rackLocation,
-        riderName: o.riderName,
+        riderName: rider?.name || o.riderName || null,
+        riderId: rider?.id || o.riderId || null,
+        riderStage: rider?.stage ?? null,
         hubKey: o.hubKey,
         assignedAt: o.assignedAt,
         startedAt: o.startedAt,
@@ -211,6 +283,79 @@ export async function getAdminOrderLogs(req: Request, res: Response, next: NextF
   }
 }
 
+/**
+ * The delivery rider lives on the *customer* order, not the HHD pick ticket:
+ * accepting an open offer sets `pickerId` on `orders` (see
+ * `picker.order.service.acceptOffer`). The HHD `riderName`/`riderId` fields are
+ * only ever filled when ops types a name on the device, so the admin modal has
+ * to resolve the rider from the linked customer order or it shows nothing once a
+ * delivery boy has accepted.
+ */
+type RiderDetail = {
+  _id: string;
+  name: string;
+  phone: string | null;
+  vehicleType?: string | null;
+  vehicleNumber?: string | null;
+  isOnline?: boolean;
+  riderStage?: string | null;
+  assignedAt?: Date | null;
+  acceptedAt?: Date | null;
+  arrivedAtStoreAt?: Date | null;
+  pickedUpAt?: Date | null;
+  deliveredAt?: Date | null;
+  riderPayout?: number;
+  etaMinutes?: number | null;
+  distanceKm?: number | null;
+  bagCode?: string | null;
+  dispatchBay?: string | null;
+};
+
+async function resolveRiderForOrder(
+  co: Record<string, unknown> | null,
+  hhdOrder: Record<string, unknown>,
+): Promise<RiderDetail | null> {
+  const raw = co?.pickerId ?? co?.riderId ?? hhdOrder.riderId ?? null;
+  const id = raw ? String(raw) : '';
+  if (!id) return null;
+
+  const rider = mongoose.Types.ObjectId.isValid(id)
+    ? ((await PickerUser.findById(id)
+        .select('name phone phoneIsPlaceholder vehicleType vehicleRegistrationNumber isOnline')
+        .lean()) as {
+        _id: mongoose.Types.ObjectId;
+        name?: string;
+        phone?: string;
+        phoneIsPlaceholder?: boolean;
+        vehicleType?: string;
+        vehicleRegistrationNumber?: string;
+        isOnline?: boolean;
+      } | null)
+    : null;
+
+  return {
+    _id: id,
+    // A legacy free-string `riderId` (ops dashboard) carries no PickerUser row,
+    // so fall back to whatever name the HHD order recorded.
+    name: rider?.name || (hhdOrder.riderName as string | undefined) || 'Rider',
+    phone: rider?.phoneIsPlaceholder ? null : rider?.phone ?? null,
+    vehicleType: rider?.vehicleType ?? null,
+    vehicleNumber: rider?.vehicleRegistrationNumber ?? null,
+    isOnline: rider?.isOnline,
+    riderStage: (co?.riderStage as string | null) ?? null,
+    assignedAt: (co?.assignedAt as Date | null) ?? null,
+    acceptedAt: (co?.acceptedAt as Date | null) ?? null,
+    arrivedAtStoreAt: (co?.arrivedAtStoreAt as Date | null) ?? null,
+    pickedUpAt: (co?.pickedUpAt as Date | null) ?? null,
+    deliveredAt: (co?.deliveredAt as Date | null) ?? null,
+    riderPayout: (co?.riderPayout as number | undefined) ?? 0,
+    etaMinutes: (co?.etaMinutes as number | null) ?? null,
+    distanceKm: (co?.distanceKm as number | null) ?? null,
+    bagCode: (co?.bagCode as string | null) ?? null,
+    dispatchBay: (co?.dispatchBay as string | null) ?? null,
+  };
+}
+
 export async function getDarkstoreOrderDetail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { orderId } = req.params;
@@ -273,9 +418,12 @@ export async function getDarkstoreOrderDetail(req: Request, res: Response, next:
       // no customer order found — not an error
     }
 
+    const rider = await resolveRiderForOrder(customerOrder, hhdOrder as unknown as Record<string, unknown>);
+
     const detail = {
       order: hhdOrder,
       picker,
+      rider,
       items,
       bag,
       photos,

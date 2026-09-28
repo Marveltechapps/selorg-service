@@ -6,9 +6,27 @@ import { WDTransferRequest, WDTransferLog } from '../warehouse/warehouse.models'
 import { WarehouseInventory, StoreInventory } from '../products/store-inventory.model';
 import { Product as CustomerProduct } from '../products/products.model';
 import { DarkStore } from '../store/dark-store.model';
+import { AppError } from '../../utils/AppError';
 
+/**
+ * The dark store this request operates on.
+ *
+ * Resolved by `requireScope('darkstore')` from the authenticated user's assigned locations —
+ * never from the query string or body, which the caller controls. Reading it from the request
+ * is what previously let any signed-in dashboard user pass `?storeId=DS-Other` and read or
+ * write another store's inventory, orders and picklists.
+ *
+ * A global-scope caller (super admin) that names no store gets `null` from the middleware;
+ * these per-store endpoints need a concrete store, so that is a 400 asking them to pick one.
+ */
 function storeId(req: Request): string {
-  return (req.query.storeId || req.query.store_id || req.body?.store_id || process.env.DEFAULT_STORE_ID || 'DS-Adyar-01') as string;
+  const key = req.locationKey;
+  if (!key) {
+    throw AppError.badRequest('storeId is required for this endpoint. Select a dark store first.', {
+      code: 'STORE_NOT_SELECTED',
+    });
+  }
+  return key;
 }
 
 function actor(req: Request): string {

@@ -20,6 +20,7 @@ router.get('/dashboard/counts', authenticateAdmin, ctrl.getDashboardCounts);
 router.get('/search', authenticateAdmin, ctrl.search);
 
 // ─── Dispatch ──────────────────────────────────────────────────────────────────
+router.get('/dispatch/live-orders', authenticateAdmin, ctrl.listLiveOrders);
 router.get('/dispatch/unassigned', authenticateAdmin, ctrl.listUnassignedOrders);
 router.get('/dispatch/unassigned/count', authenticateAdmin, ctrl.getUnassignedOrdersCount);
 router.get('/dispatch/map', authenticateAdmin, ctrl.getMapData);

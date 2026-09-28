@@ -6,6 +6,7 @@ import { validateJWTSecret } from './middleware/auth.middleware';
 import { connectDB, waitForConnection } from './database/mongoose';
 import { logger } from './utils/logger';
 import { warmSmtpConnection, logEmailProviderStatus } from './services/email.service';
+import { startOfferSweeper } from './services/offerSweeper.service';
 import { initRealtime } from './services/realtime.service';
 
 async function bootstrap() {
@@ -53,6 +54,7 @@ async function bootstrap() {
       });
       logEmailProviderStatus();
       warmSmtpConnection().catch(() => undefined);
+      startOfferSweeper();
     })
     .on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {

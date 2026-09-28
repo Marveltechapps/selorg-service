@@ -1,0 +1,303 @@
+/**
+ * Order-assignment notification for the rider app.
+ *
+ * Every assignment must go out on BOTH channels, because they cover different
+ * app states and neither is sufficient alone:
+ *
+ *   Socket.IO  — instant, but only while the JS context is alive (app in the
+ *                foreground, or backgrounded with the duty foreground service
+ *                running).
+ *   FCM push   — the only channel that reaches a device in Doze or an app that
+ *                has been killed. Sent data-only at priority "high" so the
+ *                app's background handler can raise the full-screen alert
+ *                itself, with its own countdown and Accept/Reject actions.
+ *
+ * Push tokens are stored per device in `picker_push_tokens` (keyed by the
+ * PickerUser id, which is also the rider's socket room), with a legacy single
+ * token on PickerUser.pushToken for older app builds.
+ */
+import { PickerPushToken } from '../modules/picker/picker.rider.models';
+import { PickerUser } from '../modules/picker/picker.models';
+import { Rider, RiderHR } from '../modules/rider/rider.models';
+import { emitOrderAssigned, emitToHubRiders, emitOrderTaken } from './realtime.service';
+import { sendToTokens } from './fcm.service';
+import { logger } from '../utils/logger';
+
+export interface AssignmentPayload {
+  orderNum?: string;
+  pickup?: string;
+  deliver?: string;
+  payout?: number | string;
+  distance?: string;
+  /** Rider → pickup hub, shown as the first leg on the offer card. */
+  pickupDistance?: string;
+  time?: string;
+  items?: number;
+}
+
+/** FCM data values must all be strings; undefined/null keys are dropped. */
+function toDataStrings(input: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined || value === null || value === '') continue;
+    out[key] = String(value);
+  }
+  return out;
+}
+
+async function getRiderTokens(riderId: string): Promise<string[]> {
+  const tokens = new Set<string>();
+  try {
+    const docs = (await PickerPushToken.find({ pickerId: riderId, isActive: true })
+      .select('token')
+      .lean()) as Array<{ token?: string }>;
+    for (const doc of docs) {
+      if (doc.token) tokens.add(doc.token);
+    }
+  } catch (err) {
+    logger.warn('[assign] push token lookup failed', { riderId, error: (err as Error).message });
+  }
+
+  if (tokens.size === 0) {
+    // Legacy fallback for app builds that registered before picker_push_tokens.
+    try {
+      const user = (await PickerUser.findById(riderId).select('pushToken').lean()) as
+        | { pushToken?: string }
+        | null;
+      if (user?.pushToken) tokens.add(user.pushToken);
+    } catch {
+      // Non-fatal — the socket emit has already gone out.
+    }
+  }
+
+  return [...tokens];
+}
+
+/**
+ * Notifies a rider that an order has been assigned to them.
+ *
+ * Never throws: an assignment must not be rolled back because a push failed.
+ * Call it after the assignment has been persisted.
+ */
+export async function notifyRiderAssigned(
+  riderId: string,
+  orderId: string,
+  payload: AssignmentPayload = {},
+): Promise<void> {
+  if (!riderId || !orderId) return;
+
+  // Socket first — it is in-process and costs nothing.
+  try {
+    emitOrderAssigned(orderId, riderId, { ...payload });
+  } catch (err) {
+    logger.warn('[assign] socket emit failed', { riderId, orderId, error: (err as Error).message });
+  }
+
+  try {
+    const tokens = await getRiderTokens(riderId);
+    if (tokens.length === 0) {
+      logger.warn('[assign] rider has no push token — background delivery impossible', {
+        riderId,
+        orderId,
+      });
+      return;
+    }
+
+    const sent = await sendToTokens(tokens, {
+      title: `New order ${payload.orderNum ?? ''}`.trim(),
+      body: payload.deliver ? `Deliver to ${payload.deliver}` : 'Tap to view the order',
+      data: toDataStrings({
+        type: 'order:assigned',
+        orderId,
+        orderNum: payload.orderNum,
+        pickup: payload.pickup,
+        deliver: payload.deliver,
+        payout: payload.payout,
+        distance: payload.distance,
+        pickupDistance: payload.pickupDistance,
+        time: payload.time,
+        items: payload.items,
+      }),
+    });
+
+    logger.info('[assign] rider notified', { riderId, orderId, tokens: tokens.length, sent });
+  } catch (err) {
+    logger.error('[assign] push failed', { riderId, orderId, error: (err as Error).message });
+  }
+}
+
+/** Last 10 digits, so "+919876543210" and "9876543210" compare equal. */
+function phoneKey(raw: unknown): string {
+  return String(raw ?? '').replace(/\D/g, '').slice(-10);
+}
+
+/**
+ * Resolves a dispatch-board rider (`RIDER-123`) to the PickerUser account the
+ * rider app authenticates as.
+ *
+ * Prefers the stored `pickerUserId` link. Older rider records predate that
+ * field, so it falls back to matching the RiderHR record's phone or email and
+ * writes the link back — a one-time repair per rider, not a lookup on every
+ * assignment.
+ */
+export async function resolveRiderPickerId(riderCode: string): Promise<string | null> {
+  if (!riderCode) return null;
+
+  const rider = (await Rider.findOne({ id: riderCode }).select('pickerUserId').lean()) as
+    | { pickerUserId?: unknown }
+    | null;
+  if (!rider) return null;
+  if (rider.pickerUserId) return String(rider.pickerUserId);
+
+  const profile = (await RiderHR.findOne({ id: riderCode })
+    .select('phone email')
+    .lean()) as { phone?: string; email?: string } | null;
+  if (!profile) return null;
+
+  const digits = phoneKey(profile.phone);
+  const email = String(profile.email || '').trim().toLowerCase();
+  const or: Record<string, unknown>[] = [];
+  // Seeded placeholders must never match a real account.
+  if (digits && digits !== '0000000000') or.push({ phone: { $regex: `${digits}$` } });
+  if (email && !email.endsWith('@example.com')) or.push({ email });
+  if (or.length === 0) return null;
+
+  const user = (await PickerUser.findOne({ $or: or }).select('_id').lean()) as
+    | { _id?: unknown }
+    | null;
+  if (!user?._id) return null;
+
+  await Rider.updateOne({ id: riderCode }, { $set: { pickerUserId: user._id } }).catch(() => {});
+  logger.info('[assign] linked dispatch rider to app account', {
+    riderCode,
+    pickerUserId: String(user._id),
+  });
+  return String(user._id);
+}
+
+/**
+ * Dispatch-board variant: takes a `RIDER-123` code instead of a PickerUser id.
+ * A rider with no linked app account is logged and skipped rather than failing
+ * the assignment, which has already been persisted by the caller.
+ */
+export async function notifyDispatchRiderAssigned(
+  riderCode: string,
+  orderId: string,
+  payload: AssignmentPayload = {},
+): Promise<void> {
+  try {
+    const pickerId = await resolveRiderPickerId(riderCode);
+    if (!pickerId) {
+      logger.warn('[assign] dispatch rider has no linked app account — not notified', {
+        riderCode,
+        orderId,
+      });
+      return;
+    }
+    await notifyRiderAssigned(pickerId, orderId, payload);
+  } catch (err) {
+    logger.error('[assign] dispatch notify failed', {
+      riderCode,
+      orderId,
+      error: (err as Error).message,
+    });
+  }
+}
+
+/**
+ * Broadcasts one offer to every online rider at a darkstore.
+ *
+ * This is the open-offer model: no rider is pre-assigned, all of them are shown
+ * the same order, and `acceptOrder`'s conditional claim decides the winner. A
+ * single multicast carries every device token, so 20 riders cost one FCM call,
+ * not 20.
+ */
+export async function broadcastOfferToHub(
+  hubKey: string,
+  riderIds: string[],
+  orderId: string,
+  payload: AssignmentPayload = {},
+): Promise<{ riders: number; pushed: number }> {
+  if (!orderId || riderIds.length === 0) return { riders: 0, pushed: 0 };
+
+  // Socket first: instant for anyone with the app awake.
+  try {
+    emitToHubRiders(hubKey, 'order:assigned', { orderId, ...payload });
+  } catch (err) {
+    logger.warn('[offer] hub socket emit failed', { hubKey, orderId, error: (err as Error).message });
+  }
+
+  let pushed = 0;
+  try {
+    const tokenLists = await Promise.all(riderIds.map((id) => getRiderTokens(id)));
+    const tokens = [...new Set(tokenLists.flat())];
+    if (tokens.length === 0) {
+      logger.warn('[offer] no push tokens for any online rider at hub', { hubKey, orderId, riders: riderIds.length });
+      return { riders: riderIds.length, pushed: 0 };
+    }
+    pushed = await sendToTokens(tokens, {
+      title: `New order ${payload.orderNum ?? ''}`.trim(),
+      body: payload.deliver ? `Deliver to ${payload.deliver}` : 'Tap to view the order',
+      data: toDataStrings({
+        type: 'order:assigned',
+        orderId,
+        orderNum: payload.orderNum,
+        pickup: payload.pickup,
+        deliver: payload.deliver,
+        payout: payload.payout,
+        distance: payload.distance,
+        pickupDistance: payload.pickupDistance,
+        time: payload.time,
+        items: payload.items,
+      }),
+    });
+  } catch (err) {
+    logger.error('[offer] broadcast push failed', { hubKey, orderId, error: (err as Error).message });
+  }
+
+  logger.info('[offer] broadcast to hub', { hubKey, orderId, riders: riderIds.length, pushed });
+  return { riders: riderIds.length, pushed };
+}
+
+/**
+ * Withdraws an offer once a rider has claimed it.
+ *
+ * Two channels, because they clear two different things:
+ *   socket → removes the card from apps that are awake
+ *   push   → cancels the heads-up/full-screen alert on phones whose app is
+ *            backgrounded or killed, which the socket cannot reach at all
+ *
+ * `losingRiderIds` should exclude the winner so their own alert is not pulled
+ * out from under them mid-accept.
+ */
+export async function withdrawOffer(
+  hubKey: string,
+  orderId: string,
+  takenByRiderId: string,
+  losingRiderIds: string[] = [],
+): Promise<void> {
+  try {
+    emitOrderTaken(hubKey, orderId, takenByRiderId);
+  } catch (err) {
+    logger.warn('[offer] withdraw socket failed', { hubKey, orderId, error: (err as Error).message });
+  }
+
+  const others = losingRiderIds.filter((id) => String(id) !== String(takenByRiderId));
+  if (others.length === 0) return;
+
+  try {
+    const tokenLists = await Promise.all(others.map((id) => getRiderTokens(id)));
+    const tokens = [...new Set(tokenLists.flat())];
+    if (tokens.length === 0) return;
+    // Data-only: the app's background handler cancels the notification. There is
+    // deliberately no title/body — this must never render as a notification.
+    await sendToTokens(tokens, {
+      title: '',
+      body: '',
+      data: toDataStrings({ type: 'order:taken', orderId }),
+    });
+    logger.info('[offer] withdrawal pushed', { orderId, riders: others.length, tokens: tokens.length });
+  } catch (err) {
+    logger.warn('[offer] withdraw push failed', { orderId, error: (err as Error).message });
+  }
+}

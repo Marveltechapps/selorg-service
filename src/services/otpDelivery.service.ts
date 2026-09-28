@@ -7,7 +7,7 @@
  * Do not pre-wrap as +91 — that mismatches MSG91/vendor formatting.
  */
 import { sendOtpSms, sendOtpWhatsApp } from './sms.service';
-import { sendOtpEmail, isEmailConfigured } from './email.service';
+import { sendOtpEmail, isEmailConfigured, OtpEmailTemplate } from './email.service';
 import { logger } from '../utils/logger';
 
 export interface OtpDeliveryResult {
@@ -43,6 +43,7 @@ export async function deliverOtpToEmail(params: {
   expiresInMinutes: number;
   appName: string;
   from?: string;
+  template?: OtpEmailTemplate;
 }): Promise<OtpDeliveryResult> {
   if (!isEmailConfigured()) {
     return {
@@ -58,6 +59,7 @@ export async function deliverOtpToEmail(params: {
     expiresInMinutes: params.expiresInMinutes,
     appName: params.appName,
     from: params.from,
+    template: params.template,
   });
   return {
     sent: result.sent,

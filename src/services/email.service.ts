@@ -1,6 +1,7 @@
 import nodemailer, { Transporter } from 'nodemailer';
 import fetch from 'node-fetch';
 import { logger } from '../utils/logger';
+import { renderRiderVerificationEmail } from '../templates/riderVerificationEmail';
 
 const APP_NAME = 'Selorg';
 const DEFAULT_FROM = `"${APP_NAME}" <admin@selorg.com>`;
@@ -345,14 +346,29 @@ async function dispatch(payload: EmailPayload): Promise<EmailResult> {
   return { sent: false, configured: true, userMessage: 'Failed to send email. Please try again.', internalError: 'No email provider available' };
 }
 
+export type OtpEmailTemplate = 'default' | 'rider';
+
 export async function sendOtpEmail(params: {
   to: string;
   otp: string;
   expiresInMinutes?: number;
   appName?: string;
   from?: string;
+  template?: OtpEmailTemplate;
 }): Promise<EmailResult> {
-  const { to, otp, expiresInMinutes = 5, appName = APP_NAME, from } = params;
+  const { to, otp, expiresInMinutes = 5, appName = APP_NAME, from, template = 'default' } = params;
+
+  if (template === 'rider') {
+    const rider = renderRiderVerificationEmail({ otp, expiresInMinutes });
+    return dispatch({
+      to,
+      subject: rider.subject,
+      html: rider.html,
+      text: rider.text,
+      from: from || getFromAddress(),
+    });
+  }
+
   const payload: EmailPayload = {
     to,
     subject: `${appName} – Your verification code`,

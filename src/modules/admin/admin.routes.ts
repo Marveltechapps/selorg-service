@@ -50,6 +50,9 @@ import {
 const authRouter = Router();
 authRouter.post('/login', validate(adminLoginSchema), authController.login);
 authRouter.post('/logout', authController.logout);
+// Authenticated but deliberately not behind `protectedRouter`'s admin-only role gate: every
+// signed-in role needs to read its own identity, permissions and location scope.
+authRouter.get('/me', authenticateAdmin, authController.me);
 
 // --- Users -------------------------------------------------------------------------------
 const usersRouter = Router();
@@ -143,6 +146,7 @@ riderAppRouter.patch('/:id/status',                           riderCtrl.updateRi
 riderAppRouter.get('/:id/documents',                          riderCtrl.getRiderDocuments);
 riderAppRouter.patch('/:id/documents/:docId/review',          riderCtrl.reviewRiderDocument);
 riderAppRouter.patch('/:id/face-verification/override',       riderCtrl.overrideRiderFaceVerification);
+riderAppRouter.patch('/:id/vehicle-check',                    riderCtrl.updateRiderVehicleCheck);
 riderAppRouter.get('/:id/action-logs',                        riderCtrl.getRiderActionLogs);
 riderAppRouter.get('/:id/available-reviewers',                riderCtrl.getRiderAvailableReviewers);
 riderAppRouter.post('/:id/request-info',                      riderCtrl.requestRiderInformation);

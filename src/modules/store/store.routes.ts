@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { optionalCustomerAuth, authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
+import { requireScope } from '../../middleware/scope.middleware';
 import {
   assignStore,
   getStoreInventory,
@@ -40,7 +41,10 @@ merchAdminRouter.post('/inventory/:storeId/replenish', triggerStoreReplenishment
 
 // Cleaner top-level admin router mounted at /api/v1/admin/darkstores (see app.ts).
 export const adminDarkstoreRouter = Router();
-adminDarkstoreRouter.use(authenticateAdmin, requireRole('admin', 'super_admin'));
+// Admin-only today, so the `:storeId` path param is not reachable by a location-scoped role.
+// `requireScope` is mounted anyway so the param is validated against the caller's scope the
+// moment a dark-store role is added to the list above.
+adminDarkstoreRouter.use(authenticateAdmin, requireRole('admin', 'super_admin'), requireScope('darkstore'));
 adminDarkstoreRouter.get('/', listStoresAdmin);
 adminDarkstoreRouter.post('/', createStoreAdmin);
 adminDarkstoreRouter.put('/:id', updateStoreAdmin);

@@ -38,6 +38,7 @@ import {
   warehouseFieldsForCreate,
   mergeWarehouseFilter,
   warehouseKeyMatch,
+  type ScopedWarehouseKey,
 } from './warehouse.models';
 import { WarehouseInventory } from '../products/store-inventory.model';
 
@@ -105,7 +106,7 @@ function mapPicklistToFlowEntry(picklist: Record<string, unknown>, orderByKey: M
   };
 }
 
-async function loadOrdersForPicklists(warehouseKey: string, picklists: Record<string, unknown>[]): Promise<Map<string, Record<string, unknown>>> {
+async function loadOrdersForPicklists(warehouseKey: ScopedWarehouseKey, picklists: Record<string, unknown>[]): Promise<Map<string, Record<string, unknown>>> {
   const keys = new Set<string>();
   for (const p of picklists) {
     for (const k of [p.orderId, p.order_id, p.id]) {
@@ -127,7 +128,7 @@ async function loadOrdersForPicklists(warehouseKey: string, picklists: Record<st
   return orderByKey;
 }
 
-async function countOrderFlowByStatus(warehouseKey: string) {
+async function countOrderFlowByStatus(warehouseKey: ScopedWarehouseKey) {
   const rows = await Picklist.aggregate([
     { $match: mergeWarehouseFilter(ACTIVE_PICKLIST_FILTER, warehouseKey) },
     { $project: { statusNorm: { $toLower: { $ifNull: ['$status', 'pending'] } } } },
@@ -164,7 +165,7 @@ function deriveOperationalStatus(metrics: Record<string, unknown>, openException
   return { status: 'healthy', message: 'Operations running normally' };
 }
 
-async function getMetrics(warehouseKey: string) {
+async function getMetrics(warehouseKey: ScopedWarehouseKey) {
   const inboundQueue = await GRN.countDocuments(mergeWarehouseFilter({ status: { $in: ['pending', 'in-progress'] } }, warehouseKey));
   const outboundQueue = await Picklist.countDocuments(mergeWarehouseFilter(ACTIVE_PICKLIST_FILTER, warehouseKey));
   const criticalAlerts = await StockAlert.countDocuments(mergeWarehouseFilter({ priority: 'high' }, warehouseKey));
@@ -209,7 +210,7 @@ async function getMetrics(warehouseKey: string) {
 
 export async function getWarehouseMetrics(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const metrics = await getMetrics(req.user!.warehouseKey!);
+    const metrics = await getMetrics(req.locationKey);
     res.status(200).json({ success: true, data: metrics });
   } catch (err) {
     next(err);
@@ -218,11 +219,11 @@ export async function getWarehouseMetrics(req: Request, res: Response, next: Nex
 
 export async function getOrderFlow(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const picklists = await Picklist.find(mergeWarehouseFilter(ACTIVE_PICKLIST_FILTER, req.user!.warehouseKey!))
+    const picklists = await Picklist.find(mergeWarehouseFilter(ACTIVE_PICKLIST_FILTER, req.locationKey))
       .sort({ updatedAt: -1 })
       .limit(20)
       .lean();
-    const orderByKey = await loadOrdersForPicklists(req.user!.warehouseKey!, picklists as unknown as Record<string, unknown>[]);
+    const orderByKey = await loadOrdersForPicklists(req.locationKey, picklists as unknown as Record<string, unknown>[]);
     const flow = (picklists as unknown as Record<string, unknown>[]).map((p) => mapPicklistToFlowEntry(p, orderByKey));
     res.status(200).json({ success: true, data: flow, meta: { count: flow.length } });
   } catch (err) {
@@ -232,7 +233,7 @@ export async function getOrderFlow(req: Request, res: Response, next: NextFuncti
 
 export async function getDailyReport(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const warehouseKey = req.user!.warehouseKey!;
+    const warehouseKey = req.locationKey;
     const date = req.query.date ? new Date(req.query.date as string) : new Date();
     const start = new Date(date);
     start.setHours(0, 0, 0, 0);
@@ -274,7 +275,7 @@ export async function getDailyReport(req: Request, res: Response, next: NextFunc
 
 export async function getOperationsView(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const warehouseKey = req.user!.warehouseKey!;
+    const warehouseKey = req.locationKey;
     const lastUpdate = new Date().toISOString();
     const metrics = await getMetrics(warehouseKey);
 
@@ -368,7 +369,7 @@ export async function getOperationsView(req: Request, res: Response, next: NextF
 
 export async function getAnalytics(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const warehouseKey = req.user!.warehouseKey!;
+    const warehouseKey = req.locationKey;
     const weeklyData = [];
     const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const now = new Date();
@@ -443,7 +444,7 @@ export async function getAnalytics(req: Request, res: Response, next: NextFuncti
 
 export async function getLiveAttendance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const checkedIn = await WarehouseAttendance.find(
@@ -463,7 +464,7 @@ export async function getLiveAttendance(req: Request, res: Response, next: NextF
 
 export async function listDevices(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const devices = await HSDDevice.find(mergeWarehouseFilter({ type: 'hsd-device' }, wk)).lean();
     res.json({ success: true, data: devices });
   } catch (err) {
@@ -473,7 +474,7 @@ export async function listDevices(req: Request, res: Response, next: NextFunctio
 
 export async function createDevice(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `DEV-${Date.now()}`;
     const device = await HSDDevice.create({ ...req.body, id, type: 'hsd-device', ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: device });
@@ -484,7 +485,7 @@ export async function createDevice(req: Request, res: Response, next: NextFuncti
 
 export async function patchDevice(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const device = await HSDDevice.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: req.body },
@@ -501,7 +502,7 @@ export async function patchDevice(req: Request, res: Response, next: NextFunctio
 
 export async function getEquipmentDevices(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const devices = await WarehouseEquipment.find(mergeWarehouseFilter({ type: 'hsd-device' }, wk)).lean();
     res.json({ success: true, data: devices });
   } catch (err) {
@@ -511,7 +512,7 @@ export async function getEquipmentDevices(req: Request, res: Response, next: Nex
 
 export async function getEquipmentDeviceDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const device = await WarehouseEquipment.findOne(mergeWarehouseFilter({ id: req.params.id, type: 'hsd-device' }, wk)).lean();
     if (!device) { res.status(404).json({ success: false, message: 'Device not found' }); return; }
     res.json({ success: true, data: device });
@@ -522,7 +523,7 @@ export async function getEquipmentDeviceDetails(req: Request, res: Response, nex
 
 export async function getMachinery(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const machinery = await WarehouseEquipment.find(
       mergeWarehouseFilter({ type: { $nin: ['hsd-device'] } }, wk),
     ).lean();
@@ -534,7 +535,7 @@ export async function getMachinery(req: Request, res: Response, next: NextFuncti
 
 export async function addMachinery(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `EQ-${Date.now()}`;
     const item = await WarehouseEquipment.create({ ...req.body, id, ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: item });
@@ -545,7 +546,7 @@ export async function addMachinery(req: Request, res: Response, next: NextFuncti
 
 export async function getMachineryDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const item = await WarehouseEquipment.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Equipment not found' }); return; }
     const issues = await EquipmentIssue.find(mergeWarehouseFilter({ equipmentId: req.params.id }, wk)).lean();
@@ -557,7 +558,7 @@ export async function getMachineryDetails(req: Request, res: Response, next: Nex
 
 export async function reportEquipmentIssue(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `EI-${Date.now()}`;
     const issue = await EquipmentIssue.create({
       ...req.body,
@@ -576,7 +577,7 @@ export async function reportEquipmentIssue(req: Request, res: Response, next: Ne
 
 export async function resolveEquipmentIssue(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const issue = await EquipmentIssue.findOneAndUpdate(
       mergeWarehouseFilter({ equipmentId: req.params.id, status: { $ne: 'resolved' } }, wk),
       { $set: { status: 'resolved', resolvedAt: new Date(), resolutionNotes: req.body.notes || '' } },
@@ -590,7 +591,7 @@ export async function resolveEquipmentIssue(req: Request, res: Response, next: N
 
 export async function exportEquipment(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await WarehouseEquipment.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -602,7 +603,7 @@ export async function exportEquipment(req: Request, res: Response, next: NextFun
 
 export async function getExceptions(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     if (req.query.category) filter.category = req.query.category;
@@ -615,7 +616,7 @@ export async function getExceptions(req: Request, res: Response, next: NextFunct
 
 export async function reportException(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `EXC-${Date.now()}`;
     const exc = await WarehouseException.create({
       ...req.body,
@@ -633,7 +634,7 @@ export async function reportException(req: Request, res: Response, next: NextFun
 
 export async function exportExceptions(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await WarehouseException.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -643,7 +644,7 @@ export async function exportExceptions(req: Request, res: Response, next: NextFu
 
 export async function getExceptionDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const exc = await WarehouseException.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!exc) { res.status(404).json({ success: false, message: 'Exception not found' }); return; }
     res.json({ success: true, data: exc });
@@ -654,7 +655,7 @@ export async function getExceptionDetails(req: Request, res: Response, next: Nex
 
 export async function updateExceptionStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const exc = await WarehouseException.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: req.body.status, resolutionNotes: req.body.notes, resolvedAt: req.body.status === 'resolved' ? new Date() : undefined } },
@@ -669,7 +670,7 @@ export async function updateExceptionStatus(req: Request, res: Response, next: N
 
 export async function rejectShipment(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const exc = await WarehouseException.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: 'resolved', resolutionNotes: `Shipment rejected: ${req.body.reason || ''}`, resolvedAt: new Date() } },
@@ -683,7 +684,7 @@ export async function rejectShipment(req: Request, res: Response, next: NextFunc
 
 export async function acceptPartial(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const exc = await WarehouseException.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: 'resolved', resolutionNotes: `Partial acceptance: ${req.body.notes || ''}`, resolvedAt: new Date() } },
@@ -699,7 +700,7 @@ export async function acceptPartial(req: Request, res: Response, next: NextFunct
 
 export async function getInboundSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const pending = await GRN.countDocuments(mergeWarehouseFilter({ status: 'pending' }, wk));
     const inProgress = await GRN.countDocuments(mergeWarehouseFilter({ status: 'in-progress' }, wk));
     const completed = await GRN.countDocuments(mergeWarehouseFilter({ status: 'completed' }, wk));
@@ -713,7 +714,7 @@ export async function getInboundSummary(req: Request, res: Response, next: NextF
 
 export async function getGRNs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     const grns = await GRN.find(mergeWarehouseFilter(filter, wk)).sort({ timestamp: -1 }).lean();
@@ -725,7 +726,7 @@ export async function getGRNs(req: Request, res: Response, next: NextFunction): 
 
 export async function createGRN(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `GRN-${Date.now()}`;
     const grn = await GRN.create({ ...req.body, id, status: 'pending', timestamp: new Date(), ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: grn });
@@ -736,7 +737,7 @@ export async function createGRN(req: Request, res: Response, next: NextFunction)
 
 export async function exportGRNs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await GRN.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -746,7 +747,7 @@ export async function exportGRNs(req: Request, res: Response, next: NextFunction
 
 export async function getGRNDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const grn = await GRN.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!grn) { res.status(404).json({ success: false, message: 'GRN not found' }); return; }
     res.json({ success: true, data: grn });
@@ -757,7 +758,7 @@ export async function getGRNDetails(req: Request, res: Response, next: NextFunct
 
 export async function startGRN(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const grn = await GRN.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: 'in-progress' } },
@@ -772,7 +773,7 @@ export async function startGRN(req: Request, res: Response, next: NextFunction):
 
 export async function completeGRN(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const grn = await GRN.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: 'completed' } },
@@ -787,7 +788,7 @@ export async function completeGRN(req: Request, res: Response, next: NextFunctio
 
 export async function logGRNDiscrepancy(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const grn = await GRN.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: 'discrepancy', discrepancyNotes: req.body.notes, discrepancyType: req.body.type } },
@@ -802,7 +803,7 @@ export async function logGRNDiscrepancy(req: Request, res: Response, next: NextF
 
 export async function getDocks(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const docks = await DockSlot.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data: docks });
   } catch (err) {
@@ -812,7 +813,7 @@ export async function getDocks(req: Request, res: Response, next: NextFunction):
 
 export async function updateDock(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const dock = await DockSlot.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: req.body },
@@ -829,7 +830,7 @@ export async function updateDock(req: Request, res: Response, next: NextFunction
 
 export async function getInventorySummary(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const totalSKUs = await InventoryItem.countDocuments(warehouseKeyMatch(wk));
     const lowStock = await InventoryItem.countDocuments(mergeWarehouseFilter({ $expr: { $lt: ['$currentStock', '$minStock'] } }, wk));
     const outOfStock = await InventoryItem.countDocuments(mergeWarehouseFilter({ $expr: { $lte: ['$currentStock', 0] } }, wk));
@@ -844,7 +845,7 @@ export async function getInventorySummary(req: Request, res: Response, next: Nex
 
 export async function getInventoryMeta(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const categories = await InventoryItem.distinct('category', warehouseKeyMatch(wk));
     const zones = await StorageLocation.distinct('zone', warehouseKeyMatch(wk));
     res.json({ success: true, data: { categories, zones } });
@@ -855,7 +856,7 @@ export async function getInventoryMeta(req: Request, res: Response, next: NextFu
 
 export async function listInventoryItems(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.category) filter.category = req.query.category;
     if (req.query.search) filter.$or = [{ sku: { $regex: req.query.search, $options: 'i' } }, { productName: { $regex: req.query.search, $options: 'i' } }];
@@ -871,7 +872,7 @@ export async function listInventoryItems(req: Request, res: Response, next: Next
 
 export async function getInventoryItemById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const item = await InventoryItem.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Item not found' }); return; }
     res.json({ success: true, data: item });
@@ -882,7 +883,7 @@ export async function getInventoryItemById(req: Request, res: Response, next: Ne
 
 export async function updateInventoryItem(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const item = await InventoryItem.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { ...req.body, lastUpdated: new Date() } },
@@ -897,7 +898,7 @@ export async function updateInventoryItem(req: Request, res: Response, next: Nex
 
 export async function listStorageLocations(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     if (req.query.zone) filter.zone = req.query.zone;
@@ -910,7 +911,7 @@ export async function listStorageLocations(req: Request, res: Response, next: Ne
 
 export async function getStorageLocationById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const loc = await StorageLocation.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!loc) { res.status(404).json({ success: false, message: 'Location not found' }); return; }
     res.json({ success: true, data: loc });
@@ -921,7 +922,7 @@ export async function getStorageLocationById(req: Request, res: Response, next: 
 
 export async function listAdjustments(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const adjustments = await InventoryAdjustment.find(warehouseKeyMatch(wk)).sort({ timestamp: -1 }).limit(100).lean();
     res.json({ success: true, data: adjustments });
   } catch (err) {
@@ -931,7 +932,7 @@ export async function listAdjustments(req: Request, res: Response, next: NextFun
 
 export async function createAdjustment(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `ADJ-${Date.now()}`;
     const adj = await InventoryAdjustment.create({ ...req.body, id, user: req.user!.userId, timestamp: new Date(), ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: adj });
@@ -942,7 +943,7 @@ export async function createAdjustment(req: Request, res: Response, next: NextFu
 
 export async function listCycleCounts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const counts = await CycleCount.find(warehouseKeyMatch(wk)).sort({ scheduledDate: -1 }).lean();
     res.json({ success: true, data: counts });
   } catch (err) {
@@ -952,7 +953,7 @@ export async function listCycleCounts(req: Request, res: Response, next: NextFun
 
 export async function getCycleCountById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const count = await CycleCount.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!count) { res.status(404).json({ success: false, message: 'Cycle count not found' }); return; }
     res.json({ success: true, data: count });
@@ -963,7 +964,7 @@ export async function getCycleCountById(req: Request, res: Response, next: NextF
 
 export async function createCycleCount(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `CC-${Date.now()}`;
     const countId = `CNT-${Date.now()}`;
     const cc = await CycleCount.create({ ...req.body, id, countId, status: 'scheduled', itemsTotal: 0, itemsCounted: 0, discrepancies: 0, items: [], ...warehouseFieldsForCreate(wk) });
@@ -975,7 +976,7 @@ export async function createCycleCount(req: Request, res: Response, next: NextFu
 
 export async function updateCycleCount(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const cc = await CycleCount.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
     if (!cc) { res.status(404).json({ success: false, message: 'Cycle count not found' }); return; }
     res.json({ success: true, data: cc });
@@ -986,7 +987,7 @@ export async function updateCycleCount(req: Request, res: Response, next: NextFu
 
 export async function startCycleCount(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const cc = await CycleCount.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: { status: 'in-progress' } }, { new: true }).lean();
     if (!cc) { res.status(404).json({ success: false, message: 'Cycle count not found' }); return; }
     res.json({ success: true, data: cc });
@@ -997,7 +998,7 @@ export async function startCycleCount(req: Request, res: Response, next: NextFun
 
 export async function completeCycleCount(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const cc = await CycleCount.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: { status: 'completed', ...req.body } }, { new: true }).lean();
     if (!cc) { res.status(404).json({ success: false, message: 'Cycle count not found' }); return; }
     res.json({ success: true, data: cc });
@@ -1008,7 +1009,7 @@ export async function completeCycleCount(req: Request, res: Response, next: Next
 
 export async function listInternalTransfers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const transfers = await InternalTransfer.find(warehouseKeyMatch(wk)).sort({ timestamp: -1 }).lean();
     res.json({ success: true, data: transfers });
   } catch (err) {
@@ -1018,7 +1019,7 @@ export async function listInternalTransfers(req: Request, res: Response, next: N
 
 export async function getInternalTransferById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const t = await InternalTransfer.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!t) { res.status(404).json({ success: false, message: 'Transfer not found' }); return; }
     res.json({ success: true, data: t });
@@ -1029,7 +1030,7 @@ export async function getInternalTransferById(req: Request, res: Response, next:
 
 export async function createInternalTransfer(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `IT-${Date.now()}`;
     const transferId = `TRF-${Date.now()}`;
     const t = await InternalTransfer.create({ ...req.body, id, transferId, initiatedBy: req.user!.userId, status: 'pending', timestamp: new Date(), ...warehouseFieldsForCreate(wk) });
@@ -1041,7 +1042,7 @@ export async function createInternalTransfer(req: Request, res: Response, next: 
 
 export async function updateTransferStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const t = await InternalTransfer.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: req.body.status, completedAt: req.body.status === 'completed' ? new Date() : null } },
@@ -1056,7 +1057,7 @@ export async function updateTransferStatus(req: Request, res: Response, next: Ne
 
 export async function listStockAlerts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const alerts = await StockAlert.find(warehouseKeyMatch(wk)).sort({ priority: 1, lastUpdated: -1 }).lean();
     res.json({ success: true, data: alerts });
   } catch (err) {
@@ -1066,7 +1067,7 @@ export async function listStockAlerts(req: Request, res: Response, next: NextFun
 
 export async function generateStockAlerts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const lowItems = await InventoryItem.find(mergeWarehouseFilter({ $expr: { $lt: ['$currentStock', '$minStock'] } }, wk)).lean();
     const created: unknown[] = [];
     for (const item of lowItems as Record<string, unknown>[]) {
@@ -1090,7 +1091,7 @@ export async function generateStockAlerts(req: Request, res: Response, next: Nex
 
 export async function createReorderRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `RO-${Date.now()}`;
     const reorder = await ReorderRequest.create({ ...req.body, id, requestedBy: req.user!.userId, timestamp: new Date(), status: 'pending', ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: reorder });
@@ -1101,7 +1102,7 @@ export async function createReorderRequest(req: Request, res: Response, next: Ne
 
 export async function exportInventory(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await InventoryItem.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -1113,7 +1114,7 @@ export async function exportInventory(req: Request, res: Response, next: NextFun
 
 export async function listNotifications(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const userId = req.user!.userId;
     const limit = Math.min(100, Number(req.query.limit) || 30);
     const notifications = await WarehouseNotification.find(warehouseKeyMatch(wk)).sort({ createdAt: -1 }).limit(limit).lean();
@@ -1129,7 +1130,7 @@ export async function listNotifications(req: Request, res: Response, next: NextF
 
 export async function markNotificationRead(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const userId = req.user!.userId;
     const n = await WarehouseNotification.findOneAndUpdate(
       mergeWarehouseFilter({ _id: req.params.id }, wk),
@@ -1145,7 +1146,7 @@ export async function markNotificationRead(req: Request, res: Response, next: Ne
 
 export async function markAllNotificationsRead(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const userId = req.user!.userId;
     await WarehouseNotification.updateMany(warehouseKeyMatch(wk), { $addToSet: { readByUserIds: userId } });
     res.json({ success: true, message: 'All notifications marked as read' });
@@ -1158,7 +1159,7 @@ export async function markAllNotificationsRead(req: Request, res: Response, next
 
 export async function listOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     const orders = await WarehouseOrder.find(mergeWarehouseFilter(filter, wk)).sort({ createdAt: -1 }).limit(50).lean();
@@ -1170,7 +1171,7 @@ export async function listOrders(req: Request, res: Response, next: NextFunction
 
 export async function assignOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const order = await WarehouseOrder.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.orderId }, wk),
       { $set: { riderId: req.body.riderId, status: 'assigned' } },
@@ -1185,7 +1186,7 @@ export async function assignOrder(req: Request, res: Response, next: NextFunctio
 
 export async function alertOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const order = await WarehouseOrder.findOne(mergeWarehouseFilter({ id: req.params.orderId }, wk)).lean();
     if (!order) { res.status(404).json({ success: false, message: 'Order not found' }); return; }
     const id = `NOT-${Date.now()}`;
@@ -1210,7 +1211,7 @@ export async function alertOrder(req: Request, res: Response, next: NextFunction
 
 export async function getPicklists(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     const picklists = await Picklist.find(mergeWarehouseFilter(filter, wk)).sort({ createdAt: -1 }).lean();
@@ -1222,7 +1223,7 @@ export async function getPicklists(req: Request, res: Response, next: NextFuncti
 
 export async function getPicklistDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const pl = await Picklist.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!pl) { res.status(404).json({ success: false, message: 'Picklist not found' }); return; }
     res.json({ success: true, data: pl });
@@ -1233,7 +1234,7 @@ export async function getPicklistDetails(req: Request, res: Response, next: Next
 
 export async function assignPicker(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const pl = await Picklist.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { pickerId: req.body.pickerId, picker: req.body.pickerName, status: 'assigned' } },
@@ -1248,7 +1249,7 @@ export async function assignPicker(req: Request, res: Response, next: NextFuncti
 
 export async function listBatches(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const batches = await PickingBatch.find(warehouseKeyMatch(wk)).sort({ createdAt: -1 }).lean();
     res.json({ success: true, data: batches });
   } catch (err) {
@@ -1258,7 +1259,7 @@ export async function listBatches(req: Request, res: Response, next: NextFunctio
 
 export async function createBatch(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `BATCH-${Date.now()}`;
     const batch = await PickingBatch.create({ ...req.body, id, status: 'pending', ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: batch });
@@ -1269,7 +1270,7 @@ export async function createBatch(req: Request, res: Response, next: NextFunctio
 
 export async function getBatchDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const batch = await PickingBatch.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!batch) { res.status(404).json({ success: false, message: 'Batch not found' }); return; }
     res.json({ success: true, data: batch });
@@ -1280,7 +1281,7 @@ export async function getBatchDetails(req: Request, res: Response, next: NextFun
 
 export async function getPickers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const pickers = await Staff.find(mergeWarehouseFilter({ role: 'Picker' }, wk)).lean();
     res.json({ success: true, data: pickers });
   } catch (err) {
@@ -1290,7 +1291,7 @@ export async function getPickers(req: Request, res: Response, next: NextFunction
 
 export async function getPickerOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const picklists = await Picklist.find(mergeWarehouseFilter({ pickerId: req.params.id, status: { $nin: ['completed'] } }, wk)).lean();
     res.json({ success: true, data: picklists });
   } catch (err) {
@@ -1300,7 +1301,7 @@ export async function getPickerOrders(req: Request, res: Response, next: NextFun
 
 export async function getActiveRoutes(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const orders = await WarehouseOrder.find(mergeWarehouseFilter({ status: { $in: ['assigned', 'in_transit', 'picked_up'] } }, wk))
       .select('id riderId zone pickupLocation dropLocation status delivery')
       .lean();
@@ -1312,7 +1313,7 @@ export async function getActiveRoutes(req: Request, res: Response, next: NextFun
 
 export async function getRouteMap(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const order = await WarehouseOrder.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!order) { res.status(404).json({ success: false, message: 'Route not found' }); return; }
     res.json({ success: true, data: order });
@@ -1323,7 +1324,7 @@ export async function getRouteMap(req: Request, res: Response, next: NextFunctio
 
 export async function getConsolidatedPicks(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const batches = await PickingBatch.find(mergeWarehouseFilter({ status: { $nin: ['completed'] } }, wk)).lean();
     res.json({ success: true, data: batches });
   } catch (err) {
@@ -1335,7 +1336,7 @@ export async function getConsolidatedPicks(req: Request, res: Response, next: Ne
 
 export async function getInspections(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
     const items = await QCInspection.find(mergeWarehouseFilter(filter, wk)).sort({ date: -1 }).lean();
@@ -1347,7 +1348,7 @@ export async function getInspections(req: Request, res: Response, next: NextFunc
 
 export async function createInspection(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `QC-${Date.now()}`;
     const inspectionId = `INS-${Date.now()}`;
     const item = await QCInspection.create({ ...req.body, id, inspectionId, status: 'pending', date: new Date(), ...warehouseFieldsForCreate(wk) });
@@ -1359,7 +1360,7 @@ export async function createInspection(req: Request, res: Response, next: NextFu
 
 export async function getInspectionDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const item = await QCInspection.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Inspection not found' }); return; }
     res.json({ success: true, data: item });
@@ -1370,7 +1371,7 @@ export async function getInspectionDetails(req: Request, res: Response, next: Ne
 
 export async function updateInspection(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const item = await QCInspection.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Inspection not found' }); return; }
     res.json({ success: true, data: item });
@@ -1381,7 +1382,7 @@ export async function updateInspection(req: Request, res: Response, next: NextFu
 
 export async function getTemperatureLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const logs = await TemperatureLog.find(warehouseKeyMatch(wk)).sort({ timestamp: -1 }).limit(100).lean();
     res.json({ success: true, data: logs });
   } catch (err) {
@@ -1391,7 +1392,7 @@ export async function getTemperatureLogs(req: Request, res: Response, next: Next
 
 export async function createTemperatureLog(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `TL-${Date.now()}`;
     const log = await TemperatureLog.create({ ...req.body, id, timestamp: new Date(), ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: log });
@@ -1402,7 +1403,7 @@ export async function createTemperatureLog(req: Request, res: Response, next: Ne
 
 export async function getTempChart(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const log = await TemperatureLog.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!log) { res.status(404).json({ success: false, message: 'Log not found' }); return; }
     const zone = (log as Record<string, unknown>).zone as string;
@@ -1415,7 +1416,7 @@ export async function getTempChart(req: Request, res: Response, next: NextFuncti
 
 export async function getRejections(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const items = await BatchRejection.find(warehouseKeyMatch(wk)).sort({ rejectedAt: -1 }).lean();
     res.json({ success: true, data: items });
   } catch (err) {
@@ -1425,7 +1426,7 @@ export async function getRejections(req: Request, res: Response, next: NextFunct
 
 export async function logRejection(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `REJ-${Date.now()}`;
     const item = await BatchRejection.create({ ...req.body, id, rejectedBy: req.user!.userId, rejectedAt: new Date(), ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: item });
@@ -1436,7 +1437,7 @@ export async function logRejection(req: Request, res: Response, next: NextFuncti
 
 export async function getComplianceDocs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const docs = await ComplianceDoc.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data: docs });
   } catch (err) {
@@ -1446,7 +1447,7 @@ export async function getComplianceDocs(req: Request, res: Response, next: NextF
 
 export async function getComplianceDoc(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const doc = await ComplianceDoc.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!doc) { res.status(404).json({ success: false, message: 'Document not found' }); return; }
     res.json({ success: true, data: doc });
@@ -1457,7 +1458,7 @@ export async function getComplianceDoc(req: Request, res: Response, next: NextFu
 
 export async function getSamples(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const samples = await SampleTest.find(warehouseKeyMatch(wk)).sort({ testDate: -1 }).lean();
     res.json({ success: true, data: samples });
   } catch (err) {
@@ -1467,7 +1468,7 @@ export async function getSamples(req: Request, res: Response, next: NextFunction
 
 export async function createSample(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `ST-${Date.now()}`;
     const sampleId = `SMP-${Date.now()}`;
     const sample = await SampleTest.create({ ...req.body, id, sampleId, result: 'pending', testDate: new Date(), ...warehouseFieldsForCreate(wk) });
@@ -1479,7 +1480,7 @@ export async function createSample(req: Request, res: Response, next: NextFuncti
 
 export async function updateSample(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const sample = await SampleTest.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
     if (!sample) { res.status(404).json({ success: false, message: 'Sample not found' }); return; }
     res.json({ success: true, data: sample });
@@ -1490,7 +1491,7 @@ export async function updateSample(req: Request, res: Response, next: NextFuncti
 
 export async function getComplianceChecks(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const checks = await ComplianceCheck.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data: checks });
   } catch (err) {
@@ -1500,7 +1501,7 @@ export async function getComplianceChecks(req: Request, res: Response, next: Nex
 
 export async function toggleComplianceCheck(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const check = await ComplianceCheck.findOne(mergeWarehouseFilter({ id: req.params.id }, wk));
     if (!check) { res.status(404).json({ success: false, message: 'Check not found' }); return; }
     check.completed = !check.completed;
@@ -1516,7 +1517,7 @@ export async function toggleComplianceCheck(req: Request, res: Response, next: N
 
 export async function getStaffSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const total = await Staff.countDocuments(warehouseKeyMatch(wk));
     const active = await Staff.countDocuments(mergeWarehouseFilter({ status: 'Active' }, wk));
     const onBreak = await Staff.countDocuments(mergeWarehouseFilter({ status: 'Break' }, wk));
@@ -1530,7 +1531,7 @@ export async function getStaffSummary(req: Request, res: Response, next: NextFun
 
 export async function listStaff(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.role) filter.role = req.query.role;
     if (req.query.status) filter.status = req.query.status;
@@ -1543,7 +1544,7 @@ export async function listStaff(req: Request, res: Response, next: NextFunction)
 
 export async function listShifts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const filter: Record<string, unknown> = {};
     if (req.query.date) filter.date = { $gte: new Date(req.query.date as string) };
     const shifts = await Shift.find(mergeWarehouseFilter(filter, wk)).sort({ date: -1 }).lean();
@@ -1555,7 +1556,7 @@ export async function listShifts(req: Request, res: Response, next: NextFunction
 
 export async function createShift(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `SHF-${Date.now()}`;
     const shift = await Shift.create({ ...req.body, id, ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: shift });
@@ -1566,7 +1567,7 @@ export async function createShift(req: Request, res: Response, next: NextFunctio
 
 export async function getShiftById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const shift = await Shift.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!shift) { res.status(404).json({ success: false, message: 'Shift not found' }); return; }
     res.json({ success: true, data: shift });
@@ -1577,7 +1578,7 @@ export async function getShiftById(req: Request, res: Response, next: NextFuncti
 
 export async function updateShift(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const shift = await Shift.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
     if (!shift) { res.status(404).json({ success: false, message: 'Shift not found' }); return; }
     res.json({ success: true, data: shift });
@@ -1588,7 +1589,7 @@ export async function updateShift(req: Request, res: Response, next: NextFunctio
 
 export async function getShiftCoverage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const end = new Date(today);
@@ -1602,7 +1603,7 @@ export async function getShiftCoverage(req: Request, res: Response, next: NextFu
 
 export async function getWeeklyRoster(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const end = new Date(today);
@@ -1624,7 +1625,7 @@ export async function publishWeeklyRoster(req: Request, res: Response, next: Nex
 
 export async function listAbsences(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const absences = await Absence.find(warehouseKeyMatch(wk)).sort({ date: -1 }).lean();
     res.json({ success: true, data: absences });
   } catch (err) {
@@ -1634,7 +1635,7 @@ export async function listAbsences(req: Request, res: Response, next: NextFuncti
 
 export async function logAbsence(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `ABS-${Date.now()}`;
     const absence = await Absence.create({ ...req.body, id, date: req.body.date ? new Date(req.body.date) : new Date(), ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: absence });
@@ -1653,7 +1654,7 @@ export async function autoAssignShifts(req: Request, res: Response, next: NextFu
 
 export async function getStaffPerformance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const staff = await Staff.find(warehouseKeyMatch(wk)).select('id name role performance productivity status').lean();
     res.json({ success: true, data: staff });
   } catch (err) {
@@ -1682,7 +1683,7 @@ export async function getIncentiveCriteria(req: Request, res: Response, next: Ne
 
 export async function listInterWarehouseTransfers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const transfers = await InterWarehouseTransfer.find(warehouseKeyMatch(wk)).sort({ requestedAt: -1 }).lean();
     res.json({ success: true, data: transfers });
   } catch (err) {
@@ -1692,7 +1693,7 @@ export async function listInterWarehouseTransfers(req: Request, res: Response, n
 
 export async function requestInterWarehouseTransfer(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `IWT-${Date.now()}`;
     const t = await InterWarehouseTransfer.create({ ...req.body, id, status: 'pending', progress: 0, requestedBy: req.user!.userId, requestedAt: new Date(), ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: t });
@@ -1703,7 +1704,7 @@ export async function requestInterWarehouseTransfer(req: Request, res: Response,
 
 export async function getInterWarehouseTransferDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const t = await InterWarehouseTransfer.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!t) { res.status(404).json({ success: false, message: 'Transfer not found' }); return; }
     res.json({ success: true, data: t });
@@ -1714,7 +1715,7 @@ export async function getInterWarehouseTransferDetails(req: Request, res: Respon
 
 export async function getInterWarehouseTransferItems(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const t = await InterWarehouseTransfer.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!t) { res.status(404).json({ success: false, message: 'Transfer not found' }); return; }
     res.json({ success: true, data: { transferId: req.params.id, items: [] } });
@@ -1725,7 +1726,7 @@ export async function getInterWarehouseTransferItems(req: Request, res: Response
 
 export async function updateInterWarehouseTransferStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const t = await InterWarehouseTransfer.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: req.body.status } },
@@ -1740,7 +1741,7 @@ export async function updateInterWarehouseTransferStatus(req: Request, res: Resp
 
 export async function exportInterWarehouseTransfers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await InterWarehouseTransfer.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -1865,7 +1866,7 @@ export async function dispatchWDTransferRequest(req: Request, res: Response, nex
 
 export async function getZones(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const zones = await StorageLocation.distinct('zone', warehouseKeyMatch(wk));
     res.json({ success: true, data: zones.filter(Boolean) });
   } catch (err) {
@@ -1883,7 +1884,7 @@ export async function uploadSKUs(req: Request, res: Response, next: NextFunction
 
 export async function getLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const logs = await AccessLog.find(warehouseKeyMatch(wk)).sort({ timestamp: -1 }).limit(100).lean();
     res.json({ success: true, data: logs });
   } catch (err) {
@@ -1919,7 +1920,7 @@ export async function printBarcodes(req: Request, res: Response, next: NextFunct
 
 export async function getOperationalSLAs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const total = await WarehouseOrder.countDocuments(warehouseKeyMatch(wk));
     const onTime = await WarehouseOrder.countDocuments(mergeWarehouseFilter({ status: 'delivered' }, wk));
     res.json({ success: true, data: { total, onTime, missed: total - onTime, slaRate: total > 0 ? Math.round((onTime / total) * 100) : 0 } });
@@ -1930,7 +1931,7 @@ export async function getOperationalSLAs(req: Request, res: Response, next: Next
 
 export async function exportSLAMetrics(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await WarehouseOrder.find(warehouseKeyMatch(wk)).select('id status slaDeadline completedAt').lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -1940,7 +1941,7 @@ export async function exportSLAMetrics(req: Request, res: Response, next: NextFu
 
 export async function getInventoryHealth(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const total = await InventoryItem.countDocuments(warehouseKeyMatch(wk));
     const healthy = total > 0 ? await InventoryItem.countDocuments(mergeWarehouseFilter({ $expr: { $gte: ['$currentStock', '$minStock'] } }, wk)) : 0;
     const lowStock = total - healthy;
@@ -1953,7 +1954,7 @@ export async function getInventoryHealth(req: Request, res: Response, next: Next
 
 export async function exportInventoryHealth(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await InventoryItem.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -1963,7 +1964,7 @@ export async function exportInventoryHealth(req: Request, res: Response, next: N
 
 export async function getProductivity(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const totalStaff = await Staff.countDocuments(warehouseKeyMatch(wk));
     const completed = await Picklist.countDocuments(mergeWarehouseFilter({ status: 'completed' }, wk));
     res.json({ success: true, data: { totalStaff, ordersCompleted: completed, avgOrdersPerStaff: totalStaff > 0 ? Math.round((completed / totalStaff) * 10) / 10 : 0 } });
@@ -1974,7 +1975,7 @@ export async function getProductivity(req: Request, res: Response, next: NextFun
 
 export async function exportProductivity(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await Staff.find(warehouseKeyMatch(wk)).select('id name role performance productivity').lean();
     res.json({ success: true, data, exportedAt: new Date().toISOString() });
   } catch (err) {
@@ -1984,7 +1985,7 @@ export async function exportProductivity(req: Request, res: Response, next: Next
 
 export async function getStorageUtilization(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const total = await StorageLocation.countDocuments(warehouseKeyMatch(wk));
     const occupied = await StorageLocation.countDocuments(mergeWarehouseFilter({ status: 'occupied' }, wk));
     const empty = await StorageLocation.countDocuments(mergeWarehouseFilter({ status: 'empty' }, wk));
@@ -1997,7 +1998,7 @@ export async function getStorageUtilization(req: Request, res: Response, next: N
 
 export async function getOutputTrends(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const days = 7;
     const trends = [];
     for (let i = days - 1; i >= 0; i--) {
@@ -2017,7 +2018,7 @@ export async function getOutputTrends(req: Request, res: Response, next: NextFun
 
 export async function getInventoryByCategory(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const data = await InventoryItem.aggregate([
       { $match: warehouseKeyMatch(wk) },
       { $group: { _id: '$category', totalStock: { $sum: '$currentStock' }, skuCount: { $sum: 1 } } },
@@ -2034,7 +2035,7 @@ export async function getInventoryByCategory(req: Request, res: Response, next: 
 
 export async function getWorkforceStaff(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const staff = await Staff.find(warehouseKeyMatch(wk)).lean();
     res.json({ success: true, data: staff });
   } catch (err) {
@@ -2044,7 +2045,7 @@ export async function getWorkforceStaff(req: Request, res: Response, next: NextF
 
 export async function addWorkforceStaff(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `STF-${Date.now()}`;
     const member = await Staff.create({ ...req.body, id, ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: member });
@@ -2055,7 +2056,7 @@ export async function addWorkforceStaff(req: Request, res: Response, next: NextF
 
 export async function getWorkforceStaffDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const member = await Staff.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!member) { res.status(404).json({ success: false, message: 'Staff not found' }); return; }
     const recentShifts = await Shift.find(mergeWarehouseFilter({ staffId: req.params.id }, wk)).sort({ date: -1 }).limit(10).lean();
@@ -2067,7 +2068,7 @@ export async function getWorkforceStaffDetails(req: Request, res: Response, next
 
 export async function getWorkforceSchedule(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const scheduleId = req.params.id;
     if (scheduleId) {
       const slot = await WarehouseShiftSlot.findOne(mergeWarehouseFilter({ id: scheduleId }, wk)).lean();
@@ -2084,7 +2085,7 @@ export async function getWorkforceSchedule(req: Request, res: Response, next: Ne
 
 export async function createWorkforceSchedule(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `SCH-${Date.now()}`;
     const slot = await WarehouseShiftSlot.create({ ...req.body, id, assignedStaff: [], ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: slot });
@@ -2095,7 +2096,7 @@ export async function createWorkforceSchedule(req: Request, res: Response, next:
 
 export async function assignWorkforceStaff(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const slot = await WarehouseShiftSlot.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $addToSet: { assignedStaff: req.body.staffId } },
@@ -2110,7 +2111,7 @@ export async function assignWorkforceStaff(req: Request, res: Response, next: Ne
 
 export async function getWorkforceAttendance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const records = await WarehouseAttendance.find(mergeWarehouseFilter({ timestamp: { $gte: today } }, wk)).lean();
     res.json({ success: true, data: records });
@@ -2121,7 +2122,7 @@ export async function getWorkforceAttendance(req: Request, res: Response, next: 
 
 export async function getWorkforcePerformance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const staff = await Staff.find(warehouseKeyMatch(wk)).select('id name role performance productivity').lean();
     res.json({ success: true, data: staff });
   } catch (err) {
@@ -2131,7 +2132,7 @@ export async function getWorkforcePerformance(req: Request, res: Response, next:
 
 export async function getLeaveRequests(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const requests = await LeaveRequest.find(warehouseKeyMatch(wk)).sort({ createdAt: -1 }).lean();
     res.json({ success: true, data: requests });
   } catch (err) {
@@ -2141,7 +2142,7 @@ export async function getLeaveRequests(req: Request, res: Response, next: NextFu
 
 export async function createLeaveRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `LR-${Date.now()}`;
     const lr = await LeaveRequest.create({ ...req.body, id, status: 'pending', ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: lr });
@@ -2152,7 +2153,7 @@ export async function createLeaveRequest(req: Request, res: Response, next: Next
 
 export async function updateLeaveStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const lr = await LeaveRequest.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $set: { status: req.body.status } },
@@ -2167,7 +2168,7 @@ export async function updateLeaveStatus(req: Request, res: Response, next: NextF
 
 export async function getTrainings(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const trainings = await WarehouseTraining.find(warehouseKeyMatch(wk)).sort({ date: -1 }).lean();
     res.json({ success: true, data: trainings });
   } catch (err) {
@@ -2177,7 +2178,7 @@ export async function getTrainings(req: Request, res: Response, next: NextFuncti
 
 export async function createTraining(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `TRN-${Date.now()}`;
     const trainingId = `TRNID-${Date.now()}`;
     const training = await WarehouseTraining.create({ ...req.body, id, trainingId, enrolled: 0, enrolledStaff: [], ...warehouseFieldsForCreate(wk) });
@@ -2189,7 +2190,7 @@ export async function createTraining(req: Request, res: Response, next: NextFunc
 
 export async function getTrainingDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const training = await WarehouseTraining.findOne(mergeWarehouseFilter({ id: req.params.id }, wk)).lean();
     if (!training) { res.status(404).json({ success: false, message: 'Training not found' }); return; }
     res.json({ success: true, data: training });
@@ -2200,7 +2201,7 @@ export async function getTrainingDetails(req: Request, res: Response, next: Next
 
 export async function enrollStaff(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const training = await WarehouseTraining.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
       { $addToSet: { enrolledStaff: req.body.staffId }, $inc: { enrolled: 1 } },
@@ -2215,7 +2216,7 @@ export async function enrollStaff(req: Request, res: Response, next: NextFunctio
 
 export async function logWorkforceAttendance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.user!.warehouseKey!;
+    const wk = req.locationKey;
     const id = `ATT-${Date.now()}`;
     const record = await WarehouseAttendance.create({ ...req.body, id, timestamp: new Date(), ...warehouseFieldsForCreate(wk) });
     res.status(201).json({ success: true, data: record });
