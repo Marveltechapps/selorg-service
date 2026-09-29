@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { validate } from '../../middleware/validate.middleware';
 import { authenticateCustomer, authenticateAdmin } from '../../middleware/auth.middleware';
 import * as orderController from './order.controller';
+import { rejectClientPriceEdits } from './order-pricing-guard';
 import { cancelOrderSchema, createOrderSchema, listOrdersQuerySchema, rateOrderSchema, updateOrderStatusSchema, verifyOrderOtpSchema } from './order.validation';
 import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
 import { ResponseFormatter } from '../../utils/response';
