@@ -4,6 +4,8 @@ import { AppError } from '../../utils/AppError';
 import * as authService from './admin-auth.service';
 import type { AdminLoginInput } from './admin.validation';
 import { locationsForKeys, toScopeKey } from '../locations/location-registry.service';
+import { AdminDirectoryUser } from './admin-directory.model';
+import { claimPublicId } from '../../utils/publicUserId';
 
 function requesterIp(req: Request): string | undefined {
   return req.ip || req.socket?.remoteAddress || String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
@@ -106,6 +108,14 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
       };
     });
 
+    let uniqueId = '';
+    if (user.email) {
+      const directory = await AdminDirectoryUser.findOne({ email: user.email.toLowerCase() }).select('_id uniqueId').lean();
+      if (directory) {
+        uniqueId = directory.uniqueId || (await claimPublicId(AdminDirectoryUser, directory._id, 'USR'));
+      }
+    }
+
     res.json(
       ResponseFormatter.success({
         user: {
@@ -114,6 +124,7 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
           name: user.name,
           role: user.role,
           roleId: user.roleId,
+          uniqueId,
         },
         permissions: user.permissions,
         scope,

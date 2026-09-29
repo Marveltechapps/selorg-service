@@ -45,6 +45,14 @@ export async function login(email: string, password: string, requestedRole = '')
   const ok = await bcrypt.compare(password, user.password);
   if (!ok) return null;
 
+  const roleNormalizedEarly = user.role ? user.role.toLowerCase().trim() : '';
+  if (roleNormalizedEarly === 'stall_manager') {
+    const directory = await repo.findDirectoryUserByEmail(normalizedEmail);
+    if (!directory || directory.status !== 'active') {
+      throw AppError.forbidden('This stall manager account is inactive. Ask a Super Admin to reactivate it.');
+    }
+  }
+
   let permissions: string[] = [];
   const directoryUser = await repo.findDirectoryUserByEmail(normalizedEmail);
   if (directoryUser?.roleId) {

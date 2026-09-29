@@ -121,7 +121,7 @@ interface LineSnapshot {
 /**
  * Resolve catalog row + line keys for add-to-cart (embedded variants, single SKU, hierarchy sibling).
  */
-async function resolveLineSnapshot(productId: string, variantId?: string | null): Promise<LineSnapshot | { error: string }> {
+export async function resolveLineSnapshot(productId: string, variantId?: string | null): Promise<LineSnapshot | { error: string }> {
   const pid = String(productId || '').trim();
   if (!pid || !mongoose.Types.ObjectId.isValid(pid)) return { error: 'Product not found' };
 
@@ -139,16 +139,21 @@ async function resolveLineSnapshot(productId: string, variantId?: string | null)
   let gstRate = (catalogProduct.gstRate as number) || 0;
 
   const variants = catalogProduct.variants as Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(variants) && variants.length > 0) {
+  let matchedEmbedded = false;
+  if (Array.isArray(variants) && variants.length > 0 && requestedVid) {
     const embedded = variants.find(
       (v, i) => String(v.id ?? v._id ?? `${pid}-v${i}`) === requestedVid || String(v._id ?? '') === requestedVid,
     );
     if (embedded) {
+      matchedEmbedded = true;
       price = Number(embedded.price ?? catalogProduct.price ?? 0);
       originalPrice = Number((embedded.originalPrice as number) ?? (embedded.mrp as number) ?? (catalogProduct.mrp as number) ?? price);
       variantSize = String(embedded.size || embedded.quantity || variantSize).trim() || '1 unit';
     }
-  } else if (requestedVid && requestedVid !== pid && mongoose.Types.ObjectId.isValid(requestedVid)) {
+  }
+  // Pack sizes like "2 pcs" / "5 pcs" are sibling SKUs, not embedded rows.
+  // A miss on the embedded list must still resolve the selected SKU.
+  if (!matchedEmbedded && requestedVid && requestedVid !== pid && mongoose.Types.ObjectId.isValid(requestedVid)) {
     const skuDoc = await Product.findById(requestedVid).lean<Record<string, unknown>>();
     if (skuDoc) {
       catalogProduct = skuDoc;

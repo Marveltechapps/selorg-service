@@ -10,6 +10,7 @@ import {
   ONBOARDING_STEP_KEYS, ONBOARDING_STEP_LABELS, type OnboardingStepKey,
 } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
+import { claimPublicId } from '../../utils/publicUserId';
 import { pickerConfig, toApiAccountStatus, VEHICLE_LABELS } from './picker.config';
 import { distanceDisplay, haversineKm, hasCoords, maskDocumentNumber } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
@@ -28,6 +29,7 @@ import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 
 export interface RiderProfileDto {
   id: string;
+  uniqueId: string;
   name: string | null;
   email: string | null;
   phone: string | null;
@@ -92,6 +94,9 @@ function averageRating(sum: number, count: number): number | null {
 export async function getRiderProfile(pickerId: string): Promise<RiderProfileDto> {
   const user = (await PickerUser.findById(pickerId).lean()) as any;
   if (!user) throw AppError.notFound('Picker');
+  if (!user.uniqueId) {
+    user.uniqueId = await claimPublicId(PickerUser, user._id, 'RDR');
+  }
 
   const [hub, floatCash, kycVerified] = await Promise.all([
     resolveHub(user.currentLocationId),
@@ -101,6 +106,7 @@ export async function getRiderProfile(pickerId: string): Promise<RiderProfileDto
 
   return {
     id: String(user._id),
+    uniqueId: String(user.uniqueId),
     name: user.name || null,
     email: user.email || null,
     phone: user.phoneIsPlaceholder ? null : user.phone || null,

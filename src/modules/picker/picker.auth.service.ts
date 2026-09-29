@@ -11,6 +11,7 @@ import {
 } from '../../services/otpDelivery.service';
 import { pickerConfig, toApiAccountStatus } from './picker.config';
 import { logger } from '../../utils/logger';
+import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 
 /**
  * Picker (rider) authentication: OTP issue/verify over SMS, WhatsApp and email,
@@ -383,6 +384,7 @@ export async function verifyOtp(
       loginMethod,
       ...(options.workforceRole ? { workforceRole: options.workforceRole } : {}),
     });
+    await claimPublicId(PickerUser, user._id, workforcePublicPrefix(user.workforceRole));
   } else {
     user.loginMethod = loginMethod;
     // An email-only account logging in by phone now owns a real number.
@@ -516,6 +518,7 @@ export async function verifyOtpEmail(
       loginMethod: 'email',
       ...(options.workforceRole ? { workforceRole: options.workforceRole } : {}),
     });
+    await claimPublicId(PickerUser, user._id, workforcePublicPrefix(user.workforceRole));
   } else {
     user.loginMethod = 'email';
     if (!user.email) user.email = normalizedEmail;

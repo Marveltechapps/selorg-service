@@ -90,9 +90,11 @@ export async function scanBag(req: Request, res: Response, next: NextFunction): 
         const order = await assertOrderOwnership(orderId, userId);
         await fulfillment.assertCustomerOrderPickable(orderId);
 
+        const containerAfterPick = order.status === ORDER_STATUS.PICKING;
         if (
           order.status !== ORDER_STATUS.RECEIVED &&
-          order.status !== ORDER_STATUS.PENDING
+          order.status !== ORDER_STATUS.PENDING &&
+          !containerAfterPick
         ) {
           // Idempotent: same bag already linked to this order
           if (order.bagId === parsed.bagId) {
@@ -110,7 +112,7 @@ export async function scanBag(req: Request, res: Response, next: NextFunction): 
             };
           }
           throw new AppError(
-            `Order must be in 'received' (or 'pending') status to scan a bag`,
+            `Order must be accepted or in picking before a container can be assigned`,
             409,
             'INVALID_TRANSITION',
           );
@@ -158,7 +160,8 @@ export async function scanBag(req: Request, res: Response, next: NextFunction): 
             scannedAt: new Date(),
           }));
 
-        // Transition pending → received if needed, then received → bag_scanned
+        // Legacy bag-first path still advances received → bag_scanned.
+        // After picking, the tote is only linked; status stays PICKING until handover.
         if (order.status === ORDER_STATUS.PENDING) {
           assertOrderTransition(order.status, ORDER_STATUS.RECEIVED);
           order.status = ORDER_STATUS.RECEIVED;

@@ -39,6 +39,14 @@ describe('buildScopeForUser', () => {
     expect(scope.primary).toEqual({ type: 'warehouse', key: 'chennai-hub' });
   });
 
+  it('confines a stall manager to the assigned dark store', async () => {
+    const scope = await buildScopeForUser({ role: 'stall_manager', assignedStores: ['DS-Adyar-01'] });
+    expect(scope.mode).toBe('location');
+    expect(scope.types).toEqual(['darkstore']);
+    expect(scope.storeIds).toEqual(['DS-Adyar-01']);
+    expect(scopeIsUnassigned(scope)).toBe(false);
+  });
+
   it('confines a darkstore role to its assigned store', async () => {
     const scope = await buildScopeForUser({ role: 'darkstore', assignedStores: ['DS-Adyar-01'] });
     expect(scope.types).toEqual(['darkstore']);

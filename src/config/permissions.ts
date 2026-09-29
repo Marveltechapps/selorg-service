@@ -92,6 +92,7 @@ const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = Object.freeze({
   picker: ['inventory.stock.read', 'orders.read', 'operations.picking.*'],
   rider: ['delivery.*', 'rider_ops.*', 'orders.read', 'analytics.reports.read'],
   hhd: ['inventory.stock.read', 'orders.read'],
+  stall_manager: ['stall.records.read', 'stall.records.write'],
 });
 
 export function normalizeRoleKey(role?: string | null): string {

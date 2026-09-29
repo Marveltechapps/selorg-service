@@ -55,6 +55,7 @@ import logisticsRoutes from './modules/logistics/logistics.routes';
 import bootstrapRoutes from './modules/bootstrap/bootstrap.routes';
 import deliveryRoutes from './modules/delivery/delivery.routes';
 import { stallAppRouter } from './modules/delivery-stalls/ops.routes';
+import { stallManagerSelfRouter } from './modules/stall-managers/stall-manager.routes';
 import locationsRoutes from './modules/locations/locations.routes';
 import collectionsRoutes, { adminRouter as collectionsAdminRoutes } from './modules/collections/collections.routes';
 import pagesRoutes, { adminRouter as pagesAdminRoutes } from './modules/pages/pages.routes';
@@ -208,6 +209,7 @@ export function createApp() {
   app.use('/api/v1/support', publicSupportRoutes);
   app.use('/api/v1/admin', adminRoutes);
   app.use('/api/v1/stall-app', authenticateAdmin, stallAppRouter);
+  app.use('/api/v1/stall-manager', authenticateAdmin, stallManagerSelfRouter);
   app.use('/api/v1/rider', riderRoutes);
   app.use('/api/v1/picker', pickerRoutes);
   app.use('/api/v1/admin/picker', pickerAdminRouter);

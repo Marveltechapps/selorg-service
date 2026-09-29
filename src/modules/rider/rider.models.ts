@@ -531,6 +531,8 @@ export interface IRiderAppDocument {
 }
 
 export interface IRiderApplication extends Document {
+  /** Short public code when this application is listed before a rider account exists. */
+  uniqueId?: string;
   name: string;
   phone: string;
   email?: string;
@@ -564,6 +566,7 @@ const RiderAppDocumentSchema = new Schema<IRiderAppDocument>(
 
 const RiderApplicationSchema = new Schema<IRiderApplication>(
   {
+    uniqueId: { type: String },
     name: { type: String, required: true, trim: true },
     phone: { type: String, required: true, trim: true },
     email: { type: String, default: null, lowercase: true, trim: true },
@@ -590,6 +593,7 @@ const RiderApplicationSchema = new Schema<IRiderApplication>(
 
 RiderApplicationSchema.index({ createdAt: -1 });
 RiderApplicationSchema.index({ status: 1, createdAt: -1 });
+RiderApplicationSchema.index({ uniqueId: 1 }, { unique: true, sparse: true });
 
 export const RiderApplication =
   mongoose.models.RiderApplication ||

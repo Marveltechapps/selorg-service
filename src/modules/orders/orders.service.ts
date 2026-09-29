@@ -2,7 +2,6 @@ import mongoose from 'mongoose';
 import { Order, IOrder } from './order.model';
 import { WorldlinePayment } from '../payments/worldline-payment.model';
 import { CustomerAddress } from '../addresses/addresses.model';
-import { Product } from '../products/products.model';
 import { PricingCoupon } from '../coupons/coupon.model';
 import { CouponRedemption } from '../coupons/coupon-redemption.model';
 import { calculatePricing, compareWithLegacy } from '../../services/pricing.service';
@@ -547,38 +546,31 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
   let totalTax = 0;
   const orderItems: Array<Record<string, unknown>> = [];
   for (const line of items) {
-    const product = await Product.findById(line.productId).lean();
-    if (!product) return { error: `Product not found: ${line.productId}` };
-    let price = product.price;
-    let variantSize = '';
-    if (product.variants && product.variants.length) {
-      const v = product.variants.find((x) => String((x as { _id?: unknown })._id) === String(line.variantId)) || product.variants[0];
-      price = v.price ?? product.price;
-      variantSize = v.size || '';
-    }
+    const snapshot = await cartService.resolveLineSnapshot(String(line.productId), line.variantId);
+    if ('error' in snapshot) return { error: snapshot.error === 'Product not found' ? `Product not found: ${line.productId}` : snapshot.error };
+    const { catalogProduct, quantityPrice: price, originalPrice, variantSize, productName, lineProductId, lineVariantId, image, gstRate } = snapshot;
     const qty = Math.max(1, line.quantity || 1);
-    if (!isPositivePrice(price)) return zeroPriceError(product.name);
-    const stockCheck = await assertStockAllowsAsync(product as never, qty, 0, 'set');
-    if (stockCheck.error) return { error: `${product.name || 'Product'}: ${stockCheck.error}` };
+    if (!isPositivePrice(price)) return zeroPriceError(productName);
+    const stockCheck = await assertStockAllowsAsync(catalogProduct as never, qty, 0, 'set');
+    if (stockCheck.error) return { error: `${productName || 'Product'}: ${stockCheck.error}` };
 
     const lineTotal = price * qty;
-    const gstRate = product.gstRate || 0;
     const taxAmount = lineTotal * (gstRate / (100 + gstRate));
     itemTotal += lineTotal;
     totalTax += taxAmount;
 
     orderItems.push({
-      productId: product._id,
-      productName: product.name,
-      variantId: line.variantId || '',
+      productId: lineProductId,
+      productName,
+      variantId: lineVariantId || line.variantId || '',
       variantSize,
       quantity: qty,
       price,
-      originalPrice: product.originalPrice,
-      hsnCode: product.hsnCode || '',
+      originalPrice,
+      hsnCode: String(catalogProduct.hsnCode || ''),
       gstRate,
       taxAmount,
-      image: (product.images && product.images[0]) || '',
+      image: image || '',
     });
   }
 

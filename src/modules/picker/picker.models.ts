@@ -86,6 +86,8 @@ export interface IPickerOnboardingProgress {
 }
 
 export interface IPickerUser extends Document {
+  /** Short public code, PKR- for pickers and RDR- for riders. */
+  uniqueId?: string;
   phone: string;
   status: PickerUserStatus;
   rejectedReason?: string;
@@ -168,6 +170,7 @@ export interface IPickerUser extends Document {
 
 const PickerUserSchema = new Schema<IPickerUser>(
   {
+    uniqueId: { type: String },
     phone: { type: String, required: true, unique: true },
     status: {
       type: String,
@@ -271,6 +274,7 @@ PickerUserSchema.index({ status: 1 });
 PickerUserSchema.index({ lastSeenAt: -1 });
 // Email login looks accounts up by address. Non-unique: legacy rows may share one.
 PickerUserSchema.index({ email: 1 }, { sparse: true });
+PickerUserSchema.index({ uniqueId: 1 }, { unique: true, sparse: true });
 // Order offer fan-out: online riders at a hub on a given delivery mode.
 PickerUserSchema.index({ isOnline: 1, currentLocationId: 1, deliveryMode: 1 });
 

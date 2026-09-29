@@ -28,6 +28,7 @@ import fraudRoutes from './fraud.routes';
 import notificationCampaignRoutes from './notification-campaign.routes';
 import analyticsRoutes from './analytics.routes';
 import deliveryStallsRoutes from '../delivery-stalls/ops.routes';
+import { containerStallAdminRouter } from '../stall-managers/stall-manager.routes';
 import deliveryAdminRoutes from '../delivery/delivery-admin.routes';
 import { sessionsRouter, accessLogsRouter, auditLogsRouter } from './activity-logs.routes';
 import {
@@ -132,6 +133,7 @@ protectedRouter.use('/notifications', notificationCampaignRoutes);
 protectedRouter.use('/analytics', analyticsRoutes);
 protectedRouter.use('/', deliveryAdminRoutes);
 protectedRouter.use('/', deliveryStallsRoutes);
+protectedRouter.use('/container-stalls', containerStallAdminRouter);
 
 // ─── Rider Directory (workforce) ─────────────────────────────────────────────
 const riderMasterDataRouter = Router();

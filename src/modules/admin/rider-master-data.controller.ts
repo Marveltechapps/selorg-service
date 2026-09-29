@@ -7,6 +7,7 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { sendToTokens } from '../../services/fcm.service';
 import { getIO } from '../../services/realtime.service';
+import { ensurePublicIds } from '../../utils/publicUserId';
 
 const SLA_HOURS = 48;
 
@@ -70,6 +71,7 @@ function toDirectoryShape(p: any) {
 
   return {
     id: String(p._id),
+    uniqueId: p.uniqueId || '',
     kind: 'rider',
     name: p.name || 'Unknown',
     locationLabel: 'Zone',
@@ -93,6 +95,7 @@ function toDirectoryShape(p: any) {
 function approvedAppToDirectoryShape(doc: any) {
   return {
     id: String(doc._id),
+    uniqueId: doc.uniqueId || '',
     kind: 'rider',
     name: doc.name || 'Unknown',
     locationLabel: 'Zone',
@@ -115,10 +118,12 @@ export async function listRiders(_req: Request, res: Response, next: NextFunctio
   try {
     // Active PickerUser riders
     const pickerUsers = await PickerUser.find({ workforceRole: 'rider' }).sort({ createdAt: -1 }).limit(500).lean();
+    await ensurePublicIds(PickerUser, pickerUsers, () => 'RDR');
     const pickerIds = new Set(pickerUsers.map((p: any) => String(p._id)));
 
     // Approved applications not yet promoted to PickerUser
     const approvedApps = await RiderApplication.find({ status: 'approved' }).sort({ approvedAt: -1 }).lean() as any[];
+    await ensurePublicIds(RiderApplication, approvedApps, () => 'RDR');
     const appRows = approvedApps
       .filter((a: any) => !pickerIds.has(String(a._id))) // avoid duplicates
       .map(approvedAppToDirectoryShape);

@@ -471,8 +471,9 @@ export async function getProductVariantsAdmin(req: Request, res: Response, next:
 export async function createProductAdmin(req: Request, res: Response, next: NextFunction) {
   try {
     const { Product } = await import('../products/products.model');
-    const item = await Product.create(req.body);
-    res.status(201).json({ success: true, data: item });
+    const { insertProductWithBarcode, presentProduct } = await import('../products/products.barcode');
+    const item = await insertProductWithBarcode({ ...(req.body as Record<string, unknown>) }, (fields) => Product.create(fields));
+    res.status(201).json({ success: true, data: presentProduct(item.toObject()) });
   } catch (err) { next(err); }
 }
 
@@ -480,7 +481,11 @@ export async function bulkUpdateProductsAdmin(req: Request, res: Response, next:
   try {
     const { Product } = await import('../products/products.model');
     const { ids, update } = req.body as { ids: string[]; update: Record<string, unknown> };
-    const result = await Product.updateMany({ _id: { $in: ids } }, { $set: update });
+    const safeUpdate = { ...update };
+    delete safeUpdate.upcEan;
+    delete safeUpdate.primaryUpcEan;
+    delete safeUpdate.barcode;
+    const result = await Product.updateMany({ _id: { $in: ids } }, { $set: safeUpdate });
     res.status(200).json({ success: true, modifiedCount: result.modifiedCount });
   } catch (err) { next(err); }
 }
@@ -497,11 +502,15 @@ export async function bulkUpdateProductStatusAdmin(req: Request, res: Response, 
 export async function updateProductAdmin(req: Request, res: Response, next: NextFunction) {
   try {
     const { Product } = await import('../products/products.model');
-    const body = { ...req.body };
+    const { applyBarcodeOnUpdate, presentProduct } = await import('../products/products.barcode');
+    const existing = await Product.findById(req.params.id).select('upcEan').lean();
+    if (!existing) { res.status(404).json({ success: false, message: 'Product not found' }); return; }
+    const body = { ...req.body } as Record<string, unknown>;
     delete body._id;
+    await applyBarcodeOnUpdate(body, existing.upcEan, existing._id);
     const item = await Product.findByIdAndUpdate(req.params.id, { $set: body }, { new: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Product not found' }); return; }
-    res.status(200).json({ success: true, data: item });
+    res.status(200).json({ success: true, data: presentProduct(item) });
   } catch (err) { next(err); }
 }
 

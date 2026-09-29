@@ -1,25 +1,20 @@
 import { Request, Response, NextFunction } from 'express';
 import { EarningRule, ShiftTemplate } from './admin-workforce.models';
+import { ensurePickerPayRules } from '../picker/picker.pay';
 
 const DEFAULT_EARNING_RULES = [
   { name: 'Base delivery', appliesTo: 'Rider', component: 'Base order earning', condition: 'Every completed delivery', amount: '₹32', scope: 'Global', version: 'v4', statusLabel: 'Active', statusTone: 'green' },
   { name: 'Distance slab', appliesTo: 'Rider', component: 'Distance component', condition: 'Distance over 3 km', amount: '₹6 per km', scope: 'Bengaluru', version: 'v2', statusLabel: 'Active', statusTone: 'green' },
   { name: 'Peak hour', appliesTo: 'Rider', component: 'Peak incentive', condition: '18:00–21:00', amount: '₹15 per order', scope: 'Global', version: 'v3', statusLabel: 'Active', statusTone: 'green' },
   { name: 'Late penalty', appliesTo: 'Rider', component: 'Deduction', condition: 'Delivery over promise by 10 min', amount: '₹10', scope: 'Global', version: 'v2', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Base pick', appliesTo: 'Picker', component: 'Base order earning', condition: 'Every completed pick', amount: '₹15', scope: 'Global', version: 'v5', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Item component', appliesTo: 'Picker', component: 'Item component', condition: 'Over 20 items in an order', amount: '₹0.50 per item', scope: 'Global', version: 'v2', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Accuracy bonus', appliesTo: 'Picker', component: 'Performance incentive', condition: 'Accuracy above 98%', amount: '₹400 per week', scope: 'Global', version: 'v3', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Shift completion', appliesTo: 'Picker', component: 'Bonus', condition: 'Full shift completed', amount: '₹120', scope: 'DS-02 Koramangala', version: 'v1', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Mis-pick deduction', appliesTo: 'Picker', component: 'Deduction', condition: 'Wrong item scanned', amount: '₹20', scope: 'Global', version: 'v1', statusLabel: 'Active', statusTone: 'green' },
+  { name: 'Fixed monthly salary', appliesTo: 'Picker', component: 'Fixed salary', condition: 'Every calendar month', amount: '₹13,000', scope: 'Global', version: 'v1', statusLabel: 'Active', statusTone: 'green' },
+  { name: 'Overtime', appliesTo: 'Picker', component: 'Overtime', condition: 'Minutes worked beyond the scheduled shift', amount: '1.5x', scope: 'Global', version: 'v1', statusLabel: 'Active', statusTone: 'green' },
 ];
 
 const DEFAULT_SHIFT_TEMPLATES = [
   { name: 'Shift 1 · Early', appliesTo: 'Picker', hours: '06:00 – 14:00', days: 'Mon–Sun', breakTime: '30 min', headcountTarget: '8 per store', scope: 'All dark stores', statusLabel: 'Active', statusTone: 'green' },
   { name: 'Shift 2 · Peak', appliesTo: 'Picker', hours: '14:00 – 22:00', days: 'Mon–Sun', breakTime: '30 min', headcountTarget: '12 per store', scope: 'All dark stores', statusLabel: 'Active', statusTone: 'green' },
   { name: 'Shift 3 · Night', appliesTo: 'Picker', hours: '22:00 – 06:00', days: 'Mon–Sun', breakTime: '45 min', headcountTarget: '4 per store', scope: 'DS-01, DS-02', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Rider Day', appliesTo: 'Rider', hours: '08:00 – 16:00', days: 'Mon–Sun', breakTime: '30 min', headcountTarget: '24 per city', scope: 'Bengaluru', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Rider Evening', appliesTo: 'Rider', hours: '16:00 – 00:00', days: 'Mon–Sun', breakTime: '30 min', headcountTarget: '30 per city', scope: 'Bengaluru', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Weekend Surge', appliesTo: 'Rider', hours: '11:00 – 21:00', days: 'Sat–Sun', breakTime: '45 min', headcountTarget: '12 per city', scope: 'Bengaluru', statusLabel: 'Draft', statusTone: 'grey' },
 ];
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -60,8 +55,9 @@ export async function listEarningRules(_req: Request, res: Response, next: NextF
     let rules = await EarningRule.find().sort({ createdAt: -1 }).lean();
     if (rules.length === 0) {
       await EarningRule.insertMany(DEFAULT_EARNING_RULES);
-      rules = await EarningRule.find().sort({ createdAt: -1 }).lean();
     }
+    await ensurePickerPayRules();
+    rules = await EarningRule.find().sort({ createdAt: -1 }).lean();
     res.json({ success: true, data: rules.map(toRuleShape) });
   } catch (err) { next(err); }
 }
@@ -128,10 +124,11 @@ export async function deleteEarningRule(req: Request, res: Response, next: NextF
 
 export async function listShiftTemplates(_req: Request, res: Response, next: NextFunction) {
   try {
-    let templates = await ShiftTemplate.find().sort({ createdAt: -1 }).lean();
+    await ShiftTemplate.deleteMany({ appliesTo: 'Rider' });
+    let templates = await ShiftTemplate.find({ appliesTo: 'Picker' }).sort({ createdAt: -1 }).lean();
     if (templates.length === 0) {
       await ShiftTemplate.insertMany(DEFAULT_SHIFT_TEMPLATES);
-      templates = await ShiftTemplate.find().sort({ createdAt: -1 }).lean();
+      templates = await ShiftTemplate.find({ appliesTo: 'Picker' }).sort({ createdAt: -1 }).lean();
     }
     res.json({ success: true, data: templates.map(toShiftShape) });
   } catch (err) { next(err); }
@@ -139,9 +136,13 @@ export async function listShiftTemplates(_req: Request, res: Response, next: Nex
 
 export async function createShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
-    const { name, appliesTo, hours, days, breakTime, headcountTarget, scope } = req.body;
+    const { name, hours, days, breakTime, headcountTarget, scope } = req.body;
+    if (req.body.appliesTo === 'Rider') {
+      res.status(400).json({ success: false, message: 'Riders do not use shift templates. They work while the store is open.' });
+      return;
+    }
     const template = await ShiftTemplate.create({
-      name, appliesTo, hours, days,
+      name, appliesTo: 'Picker', hours, days,
       breakTime: breakTime ?? '30 min',
       headcountTarget,
       scope: scope ?? 'All dark stores',

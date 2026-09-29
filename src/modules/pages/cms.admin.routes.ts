@@ -31,6 +31,7 @@ router.delete('/collections/:id', cmsAdminController.deleteCollection);
 // Media
 router.get('/media', cmsAdminController.listMedia);
 router.post('/media', cmsAdminController.createMedia);
+router.put('/media/:id', cmsAdminController.updateMedia);
 router.delete('/media/:id', cmsAdminController.deleteMedia);
 
 // Banners

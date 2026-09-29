@@ -6,8 +6,8 @@ import { EVENT_TYPES } from '../../events/eventTypes';
 import { sendWebPush } from '../../services/webpush.service';
 import { Order, IOrder, OrderRiderStage } from './order.model';
 import { Product } from '../products/products.model';
-import { StoreInventory } from '../products/store-inventory.model';
-import { HHDOrder, HHDItem, HHDAssignOrder, HHDUser } from '../hhd/hhd.models';
+import { StoreInventory, WarehouseInventory } from '../products/store-inventory.model';
+import { HHDOrder, HHDItem, HHDAssignOrder, HHDUser, HHDInventory } from '../hhd/hhd.models';
 import { ORDER_STATUS, ORDER_PRIORITY, ZONE, ITEM_STATUS } from '../hhd/hhd.constants';
 import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { PickerLocationPing } from '../picker/picker.rider.models';
@@ -32,6 +32,22 @@ const PICKING_HHD_STATUSES = new Set<string>([
   ORDER_STATUS.COMPLETED,
   ORDER_STATUS.PHOTO_VERIFIED,
   ORDER_STATUS.RACK_ASSIGNED,
+]);
+
+/** Pick is finished — stock should leave the shelf. */
+const STOCK_CONSUME_HHD_STATUSES = new Set<string>([
+  ORDER_STATUS.COMPLETED,
+  ORDER_STATUS.PHOTO_VERIFIED,
+  ORDER_STATUS.RACK_ASSIGNED,
+  ORDER_STATUS.HANDED_OFF,
+]);
+
+const PICKED_HHD_ITEM_STATUSES = new Set<string>([
+  ITEM_STATUS.SCANNED,
+  ITEM_STATUS.FOUND,
+  ITEM_STATUS.COMPLETED,
+  ITEM_STATUS.SUBSTITUTED,
+  'picked',
 ]);
 
 function bagCodeForOrderNumber(orderNumber?: string | null): string {
@@ -153,15 +169,87 @@ export async function releaseInventoryForOrder(order: IOrder): Promise<void> {
   }
 }
 
-export async function consumeInventoryForDeliveredOrder(order: IOrder): Promise<void> {
-  const items = (order.items || []) as Array<{ productId?: unknown; quantity?: unknown }>;
-  for (const item of items) {
-    const productId = item.productId ? String(item.productId) : '';
-    const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
-    if (!productId || !mongoose.isValidObjectId(productId) || qty < 1) continue;
-    const filter: Record<string, unknown> = { productId: new mongoose.Types.ObjectId(productId) };
-    if (order.storeId) filter.storeId = order.storeId;
-    await StoreInventory.updateOne(filter, [
+async function decrementDocuments(
+  rows: Array<{ quantity: number; save: () => Promise<unknown> }>,
+  qty: number,
+): Promise<void> {
+  let left = qty;
+  for (const row of rows) {
+    if (left <= 0) break;
+    const have = Math.max(0, Math.floor(Number(row.quantity) || 0));
+    const take = Math.min(have, left);
+    if (take < 1) continue;
+    row.quantity = have - take;
+    await row.save();
+    left -= take;
+  }
+}
+
+/** Picked units for a completed order. Uses scanned HHD lines when the pick recorded them. */
+async function resolvePickedLines(order: IOrder): Promise<Array<{ productId: string; qty: number }>> {
+  const orderItems = (order.items || []) as Array<{
+    productId?: unknown;
+    productName?: unknown;
+    quantity?: unknown;
+    itemStatus?: unknown;
+  }>;
+  const hhdOrderId = String(order.orderNumber || order._id || '');
+  const hhdItems = hhdOrderId ? await HHDItem.find({ orderId: hhdOrderId }).lean() : [];
+  const pickedHhd = hhdItems.filter((item) => PICKED_HHD_ITEM_STATUSES.has(String(item.status || '')));
+
+  if (pickedHhd.length > 0) {
+    const codes = pickedHhd.map((item) => String(item.itemCode || '').trim()).filter(Boolean);
+    const products = codes.length
+      ? await Product.find({ sku: { $in: codes } }).select('_id sku').lean()
+      : [];
+    const idBySku = new Map(products.map((product) => [String(product.sku || '').toLowerCase(), String(product._id)]));
+    const lines: Array<{ productId: string; qty: number }> = [];
+    for (const item of pickedHhd) {
+      const scanned = Math.max(0, Math.floor(Number(item.scannedQuantity) || 0));
+      const ordered = Math.max(0, Math.floor(Number(item.quantity) || 0));
+      const qty = scanned > 0 ? scanned : ordered;
+      if (qty < 1) continue;
+      const code = String(item.itemCode || '').trim();
+      let productId = idBySku.get(code.toLowerCase()) || '';
+      if (!productId && mongoose.isValidObjectId(code)) productId = code;
+      if (!productId) {
+        const named = orderItems.find(
+          (line) => String(line.productName || '').trim().toLowerCase() === String(item.name || '').trim().toLowerCase(),
+        );
+        productId = named?.productId ? String(named.productId) : '';
+      }
+      if (!productId || !mongoose.isValidObjectId(productId)) continue;
+      lines.push({ productId, qty });
+    }
+    if (lines.length > 0) return lines;
+  }
+
+  return orderItems
+    .filter((item) => !['not_found', 'damaged'].includes(String(item.itemStatus || '')))
+    .map((item) => ({
+      productId: item.productId ? String(item.productId) : '',
+      qty: Math.max(0, Math.floor(Number(item.quantity) || 0)),
+    }))
+    .filter((line) => mongoose.isValidObjectId(line.productId) && line.qty > 0);
+}
+
+async function decrementStockForLine(
+  productId: string,
+  qty: number,
+  storeId?: mongoose.Types.ObjectId | null,
+): Promise<void> {
+  const productObjectId = new mongoose.Types.ObjectId(productId);
+  await Product.updateOne({ _id: productObjectId }, [
+    {
+      $set: {
+        stockQuantity: { $max: [0, { $subtract: [{ $ifNull: ['$stockQuantity', 0] }, qty] }] },
+        stock: { $max: [0, { $subtract: [{ $ifNull: ['$stock', 0] }, qty] }] },
+      },
+    },
+  ]);
+
+  if (storeId) {
+    await StoreInventory.updateOne({ productId: productObjectId, storeId }, [
       {
         $set: {
           quantity: { $max: [0, { $subtract: [{ $ifNull: ['$quantity', 0] }, qty] }] },
@@ -170,6 +258,50 @@ export async function consumeInventoryForDeliveredOrder(order: IOrder): Promise<
       },
     ]);
   }
+
+  const warehouseRows = await WarehouseInventory.find({ productId: productObjectId }).sort({ quantity: -1 });
+  await decrementDocuments(warehouseRows, qty);
+
+  const product = await Product.findById(productObjectId).select('sku').lean();
+  const sku = String(product?.sku || '').trim();
+  if (sku) {
+    const binRows = await HHDInventory.find({ sku, status: 'available' }).sort({ quantity: -1 });
+    await decrementDocuments(binRows, qty);
+  }
+}
+
+/**
+ * Take picked units out of catalog, dark-store, and warehouse stock.
+ * Runs once per order, when the pick is completed (or on delivery if the pick never did).
+ */
+export async function consumeInventoryForCompletedPick(order: IOrder): Promise<void> {
+  if (!order?._id || order.status === 'cancelled') return;
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, stockConsumedAt: null },
+    { $set: { stockConsumedAt: new Date() } },
+  );
+  if (!claimed) return;
+
+  try {
+    const lines = await resolvePickedLines(claimed);
+    for (const line of lines) {
+      await decrementStockForLine(line.productId, line.qty, claimed.storeId);
+    }
+    logger.info('[fulfillment] stock reduced for completed pick', {
+      orderId: String(claimed._id),
+      orderNumber: claimed.orderNumber,
+      lines: lines.length,
+    });
+  } catch (err) {
+    logger.warn('[fulfillment] stock reduction failed', {
+      error: (err as Error)?.message,
+      orderId: String(order._id),
+    });
+  }
+}
+
+export async function consumeInventoryForDeliveredOrder(order: IOrder): Promise<void> {
+  await consumeInventoryForCompletedPick(order);
 }
 
 async function createHhdPickTicket(order: IOrder): Promise<void> {
@@ -437,6 +569,10 @@ export async function onHhdStatusChanged(hhdOrderId: string, hhdStatus: string):
       await markCustomerPicking(hhdOrderId);
     }
   }
+  if (STOCK_CONSUME_HHD_STATUSES.has(hhdStatus)) {
+    const customer = await findCustomerOrderByHhdOrderId(hhdOrderId);
+    if (customer) await consumeInventoryForCompletedPick(customer);
+  }
 }
 
 export async function completeHandover(input: {
@@ -565,6 +701,8 @@ export async function completeHandover(input: {
   eventBus.emit(EVENT_TYPES.ORDER_HHD_SCANNED, eventPayload);
   eventBus.emit(EVENT_TYPES.ORDER_PICKED, eventPayload);
 
+  await consumeInventoryForCompletedPick(claimed);
+
   fireAndForget('notify-handover', async () => {
     await notifyCustomerOrderLifecycle(claimed, 'getting-packed', { actor: 'darkstore', note: 'ready' });
     await notifyHubRiders(
@@ -666,7 +804,15 @@ export async function notifyCustomerOrderLifecycle(
           { title: copy.title, body: copy.body, data: { orderId, orderNumber, status } },
         );
         if (result.sent) delivered += 1;
-        else logger.warn('[fulfillment] web-push send failed', { error: result.error, orderId });
+        else {
+          logger.warn('[fulfillment] web-push send failed', { error: result.error, orderId });
+          if (result.gone) {
+            await PushToken.updateOne(
+              { userId, token: token.webSubscription.endpoint },
+              { $set: { active: false } },
+            );
+          }
+        }
       } else {
         attempted.push(token.tokenType || 'fcm');
         logger.info('[fulfillment] push token stored but FCM dispatch is not configured', {
@@ -679,7 +825,14 @@ export async function notifyCustomerOrderLifecycle(
       { dedupeKey },
       {
         $set: {
-          deliveryStatus: delivered > 0 ? 'partial' : attempted.length ? 'failed' : 'skipped',
+          deliveryStatus:
+            delivered > 0 && delivered === attempted.filter((channel) => channel === 'web-push').length
+              ? 'delivered'
+              : delivered > 0
+                ? 'partial'
+                : attempted.length
+                  ? 'failed'
+                  : 'skipped',
           channelsAttempted: attempted,
           failureReason: delivered > 0 ? null : attempted.includes('fcm') ? 'fcm_not_configured' : null,
         },

@@ -9,6 +9,8 @@ import mongoose, { Schema, Document, Types } from 'mongoose';
  * of the dashboard-role set (see legacy `getDashboardRole`).
  */
 export interface IAdminDirectoryUser extends Document {
+  /** Short public code shown in User Management, e.g. USR-K7M2PQ. */
+  uniqueId?: string;
   email: string;
   password: string;
   name: string;
@@ -33,6 +35,7 @@ export interface IAdminDirectoryUser extends Document {
 
 const AdminDirectoryUserSchema = new Schema<IAdminDirectoryUser>(
   {
+    uniqueId: { type: String },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
     password: { type: String, required: true },
     name: { type: String, required: true, trim: true },
@@ -58,6 +61,7 @@ const AdminDirectoryUserSchema = new Schema<IAdminDirectoryUser>(
 AdminDirectoryUserSchema.index({ status: 1, roleId: 1 });
 AdminDirectoryUserSchema.index({ email: 1, status: 1 });
 AdminDirectoryUserSchema.index({ department: 1, status: 1 });
+AdminDirectoryUserSchema.index({ uniqueId: 1 }, { unique: true, sparse: true });
 
 export const AdminDirectoryUser =
   (mongoose.models.AdminUser as mongoose.Model<IAdminDirectoryUser>) ||

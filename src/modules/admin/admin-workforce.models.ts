@@ -13,6 +13,8 @@ export interface IEarningRule extends Document {
   statusLabel: string;
   statusTone: string;
   conflictWith?: string;
+  /** Set only on the built-in picker salary and overtime rules, so they are inserted once. */
+  seedKey?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -29,6 +31,7 @@ const EarningRuleSchema = new Schema<IEarningRule>(
     statusLabel: { type: String, default: 'Active' },
     statusTone: { type: String, default: 'green' },
     conflictWith: { type: String },
+    seedKey: { type: String, unique: true, sparse: true },
   },
   { timestamps: true, collection: 'admin_earning_rules' }
 );

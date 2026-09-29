@@ -10,9 +10,11 @@ import { RefundRequest } from '../orders/refund-request.model';
 import { CustomerAddress } from '../addresses/addresses.model';
 import { SupportTicket } from '../support/support-ticket.model';
 import { PaymentMethod } from '../payments/payment-method.model';
+import { claimPublicId, ensurePublicIds } from '../../utils/publicUserId';
 
 type CustomerDoc = {
   _id: mongoose.Types.ObjectId;
+  uniqueId?: string;
   name?: string;
   phoneNumber?: string;
   email?: string;
@@ -78,6 +80,7 @@ async function enrichCustomers(customers: CustomerDoc[]) {
     const stats = orders.get(id);
     return {
       id,
+      uniqueId: c.uniqueId || '',
       name: c.name ?? '',
       phone: c.phoneNumber ?? '',
       email: c.email ?? '',
@@ -124,6 +127,8 @@ export async function createCustomer(req: Request, res: Response, next: NextFunc
       onboardingCompleted: false,
       phoneVerified: false,
     });
+    const uniqueId = await claimPublicId(CustomerUser, customer._id, 'CUS');
+    customer.set('uniqueId', uniqueId);
 
     const [shaped] = await enrichCustomers([customer as unknown as CustomerDoc]);
     res.status(201).json({ success: true, data: shaped });
@@ -139,9 +144,10 @@ export async function listCustomers(req: Request, res: Response, next: NextFunct
     const query: Record<string, unknown> = {};
     if (search) {
       const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      query.$or = [{ name: rx }, { phoneNumber: rx }, { email: rx }];
+      query.$or = [{ name: rx }, { phoneNumber: rx }, { email: rx }, { uniqueId: rx }];
     }
     const customers = await CustomerUser.find(query).sort({ createdAt: -1 }).limit(limit).lean();
+    await ensurePublicIds(CustomerUser, customers, () => 'CUS');
     const shaped = await enrichCustomers(customers as unknown as CustomerDoc[]);
     res.status(200).json({ success: true, data: shaped, total: shaped.length });
   } catch (error) {
@@ -175,6 +181,7 @@ export async function getCustomerStats(_req: Request, res: Response, next: NextF
 export async function getCustomerById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const customer = await requireCustomer(String(req.params.id));
+    await ensurePublicIds(CustomerUser, [customer], () => 'CUS');
     const [shaped] = await enrichCustomers([customer]);
     res.status(200).json({ success: true, data: shaped });
   } catch (error) {
@@ -193,6 +200,7 @@ export async function updateCustomer(req: Request, res: Response, next: NextFunc
     if (!Object.keys(patch).length) throw AppError.badRequest('Nothing to update');
     await CustomerUser.updateOne({ _id: customer._id }, { $set: patch });
     const fresh = await CustomerUser.findById(customer._id).lean();
+    await ensurePublicIds(CustomerUser, [fresh as unknown as CustomerDoc], () => 'CUS');
     const [shaped] = await enrichCustomers([fresh as unknown as CustomerDoc]);
     res.status(200).json({ success: true, data: shaped, message: 'Customer updated' });
   } catch (error) {

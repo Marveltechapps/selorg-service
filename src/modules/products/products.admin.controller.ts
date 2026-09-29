@@ -3,12 +3,41 @@ import multer from 'multer';
 import { Product } from './products.model';
 import { AppError } from '../../utils/AppError';
 import { normalizeSelorgCdnUrl } from '../../utils/mediaEnrichment';
+import {
+  applyBarcodeOnUpdate,
+  insertProductWithBarcode,
+  isDuplicateBarcodeError,
+  presentProduct,
+  productBarcode,
+  allocateUniqueUpcA,
+  barcodeTaken,
+} from './products.barcode';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 export const uploadMiddleware = upload.single('file');
 
 const uploadImage = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 export const uploadImageMiddleware = uploadImage.single('image');
+
+function applyPickLocation(body: Record<string, unknown>): void {
+  const nested = (body.pickLocation && typeof body.pickLocation === 'object'
+    ? body.pickLocation
+    : {}) as { aisle?: unknown; rack?: unknown; shelf?: unknown; bin?: unknown };
+  const hasFlat = ['aisle', 'rack', 'shelf', 'bin'].some((key) => body[key] !== undefined);
+  const hasNested = body.pickLocation !== undefined;
+  if (!hasFlat && !hasNested) return;
+  const text = (value: unknown) => String(value ?? '').trim();
+  body.pickLocation = {
+    aisle: text(body.aisle ?? nested.aisle),
+    rack: text(body.rack ?? nested.rack),
+    shelf: text(body.shelf ?? nested.shelf),
+    bin: text(body.bin ?? nested.bin),
+  };
+  delete body.aisle;
+  delete body.rack;
+  delete body.shelf;
+  delete body.bin;
+}
 
 export async function uploadProductImage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -49,31 +78,118 @@ const MASTERSHEET_HEADERS = [
   'Allow Mixed Pack', 'Restriction Type', 'Warehouse Code',
 ];
 
+async function productListFilter(req: Request): Promise<Record<string, unknown>> {
+  const filter: Record<string, unknown> = {};
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.categoryId) filter.categoryId = req.query.categoryId;
+  if (req.query.q) {
+    const regex = new RegExp(String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    filter.$or = [{ name: regex }, { sku: regex }, { brand: regex }, { upcEan: regex }];
+  }
+  if (req.query.warehouseId) {
+    const { WarehouseInventory } = await import('./store-inventory.model');
+    const productIds = await WarehouseInventory.distinct('productId', { warehouseId: req.query.warehouseId });
+    filter._id = { $in: productIds };
+  }
+  return filter;
+}
+
 export async function listProducts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
     const skip = (page - 1) * limit;
-    const filter: Record<string, unknown> = {};
-    if (req.query.status) filter.status = req.query.status;
-    if (req.query.categoryId) filter.categoryId = req.query.categoryId;
-    if (req.query.q) {
-      const regex = new RegExp(String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      filter.$or = [{ name: regex }, { sku: regex }, { brand: regex }];
-    }
-
-    // Filter by warehouse: only return products that have a WarehouseInventory entry for this warehouse
-    if (req.query.warehouseId) {
-      const { WarehouseInventory } = await import('./store-inventory.model');
-      const productIds = await WarehouseInventory.distinct('productId', { warehouseId: req.query.warehouseId });
-      filter._id = { $in: productIds };
-    }
+    const filter = await productListFilter(req);
 
     const [products, total] = await Promise.all([
       Product.find(filter).select('-udf -styleAttributes -storeLinks').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       Product.countDocuments(filter),
     ]);
-    res.status(200).json({ success: true, data: products, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } });
+    const { StoreInventory } = await import('./store-inventory.model');
+    const ids = products.map((product) => product._id);
+    const storeRows = ids.length
+      ? await StoreInventory.find({ productId: { $in: ids } }).select('productId quantity').lean()
+      : [];
+    const onHand = new Map<string, number>();
+    for (const row of storeRows) {
+      const key = String(row.productId);
+      onHand.set(key, (onHand.get(key) || 0) + Math.max(0, Number(row.quantity) || 0));
+    }
+    res.status(200).json({
+      success: true,
+      data: products.map((product) => {
+        const presented = presentProduct(product);
+        const key = String(product._id);
+        if (!onHand.has(key)) return presented;
+        const quantity = onHand.get(key) ?? 0;
+        return { ...presented, stockQuantity: quantity, stock: quantity };
+      }),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Every catalog item with a scannable code, for the printable barcode sheet. */
+export async function listProductBarcodes(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const filter = await productListFilter(req);
+    const products = await Product.find(filter)
+      .select('sku name upcEan size quantity uom mrp price status imageUrl thumbnailUrl')
+      .sort({ name: 1 })
+      .limit(5000)
+      .lean();
+    res.status(200).json({
+      success: true,
+      data: products.map((product) => ({
+        _id: String(product._id),
+        sku: product.sku ?? '',
+        name: product.name ?? '',
+        barcode: productBarcode(product),
+        unit: product.quantity || product.size || product.uom || '',
+        mrp: product.mrp,
+        price: product.price,
+        status: product.status,
+        imageUrl: product.imageUrl || product.thumbnailUrl || '',
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+const MISSING_BARCODE = {
+  $or: [
+    { upcEan: { $exists: false } },
+    { upcEan: null },
+    { upcEan: '' },
+    { upcEan: { $regex: /^\s+$/ } },
+  ],
+};
+
+/** Persist a unique in-store UPC-A on products that do not already have a barcode. */
+export async function ensureProductBarcodes(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const products = await Product.find(MISSING_BARCODE).select('_id').lean();
+    let updated = 0;
+    for (const product of products) {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const code = await allocateUniqueUpcA((candidate) => barcodeTaken(candidate));
+        try {
+          const result = await Product.updateOne(
+            { _id: product._id, ...MISSING_BARCODE },
+            { $set: { upcEan: code } },
+          );
+          if (result.modifiedCount > 0) updated += 1;
+          break;
+        } catch (err) {
+          if (!isDuplicateBarcodeError(err) || attempt === 5) throw err;
+        }
+      }
+    }
+    const total = await Product.countDocuments({});
+    res.status(200).json({ success: true, data: { updated, total } });
   } catch (err) {
     next(err);
   }
@@ -83,7 +199,7 @@ export async function getProduct(req: Request, res: Response, next: NextFunction
   try {
     const product = await Product.findById(req.params.id).lean();
     if (!product) throw AppError.notFound('Product not found');
-    res.status(200).json({ success: true, data: product });
+    res.status(200).json({ success: true, data: presentProduct(product) });
   } catch (err) {
     next(err);
   }
@@ -106,7 +222,10 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
     if (Array.isArray(productFields.images) && productFields.images.length > 0 && !productFields.imageUrl) {
       productFields.imageUrl = productFields.images[0];
     }
-    const product = await Product.create({ ...productFields, status: (productFields.status as string) ?? 'draft' });
+    applyPickLocation(productFields);
+    const product = await insertProductWithBarcode(productFields, (fields) =>
+      Product.create({ ...fields, status: (fields.status as string) ?? 'draft' }),
+    );
 
     // Create per-warehouse inventory entries from explicit rows
     const validRows = Array.isArray(warehouseStock)
@@ -128,7 +247,7 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
       );
     }
 
-    res.status(201).json({ success: true, data: product });
+    res.status(201).json({ success: true, data: presentProduct(product.toObject()) });
   } catch (err) {
     next(err);
   }
@@ -150,9 +269,21 @@ export async function updateProduct(req: Request, res: Response, next: NextFunct
     if (Array.isArray(body.images) && (body.images as string[]).length > 0 && !body.imageUrl) {
       body.imageUrl = (body.images as string[])[0];
     }
-    const product = await Product.findByIdAndUpdate(req.params.id, { $set: body }, { new: true, runValidators: false }).lean();
+    const existing = await Product.findById(req.params.id).select('upcEan').lean();
+    if (!existing) throw AppError.notFound('Product not found');
+    applyPickLocation(body);
+    await applyBarcodeOnUpdate(body, existing.upcEan, existing._id);
+    let product;
+    try {
+      product = await Product.findByIdAndUpdate(req.params.id, { $set: body }, { new: true, runValidators: false }).lean();
+    } catch (err) {
+      if (isDuplicateBarcodeError(err)) {
+        throw AppError.conflict(`Barcode ${String(body.upcEan ?? '')} is already used by another product`);
+      }
+      throw err;
+    }
     if (!product) throw AppError.notFound('Product not found');
-    res.status(200).json({ success: true, data: product });
+    res.status(200).json({ success: true, data: presentProduct(product) });
   } catch (err) {
     next(err);
   }
@@ -327,11 +458,15 @@ export async function bulkUpload(req: Request, res: Response, next: NextFunction
         let productId: string;
         const existing = await Product.findOne({ sku });
         if (existing) {
+          await applyBarcodeOnUpdate(payload, existing.upcEan, existing._id);
           await Product.updateOne({ sku }, { $set: payload });
           productId = String(existing._id);
           results.updated++;
         } else {
-          const created = await Product.create({ ...payload, sku, name, status: 'active' });
+          const created = await insertProductWithBarcode(
+            { ...payload, sku, name, status: 'active' },
+            (fields) => Product.create(fields),
+          );
           productId = String(created._id);
           results.created++;
         }
@@ -458,6 +593,14 @@ export function normalizeRow(row: Record<string, unknown>): Record<string, unkno
   const healthBenefits = str(g(row, 'Health Benefits', 'healthBenefits'));
   if (about || nutrition || originOfPlace || healthBenefits) {
     payload['description'] = { about: about ?? '', nutrition: nutrition ?? '', originOfPlace: originOfPlace ?? '', healthBenefits: healthBenefits ?? '', raw: '' };
+  }
+
+  const aisle = str(g(row, 'Aisle', 'aisle'));
+  const rack = str(g(row, 'Rack', 'rack'));
+  const shelf = str(g(row, 'Shelf', 'shelf'));
+  const bin = str(g(row, 'Bin', 'bin'));
+  if (aisle || rack || shelf || bin) {
+    payload.pickLocation = { aisle: aisle ?? '', rack: rack ?? '', shelf: shelf ?? '', bin: bin ?? '' };
   }
 
   // Nested: taxBreakup

@@ -30,6 +30,7 @@ const ROLE_LOCATION_TYPES: Record<string, LocationType[]> = {
   darkstore: ['darkstore'],
   store_manager: ['darkstore'],
   dark_store_manager: ['darkstore'],
+  stall_manager: ['darkstore'],
   // Factories share the hub key space with warehouses, so they scope as the warehouse class.
   production: ['warehouse'],
 };

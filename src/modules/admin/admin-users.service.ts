@@ -6,6 +6,8 @@ import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { cacheService } from '../../utils/cache';
 import { recordAuditLog } from '../../services/audit.service';
+import { AdminDirectoryUser } from './admin-directory.model';
+import { claimPublicId, ensurePublicIds } from '../../utils/publicUserId';
 import {
   sendAdminUserOtpEmail,
   sendAdminUserCreatedEmail,
@@ -16,11 +18,14 @@ import {
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
 
-const DASHBOARD_ROLES = ['darkstore', 'production', 'merch', 'rider', 'finance', 'warehouse', 'admin', 'vendor'];
+const DASHBOARD_ROLES = ['darkstore', 'production', 'merch', 'rider', 'finance', 'warehouse', 'admin', 'vendor', 'stall_manager'];
 
 function getDashboardRole(roleName?: string | null): string | null {
   if (!roleName) return null;
   const r = roleName.toLowerCase().trim();
+  if (r === 'stall_manager' || r === 'stall manager' || r.includes('stall manager') || r.includes('container stall')) {
+    return 'stall_manager';
+  }
   if (DASHBOARD_ROLES.includes(r)) return r;
   if (r.includes('darkstore')) return 'darkstore';
   if (r.includes('warehouse')) return 'warehouse';
@@ -91,6 +96,7 @@ function formatDirectoryUser(user: Record<string, any>, role?: Record<string, an
   return {
     ...user,
     id: String(user._id),
+    uniqueId: user.uniqueId || '',
     _id: undefined,
     password: undefined,
     roleName: role?.name,
@@ -101,12 +107,14 @@ function formatDirectoryUser(user: Record<string, any>, role?: Record<string, an
 
 export async function getUsers(filter: repo.AdminDirectoryFilter) {
   const users = await repo.findDirectoryUsers(filter);
+  await ensurePublicIds(AdminDirectoryUser, users, () => 'USR');
   return users.map((u) => formatDirectoryUser(u, (u as any).roleId));
 }
 
 export async function getUserById(id: string) {
   const user = await repo.findDirectoryUserById(id);
   if (!user) throw AppError.notFound('User', id);
+  await ensurePublicIds(AdminDirectoryUser, [user], () => 'USR');
   return formatDirectoryUser(user, (user as any).roleId);
 }
 
@@ -120,6 +128,7 @@ export async function getCurrentUserProfile(userId?: string, email?: string) {
     user = raw ? (raw.toObject() as any) : null;
   }
   if (!user) throw AppError.notFound('User');
+  await ensurePublicIds(AdminDirectoryUser, [user as { _id: unknown; uniqueId?: string | null }], () => 'USR');
 
   let role: Record<string, any> | null = null;
   const roleIdValue = (user as any).roleId?.toString?.() || (user as any).roleId;
@@ -184,6 +193,8 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
     status: 'active',
     emailVerified: Boolean(input.emailVerifiedToken),
   });
+  const uniqueId = await claimPublicId(AdminDirectoryUser, created._id, 'USR');
+  created.set('uniqueId', uniqueId);
 
   const dashboardRole = getDashboardRole(role?.name);
   if (dashboardRole) {

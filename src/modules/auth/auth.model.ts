@@ -1,6 +1,8 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
 export interface ICustomerUser extends Document {
+  /** Short public code shown in the console and the customer app, e.g. CUS-K7M2PQ. */
+  uniqueId?: string;
   phoneNumber?: string;
   email?: string;
   name?: string;
@@ -40,6 +42,7 @@ export interface ICustomerUser extends Document {
 
 const customerUserSchema = new Schema<ICustomerUser>(
   {
+    uniqueId: { type: String },
     phoneNumber: { type: String },
     email: { type: String, default: undefined },
     name: { type: String },
@@ -84,6 +87,7 @@ customerUserSchema.index({ onboardingCompleted: 1 });
 customerUserSchema.index({ phoneNumber: 1 }, { sparse: true });
 customerUserSchema.index({ email: 1 }, { unique: true, sparse: true, name: 'email_unique_sparse' });
 customerUserSchema.index({ status: 1 });
+customerUserSchema.index({ uniqueId: 1 }, { unique: true, sparse: true });
 
 export const CustomerUser =
   (mongoose.models.CustomerUser as mongoose.Model<ICustomerUser>) ||

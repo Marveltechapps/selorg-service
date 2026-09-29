@@ -109,6 +109,8 @@ export interface IProduct extends Document {
     priceInclGst: number;
   };
   similarProducts: string;
+  /** Where a picker finds this SKU: aisle, rack, shelf, and bin. */
+  pickLocation: { aisle: string; rack: string; shelf: string; bin: string };
   additionalImportedFields: Record<string, unknown>;
   tags: string[];
   searchKeywords: string[];
@@ -240,6 +242,18 @@ const productSchema = new Schema<IProduct>(
       default: () => ({ sgstPercent: 0, cgstPercent: 0, igstPercent: 0, cessPercent: 0, sgstAmount: 0, cgstAmount: 0, igstAmount: 0, cessAmount: 0, priceInclGst: 0 }),
     },
     similarProducts: { type: String, default: '' },
+    pickLocation: {
+      type: new Schema(
+        {
+          aisle: { type: String, default: '' },
+          rack: { type: String, default: '' },
+          shelf: { type: String, default: '' },
+          bin: { type: String, default: '' },
+        },
+        { _id: false },
+      ),
+      default: () => ({ aisle: '', rack: '', shelf: '', bin: '' }),
+    },
     additionalImportedFields: { type: Schema.Types.Mixed, default: () => ({}) },
     tags: [{ type: String }],
     searchKeywords: [{ type: String }],
@@ -254,6 +268,14 @@ productSchema.index({ isActive: 1, order: 1 });
 productSchema.index({ categoryId: 1 });
 productSchema.index({ subcategoryId: 1 });
 productSchema.index({ sku: 1 }, { unique: true, sparse: true });
+productSchema.index(
+  { upcEan: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { upcEan: { $type: 'string', $gt: '' } },
+    name: 'customer_products_upcEan_unique',
+  },
+);
 productSchema.index({ status: 1 });
 productSchema.index({ createdAt: -1 });
 productSchema.index({ hierarchyCode: 1, classification: 1, isActive: 1, isSaleable: 1 });

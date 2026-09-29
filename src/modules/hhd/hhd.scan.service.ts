@@ -116,7 +116,9 @@ export async function registerPickScan(
   assertOrderOwnership(order, userId);
 
   const pickable =
-    order.status === ORDER_STATUS.BAG_SCANNED || order.status === ORDER_STATUS.PICKING;
+    order.status === ORDER_STATUS.RECEIVED ||
+    order.status === ORDER_STATUS.BAG_SCANNED ||
+    order.status === ORDER_STATUS.PICKING;
   if (!pickable) {
     throw new AppError(
       `Order is not pickable in status '${order.status}'`,
@@ -171,7 +173,10 @@ export async function registerPickScan(
   }
   await match.save();
 
-  if (order.status === ORDER_STATUS.BAG_SCANNED) {
+  if (
+    order.status === ORDER_STATUS.BAG_SCANNED ||
+    order.status === ORDER_STATUS.RECEIVED
+  ) {
     assertOrderTransition(order.status, ORDER_STATUS.PICKING);
     order.status = ORDER_STATUS.PICKING;
     if (!order.startedAt) order.startedAt = new Date();

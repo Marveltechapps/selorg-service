@@ -114,14 +114,10 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
         }
 
         if (order.bagId) {
-          const verifiedPhoto = await HHDPhoto.findOne({
-            orderId,
-            bagId: order.bagId,
-            verified: true,
-          });
-          if (!verifiedPhoto) {
+          const photo = await HHDPhoto.findOne({ orderId, bagId: order.bagId });
+          if (photo && !photo.verified) {
             throw new AppError(
-              'Proof photo must be verified before rack assignment',
+              'Proof photo must be verified before handover',
               409,
               'PHOTO_NOT_VERIFIED',
             );

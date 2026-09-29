@@ -29,6 +29,14 @@ export interface IPage extends Document {
   version: number;
   publishedAt?: Date;
   createdBy?: mongoose.Types.ObjectId;
+  pipelineStage?: 'Draft' | 'In review' | 'Approved' | 'Scheduled' | 'Published' | 'Archived';
+  surface?: string;
+  contentType?: string;
+  placement?: string;
+  authorName?: string;
+  body?: string;
+  scheduleStart?: Date;
+  scheduleEnd?: Date;
   additionalImportedFields?: Record<string, unknown>;
   createdAt: Date;
   updatedAt: Date;
@@ -64,6 +72,18 @@ const pageSchema = new Schema<IPage>(
     version: { type: Number, default: 1 },
     publishedAt: Date,
     createdBy: { type: Schema.Types.ObjectId, default: null },
+    pipelineStage: {
+      type: String,
+      enum: ['Draft', 'In review', 'Approved', 'Scheduled', 'Published', 'Archived'],
+      default: 'Draft',
+    },
+    surface: { type: String, default: 'Customer app' },
+    contentType: { type: String, default: 'Page' },
+    placement: { type: String, default: '' },
+    authorName: { type: String, default: '' },
+    body: { type: String, default: '' },
+    scheduleStart: Date,
+    scheduleEnd: Date,
     additionalImportedFields: { type: Schema.Types.Mixed, default: () => ({}) },
   },
   { timestamps: true },

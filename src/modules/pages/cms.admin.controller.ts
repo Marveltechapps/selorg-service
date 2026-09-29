@@ -1,11 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
-import { Page } from './pages.model';
+import { Page, type IPage } from './pages.model';
 import { Collection } from '../collections/collections.model';
 import { Banner } from '../banners/banners.model';
 import { HomeSection, HomeSectionDefinition } from '../home/home.models';
 import { Product } from '../products/products.model';
 import { Category } from '../categories/categories.model';
+import { deleteMediaItem, overlayMediaLabels, updateMediaItem } from './cms.media.actions';
 
 // ─── Overview ─────────────────────────────────────────────────────────────────
 
@@ -22,21 +23,119 @@ export async function getOverview(_req: Request, res: Response, next: NextFuncti
   }
 }
 
+const PIPELINE_STAGES = new Set(['Draft', 'In review', 'Approved', 'Scheduled', 'Published', 'Archived']);
+const CONTENT_SURFACES = new Set(['Customer app', 'Picker app', 'Rider app', 'HSD scanner', 'Web app', 'Shared media']);
+
+function stampDate(value?: Date | string | null): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+
+function presentContent(item: {
+  _id?: unknown;
+  title?: string;
+  slug?: string;
+  status?: string;
+  pipelineStage?: string;
+  surface?: string;
+  contentType?: string;
+  placement?: string;
+  authorName?: string;
+  body?: string;
+  scheduleStart?: Date | string | null;
+  scheduleEnd?: Date | string | null;
+  updatedAt?: Date | string;
+  publishedAt?: Date | string;
+}) {
+  const stage = PIPELINE_STAGES.has(item.pipelineStage || '')
+    ? item.pipelineStage
+    : item.status === 'published'
+      ? 'Published'
+      : 'Draft';
+  const start = item.scheduleStart ? stampDate(item.scheduleStart) : '';
+  const end = item.scheduleEnd ? stampDate(item.scheduleEnd) : '';
+  return {
+    id: String(item._id),
+    title: item.title || item.slug || 'Untitled',
+    type: item.contentType || 'Page',
+    placement: item.placement || '—',
+    surface: CONTENT_SURFACES.has(item.surface || '') ? item.surface : 'Customer app',
+    author: item.authorName || '—',
+    schedule: start ? (end ? `${start} – ${end}` : start) : '—',
+    updated: stampDate(item.updatedAt),
+    stage,
+    body: item.body || '',
+    scheduleStart: item.scheduleStart ? new Date(item.scheduleStart).toISOString() : null,
+    scheduleEnd: item.scheduleEnd ? new Date(item.scheduleEnd).toISOString() : null,
+  };
+}
+
+function applyContentPatch(body: Record<string, unknown>): Record<string, unknown> {
+  if (typeof body.stage === 'string') {
+    body.pipelineStage = body.stage;
+    delete body.stage;
+  }
+  if (typeof body.type === 'string') {
+    body.contentType = body.type;
+    delete body.type;
+  }
+  if (typeof body.author === 'string') {
+    body.authorName = body.author;
+    delete body.author;
+  }
+  if (typeof body.pipelineStage === 'string' && !PIPELINE_STAGES.has(body.pipelineStage)) {
+    delete body.pipelineStage;
+  }
+  if (typeof body.surface === 'string' && !CONTENT_SURFACES.has(body.surface)) {
+    body.surface = 'Customer app';
+  }
+  if (body.pipelineStage === 'Published') {
+    body.status = 'published';
+    if (!body.publishedAt) body.publishedAt = new Date();
+  } else if (typeof body.pipelineStage === 'string') {
+    body.status = 'draft';
+  }
+  if (body.pipelineStage === 'Scheduled' && !body.scheduleStart) {
+    const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    body.scheduleStart = start;
+    if (!body.scheduleEnd) body.scheduleEnd = new Date(start.getTime() + 7 * 24 * 60 * 60 * 1000);
+  }
+  for (const key of ['scheduleStart', 'scheduleEnd'] as const) {
+    if (typeof body[key] === 'string' && body[key]) body[key] = new Date(String(body[key]));
+    if (body[key] === '') body[key] = null;
+  }
+  return body;
+}
+
 // ─── Pages CRUD ───────────────────────────────────────────────────────────────
 
 export async function listPages(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { status, search } = req.query as Record<string, string>;
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, parseInt(req.query.limit as string, 10) || 20);
+    const pipeline = req.query.view === 'pipeline';
+    const limit = Math.min(pipeline ? 500 : 100, parseInt(req.query.limit as string, 10) || (pipeline ? 500 : 20));
     const query: Record<string, unknown> = {};
     if (status) query.status = status;
     if (search) query.$or = [{ title: { $regex: search, $options: 'i' } }, { slug: { $regex: search, $options: 'i' } }];
     const [items, total] = await Promise.all([
-      Page.find(query).select('slug title status version publishedAt createdAt updatedAt').sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Page.find(query)
+        .select('slug title status version publishedAt createdAt updatedAt pipelineStage surface contentType placement authorName body scheduleStart scheduleEnd')
+        .sort({ updatedAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
       Page.countDocuments(query),
     ]);
-    res.status(200).json({ success: true, data: items, total, page, limit });
+    res.status(200).json({
+      success: true,
+      data: pipeline ? items.map((item) => presentContent(item)) : items,
+      total,
+      page,
+      limit,
+    });
   } catch (error) {
     next(error);
   }
@@ -54,9 +153,30 @@ export async function getPage(req: Request, res: Response, next: NextFunction): 
 
 export async function createPage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const body = { ...req.body, createdBy: req.user?.userId };
-    const item = await Page.create(body);
-    res.status(201).json({ success: true, data: item });
+    const body = applyContentPatch({ ...req.body, createdBy: req.user?.userId });
+    if (!body.slug) {
+      const base = String(body.title || 'content')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'content';
+      body.slug = `${base}-${Date.now().toString(36)}`;
+    }
+    if (!body.authorName) body.authorName = 'Admin';
+    const item = await Page.create({
+      slug: String(body.slug),
+      title: String(body.title || ''),
+      status: body.status === 'published' ? 'published' : 'draft',
+      pipelineStage: typeof body.pipelineStage === 'string' ? body.pipelineStage as IPage['pipelineStage'] : 'Draft',
+      surface: typeof body.surface === 'string' ? body.surface : 'Customer app',
+      contentType: typeof body.contentType === 'string' ? body.contentType : 'Page',
+      placement: typeof body.placement === 'string' ? body.placement : '',
+      authorName: String(body.authorName || 'Admin'),
+      body: typeof body.body === 'string' ? body.body : '',
+      scheduleStart: body.scheduleStart instanceof Date ? body.scheduleStart : undefined,
+      scheduleEnd: body.scheduleEnd instanceof Date ? body.scheduleEnd : undefined,
+      createdBy: body.createdBy as IPage['createdBy'],
+    });
+    res.status(201).json({ success: true, data: presentContent(item.toObject()) });
   } catch (error) {
     next(error);
   }
@@ -64,12 +184,12 @@ export async function createPage(req: Request, res: Response, next: NextFunction
 
 export async function updatePage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const body = { ...req.body };
+    const body = applyContentPatch({ ...req.body });
     delete body._id;
     if (body.status === 'published' && !body.publishedAt) body.publishedAt = new Date();
     const item = await Page.findByIdAndUpdate(req.params.id, { $set: body }, { new: true, runValidators: true }).lean();
     if (!item) return next(new AppError('Page not found', 404, 'NOT_FOUND'));
-    res.status(200).json({ success: true, data: item });
+    res.status(200).json({ success: true, data: { ...item, ...presentContent(item) } });
   } catch (error) {
     next(error);
   }
@@ -430,7 +550,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
       }
     }
 
-    res.status(200).json({ success: true, data: rows });
+    res.status(200).json({ success: true, data: await overlayMediaLabels(rows) });
   } catch (error) {
     next(error);
   }
@@ -440,8 +560,27 @@ export async function createMedia(_req: Request, res: Response): Promise<void> {
   res.status(200).json({ success: true, message: 'Media upload not yet implemented.' });
 }
 
-export async function deleteMedia(_req: Request, res: Response): Promise<void> {
-  res.status(200).json({ success: true, message: 'Media deleted' });
+export async function updateMedia(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const data = await updateMediaItem(req.params.id, {
+      title: req.body?.title,
+      imageUrl: req.body?.imageUrl,
+      currentUrl: req.body?.currentUrl,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function deleteMedia(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const currentUrl = typeof req.query.url === 'string' ? req.query.url : undefined;
+    const data = await deleteMediaItem(req.params.id, currentUrl);
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
 }
 
 // ─── Buttons (stub) ───────────────────────────────────────────────────────────

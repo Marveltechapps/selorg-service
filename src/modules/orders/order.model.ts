@@ -187,6 +187,8 @@ export interface IOrder extends Document {
   ratingScore?: number;
   ratingComment: string;
   fulfillmentReleased: boolean;
+  /** Set once, when picked units are taken out of stock. Stops a later delivery from reducing stock again. */
+  stockConsumedAt?: Date | null;
   cartRestoredAt: Date | null;
   checkoutCouponCode: string;
   createdAt: Date;
@@ -300,6 +302,7 @@ const orderSchema = new Schema<IOrder>(
     ratingScore: { type: Number, min: 1, max: 5 },
     ratingComment: { type: String, default: '' },
     fulfillmentReleased: { type: Boolean, default: false },
+    stockConsumedAt: { type: Date, default: null },
     cartRestoredAt: { type: Date, default: null },
     checkoutCouponCode: { type: String, default: '' },
   },

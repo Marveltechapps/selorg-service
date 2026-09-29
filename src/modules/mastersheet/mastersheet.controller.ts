@@ -3,6 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { AppError } from '../../utils/AppError';
 import { isMetaRow, normalizeRow } from '../products/products.admin.controller';
+import { applyBarcodeOnUpdate, insertProductWithBarcode } from '../products/products.barcode';
 import {
   PROCESS_SHEET_ORDER,
   emptyPendingCleanup,
@@ -716,11 +717,15 @@ async function processSkuMaster(rows: Record<string, unknown>[]): Promise<SheetR
       let productId: string;
       const existing = await Product.findOne({ sku });
       if (existing) {
+        await applyBarcodeOnUpdate(payload, existing.upcEan, existing._id);
         await Product.updateOne({ sku }, { $set: payload });
         productId = String(existing._id);
         result.updated++;
       } else {
-        const created = await Product.create({ ...payload, sku, name, status: 'active' });
+        const created = await insertProductWithBarcode(
+          { ...payload, sku, name, status: 'active' },
+          (fields) => Product.create(fields),
+        );
         productId = String(created._id);
         result.created++;
       }

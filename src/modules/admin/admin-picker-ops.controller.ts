@@ -4,13 +4,14 @@ import mongoose from 'mongoose';
 import {
   PickerUser,
   PickerAttendance,
-  PickerWallet,
   PickerWithdrawalRequest,
   PickerShiftAssignment,
   PickerDocument,
   PickerActionLog,
 } from '../picker/picker.models';
 import { DashboardLoginUser } from './admin-login.model';
+import { formatInr, loadPickerPayPolicy, otPayForMinutes } from '../picker/picker.pay';
+import { ensurePublicIds, workforcePublicPrefix } from '../../utils/publicUserId';
 
 function logAdminAction(pickerId: string, action: string, details: Record<string, unknown>, req: Request) {
   const adminId = (req as any).admin?._id || (req as any).user?._id;
@@ -70,6 +71,7 @@ function toPickerShape(p: any) {
       : '—';
   return {
     id: String(p._id),
+    uniqueId: p.uniqueId || '',
     kind: p.workforceRole === 'rider' ? 'rider' : 'picker',
     name: p.name || 'Unknown',
     locationLabel: p.workforceRole === 'rider' ? 'Zone' : 'Dark store',
@@ -222,6 +224,7 @@ export async function getPickerById(req: Request, res: Response, next: NextFunct
       res.status(404).json({ success: false, message: 'Picker not found' });
       return;
     }
+    await ensurePublicIds(PickerUser, [picker], (p) => workforcePublicPrefix(p.workforceRole));
     const documents = await PickerDocument.find({ userId: picker._id, supersededBy: null })
       .select('_id type side url fileName status rejectionReason createdAt')
       .sort({ createdAt: 1 })
@@ -414,6 +417,7 @@ export async function listPickers(req: Request, res: Response, next: NextFunctio
         .lean(),
       PickerUser.countDocuments(filter),
     ]);
+    await ensurePublicIds(PickerUser, pickers, (p) => workforcePublicPrefix((p as { workforceRole?: string }).workforceRole));
     const data = pickers.map(toPickerShape);
     res.status(200).json({ success: true, data, total, page: parseInt(page, 10), limit: parseInt(limit, 10) });
   } catch (error) {
@@ -457,16 +461,25 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
     }
 
     const pickerIds = pickers.map((p: any) => p._id);
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
 
-    // Get wallets and pending withdrawal requests in parallel
-    const [wallets, withdrawals] = await Promise.all([
-      PickerWallet.find({ userId: { $in: pickerIds } }).lean() as any,
+    // Get wallets, withdrawals, and this month's overtime in parallel
+    const [withdrawals, attendance, policy] = await Promise.all([
       PickerWithdrawalRequest.find({ userId: { $in: pickerIds } })
         .sort({ createdAt: -1 }).lean() as any,
+      PickerAttendance.find({ userId: { $in: pickerIds }, punchIn: { $gte: monthStart } })
+        .select('userId overtimeMinutes')
+        .lean() as any,
+      loadPickerPayPolicy(),
     ]);
 
-    const walletByUser: Record<string, any> = {};
-    for (const w of wallets) walletByUser[String(w.userId)] = w;
+    const otMinutesByUser: Record<string, number> = {};
+    for (const row of attendance) {
+      const uid = String(row.userId);
+      otMinutesByUser[uid] = (otMinutesByUser[uid] ?? 0) + (row.overtimeMinutes || 0);
+    }
 
     const withdrawalsByUser: Record<string, any[]> = {};
     for (const w of withdrawals) {
@@ -487,13 +500,13 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
 
     for (const p of uniquePickers) {
       const uid = String(p._id);
-      const wallet = walletByUser[uid];
       const userWithdrawals = withdrawalsByUser[uid] ?? [];
-      const totalEarnings = wallet?.totalEarnings ?? 0;
-      const available = wallet?.availableBalance ?? 0;
-      const pending = wallet?.pendingBalance ?? 0;
       const orders = p.totalTrips || 0;
       const store = p.currentLocationId ? String(p.currentLocationId) : '—';
+      const otMinutes = otMinutesByUser[uid] ?? 0;
+      const otHours = Math.round((otMinutes / 60) * 10) / 10;
+      const otPay = otPayForMinutes(policy, otMinutes);
+      const netPay = policy.salary + otPay;
 
       // Build display name: use stored name, fall back to phone, then ID suffix
       const rawName = (p.name || '').trim();
@@ -502,22 +515,22 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
       // Secondary line: show phone when name is available so rows with same name are distinguishable
       const personLine = (rawName && phoneDisplay) ? phoneDisplay : null;
 
-      // This week entry (current wallet state)
       data.push({
-        id: `${uid}-week`,
+        id: `${uid}-month`,
         kind: 'picker',
         ref: `ERN-${uid.slice(-6).toUpperCase()}`,
         person: displayName,
         personLine,
         metrics: [
+          { label: 'Salary', value: formatInr(policy.salary) },
+          { label: 'OT hours', value: `${otHours} h` },
+          { label: 'OT pay', value: formatInr(otPay) },
           { label: 'Orders', value: String(orders) },
           { label: 'Store', value: store },
-          { label: 'Available', value: `₹${available.toLocaleString('en-IN')}` },
-          { label: 'Pending', value: `₹${pending.toLocaleString('en-IN')}` },
         ],
-        net: `₹${totalEarnings.toLocaleString('en-IN')}`,
-        status: { label: 'Active', tone: 'green' },
-        tab: 'This week',
+        net: formatInr(netPay),
+        status: { label: otPay > 0 ? 'Salary + OT' : 'Salary', tone: 'green' },
+        tab: 'This month',
       });
 
       // Withdrawal requests

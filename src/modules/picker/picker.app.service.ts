@@ -11,7 +11,9 @@ import { HHDOrder } from '../hhd/hhd.models';
 import { Order } from '../orders/order.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { AppError } from '../../utils/AppError';
+import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 import { pickerConfig } from './picker.config';
+import { loadPickerPayPolicy, otPayForMinutes } from './picker.pay';
 import { sendOtpSms } from '../../services/sms.service';
 import { storePickerUpload } from './picker.upload.service';
 import { parseBase64Image } from './picker.upload';
@@ -31,7 +33,6 @@ import {
  * without replacing rider-app DTOs used by `/profile` and other rider routes.
  */
 
-const OT_RATE_LABEL = `${pickerConfig.overtimeMultiplier}x`;
 const AADHAAR_RE = /^\d{12}$/;
 const PAN_RE = /^[A-Z]{5}\d{4}[A-Z]$/;
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
@@ -178,16 +179,14 @@ function scheduledMinutes(shift?: { startTime?: string; endTime?: string } | nul
   return end > start ? end - start : end + 24 * 60 - start;
 }
 
-function hourlyRate(shift?: { basePay?: number } | null, minutes?: number): number {
-  if (shift?.basePay && minutes && minutes > 0) return shift.basePay / (minutes / 60);
-  return pickerConfig.defaultHourlyRate;
-}
-
 // ─── Profile ──────────────────────────────────────────────────────────────────
 
 export async function getAppProfile(pickerId: string) {
   const user = await PickerUser.findById(pickerId).lean() as any;
   if (!user) throw AppError.notFound('User');
+  if (!user.uniqueId) {
+    user.uniqueId = await claimPublicId(PickerUser, user._id, workforcePublicPrefix(user.workforceRole));
+  }
   const hub = await resolveHub(user.currentLocationId);
 
   // For PENDING riders, check if their onboarding application is docs_required
@@ -199,7 +198,8 @@ export async function getAppProfile(pickerId: string) {
   }
 
   return {
-    id: user.employment?.employeeId || String(user._id).slice(-4),
+    id: user.uniqueId,
+    uniqueId: user.uniqueId,
     name: user.name || null,
     phone: user.phoneIsPlaceholder ? null : formatPhoneDisplay(user.phone),
     email: user.email || null,
@@ -1033,16 +1033,13 @@ function computeOvertime(workedMinutes: number, shift?: { startTime?: string; en
   return Math.max(0, workedMinutes - scheduled);
 }
 
-async function creditShiftEarnings(pickerId: string, attendance: any, shift: any) {
+async function creditShiftEarnings(pickerId: string, attendance: any, _shift: any) {
   const worked = attendance.totalWorkedMinutes || 0;
   if (worked <= 0) return;
-  const minutes = scheduledMinutes(shift);
-  const rate = hourlyRate(shift, minutes);
-  const otHours = (attendance.overtimeMinutes || 0) / 60;
-  const regularHours = Math.max(0, worked - (attendance.overtimeMinutes || 0)) / 60;
-  const amount = Math.round(regularHours * rate + otHours * rate * pickerConfig.overtimeMultiplier);
+  const policy = await loadPickerPayPolicy();
+  const amount = otPayForMinutes(policy, attendance.overtimeMinutes || 0);
   if (amount > 0) {
-    await pickerService.creditEarnings(pickerId, amount, `Shift earnings ${hubDateKey()}`, String(attendance._id));
+    await pickerService.creditEarnings(pickerId, amount, `Overtime ${hubDateKey()}`, String(attendance._id));
   }
 }
 
@@ -1226,8 +1223,8 @@ export async function getAttendanceSummary(pickerId: string, month?: string) {
   }
 
   const otMinutes = records.reduce((s, r) => s + (r.overtimeMinutes || 0), 0);
-  const rate = hourlyRate(shift, scheduled);
-  const otEarnings = Math.round((otMinutes / 60) * rate * pickerConfig.overtimeMultiplier);
+  const policy = await loadPickerPayPolicy();
+  const otEarnings = otPayForMinutes(policy, otMinutes);
 
   const weeks: { week: string; range: string; hrs: string; amt: string }[] = [];
   const start = new Date(from);
@@ -1240,7 +1237,7 @@ export async function getAttendanceSummary(pickerId: string, month?: string) {
       return t >= wFrom.getTime() && t <= wTo.getTime();
     });
     const mins = slice.reduce((s, r) => s + (r.overtimeMinutes || 0), 0);
-    const amt = Math.round((mins / 60) * rate * pickerConfig.overtimeMultiplier);
+    const amt = otPayForMinutes(policy, mins);
     const fromShifted = new Date(wFrom.getTime() + 330 * 60000);
     const toShifted = new Date(wTo.getTime() + 330 * 60000);
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1287,7 +1284,7 @@ export async function getAttendanceSummary(pickerId: string, month?: string) {
     ],
     ot: {
       totalHrs: `${Math.round((otMinutes / 60) * 10) / 10} hrs`,
-      rate: OT_RATE_LABEL,
+      rate: policy.otAmountLabel,
       totalEarnings: rupees(otEarnings),
       weeks,
     },
