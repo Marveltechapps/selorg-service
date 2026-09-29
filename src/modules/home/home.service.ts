@@ -124,7 +124,11 @@ async function buildSharedHomePayload() {
     config = { key: 'main', searchPlaceholder: 'Search for products', deliveryTypeLabel: 'Delivery', categorySectionTitle: 'Shop by Category' };
   }
 
-  let definitions: any[] = await HomeSectionDefinition.find().sort({ order: 1 }).lean();
+  const storedDefinitions: any[] = await HomeSectionDefinition.find().sort({ order: 1 }).lean();
+  const inactiveKeys = new Set(
+    storedDefinitions.filter((d) => d.isActive === false).map((d) => String(d.key)),
+  );
+  let definitions: any[] = storedDefinitions.filter((d) => d.isActive !== false);
 
   if (definitions.length === 0) {
     const banners = await Banner.find({ isActive: true }).select('_id slot').lean();
@@ -138,7 +142,9 @@ async function buildSharedHomePayload() {
   }
 
   // Bridge mastersheet HomeSection rows → live layout definitions.
-  definitions = await mergeHomeSectionsIntoDefinitions(definitions);
+  definitions = (await mergeHomeSectionsIntoDefinitions(definitions)).filter(
+    (d) => !inactiveKeys.has(String(d.key)),
+  );
 
   // Keep the home category rail consistent with GET /customer/categories:
   // same hygiene filter (drops smoke/test rows) and same L1 twin dedupe.
@@ -205,7 +211,14 @@ async function buildSharedHomePayload() {
       contentRevision: typeof config.contentRevision === 'number' ? config.contentRevision : 0,
       lastMastersheetSyncAt: config.lastMastersheetSyncAt || null,
     },
-    sectionDefinitions: definitions.map((d: any) => ({ key: d.key, label: d.label || d.key })),
+    sectionDefinitions: definitions.map((d: any) => ({
+      key: d.key,
+      label: d.label || d.key,
+      type: d.type ?? null,
+      taglineText: d.taglineText || '',
+      link: d.link || '',
+      layout: d.layout || '',
+    })),
     sections,
     promoBlocks,
   };

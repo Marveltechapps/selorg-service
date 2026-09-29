@@ -910,7 +910,7 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   if (riderId) order.riderId = String(riderId);
   if (newStatus === 'delivered') {
     order.deliveredAt = new Date();
-    if (order.paymentStatus === 'cod_pending') order.paymentStatus = 'paid';
+    // COD stays cod_pending until the rider cash deposit settles it.
   }
   if (newStatus === 'cancelled') {
     order.cancellationReason = note || 'Order cancelled';
@@ -1151,6 +1151,22 @@ export async function adminGetOrderById(orderId: string): Promise<Record<string,
     customer_name: user?.name || user?.savedCheckoutContact?.fullName || '',
     customer_phone: user?.phoneNumber || user?.savedCheckoutContact?.phone || '',
   };
+}
+
+export async function adminAddOrderNote(orderId: string, note: string, visibility: string): Promise<Array<Record<string, unknown>> | null> {
+  const filter = mongoose.Types.ObjectId.isValid(orderId)
+    ? { _id: orderId }
+    : { orderNumber: orderId };
+  const order = await Order.findOne(filter);
+  if (!order) return null;
+  order.timeline.push({
+    status: order.status,
+    timestamp: new Date(),
+    note: `[${visibility}] ${note}`,
+    actor: 'admin',
+  });
+  await order.save();
+  return adminGetOrderLogs(orderId);
 }
 
 export async function adminGetOrderLogs(orderId: string): Promise<Array<Record<string, unknown>> | null> {

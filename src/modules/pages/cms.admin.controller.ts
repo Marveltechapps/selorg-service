@@ -255,8 +255,185 @@ export async function consolidateCatalogTaxonomy(_req: Request, res: Response): 
 
 // ─── Media stubs ──────────────────────────────────────────────────────────────
 
-export async function listMedia(_req: Request, res: Response): Promise<void> {
-  res.status(200).json({ success: true, data: [] });
+export async function listMedia(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const fs = await import('fs');
+    const path = await import('path');
+    const { LifestyleItem, PromoBlock } = await import('../home/home.models');
+
+    const [banners, products, promos, lifestyle, categories] = await Promise.all([
+      Banner.find().select('title imageUrl bannerImageUrl thumbnailUrl isActive updatedAt bannerId').lean(),
+      Product.find({
+        $or: [{ imageUrl: { $nin: ['', null] } }, { images: { $exists: true, $ne: [] } }],
+      }).select('name sku imageUrl images isActive updatedAt').lean(),
+      PromoBlock.find().select('imageUrl blockKey type isActive updatedAt').lean(),
+      LifestyleItem.find().select('name title imageUrl isActive updatedAt').lean(),
+      Category.find().select('name imageUrl cardImageUrl isActive updatedAt').lean(),
+    ]);
+
+    type MediaRow = {
+      id: string;
+      filename: string;
+      format: string;
+      dimensions: string;
+      usedIn: string;
+      uploadedBy: string;
+      size: string;
+      updated: string;
+      imageUrl: string;
+      status: { label: string; tone: 'green' | 'grey' | 'amber' };
+      categories: string[];
+    };
+
+    const rows: MediaRow[] = [];
+    const seen = new Set<string>();
+
+    function formatOf(url: string): string {
+      const clean = url.split('?')[0]?.toLowerCase() || '';
+      if (clean.endsWith('.png')) return 'PNG';
+      if (clean.endsWith('.webp')) return 'WEBP';
+      if (clean.endsWith('.gif')) return 'GIF';
+      if (clean.endsWith('.svg')) return 'SVG';
+      if (clean.endsWith('.mp4')) return 'MP4';
+      return 'JPEG';
+    }
+
+    function fileName(url: string, fallback: string): string {
+      try {
+        const part = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
+        return part || fallback;
+      } catch {
+        return fallback;
+      }
+    }
+
+    function stamp(value?: Date): string {
+      if (!value) return '—';
+      return new Date(value).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    }
+
+    function pushRow(row: MediaRow) {
+      const key = row.imageUrl.trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      rows.push(row);
+    }
+
+    for (const banner of banners) {
+      const imageUrl = String(banner.imageUrl || banner.bannerImageUrl || banner.thumbnailUrl || '').trim();
+      pushRow({
+        id: `banner-${banner._id}`,
+        filename: fileName(imageUrl, banner.title || banner.bannerId || 'Banner'),
+        format: formatOf(imageUrl),
+        dimensions: 'Banner',
+        usedIn: banner.title || 'Home banner',
+        uploadedBy: 'Catalog',
+        size: '—',
+        updated: stamp(banner.updatedAt),
+        imageUrl,
+        status: banner.isActive === false
+          ? { label: 'Unused', tone: 'grey' }
+          : { label: 'In use', tone: 'green' },
+        categories: banner.isActive === false ? ['Banners', 'Unused'] : ['Banners'],
+      });
+    }
+
+    for (const product of products as Array<{ _id: unknown; name?: string; sku?: string; imageUrl?: string; images?: string[]; isActive?: boolean; updatedAt?: Date }>) {
+      const urls = [product.imageUrl, ...(product.images || [])].map((url) => String(url || '').trim()).filter(Boolean);
+      urls.forEach((imageUrl, index) => {
+        pushRow({
+          id: `product-${product._id}-${index}`,
+          filename: fileName(imageUrl, product.sku || product.name || 'Product'),
+          format: formatOf(imageUrl),
+          dimensions: 'Product',
+          usedIn: product.name || 'Product',
+          uploadedBy: 'Catalog',
+          size: '—',
+          updated: stamp(product.updatedAt),
+          imageUrl,
+          status: product.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
+          categories: product.isActive === false ? ['Product & recipe', 'Unused'] : ['Product & recipe'],
+        });
+      });
+    }
+
+    for (const block of promos) {
+      const imageUrl = String(block.imageUrl || '').trim();
+      pushRow({
+        id: `promo-${block._id}`,
+        filename: fileName(imageUrl, block.blockKey || 'Promo'),
+        format: formatOf(imageUrl),
+        dimensions: 'Promo',
+        usedIn: block.blockKey || 'Promo block',
+        uploadedBy: 'Catalog',
+        size: '—',
+        updated: stamp((block as { updatedAt?: Date }).updatedAt),
+        imageUrl,
+        status: block.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
+        categories: ['Banners'],
+      });
+    }
+
+    for (const item of lifestyle) {
+      const imageUrl = String(item.imageUrl || '').trim();
+      pushRow({
+        id: `lifestyle-${item._id}`,
+        filename: fileName(imageUrl, item.title || item.name || 'Lifestyle'),
+        format: formatOf(imageUrl),
+        dimensions: 'Lifestyle',
+        usedIn: item.title || item.name || 'Lifestyle',
+        uploadedBy: 'Catalog',
+        size: '—',
+        updated: stamp((item as { updatedAt?: Date }).updatedAt),
+        imageUrl,
+        status: item.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
+        categories: ['Product & recipe'],
+      });
+    }
+
+    for (const category of categories as Array<{ _id: unknown; name?: string; imageUrl?: string; cardImageUrl?: string; isActive?: boolean; updatedAt?: Date }>) {
+      const imageUrl = String(category.imageUrl || category.cardImageUrl || '').trim();
+      pushRow({
+        id: `category-${category._id}`,
+        filename: fileName(imageUrl, category.name || 'Category'),
+        format: formatOf(imageUrl),
+        dimensions: 'Category',
+        usedIn: category.name || 'Category',
+        uploadedBy: 'Catalog',
+        size: '—',
+        updated: stamp(category.updatedAt),
+        imageUrl,
+        status: category.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
+        categories: ['Product & recipe'],
+      });
+    }
+
+    const folder = path.join(process.cwd(), 'uploads', 'home-banners');
+    if (fs.existsSync(folder)) {
+      const base = String(process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3333}`).replace(/\/$/, '');
+      for (const name of fs.readdirSync(folder)) {
+        const imageUrl = `${base}/uploads/home-banners/${name}`;
+        const stat = fs.statSync(path.join(folder, name));
+        pushRow({
+          id: `file-${name}`,
+          filename: name,
+          format: formatOf(name),
+          dimensions: 'Upload',
+          usedIn: 'Home banner upload',
+          uploadedBy: 'Admin',
+          size: `${Math.max(1, Math.round(stat.size / 1024))} KB`,
+          updated: stamp(stat.mtime),
+          imageUrl,
+          status: { label: 'In use', tone: 'green' },
+          categories: ['Banners'],
+        });
+      }
+    }
+
+    res.status(200).json({ success: true, data: rows });
+  } catch (error) {
+    next(error);
+  }
 }
 
 export async function createMedia(_req: Request, res: Response): Promise<void> {

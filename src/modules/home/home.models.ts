@@ -82,6 +82,11 @@ export interface IHomeSectionDefinition extends Document {
   bannerIds: mongoose.Types.ObjectId[];
   bannerSelectionMode: 'single' | 'multiple';
   useCarousel: boolean;
+  isActive: boolean;
+  component: string;
+  author: string;
+  link: string;
+  layout: '' | 'hero' | 'strip' | 'scroll' | 'grid';
 }
 
 const homeSectionDefinitionSchema = new Schema<IHomeSectionDefinition>(
@@ -101,6 +106,11 @@ const homeSectionDefinitionSchema = new Schema<IHomeSectionDefinition>(
     bannerIds: [{ type: Schema.Types.ObjectId, ref: 'CustomerBanner' }],
     bannerSelectionMode: { type: String, enum: ['single', 'multiple'], default: 'single' },
     useCarousel: { type: Boolean, default: true },
+    isActive: { type: Boolean, default: true },
+    component: { type: String, default: '' },
+    author: { type: String, default: '' },
+    link: { type: String, default: '' },
+    layout: { type: String, enum: ['', 'hero', 'strip', 'scroll', 'grid'], default: '' },
   },
   { timestamps: true },
 );

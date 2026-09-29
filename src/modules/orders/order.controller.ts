@@ -135,7 +135,7 @@ export async function verifyOtp(req: Request, res: Response, next: NextFunction)
       order.otpVerified = true;
       order.status = 'delivered';
       order.deliveredAt = new Date();
-      if (order.paymentStatus === 'cod_pending') order.paymentStatus = 'paid';
+      // COD stays cod_pending until the rider cash deposit settles it.
       order.timeline.push({ status: 'delivered', timestamp: new Date(), note: 'OTP verified, order delivered', actor: 'rider' });
       await order.save();
       res.status(200).json(ResponseFormatter.success({ verified: true, message: 'OTP verified successfully' }));
@@ -243,6 +243,18 @@ export async function adminGetDetail(req: Request, res: Response, next: NextFunc
     const order = await ordersService.adminGetOrderById(req.params.id);
     if (!order) throw AppError.notFound('Order');
     res.status(200).json(ResponseFormatter.success(order));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminAddNote(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const note = String(req.body?.note || '').trim();
+    if (!note) throw AppError.badRequest('note is required');
+    const logs = await ordersService.adminAddOrderNote(req.params.id, note, String(req.body?.visibility || 'Ops team'));
+    if (!logs) throw AppError.notFound('Order');
+    res.status(200).json(ResponseFormatter.success({ data: logs }));
   } catch (err) {
     next(err);
   }

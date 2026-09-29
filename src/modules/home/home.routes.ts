@@ -1,6 +1,12 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { authenticateAdmin, optionalCustomerAuth } from '../../middleware/auth.middleware';
 import * as homeController from './home.controller';
+
+const bannerUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
 
 const router = Router();
 const adminRouter = Router();
@@ -10,6 +16,17 @@ router.get('/', optionalCustomerAuth, homeController.getHome);
 
 // Admin CMS routes
 adminRouter.use(authenticateAdmin);
+
+// Home page builder — one layout for the customer app and the web home
+adminRouter.get('/builder', homeController.listBuilder);
+adminRouter.get('/builder/collections', homeController.listBuilderCollections);
+adminRouter.post('/builder/upload-image', bannerUpload.single('image'), homeController.uploadBuilderImage);
+adminRouter.post('/builder', homeController.createBuilderComponent);
+adminRouter.post('/builder/reorder', homeController.reorderBuilder);
+adminRouter.put('/builder/:id', homeController.updateBuilderComponent);
+adminRouter.put('/builder/:id/enabled', homeController.setBuilderEnabled);
+adminRouter.delete('/builder/:id/slides/:bannerId', homeController.removeBuilderSlide);
+adminRouter.delete('/builder/:id', homeController.deleteBuilderComponent);
 
 // Config
 adminRouter.get('/config', homeController.getConfig);
