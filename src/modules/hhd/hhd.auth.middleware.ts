@@ -1,94 +1,66 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
-import { HHDUser, IHHDUser } from './hhd.models';
 import { UserRole } from './hhd.constants';
+import { verifyHsdAccessToken } from './hhd.access.service';
 
-export interface HHDJwtPayload {
-  id: string;
-  sid?: string;
-  typ?: string;
-  role?: string;
-}
+export type { HsdJwtPayload as HHDJwtPayload } from './hhd.access.service';
 
-function requireJwtSecret(): string {
-  const secret = process.env.JWT_SECRET;
-  if (!secret) {
-    logger.error('[HHD Auth] JWT_SECRET is not configured');
-    throw new AppError('Authentication service misconfigured', 500, 'INTERNAL_ERROR');
+function bearerToken(req: Request): string | undefined {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    return header.slice(7).trim() || undefined;
   }
-  return secret;
+  return undefined;
 }
 
 /**
- * HHD-specific JWT protect middleware.
- * Verifies Bearer token, audience (`typ=hhd`), session binding (`sid`), loads user.
+ * HSD protect middleware. Verifies the Bearer token (audience `typ=hhd`,
+ * session binding `sid`), loads the device account and enforces that it is
+ * linked to an ACTIVE workforce account with the Picker role.
  */
-export async function protect(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function protect(req: Request, _res: Response, next: NextFunction): Promise<void> {
   try {
-    let token: string | undefined;
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-      token = req.headers.authorization.split(' ')[1];
-    }
-
+    const token = bearerToken(req);
     if (!token) {
       return next(new AppError('Not authorized to access this route', 401, 'AUTH_REQUIRED'));
     }
-
-    let decoded: HHDJwtPayload;
-    try {
-      decoded = jwt.verify(token, requireJwtSecret()) as HHDJwtPayload;
-    } catch (err) {
-      const msg = (err as Error).name;
-      logger.warn('[HHD Auth] JWT verification failed', { error: (err as Error).message });
-      if (msg === 'TokenExpiredError') {
-        return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
-      }
-      return next(new AppError('Not authorized to access this route', 401, 'AUTH_REQUIRED'));
-    }
-
-    const typ = String(decoded.typ || '').toLowerCase();
-    const role = String(decoded.role || '').toLowerCase();
-
-    // Reject non-HHD audiences (picker / refresh tokens / etc.)
-    if (typ === 'hhd_refresh') {
-      return next(new AppError('Refresh token cannot access HHD APIs', 401, 'AUTH_REQUIRED'));
-    }
-    if (typ === 'picker' || role === 'workforce_picker') {
-      return next(new AppError('Picker tokens cannot access HHD APIs', 403, 'AUTH_WRONG_AUDIENCE'));
-    }
-    if (typ && typ !== 'hhd') {
-      return next(new AppError('Wrong token audience for HHD APIs', 403, 'AUTH_WRONG_AUDIENCE'));
-    }
-
-    const user = await HHDUser.findById(decoded.id).select('-password').lean<IHHDUser>();
-    if (!user) {
-      return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
-    }
-
-    if (user.isActive === false) {
-      return next(new AppError('User account is inactive', 403, 'USER_INACTIVE'));
-    }
-    if (user.isActive === false) {
-      return next(new AppError('Account is inactive', 403, 'ACCESS_DENIED'));
-    }
-
-    // Session binding: after logout sessionToken is null → prior JWTs rejected.
-    if (!user.sessionToken || !decoded.sid || decoded.sid !== user.sessionToken) {
-      return next(new AppError('Session expired. Please log in again.', 401, 'AUTH_SESSION_EXPIRED'));
-    }
-
+    const { user, picker } = await verifyHsdAccessToken(token);
     req.hhdUser = {
-      id: (user._id as { toString(): string }).toString(),
+      id: String(user._id),
       mobile: user.mobile || '',
       role: user.role,
+      pickerId: String(picker._id),
     };
-
     next();
   } catch (error) {
+    if (error instanceof AppError && error.statusCode < 500) {
+      logger.warn('[HSD Auth] Request rejected', { code: error.code, path: req.originalUrl });
+    }
     next(error);
   }
+}
+
+/**
+ * Like protect() but never rejects: attaches req.hhdUser when a valid HSD
+ * session is present. Used by logout so a stale/expired access token can
+ * still revoke its refresh token.
+ */
+export async function optionalProtect(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  const token = bearerToken(req);
+  if (!token) return next();
+  try {
+    const { user, picker } = await verifyHsdAccessToken(token);
+    req.hhdUser = {
+      id: String(user._id),
+      mobile: user.mobile || '',
+      role: user.role,
+      pickerId: String(picker._id),
+    };
+  } catch {
+    // Anonymous request — handler decides what it can do without a session.
+  }
+  next();
 }
 
 /**
@@ -100,13 +72,7 @@ export function authorize(...roles: UserRole[]) {
       return next(new AppError('Not authorized to access this route', 401, 'AUTH_REQUIRED'));
     }
     if (!roles.includes(req.hhdUser.role as UserRole)) {
-      return next(
-        new AppError(
-          `User role '${req.hhdUser.role}' is not authorized to access this route`,
-          403,
-          'ACCESS_DENIED',
-        ),
-      );
+      return next(new AppError('You are not authorized to access this route', 403, 'ACCESS_DENIED'));
     }
     next();
   };

@@ -3,7 +3,7 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 
-import { protect, authorize } from './hhd.auth.middleware';
+import { protect, optionalProtect, authorize } from './hhd.auth.middleware';
 import { USER_ROLE } from './hhd.constants';
 import { validate } from '../../middleware/validate.middleware';
 import {
@@ -44,6 +44,7 @@ import {
   updateAssignOrderStatus,
   getCompletedOrders,
   getCurrentOrder,
+  getOrderQueue,
   getAvailableOrders,
   acceptAvailableOrder,
   getOrderSummary,
@@ -79,6 +80,7 @@ import {
 } from './hhd.scanneditem.controller';
 import { reportIssue } from './hhd.pick.controller';
 import { listTasks, updateTask } from './hhd.task.controller';
+import { getAvailability, startHsdShift, endHsdShift } from './hhd.availability.controller';
 
 // ─── Multer setup for photo uploads ──────────────────────────────────────────
 
@@ -121,12 +123,13 @@ authRouter.post('/resend-otp', validate(sendOtpBodySchema), resendOTP);
 authRouter.post('/verify-otp', validate(verifyOtpBodySchema), verifyOTPHandler);
 authRouter.post('/refresh', validate(refreshBodySchema), refreshSession);
 authRouter.get('/me', protect, getMe);
-authRouter.post('/logout', protect, logout);
+authRouter.post('/logout', optionalProtect, logout);
 
 // ── Order routes (/orders) ────────────────────────────────────────────────────
 const orderRouter = Router();
 orderRouter.use(protect);
 orderRouter.route('/').get(getOrders).post(createOrder);
+orderRouter.get('/queue', getOrderQueue);
 orderRouter.get('/current', getCurrentOrder);
 orderRouter.get('/available', getAvailableOrders);
 orderRouter.get('/completed', getCompletedOrders);
@@ -242,6 +245,13 @@ taskRouter.use(protect);
 taskRouter.get('/', validate(paginationQuerySchema, 'query'), listTasks);
 taskRouter.put('/:taskId', validate(updateTaskBodySchema), updateTask);
 
+// ── Availability routes (/availability) ───────────────────────────────────────
+const availabilityRouter = Router();
+availabilityRouter.use(protect);
+availabilityRouter.get('/', getAvailability);
+availabilityRouter.post('/shift/start', startHsdShift);
+availabilityRouter.post('/shift/end', endHsdShift);
+
 // ─── Mount all sub-routers ────────────────────────────────────────────────────
 router.use('/auth', authRouter);
 router.use('/orders', orderRouter);
@@ -256,5 +266,6 @@ router.use('/devices', deviceRouter);
 router.use('/scanned-items', scannedItemRouter);
 router.use('/pick', pickRouter);
 router.use('/tasks', taskRouter);
+router.use('/availability', availabilityRouter);
 
 export default router;

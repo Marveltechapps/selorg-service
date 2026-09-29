@@ -7,6 +7,8 @@ import { mapBagView, bagSizeLabel } from './hhd.mappers';
 import { assertOrderTransition } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
+import { assertBagFitsOrder } from './hhd.scan-guards';
+import { acceptAssignment, touchAssignment } from './hhd.assignment.service';
 
 interface ParsedBagQR {
   bagId: string;
@@ -40,15 +42,11 @@ function requireUserId(req: Request): string {
   return userId;
 }
 
+/** Live assignment held by the caller; scanning a bag on an unstarted order accepts it. */
 async function assertOrderOwnership(orderId: string, userId: string): Promise<IHHDOrder> {
-  const owned = await HHDOrder.findOne({ orderId, userId });
-  if (owned) return owned;
-
-  const any = await HHDOrder.findOne({ orderId });
-  if (any) {
-    throw new AppError('Access denied for this order', 403, 'ACCESS_DENIED');
-  }
-  throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
+  const order = await touchAssignment(orderId, userId);
+  if (order.status === ORDER_STATUS.PENDING) return acceptAssignment(orderId, userId);
+  return order;
 }
 
 const OPEN_ORDER_STATUSES = new Set<string>([
@@ -89,6 +87,7 @@ export async function scanBag(req: Request, res: Response, next: NextFunction): 
       async () => {
         const order = await assertOrderOwnership(orderId, userId);
         await fulfillment.assertCustomerOrderPickable(orderId);
+        assertBagFitsOrder(parsed, order);
 
         if (
           order.status !== ORDER_STATUS.RECEIVED &&

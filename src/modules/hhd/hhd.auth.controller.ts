@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
@@ -8,7 +9,7 @@ import {
   deliverOtpToEmail,
   deliverOtpToPhone,
 } from '../../services/otpDelivery.service';
-import { HHDUser, HHDRefreshToken } from './hhd.models';
+import { HHDUser, HHDRefreshToken, IHHDUser } from './hhd.models';
 import {
   createOTP,
   ensureCanSendOtp,
@@ -17,7 +18,21 @@ import {
   generateRefreshToken,
   OtpChannel,
 } from './hhd.otp.service';
-import { mapUserView } from './hhd.mappers';
+import {
+  assertHsdLoginAllowed,
+  beginHsdSession,
+  buildHsdProfile,
+  findPickerAccount,
+  hsdAccessError,
+  HSD_ACCESS_CODE,
+  loadEligiblePicker,
+  resolveHhdAccountForPicker,
+  type HsdLoginIdentity,
+} from './hhd.access.service';
+
+function loginIdentity(channel: OtpChannel, identifier: string): HsdLoginIdentity {
+  return channel === 'sms' ? { mobile: identifier } : { email: identifier };
+}
 
 const REFRESH_TTL_DAYS = Math.max(1, parseInt(process.env.HHD_REFRESH_EXPIRE_DAYS || '30', 10));
 const ACCESS_EXPIRE_SECONDS = (() => {
@@ -62,7 +77,7 @@ function isValidEmail(email: string): boolean {
   return /.+@.+\..+/.test(email) && email.length <= 60;
 }
 
-async function issueTokens(user: InstanceType<typeof HHDUser>, deviceId?: string) {
+async function issueTokens(user: IHHDUser, deviceId?: string) {
   const token = user.getSignedJwtToken();
   const refreshToken = generateRefreshToken();
   const expiresAt = new Date();
@@ -135,6 +150,16 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
 
     const otp = generateOtp(4);
     const deliveryChannel = channel === 'email' ? 'email' : preferred === 'whatsapp' ? 'whatsapp' : 'sms';
+
+    try {
+      await assertHsdLoginAllowed(loginIdentity(channel, identifier));
+    } catch (e) {
+      if (e instanceof AppError) {
+        logger.warn('[HHD Auth] OTP refused for non-Picker identity', { channel, code: e.code });
+        return next(e);
+      }
+      return next(new AppError('Unable to send OTP. Please try again.', 500, 'OTP_SEND_FAILED'));
+    }
 
     try {
       await ensureCanSendOtp(identifier);
@@ -299,29 +324,34 @@ export async function verifyOTPHandler(
       return next(new AppError('Invalid or expired OTP. Please try again.', 400, 'OTP_INVALID'));
     }
 
-    let user =
-      channel === 'sms'
-        ? await HHDUser.findOne({ mobile: identifier })
-        : await HHDUser.findOne({ email: identifier });
-
-    if (!user) {
-      // Auto-create picker on first successful OTP (existing behaviour for phone).
-      user = await HHDUser.create(
-        channel === 'sms'
-          ? { mobile: identifier, isActive: true }
-          : { email: identifier, isActive: true },
-      );
+    // Phone and email both resolve through the workforce Picker account, so
+    // either login lands on the same HSD account (never auto-created per channel).
+    const picker = await findPickerAccount(loginIdentity(channel, identifier));
+    if (!picker) {
+      return next(hsdAccessError(HSD_ACCESS_CODE.ACCOUNT_NOT_FOUND));
+    }
+    let user: IHHDUser;
+    try {
+      user = await resolveHhdAccountForPicker(picker);
+    } catch (e) {
+      if (e instanceof AppError) {
+        logger.warn('[HHD Auth] Login refused', {
+          channel,
+          code: e.code,
+          pickerId: String(picker._id),
+        });
+      }
+      return next(e);
     }
 
-    if (user.isActive === false) {
-      return next(new AppError('User account is inactive', 403, 'USER_INACTIVE'));
-    }
-
-    user.lastLogin = new Date();
-    if (deviceId) user.deviceId = deviceId;
-    await user.save().catch(() => {});
-
+    await beginHsdSession(user, deviceId);
     const tokens = await issueTokens(user, deviceId);
+
+    logger.info('[HHD Auth] Picker signed in', {
+      hhdUserId: String(user._id),
+      pickerId: String(picker._id),
+      channel,
+    });
 
     res.status(200).json(
       ResponseFormatter.success(
@@ -329,17 +359,7 @@ export async function verifyOTPHandler(
           token: tokens.token,
           refreshToken: tokens.refreshToken,
           expiresInSeconds: tokens.expiresInSeconds,
-          user: {
-            id: (user._id as { toString(): string }).toString(),
-            mobile: user.mobile || null,
-            name: user.name || null,
-            role: user.role,
-            email: user.email || null,
-            warehouse: user.warehouse || null,
-            deviceId: user.deviceId || null,
-            isActive: user.isActive,
-            lastLogin: user.lastLogin || null,
-          },
+          user: buildHsdProfile(user, picker),
         },
         'OTP verified successfully',
       ),
@@ -354,12 +374,12 @@ export async function verifyOTPHandler(
  */
 export async function getMe(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const userId = req.hhdUser?.id;
-    const user = await HHDUser.findById(userId).select('-password').lean();
+    const user = (await HHDUser.findById(req.hhdUser?.id).select('-password')) as IHHDUser | null;
     if (!user) {
       return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
     }
-    res.status(200).json(ResponseFormatter.success(mapUserView(user as never)));
+    const picker = await loadEligiblePicker(user);
+    res.status(200).json(ResponseFormatter.success(buildHsdProfile(user, picker)));
   } catch (error) {
     next(error);
   }
@@ -372,18 +392,29 @@ export async function getMe(req: Request, res: Response, next: NextFunction): Pr
 export async function logout(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { refreshToken } = (req.body || {}) as { refreshToken?: string };
+    let userId: string | undefined = req.hhdUser?.id;
+
     if (refreshToken) {
-      await HHDRefreshToken.updateOne(
-        { tokenHash: hashToken(refreshToken), revokedAt: null },
-        { $set: { revokedAt: new Date() } },
-      );
-    } else if (req.hhdUser?.id) {
-      await HHDRefreshToken.updateMany(
-        { userId: req.hhdUser.id, revokedAt: null },
-        { $set: { revokedAt: new Date() } },
-      );
+      const stored = await HHDRefreshToken.findOne({ tokenHash: hashToken(refreshToken) });
+      if (stored) {
+        const ownerId = String(stored.userId);
+        // A bearer session may only revoke its own refresh tokens.
+        if (!userId || userId === ownerId) {
+          userId = ownerId;
+        }
+      }
     }
-    logger.info('[HHD Auth] User logged out', { userId: req.hhdUser?.id });
+
+    if (!userId) {
+      return next(new AppError('Not authorized to access this route', 401, 'AUTH_REQUIRED'));
+    }
+
+    await HHDRefreshToken.updateMany(
+      { userId: new mongoose.Types.ObjectId(userId), revokedAt: null },
+      { $set: { revokedAt: new Date() } },
+    );
+    await HHDUser.updateOne({ _id: userId }, { $set: { sessionToken: null } });
+    logger.info('[HHD Auth] User logged out', { userId });
     res.status(200).json(ResponseFormatter.success(null, 'Logged out successfully'));
   } catch (error) {
     next(error);
@@ -426,12 +457,21 @@ export async function refreshSession(
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
 
-    const user = await HHDUser.findById(stored.userId);
-    if (!user) {
+    const user = (await HHDUser.findById(stored.userId)) as IHHDUser | null;
+    if (!user || !user.sessionToken) {
+      // No account, or signed out since this refresh token was issued.
+      stored.revokedAt = new Date();
+      await stored.save();
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
-    if (user.isActive === false) {
-      return next(new AppError('User account is inactive', 403, 'USER_INACTIVE'));
+    try {
+      await loadEligiblePicker(user);
+    } catch (e) {
+      await HHDRefreshToken.updateMany(
+        { userId: user._id, revokedAt: null },
+        { $set: { revokedAt: new Date() } },
+      );
+      return next(e);
     }
 
     // Rotate

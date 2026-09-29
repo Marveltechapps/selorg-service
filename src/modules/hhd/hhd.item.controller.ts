@@ -15,6 +15,7 @@ import { ITEM_STATUS, INVENTORY_STATUS } from './hhd.constants';
 import { mapItemView, computeOrderProgress } from './hhd.mappers';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import { registerPickScan } from './hhd.scan.service';
+import { touchAssignment } from './hhd.assignment.service';
 
 const RESOLVED_ITEM_STATUSES = new Set<string>([
   ITEM_STATUS.SCANNED,
@@ -31,18 +32,9 @@ function requireUserId(req: Request): string {
   return userId;
 }
 
-async function assertOrderOwnership(orderId: string, userId: string): Promise<IHHDOrder> {
-  const order = await HHDOrder.findOne({ orderId });
-  if (!order) {
-    throw new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND');
-  }
-  if (order.userId && String(order.userId) !== userId) {
-    throw new AppError('Access denied for this order', 403, 'ACCESS_DENIED');
-  }
-  if (!order.userId || String(order.userId) !== userId) {
-    throw new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND');
-  }
-  return order;
+/** Caller must hold a live assignment; writes renew the lease, reads only check it. */
+function assertOrderOwnership(orderId: string, userId: string, read = false): Promise<IHHDOrder> {
+  return touchAssignment(orderId, userId, { read });
 }
 
 /**
@@ -59,7 +51,7 @@ export async function getOrderItems(
     const { orderId } = req.params;
     const { status } = req.query as { status?: string };
 
-    await assertOrderOwnership(orderId, userId);
+    await assertOrderOwnership(orderId, userId, true);
 
     const query: Record<string, unknown> = { orderId };
     if (status) query.status = status;
@@ -81,14 +73,16 @@ export async function getOrderItems(
 export async function scanItem(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requireUserId(req);
-    const { orderId, barcodeData, itemCode, barcodeType, deviceId, metadata } = req.body as {
-      orderId?: string;
-      barcodeData?: string;
-      itemCode?: string;
-      barcodeType?: string;
-      deviceId?: string;
-      metadata?: Record<string, unknown>;
-    };
+    const { orderId, barcodeData, itemCode, barcodeType, deviceId, expectedItemId, metadata } =
+      req.body as {
+        orderId?: string;
+        barcodeData?: string;
+        itemCode?: string;
+        barcodeType?: string;
+        deviceId?: string;
+        expectedItemId?: string;
+        metadata?: Record<string, unknown>;
+      };
 
     const code = String(barcodeData || itemCode || '').trim();
     if (!orderId || !code) {
@@ -112,6 +106,7 @@ export async function scanItem(req: Request, res: Response, next: NextFunction):
           barcodeData: code,
           barcodeType,
           deviceId,
+          expectedItemId,
           metadata,
         });
         return { body, statusCode: 200 };
@@ -146,7 +141,7 @@ export async function getSubstitutes(
     }
 
     if (orderId) {
-      await assertOrderOwnership(String(orderId), userId);
+      await assertOrderOwnership(String(orderId), userId, true);
     }
 
     const limit = Math.min(20, Math.max(1, parseInt(String(limitRaw || 5), 10) || 5));

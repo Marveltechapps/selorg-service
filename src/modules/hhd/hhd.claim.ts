@@ -1,9 +1,6 @@
-import mongoose from 'mongoose';
-import { AppError } from '../../utils/AppError';
 import { HHDOrder, HHDUser, IHHDOrder } from './hhd.models';
-import { ORDER_STATUS, OrderStatus } from './hhd.constants';
+import { ORDER_STATUS } from './hhd.constants';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
-import * as fulfillment from '../orders/fulfillment.service';
 import { Order } from '../orders/order.model';
 
 export function effectiveHubKey(raw?: string | null): string {
@@ -64,64 +61,12 @@ export async function listAvailableHhdOrders(userId: string, limit = 50): Promis
   });
 }
 
+/**
+ * Accept/Start an order. Assigned orders are accepted by their holder; a pool
+ * order is first assigned through the same cap- and shift-checked path the
+ * auto-assigner uses.
+ */
 export async function claimHhdOrder(userId: string, orderId: string): Promise<IHHDOrder> {
-  if (!orderId) {
-    throw new AppError('Order id is required', 400, 'VALIDATION_ERROR');
-  }
-
-  const operatorHub = await resolveOperatorHub(userId);
-  const existing = await HHDOrder.findOne({ orderId });
-  if (!existing) {
-    throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
-  }
-
-  await fulfillment.assertCustomerOrderPickable(orderId);
-
-  const owner = existing.userId ? String(existing.userId) : null;
-  if (owner === userId) {
-    if (existing.status === ORDER_STATUS.PENDING) {
-      existing.status = ORDER_STATUS.RECEIVED as OrderStatus;
-      if (!existing.assignedAt) existing.assignedAt = new Date();
-      await existing.save();
-    }
-    await fulfillment.markCustomerPicking(orderId);
-    return existing;
-  }
-  if (owner) {
-    throw new AppError('Another operator has already accepted this order.', 409, 'ORDER_ALREADY_ASSIGNED');
-  }
-
-  if (!hubEligible(existing.hubKey, operatorHub)) {
-    throw new AppError('This order does not belong to this hub', 403, 'WRONG_HUB');
-  }
-
-  const now = new Date();
-  const claimed = await HHDOrder.findOneAndUpdate(
-    {
-      orderId,
-      status: ORDER_STATUS.PENDING,
-      $or: [{ userId: null }, { userId: { $exists: false } }],
-    },
-    {
-      $set: {
-        userId: new mongoose.Types.ObjectId(userId),
-        assignedAt: now,
-        status: ORDER_STATUS.RECEIVED,
-        hubKey: existing.hubKey || operatorHub,
-        slaDueAt:
-          existing.slaDueAt ||
-          (existing.targetTime
-            ? new Date(now.getTime() + existing.targetTime * 60 * 1000)
-            : undefined),
-      },
-    },
-    { new: true },
-  );
-
-  if (!claimed) {
-    throw new AppError('Another operator has already accepted this order.', 409, 'ORDER_ALREADY_ASSIGNED');
-  }
-
-  await fulfillment.markCustomerPicking(orderId);
-  return claimed;
+  const { acceptAssignment } = await import('./hhd.assignment.service');
+  return acceptAssignment(orderId, userId);
 }

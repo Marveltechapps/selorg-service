@@ -23,7 +23,13 @@ const OFFER_TTL_MS = Math.max(
   Number(process.env.RIDER_OFFER_TTL_SECONDS || 60) * 1000,
 );
 
-const HANDED_OVER_STAGES: OrderRiderStage[] = ['offered', 'accepted', 'at_store', 'picked_up', 'delivered'];
+/**
+ * Rider stages where the package has physically left the store. Riders are
+ * offered (and may accept) an order at confirmation, before it is racked, so
+ * `offered` / `accepted` / `at_store` do not mean the HSD handover happened —
+ * the `HHDAssignOrder.handedOver` claim is the source of truth for that.
+ */
+const PACKAGE_LEFT_STORE_STAGES: OrderRiderStage[] = ['picked_up', 'delivered'];
 const PICKING_HHD_STATUSES = new Set<string>([
   ORDER_STATUS.RECEIVED,
   ORDER_STATUS.BAG_SCANNED,
@@ -361,6 +367,8 @@ export async function runPostOrderIntegrations(
 
     await reserveInventoryForOrder(confirmed);
     await createHhdPickTicket(confirmed);
+    const { requestAssignment } = await import('../hhd/hhd.assignment.service');
+    requestAssignment(confirmed.offerHubKey || DEFAULT_HUB_KEY);
 
     const hubKey = confirmed.offerHubKey || DEFAULT_HUB_KEY;
     eventBus.emit(EVENT_TYPES.ORDER_CREATED, {
@@ -461,7 +469,7 @@ export async function completeHandover(input: {
     orderId: input.hhdOrderId,
     handedOver: true,
   }).lean();
-  if (existingHandover || (customer.riderStage && HANDED_OVER_STAGES.includes(customer.riderStage))) {
+  if (existingHandover || (customer.riderStage && PACKAGE_LEFT_STORE_STAGES.includes(customer.riderStage))) {
     throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
   }
 
@@ -478,20 +486,51 @@ export async function completeHandover(input: {
   const dispatchBay =
     String(input.dispatchBay || input.rackCode || customer.dispatchBay || '').trim() || null;
 
+  const hubKey = input.hub || customer.offerHubKey || DEFAULT_HUB_KEY;
+
+  // `HHDAssignOrder.orderId` is unique: exactly one concurrent scan wins this
+  // claim; a loser either misses the filter or collides on the upsert.
+  try {
+    const won = await HHDAssignOrder.findOneAndUpdate(
+      { orderId: input.hhdOrderId, handedOver: { $ne: true } },
+      {
+        $set: {
+          orderId: input.hhdOrderId,
+          userId: new mongoose.Types.ObjectId(input.scannedBy),
+          status: 'handed_off',
+          completedAt: now,
+          scannedBy: input.scannedBy,
+          scannedAt: now,
+          hub: hubKey,
+          bagId: bagCode,
+          packageId: input.packageId || bagCode,
+          customerOrderId: customer._id,
+          handedOver: true,
+          deviceId: input.deviceId || undefined,
+        },
+      },
+      { upsert: true, new: true },
+    );
+    if (!won) throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
+  } catch (err) {
+    if ((err as { code?: number }).code === 11000) {
+      throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
+    }
+    throw err;
+  }
+
   const claimed = await Order.findOneAndUpdate(
     {
       _id: customer._id,
       status: { $in: ['confirmed', 'getting-packed'] },
-      $or: [{ riderStage: null }, { riderStage: { $exists: false } }],
+      riderStage: { $nin: [...PACKAGE_LEFT_STORE_STAGES, 'cancelled'] },
     },
     {
       $set: {
         status: 'getting-packed',
-        riderStage: 'offered',
-        pickerId: null,
         bagCode,
         ...(dispatchBay ? { dispatchBay } : {}),
-        offerHubKey: input.hub || customer.offerHubKey || DEFAULT_HUB_KEY,
+        offerHubKey: hubKey,
         deliveryOtp: customer.deliveryOtp || generateDeliveryOtp(),
       },
       $push: {
@@ -509,7 +548,27 @@ export async function completeHandover(input: {
   );
 
   if (!claimed) {
+    await HHDAssignOrder.updateOne(
+      { orderId: input.hhdOrderId, handedOver: true, scannedAt: now },
+      { $set: { handedOver: false, status: ORDER_STATUS.COMPLETED } },
+    );
+    const latest = await Order.findById(customer._id).select('status').lean();
+    if (latest?.status === 'cancelled') {
+      throw new AppError('This order has been cancelled', 409, 'ORDER_CANCELLED');
+    }
     throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
+  }
+
+  // Open the rider offer only if confirmation did not already; never clobber a
+  // rider who has accepted or is waiting at the store.
+  const opened = await Order.findOneAndUpdate(
+    { _id: claimed._id, $or: [{ riderStage: null }, { riderStage: { $exists: false } }] },
+    { $set: { riderStage: 'offered', pickerId: null } },
+    { new: true },
+  );
+  if (opened) {
+    claimed.riderStage = opened.riderStage;
+    claimed.pickerId = opened.pickerId;
   }
 
   logger.info('[fulfillment] completeHandover offered to riders', {
@@ -525,27 +584,6 @@ export async function completeHandover(input: {
     hubInput: input.hub || null,
     scannedBy: input.scannedBy,
   });
-
-  await HHDAssignOrder.findOneAndUpdate(
-    { orderId: input.hhdOrderId },
-    {
-      $set: {
-        orderId: input.hhdOrderId,
-        userId: new mongoose.Types.ObjectId(input.scannedBy),
-        status: 'handed_off',
-        completedAt: now,
-        scannedBy: input.scannedBy,
-        scannedAt: now,
-        hub: input.hub || claimed.offerHubKey || undefined,
-        bagId: bagCode,
-        packageId: input.packageId || bagCode,
-        customerOrderId: claimed._id,
-        handedOver: true,
-        deviceId: input.deviceId || undefined,
-      },
-    },
-    { upsert: true },
-  );
 
   const eventPayload = {
     orderId: String(claimed._id),
@@ -595,6 +633,8 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
     if (hhd && ![ORDER_STATUS.COMPLETED, ORDER_STATUS.HANDED_OFF].includes(hhd.status as never)) {
       await HHDItem.deleteMany({ orderId: hhdOrderId });
       await HHDOrder.deleteOne({ orderId: hhdOrderId });
+      const { onAssignedOrderRemoved } = await import('../hhd/hhd.assignment.service');
+      await onAssignedOrderRemoved(hhd);
     }
   }
 

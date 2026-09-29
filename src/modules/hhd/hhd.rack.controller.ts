@@ -9,14 +9,18 @@ import {
   HHDCompletedOrder,
   HHDPhoto,
   HHDAssignOrder,
+  HHDItem,
+  HHDUser,
 } from './hhd.models';
-import { ORDER_STATUS } from './hhd.constants';
+import { ORDER_STATUS, ITEM_STATUS } from './hhd.constants';
+import { markAssignmentCompleted, touchAssignment } from './hhd.assignment.service';
 import { deriveZoneFromRackIdentifier, formatRackSlot } from './hhd.mappers';
 import { assertOrderTransition } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
+import { assertAllItemsResolved, assertRackMatchesOrder } from './hhd.scan-guards';
 
 interface ParsedRackQR {
   rackIdentifier: string;
@@ -105,28 +109,31 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
         const { rackIdentifier, slotNumber, riderName, rackCode: parsedRackCode } =
           parseRackQR(qrCode);
 
-        const order = await HHDOrder.findOne({ orderId });
-        if (!order) {
-          throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
+        const order = await touchAssignment(orderId, userId);
+
+        if (!order.bagId) {
+          throw new AppError(`Scan a bag for order ${orderId} first`, 409, 'BAG_NOT_SCANNED');
         }
-        if (!order.userId || String(order.userId) !== String(userId)) {
-          throw new AppError('Order belongs to another operator', 403, 'ACCESS_DENIED');
+        await assertAllItemsResolved(orderId);
+        const verifiedPhoto = await HHDPhoto.findOne({
+          orderId,
+          bagId: order.bagId,
+          verified: true,
+        });
+        if (!verifiedPhoto) {
+          throw new AppError(
+            'Proof photo must be verified before rack assignment',
+            409,
+            'PHOTO_NOT_VERIFIED',
+          );
         }
 
-        if (order.bagId) {
-          const verifiedPhoto = await HHDPhoto.findOne({
-            orderId,
-            bagId: order.bagId,
-            verified: true,
-          });
-          if (!verifiedPhoto) {
-            throw new AppError(
-              'Proof photo must be verified before rack assignment',
-              409,
-              'PHOTO_NOT_VERIFIED',
-            );
-          }
-        }
+        const customer = await fulfillment.findCustomerOrderByHhdOrderId(orderId);
+        assertRackMatchesOrder(
+          { rackCode: parsedRackCode, riderName },
+          order,
+          customer?.dispatchBay,
+        );
 
         let rack = await HHDRack.findOne({ rackIdentifier, slotNumber });
         if (!rack) {
@@ -238,6 +245,17 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
 
         const lineCount = Number(order.lineCount ?? order.itemCount ?? 0);
         const unitCount = Number(order.unitCount ?? order.itemCount ?? 0);
+        const [items, picker] = await Promise.all([
+          HHDItem.find({ orderId }).select('status scannedQuantity').lean(),
+          HHDUser.findById(userId).select('name').lean(),
+        ]);
+        const scanSummary = {
+          lines: items.length,
+          units: unitCount,
+          scannedUnits: items.reduce((sum, it) => sum + Number(it.scannedQuantity || 0), 0),
+          notFoundLines: items.filter((it) => it.status === ITEM_STATUS.NOT_FOUND).length,
+          substitutedLines: items.filter((it) => it.status === ITEM_STATUS.SUBSTITUTED).length,
+        };
 
         await HHDCompletedOrder.findOneAndUpdate(
           { orderId },
@@ -263,10 +281,17 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
               startedAt: order.startedAt,
               completedAt,
               rackAssignedAt: completedAt,
+              hubKey: order.hubKey ?? hub ?? null,
+              pickerName: (picker as { name?: string } | null)?.name ?? null,
+              acceptedAt: order.acceptedAt ?? null,
+              pickCompletedAt: order.pickCompletedAt ?? null,
+              scanSummary,
             },
           },
           { upsert: true, new: true },
         );
+
+        await markAssignmentCompleted(orderId, userId);
 
         await HHDAssignOrder.findOneAndUpdate(
           { orderId },

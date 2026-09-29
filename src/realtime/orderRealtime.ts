@@ -8,6 +8,8 @@ import { getCustomerJwtSecret } from '../utils/auth';
 import { PICKER_JWT_SECRET, PICKER_TOKEN_AUDIENCE } from '../modules/picker/picker.auth.service';
 import { DEFAULT_HUB_KEY } from '../modules/orders/fulfillment.service';
 import { isAllowedOrigin } from '../config/cors';
+import { verifyHsdAccessToken } from '../modules/hhd/hhd.access.service';
+import { effectiveHubKey } from '../modules/hhd/hhd.claim';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
 
@@ -37,12 +39,6 @@ let pickerIo: Server | null = null;
 let customerIo: Server | null = null;
 let listenersBound = false;
 
-function requireJwtSecret(): string {
-  const secret = process.env.JWT_SECRET;
-  if (!secret) throw new Error('JWT_SECRET is required for realtime auth');
-  return secret;
-}
-
 function hubRoom(hubKey?: string | null): string {
   return `hub:${String(hubKey || DEFAULT_HUB_KEY).trim() || DEFAULT_HUB_KEY}`;
 }
@@ -70,10 +66,13 @@ function corsOriginCheck(origin: string | undefined, callback: (err: Error | nul
 async function authHhd(socket: Socket): Promise<AuthedSocketData> {
   const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
   if (!token) throw new Error('AUTH_REQUIRED');
-  const decoded = jwt.verify(token, requireJwtSecret()) as { id?: string };
-  if (!decoded?.id) throw new Error('AUTH_REQUIRED');
-  const hubKey = String(socket.handshake.auth?.hubKey || socket.handshake.query?.hubKey || DEFAULT_HUB_KEY);
-  return { role: 'hhd', userId: String(decoded.id), hubKey };
+  // Same checks as HTTP protect(): hhd audience, live session, Picker-only.
+  const { user } = await verifyHsdAccessToken(token);
+  return {
+    role: 'hhd',
+    userId: String(user._id),
+    hubKey: effectiveHubKey(user.warehouse || user.darkstore || null),
+  };
 }
 
 async function authPicker(socket: Socket): Promise<AuthedSocketData> {
@@ -149,6 +148,12 @@ function emitToHhd(hubKey: string | null | undefined, event: string, payload: Or
     hhdIo.to(hubRoom(hubKey)).emit('assignorder:assigned', body);
     hhdIo.to(hubRoom(hubKey)).emit('order:available', body);
   }
+}
+
+/** Direct to one HSD account (`hhd:<userId>` room joined on connect). */
+export function emitToHhdUser(userId: string, event: string, payload: Record<string, unknown>): void {
+  if (!hhdIo) return;
+  hhdIo.to(`hhd:${userId}`).emit(event, { event, ...payload, at: new Date().toISOString() });
 }
 
 function emitToRiders(hubKey: string | null | undefined, event: string, payload: OrderEventPayload): void {

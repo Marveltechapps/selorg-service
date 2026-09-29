@@ -33,6 +33,8 @@ async function bootstrap() {
     await waitForConnection(30000);
     const { ensurePickerDocumentIndexes } = await import('./modules/picker/picker.models');
     await ensurePickerDocumentIndexes();
+    const { ensureHhdUserIndexes } = await import('./modules/hhd/hhd.models');
+    await ensureHhdUserIndexes();
   } catch (dbErr) {
     logger.error('Cannot start server without database', {
       error: (dbErr as Error).message,
@@ -55,6 +57,7 @@ async function bootstrap() {
       logEmailProviderStatus();
       warmSmtpConnection().catch(() => undefined);
       startOfferSweeper();
+      void import('./modules/hhd/hhd.assignment.service').then((m) => m.startAssignmentSweeper());
     })
     .on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {

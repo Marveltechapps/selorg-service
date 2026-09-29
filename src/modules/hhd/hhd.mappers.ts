@@ -8,6 +8,7 @@ import {
   Zone,
 } from './hhd.constants';
 import type { IHHDOrder, IHHDItem, IHHDBag, IHHDTask, IHHDUser, IHHDRack } from './hhd.models';
+import { deriveAssignmentStep } from './hhd.models';
 
 /** Strip Mongo internals and map `_id` → `id`. */
 export function toClient<T extends Record<string, unknown>>(doc: T | null | undefined): Record<string, unknown> | null {
@@ -177,6 +178,11 @@ export function mapOrderView(
     completedAt: o.completedAt ?? null,
     pickTimeSeconds,
     bagId: o.bagId ?? null,
+    currentStep: deriveAssignmentStep(o as Parameters<typeof deriveAssignmentStep>[0]),
+    acceptedAt: o.acceptedAt ?? null,
+    pickCompletedAt: o.pickCompletedAt ?? null,
+    lastActivityAt: o.lastActivityAt ?? null,
+    assignmentExpiresAt: o.assignmentExpiresAt ?? null,
   };
 }
 

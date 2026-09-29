@@ -269,6 +269,8 @@ const PickerUserSchema = new Schema<IPickerUser>(
 );
 PickerUserSchema.index({ status: 1 });
 PickerUserSchema.index({ lastSeenAt: -1 });
+// HSD resolves the linked workforce account on every authenticated request.
+PickerUserSchema.index({ hhdUserId: 1 }, { sparse: true });
 // Email login looks accounts up by address. Non-unique: legacy rows may share one.
 PickerUserSchema.index({ email: 1 }, { sparse: true });
 // Order offer fan-out: online riders at a hub on a given delivery mode.

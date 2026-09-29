@@ -91,6 +91,7 @@ export const scanItemBodySchema = z
       .enum(['qr', 'ean13', 'ean8', 'code128', 'code39', 'upc', 'other'])
       .optional(),
     deviceId: z.string().max(128).optional(),
+    expectedItemId: z.string().min(1).max(64).optional(),
     scannedAt: z.string().optional(),
   })
   .superRefine((data, ctx) => {
@@ -110,6 +111,7 @@ export const scannedItemBodySchema = z.object({
     .optional(),
   orderId: z.string().optional(),
   deviceId: z.string().max(128).optional(),
+  expectedItemId: z.string().min(1).max(64).optional(),
   metadata: z.record(z.unknown()).optional(),
 });
 
