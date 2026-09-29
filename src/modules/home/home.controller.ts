@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
 import * as homeService from './home.service';
+import * as homeBuilder from './home.builder.service';
 
 // ── Public customer endpoints ─────────────────────────────────────────────────
 
@@ -311,7 +312,9 @@ export async function listBannersAdmin(req: Request, res: Response, next: NextFu
 export async function createBannerAdmin(req: Request, res: Response, next: NextFunction) {
   try {
     const { Banner } = await import('../banners/banners.model');
+    const { registerBannerInHomeSection } = await import('../banners/banners.service');
     const item = await Banner.create(req.body);
+    await registerBannerInHomeSection(item.toObject ? item.toObject() : item);
     res.status(201).json({ success: true, data: item });
   } catch (err) { next(err); }
 }
@@ -319,10 +322,16 @@ export async function createBannerAdmin(req: Request, res: Response, next: NextF
 export async function updateBannerAdmin(req: Request, res: Response, next: NextFunction) {
   try {
     const { Banner } = await import('../banners/banners.model');
+    const { registerBannerInHomeSection, unregisterBannerFromHomeSections } = await import('../banners/banners.service');
     const body = { ...req.body };
     delete body._id;
     const item = await Banner.findByIdAndUpdate(req.params.id, body, { new: true, runValidators: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Banner not found' }); return; }
+    if (item.isActive === false) {
+      await unregisterBannerFromHomeSections(String(item._id));
+    } else {
+      await registerBannerInHomeSection(item);
+    }
     res.status(200).json({ success: true, data: item });
   } catch (err) { next(err); }
 }
@@ -330,7 +339,9 @@ export async function updateBannerAdmin(req: Request, res: Response, next: NextF
 export async function deleteBannerAdmin(req: Request, res: Response, next: NextFunction) {
   try {
     const { Banner } = await import('../banners/banners.model');
+    const { unregisterBannerFromHomeSections } = await import('../banners/banners.service');
     await Banner.findByIdAndDelete(req.params.id);
+    await unregisterBannerFromHomeSections(String(req.params.id));
     res.status(200).json({ success: true, message: 'Banner deleted' });
   } catch (err) { next(err); }
 }
@@ -343,6 +354,79 @@ export async function reorderBannersAdmin(req: Request, res: Response, next: Nex
       await Promise.all(order.map((item) => Banner.findByIdAndUpdate(item.id, { $set: { order: item.position } })));
     }
     res.status(200).json({ success: true, message: 'Reordered' });
+  } catch (err) { next(err); }
+}
+
+// ── Home page builder ─────────────────────────────────────────────────────────
+
+function builderAuthor(req: Request): string {
+  const user = (req as Request & { user?: { name?: string; email?: string } }).user;
+  return user?.name || user?.email || 'Admin';
+}
+
+export async function listBuilder(_req: Request, res: Response, next: NextFunction) {
+  try {
+    const data = await homeBuilder.listBuilderSections();
+    res.status(200).json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+export async function listBuilderCollections(_req: Request, res: Response, next: NextFunction) {
+  try {
+    const data = await homeBuilder.listBuilderCollections();
+    res.status(200).json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+export async function createBuilderComponent(req: Request, res: Response, next: NextFunction) {
+  try {
+    const data = await homeBuilder.createBuilderComponent({ ...req.body, author: builderAuthor(req) });
+    res.status(201).json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+export async function updateBuilderComponent(req: Request, res: Response, next: NextFunction) {
+  try {
+    const data = await homeBuilder.updateBuilderSection(req.params.id, { ...req.body, author: builderAuthor(req) });
+    res.status(200).json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+export async function setBuilderEnabled(req: Request, res: Response, next: NextFunction) {
+  try {
+    const enabled = req.body?.enabled !== false;
+    const data = await homeBuilder.setBuilderSectionEnabled(req.params.id, enabled);
+    res.status(200).json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+export async function reorderBuilder(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { ids } = req.body as { ids?: string[] };
+    if (!Array.isArray(ids)) throw AppError.badRequest('ids array is required');
+    const data = await homeBuilder.reorderBuilderSections(ids);
+    res.status(200).json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+export async function removeBuilderSlide(req: Request, res: Response, next: NextFunction) {
+  try {
+    const data = await homeBuilder.removeBuilderSlide(req.params.id, req.params.bannerId);
+    res.status(200).json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+export async function deleteBuilderComponent(req: Request, res: Response, next: NextFunction) {
+  try {
+    await homeBuilder.deleteBuilderSection(req.params.id);
+    res.status(200).json({ success: true, message: 'Removed from home' });
+  } catch (err) { next(err); }
+}
+
+export async function uploadBuilderImage(req: Request, res: Response, next: NextFunction) {
+  try {
+    const url = await homeBuilder.storeBuilderImage(req.file as Express.Multer.File);
+    res.status(200).json({ success: true, data: { url } });
   } catch (err) { next(err); }
 }
 
@@ -425,7 +509,11 @@ export async function patchProductStatusAdmin(req: Request, res: Response, next:
   try {
     const { Product } = await import('../products/products.model');
     const { status } = req.body as { status: string };
-    const item = await Product.findByIdAndUpdate(req.params.id, { $set: { status } }, { new: true }).lean();
+    const statusNorm = String(status || '').toLowerCase();
+    const update: Record<string, unknown> = { status };
+    if (statusNorm === 'active' || statusNorm === 'published') update.isActive = true;
+    else if (statusNorm === 'inactive' || statusNorm === 'draft') update.isActive = false;
+    const item = await Product.findByIdAndUpdate(req.params.id, { $set: update }, { new: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Product not found' }); return; }
     res.status(200).json({ success: true, data: item });
   } catch (err) { next(err); }

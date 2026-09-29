@@ -20,6 +20,13 @@ import { executeCancellation, canCustomerCancel } from './cancellation.service';
 import { getOrCreateWallet, debitWalletForOrder, refundWalletForFailedOrderPayment, roundInr } from '../wallet/wallet.service';
 import { logger } from '../../utils/logger';
 import * as fulfillment from './fulfillment.service';
+import {
+  buildPricingLock,
+  isPositivePrice,
+  zeroPriceError,
+  type PricingLine,
+} from './order-pricing-guard';
+import { runWithPlacementLock } from './order-placement-lock';
 
 export { canCustomerCancel };
 
@@ -58,6 +65,16 @@ async function runPostOrderIntegrations(
 
 function isGatewayPrepayment(resolvedMethodType?: string): boolean {
   return resolvedMethodType === 'card' || resolvedMethodType === 'upi' || resolvedMethodType === 'digital';
+}
+
+/** Indian mobile: 10 digits starting 6–9. Accepts a leading 0 or 91. */
+function normalizeIndianMobile(value: unknown): string | null {
+  const digits = String(value || '').replace(/\D/g, '');
+  let mobile = digits;
+  if (digits.length === 12 && digits.startsWith('91')) mobile = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith('0')) mobile = digits.slice(1);
+  else if (digits.length !== 10) return null;
+  return /^[6-9]\d{9}$/.test(mobile) ? mobile : null;
 }
 
 function isWalletCheckoutRequest(methodType?: string): boolean {
@@ -172,6 +189,8 @@ function formatOrderForApp(o: Record<string, unknown> & { _worldlinePayment?: Re
           state: deliveryAddress.state || '',
           pincode: deliveryAddress.pincode || '',
           landmark: deliveryAddress.landmark,
+          latitude: typeof deliveryAddress.latitude === 'number' ? deliveryAddress.latitude : undefined,
+          longitude: typeof deliveryAddress.longitude === 'number' ? deliveryAddress.longitude : undefined,
         }
       : {},
     deliveryNotes: o.deliveryNotes || '',
@@ -471,7 +490,7 @@ interface CreateOrderBody {
   deliveryMode?: 'express' | 'scheduled';
 }
 
-export async function createOrder(userId: string, body: CreateOrderBody): Promise<Record<string, unknown> | { error: string }> {
+async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise<Record<string, unknown> | { error: string }> {
   const { items, addressId, paymentMethodId, paymentMethodType, couponCode, deliveryTip } = body || {};
   if (!items || !Array.isArray(items) || items.length === 0) return { error: 'Items required' };
 
@@ -516,6 +535,7 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
       variantSize = v.size || '';
     }
     const qty = Math.max(1, line.quantity || 1);
+    if (!isPositivePrice(price)) return zeroPriceError(product.name);
     const stockCheck = await assertStockAllowsAsync(product as never, qty, 0, 'set');
     if (stockCheck.error) return { error: `${product.name || 'Product'}: ${stockCheck.error}` };
 
@@ -666,6 +686,24 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
     }
   }
 
+  const pricingLock = buildPricingLock({
+    lines: orderItems.map((it) => ({
+      productId: String(it.productId),
+      variantId: String(it.variantId || ''),
+      quantity: Number(it.quantity),
+      unitPrice: Number(it.price),
+    })) as PricingLine[],
+    itemTotal,
+    totalTax,
+    handlingCharge,
+    deliveryFee,
+    deliveryTip: deliveryTip || 0,
+    discount,
+    walletDeduction,
+    onlineAmountDue,
+    totalBill,
+  });
+
   const deferFulfillment = isGatewayPrepayment(storedMethodType);
   let paymentStatus: IOrder['paymentStatus'] = storedMethodType === 'cash' ? 'cod_pending' : 'pending';
 
@@ -738,6 +776,7 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
             walletDeduction,
             onlineAmountDue,
             totalBill,
+            pricingLock,
             estimatedDelivery,
             etaMinutes,
             pricingSnapshot: usePricingEngineForOrders ? engineResult : undefined,
@@ -847,7 +886,7 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   if (riderId) order.riderId = String(riderId);
   if (newStatus === 'delivered') {
     order.deliveredAt = new Date();
-    if (order.paymentStatus === 'cod_pending') order.paymentStatus = 'paid';
+    // COD stays cod_pending until the rider cash deposit settles it.
   }
   if (newStatus === 'cancelled') {
     order.cancellationReason = note || 'Order cancelled';
@@ -944,7 +983,42 @@ async function buildTrackingPayload(order: Record<string, unknown>): Promise<Rec
     formatted.deliveryTimeMinutes = null;
   }
 
-  return fulfillment.attachTrackingDetails(order, formatted);
+  return fulfillment.attachTrackingDetails(order, await attachMapPoints(order, formatted));
+}
+
+/** Drop-off and darkstore pins for the customer tracking map. */
+async function attachMapPoints(
+  order: Record<string, unknown>,
+  formatted: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const deliveryAddress = order.deliveryAddress as { latitude?: number; longitude?: number } | undefined;
+  const lat = deliveryAddress?.latitude;
+  const lng = deliveryAddress?.longitude;
+  if (typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng)) {
+    formatted.destination = { latitude: lat, longitude: lng };
+  }
+
+  const storeId = order.storeId ? String(order.storeId) : '';
+  const hubKey = order.offerHubKey ? String(order.offerHubKey) : '';
+  const store = storeId && mongoose.isValidObjectId(storeId)
+    ? await DarkStore.findById(storeId).select('name location').lean()
+    : hubKey
+      ? await DarkStore.findOne({ code: hubKey }).select('name location').lean()
+      : null;
+  const coordinates = store?.location?.coordinates;
+  if (Array.isArray(coordinates) && coordinates.length >= 2) {
+    const storeLng = Number(coordinates[0]);
+    const storeLat = Number(coordinates[1]);
+    if (Number.isFinite(storeLat) && Number.isFinite(storeLng)) {
+      formatted.storeLocation = {
+        latitude: storeLat,
+        longitude: storeLng,
+        name: store?.name || 'Store',
+      };
+    }
+  }
+
+  return formatted;
 }
 
 export async function reorderItems(userId: string, orderId: string): Promise<Record<string, unknown> | { error: string; skipped?: unknown[]; itemsAdded?: number }> {

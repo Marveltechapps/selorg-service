@@ -205,7 +205,14 @@ async function buildSharedHomePayload() {
       contentRevision: typeof config.contentRevision === 'number' ? config.contentRevision : 0,
       lastMastersheetSyncAt: config.lastMastersheetSyncAt || null,
     },
-    sectionDefinitions: definitions.map((d: any) => ({ key: d.key, label: d.label || d.key })),
+    sectionDefinitions: definitions.map((d: any) => ({
+      key: d.key,
+      label: d.label || d.key,
+      type: d.type ?? null,
+      taglineText: d.taglineText || '',
+      link: d.link || '',
+      layout: d.layout || '',
+    })),
     sections,
     promoBlocks,
   };

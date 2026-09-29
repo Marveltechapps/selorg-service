@@ -498,6 +498,7 @@ export const workforceUpdateProfileSchema = z.object({
   dob: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD').optional(),
   gender: z.string().optional(),
   email: z.string().trim().toLowerCase().email().optional().or(z.literal('')),
+  phone: z.string().trim().optional(),
   altPhone: z.string().optional(),
   address: z.string().max(250).optional(),
   city: z.string().max(100).optional(),

@@ -14,6 +14,8 @@ import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
 import { sendOtpSms } from '../../services/sms.service';
 import { storePickerUpload } from './picker.upload.service';
+import { parseBase64Image } from './picker.upload';
+import { ocrKycNumber } from './picker.ocr';
 import * as shiftService from './picker.shift.service';
 import * as supportService from './picker.support.service';
 import * as pickerService from './picker.service';
@@ -207,6 +209,7 @@ export async function getAppProfile(pickerId: string) {
     role: pickerDisplayRole(user),
     workforceRole: user.workforceRole === 'picker' || user.workforceRole === 'rider' ? user.workforceRole : null,
     photoUri: user.photoUri || null,
+    loginMethod: user.loginMethod || null,
     dob: dobString(user.dob),
     gender: genderDisplay(user.gender),
     altPhone: user.altPhone || null,
@@ -226,7 +229,7 @@ export async function getAppProfile(pickerId: string) {
 }
 
 const PROFILE_ALLOWED = new Set([
-  'name', 'dob', 'gender', 'email', 'altPhone', 'address', 'city', 'pincode',
+  'name', 'dob', 'gender', 'email', 'phone', 'altPhone', 'address', 'city', 'pincode',
   'emgName', 'emgPhone', 'emgRel', 'photoUri', 'photoUrl', 'age', 'locationType',
   'upiId', 'upiName', 'upi',
 ]);
@@ -254,6 +257,23 @@ export async function updateAppProfile(pickerId: string, body: Record<string, un
       if (clash) throw AppError.conflict('That email is already registered.', 'EMAIL_IN_USE');
     }
     updates.email = email || null;
+  }
+  if (body.phone !== undefined && String(body.phone).trim()) {
+    const phone = tenDigitPhone(String(body.phone));
+    if (!phone || !/^[6-9]\d{9}$/.test(phone)) {
+      throw AppError.validation('Enter a valid 10-digit mobile number', [{ field: 'phone', message: 'Enter a valid 10-digit mobile number' }]);
+    }
+    const current = String(user.phone || '').replace(/\D/g, '').slice(-10);
+    const loginLocked = !user.phoneIsPlaceholder && (user.loginMethod === 'mobile' || user.loginMethod === 'whatsapp');
+    if (loginLocked && phone !== current) {
+      throw AppError.validation('Phone number cannot be changed', [{ field: 'phone', message: 'This number is locked to your login' }]);
+    }
+    if (!loginLocked && phone !== current) {
+      const clash = await PickerUser.findOne({ phone, _id: { $ne: user._id } }).select('_id').lean();
+      if (clash) throw AppError.conflict('That phone number is already registered.', 'PHONE_IN_USE');
+      updates.phone = phone;
+      updates.phoneIsPlaceholder = false;
+    }
   }
   if (body.dob !== undefined) {
     const dob = parseDob(String(body.dob));
@@ -628,9 +648,25 @@ function toDocResponse(doc: any) {
 export async function uploadWorkforceDocument(pickerId: string, body: Record<string, unknown>, file?: Express.Multer.File) {
   const results: any[] = [];
 
-  if (body.aadhaar || body.pan) {
-    if (body.aadhaar) results.push(await upsertIdentityDoc(pickerId, 'aadhar', String(body.aadhaar)));
-    if (body.pan) results.push(await upsertIdentityDoc(pickerId, 'pan', String(body.pan).toUpperCase()));
+  if (body.aadhaar || body.pan || body.aadhaarUrl || body.panUrl) {
+    if (body.aadhaar || body.aadhaarUrl) {
+      results.push(await upsertIdentityDoc(
+        pickerId,
+        'aadhar',
+        body.aadhaar ? String(body.aadhaar) : undefined,
+        body.aadhaarUrl ? String(body.aadhaarUrl) : undefined,
+        body.aadhaarFileName ? String(body.aadhaarFileName) : undefined,
+      ));
+    }
+    if (body.pan || body.panUrl) {
+      results.push(await upsertIdentityDoc(
+        pickerId,
+        'pan',
+        body.pan ? String(body.pan).toUpperCase() : undefined,
+        body.panUrl ? String(body.panUrl) : undefined,
+        body.panFileName ? String(body.panFileName) : undefined,
+      ));
+    }
     await markOnboardingStep(pickerId, 6);
     return results.length === 1 ? toDocResponse(results[0]) : { ok: true, documents: results.map(toDocResponse) };
   }
@@ -671,17 +707,47 @@ export async function listDocumentItems(pickerId: string) {
   });
 }
 
-export async function uploadGenericFile(pickerId: string, file: Express.Multer.File | undefined, purposeRaw?: string) {
-  if (!file) throw AppError.badRequest('A file is required');
-  const purpose = String(purposeRaw || 'kyc').toLowerCase();
+export async function uploadGenericFile(
+  pickerId: string,
+  file: Express.Multer.File | undefined,
+  body?: { purpose?: string; base64?: string; fileName?: string; mimeType?: string; ocrType?: string },
+) {
+  const purposeRaw = String(body?.purpose || 'kyc').toLowerCase();
+  const purpose = purposeRaw === 'document' ? 'kyc' : purposeRaw;
   if (!['kyc', 'face', 'avatar', 'device'].includes(purpose)) {
     throw AppError.badRequest('purpose must be kyc, face, avatar or device');
   }
-  const stored = await storePickerUpload(file, pickerId, purpose as 'kyc' | 'face' | 'avatar' | 'device');
+
+  let upload = file;
+  if (!upload?.buffer?.length && body?.base64) {
+    const parsed = parseBase64Image(String(body.base64));
+    upload = {
+      fieldname: 'file',
+      originalname: String(body.fileName || `${purpose}.jpg`),
+      encoding: '7bit',
+      mimetype: String(body.mimeType || parsed.mimeType),
+      size: parsed.buffer.length,
+      buffer: parsed.buffer,
+      destination: '',
+      filename: '',
+      path: '',
+    } as Express.Multer.File;
+  }
+  if (!upload?.buffer?.length) throw AppError.badRequest('A file is required');
+
+  const stored = await storePickerUpload(upload, pickerId, purpose as 'kyc' | 'face' | 'avatar' | 'device');
   if (purpose === 'avatar') {
     await PickerUser.findByIdAndUpdate(pickerId, { photoUri: stored.url });
   }
-  return stored;
+
+  let ocrNumber: string | null = null;
+  const ocrType = String(body?.ocrType || '').toLowerCase();
+  if (ocrType === 'aadhaar' || ocrType === 'pan') {
+    const ocr = await ocrKycNumber(upload.buffer, ocrType);
+    ocrNumber = ocr.number;
+  }
+
+  return { ...stored, ocrNumber };
 }
 
 export async function submitFaceVerification(pickerId: string, imageUrl?: string) {

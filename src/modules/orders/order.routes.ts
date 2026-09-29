@@ -12,7 +12,7 @@ const router = Router();
 router.get('/active', authenticateCustomer, orderController.active);
 router.get('/', authenticateCustomer, validate(listOrdersQuerySchema, 'query'), orderController.list);
 router.get('/:id', authenticateCustomer, orderController.getDetail);
-router.post('/', authenticateCustomer, validate(createOrderSchema), orderController.create);
+router.post('/', authenticateCustomer, rejectClientPriceEdits, validate(createOrderSchema), orderController.create);
 router.post('/:id/cancel', authenticateCustomer, validate(cancelOrderSchema), orderController.cancel);
 router.get('/:id/can-cancel', authenticateCustomer, orderController.canCancel);
 router.get('/:id/status', authenticateCustomer, orderController.status);
@@ -56,6 +56,7 @@ export const adminOrderRouter = Router();
 adminOrderRouter.get('/', authenticateAdmin, orderController.adminList);
 adminOrderRouter.get('/:id', authenticateAdmin, orderController.adminGetDetail);
 adminOrderRouter.get('/:id/logs', authenticateAdmin, orderController.adminGetLogs);
+adminOrderRouter.post('/:id/notes', authenticateAdmin, orderController.adminAddNote);
 adminOrderRouter.put('/:id/update-status', authenticateAdmin, validate(updateOrderStatusSchema), orderController.updateStatus);
 
 export default router;

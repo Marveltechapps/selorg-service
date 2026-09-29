@@ -317,7 +317,7 @@ export async function uploadDocument(req: Request, res: Response, next: NextFunc
 
 export async function uploadFile(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const stored = await appService.uploadGenericFile(requirePickerId(req), req.file, req.body?.purpose);
+    const stored = await appService.uploadGenericFile(requirePickerId(req), req.file, req.body);
     res.status(201).json(ResponseFormatter.success(stored));
   } catch (err) { next(err); }
 }

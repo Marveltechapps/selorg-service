@@ -7,6 +7,9 @@ type Range = '24h' | '7d' | '30d' | '90d';
 
 const CHART_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
 
+/** Cash the company has actually collected. Unsettled COD remains `cod_pending` until deposit. */
+const paidRevenue = { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, '$totalBill', 0] };
+
 function getDateRange(range?: string): { start: Date; end: Date } {
   const now = new Date();
   const start = new Date(now);
@@ -34,23 +37,23 @@ export async function getRealtimeMetrics(range?: Range) {
   const [currentAgg, prevAgg, uniqueUsers] = await Promise.all([
     Order.aggregate([
       { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-      { $group: { _id: null, totalRevenue: { $sum: '$totalBill' }, totalOrders: { $sum: 1 } } },
-      { $project: { _id: 0, totalRevenue: 1, totalOrders: 1 } },
+      { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 }, paidOrders: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, 1, 0] } } } },
+      { $project: { _id: 0, totalRevenue: 1, totalOrders: 1, paidOrders: 1 } },
     ]),
     Order.aggregate([
       { $match: { createdAt: { $gte: prevStart, $lt: prevEnd }, status: { $nin: ['cancelled'] } } },
-      { $group: { _id: null, totalRevenue: { $sum: '$totalBill' }, totalOrders: { $sum: 1 } } },
-      { $project: { _id: 0, totalRevenue: 1, totalOrders: 1 } },
+      { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 }, paidOrders: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, 1, 0] } } } },
+      { $project: { _id: 0, totalRevenue: 1, totalOrders: 1, paidOrders: 1 } },
     ]),
     Order.distinct('userId', { createdAt: { $gte: start, $lte: end } }),
   ]);
 
-  const curr = currentAgg[0] || { totalRevenue: 0, totalOrders: 0 };
-  const prev = prevAgg[0] || { totalRevenue: 0, totalOrders: 0 };
+  const curr = currentAgg[0] || { totalRevenue: 0, totalOrders: 0, paidOrders: 0 };
+  const prev = prevAgg[0] || { totalRevenue: 0, totalOrders: 0, paidOrders: 0 };
 
   const revenueGrowth = prev.totalRevenue > 0 ? Math.round(((curr.totalRevenue - prev.totalRevenue) / prev.totalRevenue) * 1000) / 10 : 0;
   const ordersGrowth = prev.totalOrders > 0 ? Math.round(((curr.totalOrders - prev.totalOrders) / prev.totalOrders) * 1000) / 10 : 0;
-  const aov = curr.totalOrders > 0 ? Math.round(curr.totalRevenue / curr.totalOrders) : 0;
+  const aov = curr.paidOrders > 0 ? Math.round(curr.totalRevenue / curr.paidOrders) : 0;
 
   return {
     totalRevenue: curr.totalRevenue,
@@ -73,7 +76,7 @@ export async function getTimeSeriesData(range?: Range) {
 
   const pipeline: PipelineStage[] = [
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: groupBy, revenue: { $sum: '$totalBill' }, orders: { $sum: 1 }, users: { $addToSet: '$userId' } } },
+    { $group: { _id: groupBy, revenue: { $sum: paidRevenue }, orders: { $sum: 1 }, users: { $addToSet: '$userId' } } },
     { $sort: { '_id.year': 1, '_id.month': 1, '_id.day': 1, '_id.hour': 1 } },
     {
       $project: {
@@ -103,7 +106,7 @@ export async function getTimeSeriesData(range?: Range) {
 export async function getProductPerformance(range?: Range) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
     { $unwind: '$items' },
     { $group: { _id: '$items.productId', totalRevenue: { $sum: { $multiply: ['$items.price', '$items.quantity'] } }, unitsSold: { $sum: '$items.quantity' } } },
     { $lookup: { from: 'customer_products', localField: '_id', foreignField: '_id', as: 'product' } },
@@ -135,7 +138,7 @@ export async function getProductPerformance(range?: Range) {
 export async function getCategoryAnalytics(range?: Range) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
     { $unwind: '$items' },
     { $lookup: { from: 'customer_products', localField: 'items.productId', foreignField: '_id', as: 'prod' } },
     { $unwind: { path: '$prod', preserveNullAndEmptyArrays: true } },
@@ -161,7 +164,7 @@ export async function getRegionalPerformance(range?: Range) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: { $ifNull: ['$deliveryAddress.city', 'Unknown'] }, revenue: { $sum: '$totalBill' }, orders: { $sum: 1 }, users: { $addToSet: '$userId' } } },
+    { $group: { _id: { $ifNull: ['$deliveryAddress.city', 'Unknown'] }, revenue: { $sum: paidRevenue }, orders: { $sum: 1 }, users: { $addToSet: '$userId' } } },
     { $project: { city: '$_id', revenue: 1, orders: 1, activeUsers: { $size: '$users' } } },
     { $sort: { revenue: -1 } },
     { $limit: 20 },
@@ -175,7 +178,7 @@ export async function getCustomerMetrics(range?: Range) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: null, totalCustomers: { $addToSet: '$userId' }, totalRevenue: { $sum: '$totalBill' }, totalOrders: { $sum: 1 } } },
+    { $group: { _id: null, totalCustomers: { $addToSet: '$userId' }, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 } } },
   ];
 
   const [agg] = await Promise.all([Order.aggregate(pipeline)]);
@@ -214,7 +217,7 @@ export async function getOperationalMetrics(range?: Range) {
 export async function getRevenueBreakdown(range?: Range) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
     { $unwind: '$items' },
     { $lookup: { from: 'customer_products', localField: 'items.productId', foreignField: '_id', as: 'prod' } },
     { $unwind: { path: '$prod', preserveNullAndEmptyArrays: true } },
@@ -240,7 +243,7 @@ export async function getGrowthTrends(range?: Range) {
   const { start, end } = getDateRange(range || '90d');
   const pipeline: PipelineStage[] = [
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } }, revenue: { $sum: '$totalBill' }, orders: { $sum: 1 } } },
+    { $group: { _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } }, revenue: { $sum: paidRevenue }, orders: { $sum: 1 } } },
     { $sort: { '_id.year': 1, '_id.month': 1 } },
   ];
 
@@ -261,7 +264,7 @@ async function peakHoursLogic(range?: Range) {
   const { start, end } = getDateRange(range || '7d');
   const pipeline: PipelineStage[] = [
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: { $hour: '$createdAt' }, orders: { $sum: 1 }, revenue: { $sum: '$totalBill' } } },
+    { $group: { _id: { $hour: '$createdAt' }, orders: { $sum: 1 }, revenue: { $sum: paidRevenue } } },
     { $sort: { _id: 1 } },
   ];
   const result = await Order.aggregate(pipeline);
@@ -283,7 +286,7 @@ export async function getPaymentMethods(range?: Range) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: { $ifNull: ['$paymentMethod.methodType', 'cash'] }, transactions: { $sum: 1 }, revenue: { $sum: '$totalBill' } } },
+    { $group: { _id: { $ifNull: ['$paymentMethod.methodType', 'cash'] }, transactions: { $sum: 1 }, revenue: { $sum: paidRevenue } } },
     { $sort: { revenue: -1 } },
   ];
 
@@ -322,7 +325,7 @@ export async function getFinancialSummary(range?: Range) {
   const { start, end } = getDateRange(range || '30d');
   const agg = await Order.aggregate([
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: null, totalRevenue: { $sum: '$totalBill' }, totalOrders: { $sum: 1 }, totalDiscount: { $sum: '$discount' }, totalDeliveryFee: { $sum: '$deliveryFee' } } },
+    { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 }, totalDiscount: { $sum: '$discount' }, totalDeliveryFee: { $sum: '$deliveryFee' } } },
   ]);
 
   const r = agg[0] || {};
@@ -359,7 +362,7 @@ export async function createCustomReport(payload: CustomReportPayload) {
   const groupIdValue = Object.keys(groupId).length === 0 ? null : groupId;
 
   const groupStage: { _id: unknown; revenue?: unknown; orders?: unknown } = { _id: groupIdValue };
-  if (metrics.includes('revenue')) groupStage.revenue = { $sum: '$totalBill' };
+  if (metrics.includes('revenue')) groupStage.revenue = { $sum: paidRevenue };
   if (metrics.includes('orders')) groupStage.orders = { $sum: 1 };
 
   const pipeline: PipelineStage[] = [{ $match: matchStage }, { $group: groupStage as PipelineStage.Group['$group'] }];
@@ -381,14 +384,14 @@ export async function exportReportData(params: ExportReportParams) {
   if (report === 'financial-summary') {
     const agg = await Order.aggregate([
       { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-      { $group: { _id: null, totalRevenue: { $sum: '$totalBill' }, totalOrders: { $sum: 1 } } },
+      { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 } } },
     ]);
     return agg[0] || { totalRevenue: 0, totalOrders: 0 };
   }
 
   return Order.aggregate([
     { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
-    { $group: { _id: { $dateToString: { date: '$createdAt', format: '%Y-%m-%d' } }, revenue: { $sum: '$totalBill' }, orders: { $sum: 1 } } },
+    { $group: { _id: { $dateToString: { date: '$createdAt', format: '%Y-%m-%d' } }, revenue: { $sum: paidRevenue }, orders: { $sum: 1 } } },
     { $sort: { _id: 1 } },
   ]);
 }

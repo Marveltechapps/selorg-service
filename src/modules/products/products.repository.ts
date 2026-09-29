@@ -20,7 +20,13 @@ const DETAIL_EXCLUDE = {
 const RELATED_EXCLUDE = { baseCost: 0, vendorCode: 0, mfgSkuCode: 0, hsnCode: 0, udf: 0, meta: 0 };
 
 export function findProductDetailById(id: string) {
-  return Product.findById(id).select(DETAIL_EXCLUDE).lean();
+  return Product.findOne({
+    _id: id,
+    isActive: { $ne: false },
+    status: { $nin: ['inactive', 'draft'] },
+  })
+    .select(DETAIL_EXCLUDE)
+    .lean();
 }
 
 export function findSiblingsByHierarchyCode(hierarchyCode: string) {
@@ -51,6 +57,15 @@ export async function searchProducts(query: string, filter: Record<string, unkno
     { brand: { $regex: regex } },
     { sku: { $regex: regex } },
     { tag: { $regex: regex } },
+    { subClassification: { $regex: regex } },
+    { highlights: { $regex: regex } },
+    { 'description.about': { $regex: regex } },
+    { 'description.raw': { $regex: regex } },
+    { 'description.healthBenefits': { $regex: regex } },
+    { 'description.originOfPlace': { $regex: regex } },
+    { 'meta.title': { $regex: regex } },
+    { 'meta.keywords': { $regex: regex } },
+    { 'meta.description': { $regex: regex } },
   ];
   const q = { ...filter, $or };
   const [rawProducts, total] = await Promise.all([
@@ -67,6 +82,7 @@ export async function searchSuggestions(query: string, limit = 5) {
     isActive: true,
     isSaleable: true,
     classification: 'Style',
+    status: { $nin: ['inactive', 'draft'] },
     $or: [
       { name: { $regex: regex } },
       { searchKeywords: { $elemMatch: { $regex: regex } } },
