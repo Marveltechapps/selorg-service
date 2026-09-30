@@ -626,7 +626,9 @@ const auditLogSchema = new Schema(
 auditLogSchema.index({ store_id: 1, entity: 1 });
 auditLogSchema.index({ entity_id: 1 });
 
-export const AuditLog = mongoose.models.AuditLog || mongoose.model('AuditLog', auditLogSchema);
+// Separate from the admin `AdminAuditLog` model. Sharing the name `AuditLog` made
+// whichever schema loaded first strip the other module's fields on write.
+export const AuditLog = mongoose.models.DarkstoreAuditLog || mongoose.model('DarkstoreAuditLog', auditLogSchema, 'darkstore_audit_logs');
 
 // ─── Restock Task ─────────────────────────────────────────────────────────────
 

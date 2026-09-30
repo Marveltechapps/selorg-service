@@ -11,6 +11,7 @@ import {
   OutboundTransferRequest, Incident, BulkUpload, Truck, Restock, DarkstoreDispatch,
 } from './darkstore.models';
 import { AppError } from '../../utils/AppError';
+import { emitOpsUpdate } from '../../services/realtime.service';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -683,15 +684,21 @@ export async function getHSDUserList(storeId: string) {
 
 export async function registerHSDDevice(data: Record<string, unknown>, storeId: string) {
   const sid = resolveStoreId(storeId);
-  return DarkstoreDevice.create({ device_id: generateId('DEV'), ...data, store_id: sid });
+  const device = await DarkstoreDevice.create({ device_id: generateId('DEV'), ...data, store_id: sid });
+  emitOpsUpdate('scanner', { deviceId: device.device_id });
+  return device;
 }
 
 export async function assignHSDDevice(deviceId: string, userId: string) {
-  return DarkstoreDevice.findOneAndUpdate({ device_id: deviceId }, { status: 'assigned', assigned_to: userId }, { new: true }).lean();
+  const device = await DarkstoreDevice.findOneAndUpdate({ device_id: deviceId }, { status: 'assigned', assigned_to: userId, last_seen: new Date() }, { new: true }).lean();
+  emitOpsUpdate('scanner', { deviceId });
+  return device;
 }
 
 export async function unassignHSDDevice(deviceId: string) {
-  return DarkstoreDevice.findOneAndUpdate({ device_id: deviceId }, { status: 'available', assigned_to: null }, { new: true }).lean();
+  const device = await DarkstoreDevice.findOneAndUpdate({ device_id: deviceId }, { status: 'available', assigned_to: null }, { new: true }).lean();
+  emitOpsUpdate('scanner', { deviceId });
+  return device;
 }
 
 export async function getDeviceHistory(deviceId: string) {
@@ -707,7 +714,10 @@ export async function getHSDIssues(storeId: string) {
 }
 
 export async function reportHSDIssue(data: Record<string, unknown>, storeId: string) {
-  return HSDDeviceIssue.create({ ...data, store_id: resolveStoreId(storeId) });
+  const issue = await HSDDeviceIssue.create({ ...data, store_id: resolveStoreId(storeId) });
+  emitOpsUpdate('scanner', { deviceId: data.device_id });
+  emitOpsUpdate('exceptions', { deviceId: data.device_id });
+  return issue;
 }
 
 export async function generateHSDUserOtp(userId: string, storeId: string) {

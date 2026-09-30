@@ -13,6 +13,8 @@ import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { PickerLocationPing } from '../picker/picker.rider.models';
 import { notifyRiderAssigned, broadcastOfferToHub } from '../../services/riderAssignment.notifier';
 import { Notification, PushToken } from '../notifications/notifications.model';
+import { NotificationHistory } from '../admin/notification-campaign.model';
+import { emitOpsUpdate } from '../../services/realtime.service';
 import { CATEGORIES } from '../notifications/notifications.constants';
 import { orderRealtime } from '../../realtime/orderRealtime';
 
@@ -789,10 +791,10 @@ export async function notifyCustomerOrderLifecycle(
     }
   }
 
+  let delivered = 0;
+  const attempted: string[] = [];
   try {
     const tokens = await PushToken.find({ userId, active: true }).lean();
-    let delivered = 0;
-    const attempted: string[] = [];
     for (const token of tokens) {
       if (token.platform === 'web' && token.webSubscription?.endpoint && token.webSubscription.keys?.p256dh && token.webSubscription.keys?.auth) {
         attempted.push('web-push');
@@ -840,6 +842,31 @@ export async function notifyCustomerOrderLifecycle(
     );
   } catch (err) {
     logger.warn('[fulfillment] push dispatch failed', { error: (err as Error)?.message });
+  }
+
+  try {
+    const historyStatus = delivered > 0 ? 'delivered' : attempted.length ? 'failed' : 'skipped';
+    await NotificationHistory.findOneAndUpdate(
+      { dedupeKey },
+      {
+        $set: {
+          userId,
+          templateName: copy.title,
+          title: copy.title,
+          body: copy.body,
+          category: CATEGORIES.ORDER,
+          channel: delivered > 0 ? 'web-push' : 'in-app',
+          status: historyStatus,
+          failureReason: delivered > 0 ? null : attempted.includes('fcm') ? 'fcm_not_configured' : null,
+          sentAt: new Date(),
+        },
+        $setOnInsert: { retryCount: 0, dedupeKey },
+      },
+      { upsert: true },
+    );
+    emitOpsUpdate('alerts', { orderId, orderNumber });
+  } catch (err) {
+    logger.warn('[fulfillment] alert history failed', { error: (err as Error)?.message });
   }
 }
 

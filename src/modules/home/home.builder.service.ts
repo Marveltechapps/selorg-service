@@ -19,6 +19,14 @@ export interface BuilderSlide {
   link?: string;
 }
 
+export interface BuilderItem {
+  id: string;
+  title: string;
+  imageUrl?: string;
+  price?: number;
+  mrp?: number;
+}
+
 export interface BuilderSection {
   id: string;
   key: string;
@@ -35,6 +43,8 @@ export interface BuilderSection {
   link?: string;
   layout?: string;
   slides: BuilderSlide[];
+  items: BuilderItem[];
+  itemCount: number;
 }
 
 export interface BuilderInput {
@@ -232,13 +242,170 @@ function toSection(
     link: def.link || slides.find((slide) => slide.link)?.link,
     layout: def.layout || undefined,
     slides,
+    items: [],
+    itemCount: slides.length,
   };
+}
+
+const PREVIEW_LIMIT = 36;
+
+function toPreviewProduct(product: any, enrich: (doc: any) => any): BuilderItem {
+  const enriched = enrich(product);
+  const imageUrl = String(enriched.thumbnailUrl || enriched.cardImageUrl || enriched.imageUrl || '').trim();
+  const price = typeof product.price === 'number' ? product.price : undefined;
+  const mrp = typeof product.mrp === 'number' ? product.mrp : undefined;
+  return {
+    id: String(product._id),
+    title: String(product.name || 'Product'),
+    imageUrl: imageUrl || undefined,
+    price,
+    mrp,
+  };
+}
+
+async function attachPreviewItems(
+  sections: BuilderSection[],
+  definitions: Array<{ _id: unknown; collectionId?: unknown; key?: string }>,
+): Promise<BuilderSection[]> {
+  const byId = new Map(definitions.map((def) => [String(def._id), def]));
+  const needsCategories = sections.some((section) => section.component === 'Category carousel');
+  const productKeys = sections
+    .filter((section) => section.component === 'Product carousel' || section.component === 'Collection')
+    .map((section) => section.key);
+  const collectionIds = [
+    ...new Set(
+      sections
+        .filter((section) => section.component === 'Collection')
+        .map((section) => String(byId.get(section.id)?.collectionId || ''))
+        .filter((id) => mongoose.Types.ObjectId.isValid(id)),
+    ),
+  ];
+
+  if (!needsCategories && productKeys.length === 0 && collectionIds.length === 0) return sections;
+
+  const { Product } = await import('../products/products.model');
+  const { Category } = await import('../categories/categories.model');
+  const { enrichCategory, enrichProduct } = await import('../../utils/mediaEnrichment');
+  const { filterCatalogLabels } = await import('../../utils/catalogHygiene');
+  const { dedupeTopCategoriesByFingerprint } = await import('../categories/categories.taxonomy');
+  const { resolveCollectionProducts } = await import('../collections/collections.service');
+
+  const [categoryRows, homeRows, collectionEntries] = await Promise.all([
+    needsCategories
+      ? Category.find({ isActive: true, parentId: { $in: [null, undefined] } })
+          .sort({ order: 1 })
+          .select('name imageUrl cardImageUrl thumbnailUrl')
+          .lean()
+      : Promise.resolve([]),
+    productKeys.length
+      ? HomeSection.find({ sectionKey: { $in: productKeys } }).select('sectionKey productIds importedSkuCodes').lean()
+      : Promise.resolve([]),
+    Promise.all(
+      collectionIds.map(async (id) => {
+        const resolved = await resolveCollectionProducts(new mongoose.Types.ObjectId(id), { page: 1, limit: PREVIEW_LIMIT });
+        return [id, resolved] as const;
+      }),
+    ),
+  ]);
+
+  const categories: BuilderItem[] = filterCatalogLabels(
+    dedupeTopCategoriesByFingerprint(categoryRows as Array<{ name?: string }>),
+  ).map((row: any) => {
+    const enriched = enrichCategory(row);
+    const imageUrl = String(enriched.cardImageUrl || enriched.thumbnailUrl || enriched.imageUrl || '').trim();
+    return {
+      id: String(row._id),
+      title: String(row.name || 'Category'),
+      imageUrl: imageUrl || undefined,
+    };
+  });
+
+  const homeByKey = new Map((homeRows as any[]).map((row) => [String(row.sectionKey), row]));
+  const skuFallbacks = (homeRows as any[]).filter((row) => !(row.productIds || []).length && (row.importedSkuCodes || []).length);
+  const skuList = [...new Set(skuFallbacks.flatMap((row) => (row.importedSkuCodes as string[]).map(String)))];
+  const skuDocs = skuList.length
+    ? await Product.find({ sku: { $in: skuList }, isActive: true }).select('_id sku').lean()
+    : [];
+  const idBySku = new Map(skuDocs.map((product: any) => [String(product.sku), String(product._id)]));
+  const idsFor = (row: any): string[] => {
+    const bound = ((row?.productIds || []) as unknown[]).map(String).filter(Boolean);
+    if (bound.length) return bound;
+    return ((row?.importedSkuCodes || []) as unknown[])
+      .map((sku) => idBySku.get(String(sku)))
+      .filter((id): id is string => Boolean(id));
+  };
+  const productIdSet = new Set<string>();
+  for (const row of homeRows as any[]) {
+    for (const id of idsFor(row).slice(0, PREVIEW_LIMIT)) productIdSet.add(id);
+  }
+  const productDocs = productIdSet.size
+    ? await Product.find({ _id: { $in: [...productIdSet] }, isActive: true })
+        .select('name imageUrl thumbnailUrl cardImageUrl images price mrp')
+        .lean()
+    : [];
+  const productById = new Map(productDocs.map((product: any) => [String(product._id), toPreviewProduct(product, enrichProduct)]));
+
+  const collections = new Map(
+    collectionEntries.map(([id, resolved]) => [
+      id,
+      {
+        total: resolved.total,
+        items: (resolved.products || []).map((product: any) => toPreviewProduct(product, enrichProduct)),
+      },
+    ]),
+  );
+
+  return sections.map((section) => {
+    if (section.component === 'Category carousel') {
+      return {
+        ...section,
+        items: categories,
+        itemCount: categories.length,
+        boundContent: categories.length ? `${categories.length} categories` : 'No categories',
+      };
+    }
+    if (section.component === 'Collection') {
+      const bucket = collections.get(String(byId.get(section.id)?.collectionId || ''));
+      let items = bucket?.items || [];
+      let count = bucket?.total ?? items.length;
+      if (!items.length) {
+        const ids = idsFor(homeByKey.get(section.key));
+        items = ids
+          .map((id) => productById.get(id))
+          .filter((item): item is BuilderItem => Boolean(item))
+          .slice(0, PREVIEW_LIMIT);
+        count = ids.length || items.length;
+      }
+      return {
+        ...section,
+        items,
+        itemCount: count,
+        boundContent: count ? `${count} products` : section.boundContent,
+      };
+    }
+    if (section.component === 'Product carousel') {
+      const ids = idsFor(homeByKey.get(section.key));
+      const items = ids
+        .map((id) => productById.get(id))
+        .filter((item): item is BuilderItem => Boolean(item))
+        .slice(0, PREVIEW_LIMIT);
+      const count = ids.length || items.length;
+      return {
+        ...section,
+        items,
+        itemCount: count,
+        boundContent: count ? `${count} products` : 'No products bound',
+      };
+    }
+    return section;
+  });
 }
 
 export async function listBuilderSections(): Promise<BuilderSection[]> {
   const definitions = await HomeSectionDefinition.find().sort({ order: 1, createdAt: 1 }).lean();
   const banners = await loadBannerMap(definitions);
-  return definitions.map((def) => toSection(def as any, banners));
+  const sections = definitions.map((def) => toSection(def as any, banners));
+  return attachPreviewItems(sections, definitions as any[]);
 }
 
 export async function listBuilderCollections(): Promise<BuilderCollectionOption[]> {
@@ -276,7 +443,7 @@ async function createBanner(input: {
 
 async function attachProducts(key: string, title: string, order: number) {
   const { Product } = await import('../products/products.model');
-  const products = await Product.find({ isActive: true }).sort({ createdAt: -1 }).limit(12).select('_id').lean();
+  const products = await Product.find({ isActive: true }).sort({ createdAt: -1 }).limit(PREVIEW_LIMIT).select('_id').lean();
   await HomeSection.findOneAndUpdate(
     { sectionKey: key },
     {
@@ -287,7 +454,7 @@ async function attachProducts(key: string, title: string, order: number) {
         order,
         isActive: true,
         sectionType: 'products',
-        maxItems: 12,
+        maxItems: products.length || PREVIEW_LIMIT,
       },
     },
     { upsert: true, new: true },
@@ -390,7 +557,7 @@ export async function createBuilderComponent(input: BuilderInput): Promise<Build
   }
 
   if (component === 'Category carousel') {
-    const key = 'category_rail';
+    const key = 'categories';
     const label = title || 'Shop by category';
     const definition = await HomeSectionDefinition.findOneAndUpdate(
       { key },

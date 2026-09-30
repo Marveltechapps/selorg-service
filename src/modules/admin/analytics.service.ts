@@ -1,9 +1,16 @@
-import type { PipelineStage } from 'mongoose';
+import mongoose, { type PipelineStage } from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { Order } from '../orders/order.model';
 import { Product } from '../products/products.model';
+import { PickerAttendance, PickerUser } from '../picker/picker.models';
+import { StoreInventory } from '../products/store-inventory.model';
+import { Alert } from '../shared/shared.models';
+import { DarkstoreDevice, HSDDeviceIssue } from '../darkstore/darkstore.models';
+import { ProductionHSDDevice } from '../production/production.models';
+import { HHDAssignOrder, HHDScannedItem } from '../hhd/hhd.models';
+import { emitOpsUpdate } from '../../services/realtime.service';
 
-type Range = '24h' | '7d' | '30d' | '90d';
+export type Range = '24h' | '7d' | '30d' | '90d';
 
 const CHART_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
 
@@ -305,9 +312,248 @@ export async function getOrdersByHour(range?: Range) {
   return peakHoursLogic(range || '7d');
 }
 
-/** Legacy stub — no rider data available to this admin surface (rider_v2 sub-app not ported). */
-export function getRiderPerformance() {
-  return [];
+export interface EmployeeReportRow {
+  id: string;
+  name: string;
+  code: string;
+  store: string;
+  role: 'picker' | 'rider';
+  shifts: number;
+  hours: number;
+  orders: number;
+  items: number;
+  /** Pick accuracy, 0–100. Pickers only. */
+  accuracy: number | null;
+  /** Average pick or delivery minutes. */
+  avgMinutes: number | null;
+  /** On-time delivery rate, 0–100. Riders only. */
+  onTimeRate: number | null;
+  status: string;
+  online: boolean;
+}
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+function asPercent(n: number | null | undefined): number | null {
+  if (n == null || Number.isNaN(n)) return null;
+  const pct = n <= 1 ? n * 100 : n;
+  return round1(pct);
+}
+
+function employeeStatus(user: { status?: string; isOnline?: boolean; onBreak?: boolean }, role: 'picker' | 'rider'): string {
+  const status = String(user.status || 'PENDING').toUpperCase();
+  if (user.isOnline) {
+    if (user.onBreak) return 'On break';
+    return role === 'picker' ? 'Picking' : 'On delivery';
+  }
+  if (status === 'ACTIVE') return 'Offline';
+  return status.charAt(0) + status.slice(1).toLowerCase();
+}
+
+async function attendanceByUser(userIds: mongoose.Types.ObjectId[], start: Date, end: Date) {
+  const rows = await PickerAttendance.aggregate<{ _id: mongoose.Types.ObjectId; shifts: number; minutes: number; orders: number }>([
+    { $match: { userId: { $in: userIds }, punchIn: { $gte: start, $lte: end } } },
+    {
+      $group: {
+        _id: '$userId',
+        shifts: { $sum: 1 },
+        minutes: {
+          $sum: {
+            $cond: [
+              { $gt: ['$totalWorkedMinutes', 0] },
+              '$totalWorkedMinutes',
+              {
+                $cond: [
+                  { $ifNull: ['$punchOut', false] },
+                  0,
+                  { $max: [0, { $divide: [{ $subtract: ['$$NOW', '$punchIn'] }, 60000] }] },
+                ],
+              },
+            ],
+          },
+        },
+        orders: { $sum: { $ifNull: ['$ordersCompleted', 0] } },
+      },
+    },
+  ]);
+  return new Map(rows.map((row) => [String(row._id), row]));
+}
+
+/** Picker output for the Employee Report: attendance plus darkstore pick assignments. */
+export async function getPickerAnalytics(range?: Range): Promise<EmployeeReportRow[]> {
+  const { start, end } = getDateRange(range || '30d');
+  const pickers = await PickerUser.find({
+    workforceRole: 'picker',
+    status: { $nin: ['REJECTED', 'DELETION_PENDING'] },
+  })
+    .select('name uniqueId currentLocationId status isOnline onBreak')
+    .sort({ isOnline: -1, name: 1 })
+    .limit(500)
+    .lean();
+
+  if (pickers.length === 0) return [];
+
+  const ids = pickers.map((picker) => picker._id as mongoose.Types.ObjectId);
+  const idStrings = ids.map((id) => String(id));
+  const [attendance, picks] = await Promise.all([
+    attendanceByUser(ids, start, end),
+    Order.aggregate<{ _id: string; orders: number; items: number; accuracy: number | null; avgMinutes: number | null }>([
+      {
+        $match: {
+          'pickerAssignment.pickerId': { $in: idStrings },
+          'pickerAssignment.assignedAt': { $gte: start, $lte: end },
+        },
+      },
+      {
+        $group: {
+          _id: '$pickerAssignment.pickerId',
+          orders: { $sum: 1 },
+          items: { $sum: { $ifNull: ['$item_count', 0] } },
+          accuracy: { $avg: '$pickingData.accuracy' },
+          avgMinutes: {
+            $avg: {
+              $cond: [
+                { $and: [{ $ifNull: ['$pickingData.startTime', false] }, { $ifNull: ['$pickingData.endTime', false] }] },
+                { $divide: [{ $subtract: ['$pickingData.endTime', '$pickingData.startTime'] }, 60000] },
+                null,
+              ],
+            },
+          },
+        },
+      },
+    ]),
+  ]);
+  const picksById = new Map(picks.map((row) => [String(row._id), row]));
+
+  return pickers
+    .map((picker) => {
+      const id = String(picker._id);
+      const shift = attendance.get(id);
+      const pick = picksById.get(id);
+      const orders = Math.max(pick?.orders || 0, shift?.orders || 0);
+      const minutes = shift?.minutes || 0;
+      return {
+        id,
+        name: (picker.name || '').trim() || 'Picker',
+        code: picker.uniqueId || '',
+        store: picker.currentLocationId ? String(picker.currentLocationId) : '—',
+        role: 'picker' as const,
+        shifts: shift?.shifts || 0,
+        hours: round1(minutes / 60),
+        orders,
+        items: pick?.items || 0,
+        accuracy: asPercent(pick?.accuracy),
+        avgMinutes: pick?.avgMinutes != null ? Math.round(pick.avgMinutes) : orders > 0 && minutes > 0 ? Math.round(minutes / orders) : null,
+        onTimeRate: null,
+        status: employeeStatus(picker as { status?: string; isOnline?: boolean; onBreak?: boolean }, 'picker'),
+        online: Boolean(picker.isOnline),
+      };
+    })
+    .sort((a, b) => b.orders - a.orders || a.name.localeCompare(b.name));
+}
+
+/** One picker's report row, scoped to an optional date window. */
+export async function getPickerDrilldown(pickerId: string, startDate?: string, endDate?: string): Promise<EmployeeReportRow> {
+  if (!mongoose.isValidObjectId(pickerId)) throw AppError.validation('Invalid picker id');
+  const start = startDate ? new Date(startDate) : getDateRange('30d').start;
+  const end = endDate ? new Date(endDate) : new Date();
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw AppError.validation('Invalid date window');
+
+  const rows = await getPickerAnalytics('90d');
+  const match = rows.find((row) => row.id === pickerId);
+  if (!match) throw AppError.notFound('Picker');
+
+  const [shift] = await PickerAttendance.aggregate<{ shifts: number; minutes: number; orders: number }>([
+    { $match: { userId: new mongoose.Types.ObjectId(pickerId), punchIn: { $gte: start, $lte: end } } },
+    {
+      $group: {
+        _id: null,
+        shifts: { $sum: 1 },
+        minutes: { $sum: { $ifNull: ['$totalWorkedMinutes', 0] } },
+        orders: { $sum: { $ifNull: ['$ordersCompleted', 0] } },
+      },
+    },
+  ]);
+  return {
+    ...match,
+    shifts: shift?.shifts || 0,
+    hours: round1((shift?.minutes || 0) / 60),
+    orders: Math.max(match.orders, shift?.orders || 0),
+  };
+}
+
+/** Rider output for the Employee Report: attendance plus delivered orders. */
+export async function getRiderPerformance(range?: Range): Promise<EmployeeReportRow[]> {
+  const { start, end } = getDateRange(range || '30d');
+  const riders = await PickerUser.find({
+    workforceRole: 'rider',
+    status: { $nin: ['REJECTED', 'DELETION_PENDING'] },
+  })
+    .select('name uniqueId currentLocationId status isOnline onBreak')
+    .sort({ isOnline: -1, name: 1 })
+    .limit(500)
+    .lean();
+
+  if (riders.length === 0) return [];
+
+  const ids = riders.map((rider) => rider._id as mongoose.Types.ObjectId);
+  const [attendance, deliveries] = await Promise.all([
+    attendanceByUser(ids, start, end),
+    Order.aggregate<{ _id: mongoose.Types.ObjectId; orders: number; items: number; onTime: number; rated: number; minutes: number; timed: number }>([
+      { $match: { pickerId: { $in: ids }, status: 'delivered', deliveredAt: { $gte: start, $lte: end } } },
+      {
+        $group: {
+          _id: '$pickerId',
+          orders: { $sum: 1 },
+          items: { $sum: { $size: { $ifNull: ['$items', []] } } },
+          onTime: {
+            $sum: {
+              $cond: [{ $and: [{ $ne: ['$slaDeadline', null] }, { $lte: ['$deliveredAt', '$slaDeadline'] }] }, 1, 0],
+            },
+          },
+          rated: { $sum: { $cond: [{ $ne: ['$slaDeadline', null] }, 1, 0] } },
+          minutes: {
+            $sum: {
+              $cond: [
+                { $and: [{ $ne: ['$acceptedAt', null] }, { $ne: ['$deliveredAt', null] }] },
+                { $divide: [{ $subtract: ['$deliveredAt', '$acceptedAt'] }, 60000] },
+                0,
+              ],
+            },
+          },
+          timed: { $sum: { $cond: [{ $and: [{ $ne: ['$acceptedAt', null] }, { $ne: ['$deliveredAt', null] }] }, 1, 0] } },
+        },
+      },
+    ]),
+  ]);
+  const deliveriesById = new Map(deliveries.map((row) => [String(row._id), row]));
+
+  return riders
+    .map((rider) => {
+      const id = String(rider._id);
+      const shift = attendance.get(id);
+      const trip = deliveriesById.get(id);
+      const orders = Math.max(trip?.orders || 0, shift?.orders || 0);
+      return {
+        id,
+        name: (rider.name || '').trim() || 'Rider',
+        code: rider.uniqueId || '',
+        store: rider.currentLocationId ? String(rider.currentLocationId) : '—',
+        role: 'rider' as const,
+        shifts: shift?.shifts || 0,
+        hours: round1((shift?.minutes || 0) / 60),
+        orders,
+        items: trip?.items || 0,
+        accuracy: null,
+        avgMinutes: trip && trip.timed > 0 ? Math.round(trip.minutes / trip.timed) : null,
+        onTimeRate: trip && trip.rated > 0 ? round1((trip.onTime / trip.rated) * 100) : null,
+        status: employeeStatus(rider as { status?: string; isOnline?: boolean; onBreak?: boolean }, 'rider'),
+        online: Boolean(rider.isOnline),
+      };
+    })
+    .sort((a, b) => b.orders - a.orders || a.name.localeCompare(b.name));
 }
 
 export async function getInventoryHealth() {
@@ -372,7 +618,7 @@ export async function createCustomReport(payload: CustomReportPayload) {
 export interface ExportReportParams {
   format?: 'csv' | 'json';
   range?: Range;
-  report?: 'orders-by-hour' | 'financial-summary' | 'overview';
+  report?: 'orders-by-hour' | 'financial-summary' | 'overview' | 'sales' | 'operations' | 'customers' | 'people';
 }
 
 export async function exportReportData(params: ExportReportParams) {
@@ -380,6 +626,17 @@ export async function exportReportData(params: ExportReportParams) {
   const { start, end } = getDateRange(range || '30d');
 
   if (report === 'orders-by-hour') return peakHoursLogic(range || '7d');
+
+  if (report === 'sales') return getProductPerformance(range);
+
+  if (report === 'operations') return getRegionalPerformance(range);
+
+  if (report === 'customers') return [await getCustomerMetrics(range)];
+
+  if (report === 'people') {
+    const [pickers, riders] = await Promise.all([getPickerAnalytics(range), getRiderPerformance(range)]);
+    return [...pickers, ...riders];
+  }
 
   if (report === 'financial-summary') {
     const agg = await Order.aggregate([
@@ -402,16 +659,545 @@ export function toCsv(data: unknown): string {
   return [headers.join(',')].concat(rows.map((r) => headers.map((h) => JSON.stringify(r[h] ?? '')).join(','))).join('\n');
 }
 
-/**
- * Picker workforce analytics depend on the `picker` sub-app (PickerUser, PickerAttendance,
- * WatchHistory, TrainingVideo, PickerIssue models) — not yet ported to selorg-service (see
- * project migration memory: darkstore+picker come after `admin`). Not stubbed with fake data;
- * fails loudly so a caller knows this endpoint isn't wired up yet.
- */
-export function getPickerAnalytics(): never {
-  throw new AppError('Picker analytics are not available until the picker sub-app is ported', 501, 'NOT_IMPLEMENTED');
+export interface LiveAlert {
+  id: string;
+  title: string;
+  detail: string;
+  severity: 'critical' | 'warning' | 'info';
+  at: string;
+  linkTo: string;
 }
 
-export function getPickerDrilldown(): never {
-  throw new AppError('Picker analytics are not available until the picker sub-app is ported', 501, 'NOT_IMPLEMENTED');
+function countLabel(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`;
 }
+
+/**
+ * Operational problems the command centre should act on. Derived from open orders,
+ * store stock, and any alerts already recorded — empty when nothing needs action.
+ */
+export async function getLiveAlerts(): Promise<LiveAlert[]> {
+  const now = new Date();
+  const staleAt = new Date(now.getTime() - 15 * 60 * 1000);
+  const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const open = { $nin: ['delivered', 'cancelled'] as const };
+
+  const [sla, unassigned, paymentFailed, stuckPacking, refunds, deliveryFailed, outOfStock, lowStock, stored] = await Promise.all([
+    Order.countDocuments({
+      status: open,
+      $or: [{ slaDeadline: { $lt: now } }, { estimatedDelivery: { $lt: now } }],
+    }),
+    Order.countDocuments({
+      status: open,
+      riderId: null,
+      pickerId: null,
+      createdAt: { $lte: staleAt },
+    }),
+    Order.countDocuments({ paymentStatus: 'failed', status: open, createdAt: { $gte: dayAgo } }),
+    Order.countDocuments({ status: 'getting-packed', updatedAt: { $lte: staleAt } }),
+    Order.countDocuments({ refundStatus: 'pending' }),
+    Order.countDocuments({ deliveryFailedAt: { $exists: true, $ne: null }, status: open }),
+    StoreInventory.countDocuments({ quantity: { $lte: 0 } }),
+    StoreInventory.countDocuments({
+      $expr: { $and: [{ $gt: ['$quantity', 0] }, { $lte: ['$quantity', '$lowStockThreshold'] }] },
+    }),
+    Alert.find({ status: { $in: ['open', 'acknowledged'] } })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .select('id title description priority createdAt')
+      .lean(),
+  ]);
+
+  const at = now.toISOString();
+  const alerts: LiveAlert[] = [];
+
+  if (sla > 0) {
+    alerts.push({
+      id: 'sla-breach',
+      title: `SLA breach — ${countLabel(sla, 'order', 'orders')}`,
+      detail: 'Open orders are past their delivery deadline',
+      severity: 'critical',
+      at,
+      linkTo: '/orders',
+    });
+  }
+  if (deliveryFailed > 0) {
+    alerts.push({
+      id: 'delivery-failed',
+      title: `Delivery failed — ${countLabel(deliveryFailed, 'order', 'orders')}`,
+      detail: 'Riders marked these deliveries failed and they are still open',
+      severity: 'critical',
+      at,
+      linkTo: '/orders',
+    });
+  }
+  if (paymentFailed > 0) {
+    alerts.push({
+      id: 'payment-failed',
+      title: `Payment failed — ${countLabel(paymentFailed, 'order', 'orders')}`,
+      detail: 'Failed payments in the last 24 hours that were not cancelled',
+      severity: 'critical',
+      at,
+      linkTo: '/payments',
+    });
+  }
+  if (unassigned > 0) {
+    alerts.push({
+      id: 'unassigned',
+      title: `No rider — ${countLabel(unassigned, 'order', 'orders')}`,
+      detail: 'Open for more than 15 minutes with nobody assigned',
+      severity: 'warning',
+      at,
+      linkTo: '/orders',
+    });
+  }
+  if (stuckPacking > 0) {
+    alerts.push({
+      id: 'stuck-packing',
+      title: `Packing stalled — ${countLabel(stuckPacking, 'order', 'orders')}`,
+      detail: 'Still in packing after 15 minutes',
+      severity: 'warning',
+      at,
+      linkTo: '/orders',
+    });
+  }
+  if (refunds > 0) {
+    alerts.push({
+      id: 'refunds-pending',
+      title: `Refunds pending — ${refunds}`,
+      detail: 'Refund requests waiting for a decision',
+      severity: 'warning',
+      at,
+      linkTo: '/returns',
+    });
+  }
+  if (outOfStock > 0) {
+    alerts.push({
+      id: 'out-of-stock',
+      title: `Out of stock — ${countLabel(outOfStock, 'SKU', 'SKUs')}`,
+      detail: 'Store shelves with nothing left to pick',
+      severity: 'critical',
+      at,
+      linkTo: '/store-inv',
+    });
+  } else if (lowStock > 0) {
+    alerts.push({
+      id: 'low-stock',
+      title: `Low stock — ${countLabel(lowStock, 'SKU', 'SKUs')}`,
+      detail: 'Store shelves at or under their reorder level',
+      severity: 'info',
+      at,
+      linkTo: '/store-inv',
+    });
+  }
+
+  for (const row of stored) {
+    const priority = String(row.priority || 'medium');
+    alerts.push({
+      id: String(row.id),
+      title: row.title,
+      detail: row.description,
+      severity: priority === 'critical' || priority === 'high' ? 'critical' : priority === 'low' ? 'info' : 'warning',
+      at: row.createdAt ? new Date(row.createdAt).toISOString() : at,
+      linkTo: '/exceptions',
+    });
+  }
+
+  const rank = { critical: 0, warning: 1, info: 2 };
+  return alerts.sort((a, b) => rank[a.severity] - rank[b.severity]).slice(0, 8);
+}
+
+export type ExceptionCategory = 'Order stuck' | 'Payment' | 'Picking / packing' | 'Delivery' | 'Resolved';
+export type ExceptionTone = 'red' | 'amber' | 'blue' | 'green' | 'grey';
+
+export interface LiveExceptionCase {
+  id: string;
+  order: string;
+  store: string;
+  type: string;
+  raisedAt: string;
+  owner: string;
+  age: string;
+  status: { label: string; tone: ExceptionTone };
+  category: ExceptionCategory;
+}
+
+function clock(value?: Date | string | null): string {
+  if (!value) return '—';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
+}
+
+function ageLabel(value?: Date | string | null): string {
+  if (!value) return '—';
+  const date = value instanceof Date ? value : new Date(value);
+  const ms = Date.now() - date.getTime();
+  if (!Number.isFinite(ms) || ms < 0) return 'now';
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  if (hours < 24) return rem ? `${hours} h ${rem} m` : `${hours} h`;
+  return `${Math.round(hours / 24)} d`;
+}
+
+function storeLabel(order: { offerHubKey?: string | null; adminFulfillment?: { displayName?: string } }): string {
+  return order.offerHubKey || order.adminFulfillment?.displayName || 'Network';
+}
+
+function ownerLabel(order: { adminFulfillment?: { pickerName?: string; riderName?: string } }, assigned?: string): string {
+  if (assigned) return assigned;
+  return order.adminFulfillment?.pickerName || order.adminFulfillment?.riderName || 'Unassigned';
+}
+
+type ExceptionKind = 'delivery' | 'payment' | 'packing' | 'unassigned' | 'sla';
+
+const KIND_META: Record<ExceptionKind, { type: string; label: string; tone: ExceptionTone; category: ExceptionCategory }> = {
+  delivery: { type: 'Delivery failed', label: 'Delivery failed', tone: 'red', category: 'Delivery' },
+  payment: { type: 'Payment failure', label: 'Payment failed', tone: 'red', category: 'Payment' },
+  packing: { type: 'Packing stalled', label: 'In progress', tone: 'amber', category: 'Picking / packing' },
+  unassigned: { type: 'No rider or picker', label: 'Waiting', tone: 'blue', category: 'Order stuck' },
+  sla: { type: 'SLA breach', label: 'SLA breached', tone: 'red', category: 'Order stuck' },
+};
+
+interface ExceptionOrder {
+  _id: mongoose.Types.ObjectId;
+  orderNumber?: string;
+  offerHubKey?: string | null;
+  createdAt?: Date;
+  updatedAt?: Date;
+  adminFulfillment?: { displayName?: string; pickerName?: string; riderName?: string };
+}
+
+/**
+ * Open operational exceptions for the Exception Centre. Built from live orders plus
+ * any alert already assigned an owner, so the board moves as fulfillment changes.
+ */
+export async function getLiveExceptions(): Promise<LiveExceptionCase[]> {
+  const now = new Date();
+  const staleAt = new Date(now.getTime() - 15 * 60 * 1000);
+  const open = { $nin: ['delivered', 'cancelled'] as const };
+  const select = 'orderNumber offerHubKey createdAt updatedAt adminFulfillment';
+
+  const [delivery, payment, packing, unassigned, sla, stored, resolved] = await Promise.all([
+    Order.find({ status: open, deliveryFailedAt: { $exists: true, $ne: null } }).sort({ deliveryFailedAt: -1 }).limit(20).select(select).lean(),
+    Order.find({ status: open, paymentStatus: 'failed' }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
+    Order.find({ status: 'getting-packed', updatedAt: { $lte: staleAt } }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
+    Order.find({ status: open, riderId: null, pickerId: null, createdAt: { $lte: staleAt } }).sort({ createdAt: -1 }).limit(20).select(select).lean(),
+    Order.find({
+      status: open,
+      $or: [{ slaDeadline: { $lt: now } }, { estimatedDelivery: { $lt: now } }],
+    }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
+    Alert.find({ status: { $in: ['open', 'acknowledged'] } }).sort({ createdAt: -1 }).limit(40).lean(),
+    Alert.find({ status: { $in: ['resolved', 'dismissed'] } }).sort({ updatedAt: -1 }).limit(20).lean(),
+  ]);
+
+  const buckets: Array<{ kind: ExceptionKind; orders: ExceptionOrder[] }> = [
+    { kind: 'delivery', orders: delivery as ExceptionOrder[] },
+    { kind: 'payment', orders: payment as ExceptionOrder[] },
+    { kind: 'packing', orders: packing as ExceptionOrder[] },
+    { kind: 'unassigned', orders: unassigned as ExceptionOrder[] },
+    { kind: 'sla', orders: sla as ExceptionOrder[] },
+  ];
+
+  const draftIds: string[] = [];
+  const drafts: Array<{ id: string; order: ExceptionOrder; kind: ExceptionKind; at: Date }> = [];
+  const seen = new Set<string>();
+  for (const bucket of buckets) {
+    for (const order of bucket.orders) {
+      const key = String(order._id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const id = `ord:${key}:${bucket.kind}`;
+      draftIds.push(id);
+      drafts.push({ id, order, kind: bucket.kind, at: order.updatedAt || order.createdAt || now });
+    }
+  }
+
+  const ownerRows = draftIds.length
+    ? await Alert.find({ id: { $in: draftIds } }).select('id acknowledgedBy status').lean()
+    : [];
+  const owners = new Map(ownerRows.map((row) => [row.id, row]));
+
+  const cases: LiveExceptionCase[] = [];
+  for (const draft of drafts) {
+    const meta = KIND_META[draft.kind];
+    const overlay = owners.get(draft.id);
+    if (overlay?.status === 'resolved' || overlay?.status === 'dismissed') {
+      cases.push({
+        id: draft.id,
+        order: draft.order.orderNumber || draft.id,
+        store: storeLabel(draft.order),
+        type: meta.type,
+        raisedAt: clock(draft.at),
+        owner: overlay.acknowledgedBy || ownerLabel(draft.order),
+        age: ageLabel(draft.at),
+        status: { label: 'Resolved', tone: 'green' },
+        category: 'Resolved',
+      });
+      continue;
+    }
+    cases.push({
+      id: draft.id,
+      order: draft.order.orderNumber || draft.id,
+      store: storeLabel(draft.order),
+      type: meta.type,
+      raisedAt: clock(draft.at),
+      owner: ownerLabel(draft.order, overlay?.acknowledgedBy),
+      age: ageLabel(draft.at),
+      status: { label: meta.label, tone: meta.tone },
+      category: meta.category,
+    });
+  }
+
+  for (const row of stored) {
+    if (cases.some((item) => item.id === row.id)) continue;
+    const priority = row.priority === 'critical' || row.priority === 'high' ? 'red' : row.priority === 'low' ? 'blue' : 'amber';
+    const category: ExceptionCategory =
+      row.type === 'delayed_delivery' || row.type === 'rider_no_show' || row.type === 'rto_return'
+        ? 'Delivery'
+        : row.type === 'sla_breach'
+          ? 'Order stuck'
+          : 'Order stuck';
+    cases.push({
+      id: row.id,
+      order: row.source?.orderId || row.id,
+      store: row.source?.zone || 'Network',
+      type: row.title,
+      raisedAt: clock(row.createdAt),
+      owner: row.acknowledgedBy || 'Unassigned',
+      age: ageLabel(row.createdAt),
+      status: { label: row.status === 'acknowledged' ? 'In progress' : 'Open', tone: priority },
+      category,
+    });
+  }
+
+  for (const row of resolved) {
+    if (cases.some((item) => item.id === row.id)) continue;
+    cases.push({
+      id: row.id,
+      order: row.source?.orderId || row.id,
+      store: row.source?.zone || 'Network',
+      type: row.title,
+      raisedAt: clock(row.updatedAt || row.createdAt),
+      owner: row.resolvedBy || row.acknowledgedBy || 'Unassigned',
+      age: ageLabel(row.updatedAt || row.createdAt),
+      status: { label: 'Resolved', tone: 'green' },
+      category: 'Resolved',
+    });
+  }
+
+  return cases;
+}
+
+export async function assignLiveException(id: string, owner: string): Promise<LiveExceptionCase> {
+  const name = owner.trim();
+  if (!name) throw AppError.badRequest('Owner is required');
+
+  const existing = await Alert.findOne({ id });
+  if (existing) {
+    existing.acknowledgedBy = name;
+    if (existing.status === 'open') existing.status = 'acknowledged';
+    existing.lastUpdatedAt = new Date();
+    existing.timeline.push({ at: new Date(), status: existing.status, note: `Assigned to ${name}`, actor: name });
+    await existing.save();
+  } else {
+    await Alert.create({
+      id,
+      type: 'other',
+      title: 'Exception assigned',
+      description: `Assigned to ${name}`,
+      priority: 'medium',
+      status: 'acknowledged',
+      acknowledgedBy: name,
+      timeline: [{ at: new Date(), status: 'acknowledged', note: `Assigned to ${name}`, actor: name }],
+      lastUpdatedAt: new Date(),
+    });
+  }
+
+  emitOpsUpdate('exceptions', { id, owner: name });
+  emitOpsUpdate('alerts', { id });
+
+  const list = await getLiveExceptions();
+  const match = list.find((row) => row.id === id);
+  if (match) return { ...match, owner: name };
+  return {
+    id,
+    order: id,
+    store: 'Network',
+    type: 'Assigned',
+    raisedAt: clock(new Date()),
+    owner: name,
+    age: 'now',
+    status: { label: 'In progress', tone: 'amber' },
+    category: 'Order stuck',
+  };
+}
+
+export interface ScannerDeviceDto {
+  id: string;
+  store: string;
+  operator: string;
+  lastActivity: string;
+  network: string;
+  lastSync: string;
+  scansToday: string;
+  status: { label: string; tone: ExceptionTone };
+}
+
+export interface ScannerFeedDto {
+  id: string;
+  time: string;
+  store: string;
+  operator: string;
+  action: string;
+  reference: string;
+  device: string;
+  status: { label: string; tone: ExceptionTone };
+  tab: 'Scan activity' | 'Exceptions' | 'Audit';
+}
+
+function scannerTone(status: string): ExceptionTone {
+  const value = status.toLowerCase();
+  if (value.includes('online') || value.includes('ok') || value.includes('verified') || value.includes('active')) return 'green';
+  if (value.includes('idle') || value.includes('warn') || value.includes('pending')) return 'amber';
+  if (value.includes('offline') || value.includes('fail') || value.includes('error')) return 'red';
+  return 'grey';
+}
+
+function deviceHealth(last: Date | null, explicit?: string): string {
+  const raw = (explicit || '').toLowerCase();
+  if (raw.includes('offline') || raw.includes('maintenance')) return 'Offline';
+  if (!last) return raw.includes('assigned') || raw.includes('available') || raw.includes('online') ? 'Online' : 'Idle';
+  const age = Date.now() - last.getTime();
+  if (age < 5 * 60 * 1000) return 'Online';
+  if (age < 30 * 60 * 1000) return 'Idle';
+  return 'Offline';
+}
+
+/** Handheld fleet plus the latest scans, handovers, and device issues. */
+export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; logs: ScannerFeedDto[] }> {
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+
+  const [registered, production, scans, handovers, issues, counts] = await Promise.all([
+    DarkstoreDevice.find({}).sort({ last_seen: -1 }).limit(50).lean(),
+    ProductionHSDDevice.find({}).sort({ updatedAt: -1 }).limit(50).lean(),
+    HHDScannedItem.find({}).sort({ scannedAt: -1 }).limit(40).lean(),
+    HHDAssignOrder.find({ scannedAt: { $exists: true, $ne: null } }).sort({ scannedAt: -1 }).limit(20).lean(),
+    HSDDeviceIssue.find({ status: { $ne: 'resolved' } }).sort({ createdAt: -1 }).limit(20).lean(),
+    HHDScannedItem.aggregate<{ _id: string; count: number; last: Date }>([
+      { $match: { scannedAt: { $gte: startOfDay }, deviceId: { $nin: [null, ''] } } },
+      { $group: { _id: '$deviceId', count: { $sum: 1 }, last: { $max: '$scannedAt' } } },
+    ]),
+  ]);
+
+  const today = new Map(counts.map((row) => [String(row._id), row]));
+  const devices = new Map<string, ScannerDeviceDto>();
+
+  const put = (id: string, row: { store: string; operator: string; network: string; last: Date | null; explicit?: string }) => {
+    if (!id) return;
+    const count = today.get(id)?.count ?? 0;
+    const last = row.last || today.get(id)?.last || null;
+    const label = deviceHealth(last, row.explicit);
+    devices.set(id, {
+      id,
+      store: row.store,
+      operator: row.operator,
+      lastActivity: clock(last),
+      network: row.network,
+      lastSync: clock(last),
+      scansToday: String(count),
+      status: { label, tone: scannerTone(label) },
+    });
+  };
+
+  for (const device of registered) {
+    put(String(device.device_id), {
+      store: device.store_id || '—',
+      operator: device.assigned_to || 'Unassigned',
+      network: device.firmware_version ? `FW ${device.firmware_version}` : '—',
+      last: device.last_seen ? new Date(device.last_seen) : null,
+      explicit: device.status,
+    });
+  }
+
+  for (const device of production as Array<Record<string, unknown>>) {
+    const id = String(device.deviceId || '');
+    put(id, {
+      store: String(device.store_id || '—'),
+      operator: device.assignedTo ? String(device.assignedTo) : 'Unassigned',
+      network: 'HSD',
+      last: device.updatedAt ? new Date(String(device.updatedAt)) : device.lastAssigned ? new Date(String(device.lastAssigned)) : null,
+      explicit: String(device.status || ''),
+    });
+  }
+
+  for (const [id, row] of today) {
+    if (devices.has(id)) continue;
+    put(id, { store: '—', operator: 'Scanner', network: 'Live', last: row.last ? new Date(row.last) : null, explicit: 'online' });
+  }
+
+  const logs: Array<{ at: number; row: ScannerFeedDto }> = [];
+
+  for (const scan of scans) {
+    const verdict = String((scan.metadata as { verdict?: string } | undefined)?.verdict || '').toLowerCase();
+    const failed = verdict === 'reject' || verdict === 'duplicate';
+    const at = new Date(scan.scannedAt || scan.createdAt).getTime();
+    logs.push({
+      at: Number.isFinite(at) ? at : 0,
+      row: {
+      id: String(scan._id),
+      time: clock(scan.scannedAt || scan.createdAt),
+      store: '—',
+      operator: scan.userId || '—',
+      action: 'Item scan',
+      reference: scan.barcodeData || scan.orderId || '—',
+      device: scan.deviceId || '—',
+      status: { label: failed ? 'Failed' : 'OK', tone: failed ? 'red' : 'green' },
+      tab: failed ? 'Exceptions' : 'Scan activity',
+    },
+    });
+  }
+
+  for (const handover of handovers) {
+    const at = new Date(handover.scannedAt || handover.updatedAt).getTime();
+    logs.push({
+      at: Number.isFinite(at) ? at : 0,
+      row: {
+      id: `handover-${handover.orderId}`,
+      time: clock(handover.scannedAt || handover.updatedAt),
+      store: handover.hub || '—',
+      operator: handover.scannedBy || '—',
+      action: 'Order verify',
+      reference: handover.bagId || handover.orderId,
+      device: handover.deviceId || '—',
+      status: { label: 'Verified', tone: 'green' },
+      tab: 'Scan activity',
+    },
+    });
+  }
+
+  for (const issue of issues) {
+    const at = new Date(issue.createdAt).getTime();
+    logs.push({
+      at: Number.isFinite(at) ? at : 0,
+      row: {
+      id: String(issue._id),
+      time: clock(issue.createdAt),
+      store: issue.store_id || '—',
+      operator: issue.reported_by || '—',
+      action: issue.issue_type || 'Device issue',
+      reference: issue.description || issue.device_id || '—',
+      device: issue.device_id || '—',
+      status: { label: 'Open', tone: 'red' },
+      tab: 'Exceptions',
+    },
+    });
+  }
+
+  logs.sort((a, b) => b.at - a.at);
+  return { devices: Array.from(devices.values()), logs: logs.map((entry) => entry.row) };
+}
+

@@ -28,9 +28,13 @@ router.get('/peak-hours', validate(rangeQuerySchema, 'query'), controller.getPea
 router.get('/funnel', controller.getConversionFunnel);
 router.get('/payment-methods', validate(rangeQuerySchema, 'query'), controller.getPaymentMethods);
 
+router.get('/live-alerts', controller.getLiveAlerts);
+router.get('/live-exceptions', controller.getLiveExceptions);
+router.patch('/live-exceptions/:id', controller.assignLiveException);
+router.get('/scanner-live', controller.getScannerLive);
 router.get('/orders-by-hour', validate(rangeQuerySchema, 'query'), controller.getOrdersByHour);
-router.get('/rider-performance', controller.getRiderPerformance);
-router.get('/pickers', controller.getPickerAnalytics);
+router.get('/rider-performance', validate(rangeQuerySchema, 'query'), controller.getRiderPerformance);
+router.get('/pickers', validate(rangeQuerySchema, 'query'), controller.getPickerAnalytics);
 router.get('/picker-drilldown/:pickerId', validate(pickerDrilldownQuerySchema, 'query'), controller.getPickerDrilldown);
 router.get('/inventory-health', controller.getInventoryHealth);
 router.get('/financial-summary', validate(rangeQuerySchema, 'query'), controller.getFinancialSummary);

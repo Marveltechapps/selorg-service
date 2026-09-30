@@ -1,10 +1,14 @@
 import type { Server as HttpServer } from 'http';
+import { Schema } from 'mongoose';
 import { Server as IOServer, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
 import { getRedisClient } from '../database/redis';
 import { eventBus } from '../events/eventBus';
 import { EVENT_TYPES } from '../events/eventTypes';
+import { Alert } from '../modules/shared/shared.models';
+import { NotificationHistory } from '../modules/admin/notification-campaign.model';
+import { Order } from '../modules/orders/order.model';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'insecure-default';
 // Picker tokens may use a separate secret — fall back to the shared JWT_SECRET.
@@ -50,10 +54,24 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     if (!userId) return next(new Error('Invalid token: no user id'));
     const aud = payload.aud;
     const isPickerAud = aud === 'picker' || (Array.isArray(aud) && aud.includes('picker'));
-    const role = (payload.role as string) || (isPickerAud ? 'picker' : payload.adminId ? 'admin' : payload.sid ? 'picker' : 'customer');
-    // workforceRole distinguishes 'rider' from 'picker' within the picker auth audience
+    const rawRole = String(payload.role || '').toLowerCase();
     const workforceRole = String(payload.workforceRole || '');
-    (socket as AuthedSocket).data = { userId, role: role as AuthedSocket['data']['role'], workforceRole };
+    const workforce = workforceRole.toLowerCase();
+    const isPicker =
+      isPickerAud ||
+      Boolean(payload.sid) ||
+      rawRole === 'picker' ||
+      rawRole === 'rider' ||
+      workforce === 'picker' ||
+      workforce === 'rider';
+    // Dashboard JWTs use directory roles ("store manager", "finance", "super admin"),
+    // not the literal string "admin". Those sockets still belong in the admin room.
+    const isDashboard =
+      !isPicker &&
+      rawRole !== 'customer' &&
+      (rawRole.length > 0 || Array.isArray(payload.permissions) || Boolean(payload.adminId));
+    const role: AuthedSocket['data']['role'] = isPicker ? 'picker' : isDashboard ? 'admin' : 'customer';
+    (socket as AuthedSocket).data = { userId, role, workforceRole };
     return next();
   });
 
@@ -62,7 +80,10 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     const { userId, role } = s.data;
     logger.info(`[realtime] connected role=${role} user=${userId} sid=${s.id}`);
 
-    if (role === 'admin') s.join('admin');
+    if (role === 'admin') {
+      s.join('admin');
+      s.emit('realtime:ready', { role: 'admin', userId });
+    }
     if (role === 'picker') {
       s.join(`rider:${userId}`);
       // Emit the actual workforce role ('rider' or 'picker') so the app and
@@ -136,12 +157,85 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     });
   });
 
+  const OPS_ORDER_EVENTS: string[] = [
+    EVENT_TYPES.ORDER_CREATED,
+    EVENT_TYPES.ORDER_CONFIRMED,
+    EVENT_TYPES.ORDER_CANCELLED,
+    EVENT_TYPES.ORDER_PICKING_STARTED,
+    EVENT_TYPES.ORDER_PICKED,
+    EVENT_TYPES.ORDER_HHD_SCANNED,
+    EVENT_TYPES.ORDER_HANDED_OVER,
+    EVENT_TYPES.ORDER_RIDER_ACCEPTED,
+    EVENT_TYPES.ORDER_OUT_FOR_DELIVERY,
+    EVENT_TYPES.ORDER_DISPATCHED,
+    EVENT_TYPES.ORDER_DELIVERED,
+    EVENT_TYPES.INVENTORY_LOW_STOCK,
+    EVENT_TYPES.INVENTORY_UPDATED,
+    EVENT_TYPES.PAYMENT_FAILED,
+    EVENT_TYPES.PAYMENT_SUCCEEDED,
+  ];
+  OPS_ORDER_EVENTS.forEach((event) => {
+    eventBus.on(event, (payload: Record<string, unknown> = {}) => {
+      const detail = { event, orderId: payload.orderId ? String(payload.orderId) : undefined };
+      emitOpsUpdate('alerts', detail);
+      emitOpsUpdate('exceptions', detail);
+      if (
+        event === EVENT_TYPES.ORDER_HHD_SCANNED ||
+        event === EVENT_TYPES.ORDER_PICKED ||
+        event === EVENT_TYPES.ORDER_PICKING_STARTED ||
+        event === EVENT_TYPES.ORDER_HANDED_OVER
+      ) {
+        emitOpsUpdate('scanner', detail);
+      }
+    });
+  });
+
+  bindOpsModelHooks();
+
   logger.info('[realtime] Socket.IO initialized');
   return io;
 }
 
 export function getIO(): IOServer | null {
   return io;
+}
+
+export type OpsScope = 'exceptions' | 'scanner' | 'alerts';
+
+const opsTimers = new Map<OpsScope, ReturnType<typeof setTimeout>>();
+
+/** Tell every connected dashboard to refresh one live operations panel. */
+export function emitOpsUpdate(scope: OpsScope, detail: Record<string, unknown> = {}): void {
+  const previous = opsTimers.get(scope);
+  if (previous) clearTimeout(previous);
+  opsTimers.set(
+    scope,
+    setTimeout(() => {
+      opsTimers.delete(scope);
+      if (!io) return;
+      io.to('admin').emit('ops:update', { scope, ...detail, ts: Date.now() });
+    }, 300),
+  );
+}
+
+function bindOpsModelHooks(): void {
+  const hooked = new WeakSet<object>();
+  const watch = (schema: Schema, scopes: OpsScope[]) => {
+    if (hooked.has(schema)) return;
+    hooked.add(schema);
+    const fire = () => {
+      for (const scope of scopes) emitOpsUpdate(scope);
+    };
+    schema.post('save', fire);
+    schema.post('insertMany', fire);
+    schema.post('findOneAndUpdate', fire);
+    schema.post('updateOne', fire);
+    schema.post('updateMany', fire);
+  };
+
+  watch(Alert.schema, ['exceptions', 'alerts']);
+  watch(NotificationHistory.schema, ['alerts']);
+  watch(Order.schema, ['alerts', 'exceptions']);
 }
 
 // ─── Emit helpers ────────────────────────────────────────────────────────────

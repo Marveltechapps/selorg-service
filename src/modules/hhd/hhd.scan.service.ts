@@ -11,6 +11,7 @@ import {
 import { ORDER_STATUS, ITEM_STATUS } from './hhd.constants';
 import { assertOrderTransition } from './hhd.order-state';
 import { computeOrderProgress, mapItemView } from './hhd.mappers';
+import { emitOpsUpdate } from '../../services/realtime.service';
 
 const BARCODE_TYPES = new Set(['qr', 'ean13', 'ean8', 'code128', 'code39', 'upc', 'other']);
 
@@ -79,6 +80,7 @@ async function writeAuditRow(
     metadata: { ...capMetadata(input.metadata), ...extra },
     scannedAt: new Date(),
   });
+  emitOpsUpdate('scanner', { orderId: input.orderId, deviceId: input.deviceId });
 }
 
 async function bumpAccuracy(
@@ -220,6 +222,7 @@ export async function writeScanAuditOnly(
     metadata: capMetadata(input.metadata),
     scannedAt: new Date(),
   });
+  emitOpsUpdate('scanner', { orderId: input.orderId, deviceId: input.deviceId });
 
   return {
     id: String(doc._id),

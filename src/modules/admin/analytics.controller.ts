@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import * as service from './analytics.service';
-import type { RangeQuery, ExportQuery, CustomReportInput } from './analytics.validation';
+import { buildAnalyticsExport, renderCsv, renderPdf, renderXlsx, serializeBundle, type ExportReportId } from './analytics.export';
+import type { RangeQuery, ExportQuery, CustomReportInput, PickerDrilldownQuery } from './analytics.validation';
 
 function rangeOf(req: Request): RangeQuery['range'] {
   return (req.query as unknown as RangeQuery).range;
@@ -106,8 +107,12 @@ export async function getOrdersByHour(req: Request, res: Response, next: NextFun
   }
 }
 
-export function getRiderPerformance(req: Request, res: Response): void {
-  res.json({ success: true, data: service.getRiderPerformance() });
+export async function getRiderPerformance(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json({ success: true, data: await service.getRiderPerformance(rangeOf(req)) });
+  } catch (err) {
+    next(err);
+  }
 }
 
 export async function getInventoryHealth(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -138,33 +143,82 @@ export async function createCustomReport(req: Request, res: Response, next: Next
 export async function exportReport(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { format = 'json', range, report = 'overview' } = req.query as unknown as ExportQuery;
-    const data = await service.exportReportData({ format, range, report });
+    const bundle = await buildAnalyticsExport(report as ExportReportId, range);
+    const filename = `selorg-${bundle.id}-${bundle.range}`;
 
     if (format === 'csv') {
-      const csv = service.toCsv(data);
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename="analytics-${report}-${range || '30d'}.csv"`);
-      res.send(csv);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.csv"`);
+      res.send(renderCsv(bundle));
+      return;
+    }
+    if (format === 'xlsx') {
+      const body = await renderXlsx(bundle);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
+      res.send(body);
+      return;
+    }
+    if (format === 'pdf') {
+      const body = await renderPdf(bundle);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.pdf"`);
+      res.send(body);
       return;
     }
 
-    res.json({ success: true, data });
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}.json"`);
+    res.json({ success: true, data: serializeBundle(bundle) });
   } catch (err) {
     next(err);
   }
 }
 
-export function getPickerAnalytics(req: Request, res: Response, next: NextFunction): void {
+export async function getLiveAlerts(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    service.getPickerAnalytics();
+    res.json({ success: true, data: await service.getLiveAlerts() });
   } catch (err) {
     next(err);
   }
 }
 
-export function getPickerDrilldown(req: Request, res: Response, next: NextFunction): void {
+export async function getLiveExceptions(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    service.getPickerDrilldown();
+    res.json({ success: true, data: await service.getLiveExceptions() });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function assignLiveException(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const owner = String((req.body as { owner?: string } | undefined)?.owner || '');
+    res.json({ success: true, data: await service.assignLiveException(req.params.id, owner) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getScannerLive(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json({ success: true, data: await service.getScannerLive() });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getPickerAnalytics(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json({ success: true, data: await service.getPickerAnalytics(rangeOf(req)) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getPickerDrilldown(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { startDate, endDate } = req.query as unknown as PickerDrilldownQuery;
+    res.json({ success: true, data: await service.getPickerDrilldown(String(req.params.pickerId), startDate, endDate) });
   } catch (err) {
     next(err);
   }
