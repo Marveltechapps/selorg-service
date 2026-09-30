@@ -7,7 +7,6 @@ import { cancelOrderSchema, createOrderSchema, listOrdersQuerySchema, rateOrderS
 import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
 import { ResponseFormatter } from '../../utils/response';
 import type { Request, Response, NextFunction } from 'express';
-import { rejectClientPriceEdits } from './order-pricing-guard';
 
 const router = Router();
 
