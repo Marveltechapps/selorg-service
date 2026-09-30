@@ -29,17 +29,32 @@ export async function assignStore(req: Request, res: Response, next: NextFunctio
       Number(process.env.DELIVERY_ASSIGN_SEARCH_MAX_M) || 10000,
     );
 
-    const store = await DarkStore.findOne({
+    // A store only counts as serviceable when the point falls inside ITS OWN
+    // serviceRadius, and those radii differ per store. Searching a fixed
+    // distance and keeping only the single closest store wrongly rejects
+    // locations that a slightly farther store with a larger radius covers, so
+    // widen the search to the largest configured radius and rank candidates by
+    // whether they actually reach the point.
+    const maxRadiusKm = (await DarkStore.find({ isActive: true })
+      .select('serviceRadius')
+      .lean()).reduce((max, s) => Math.max(max, Number(s.serviceRadius) || 0), 0);
+
+    const searchMaxM = Math.max(
+      Number(assignSearchMaxM) || 10000,
+      Math.ceil(maxRadiusKm * 1000),
+    );
+
+    const candidates = await DarkStore.find({
       isActive: true,
       location: {
         $near: {
           $geometry: { type: 'Point', coordinates: [Number(longitude), Number(latitude)] },
-          $maxDistance: Number(assignSearchMaxM) || 10000,
+          $maxDistance: searchMaxM,
         },
       },
     });
 
-    if (!store) {
+    if (candidates.length === 0) {
       res.status(200).json({
         success: true,
         serviceable: false,
@@ -48,23 +63,35 @@ export async function assignStore(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    const distanceKm = haversineKm(
-      Number(latitude),
-      Number(longitude),
-      store.location.coordinates[1],
-      store.location.coordinates[0],
-    );
+    const ranked = candidates
+      .map(candidate => ({
+        candidate,
+        distanceKm: haversineKm(
+          Number(latitude),
+          Number(longitude),
+          candidate.location.coordinates[1],
+          candidate.location.coordinates[0],
+        ),
+      }))
+      .sort((a, b) => a.distanceKm - b.distanceKm);
 
-    if (distanceKm > store.serviceRadius) {
+    // Closest store that genuinely covers this point.
+    const covering = ranked.find(entry => entry.distanceKm <= entry.candidate.serviceRadius);
+
+    if (!covering) {
+      const nearest = ranked[0];
       res.status(200).json({
         success: true,
         serviceable: false,
         message: 'Your location is outside our delivery area',
-        nearestStore: store.name,
-        distanceKm: Math.round(distanceKm * 10) / 10,
+        nearestStore: nearest.candidate.name,
+        distanceKm: Math.round(nearest.distanceKm * 10) / 10,
       });
       return;
     }
+
+    const store = covering.candidate;
+    const distanceKm = covering.distanceKm;
 
     res.status(200).json({
       success: true,

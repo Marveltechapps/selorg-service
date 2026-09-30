@@ -12,6 +12,8 @@ import {
   assertStockAllowsAsync,
   attachLiveSellableStock,
 } from '../products/products.stock';
+import { calculatePricing } from '../../services/pricing.service';
+import { logger } from '../../utils/logger';
 import * as cartRepo from './cart.repository';
 import { ICart, ICartItem } from './cart.model';
 
@@ -54,16 +56,53 @@ interface CartResponse {
 const EMPTY_CART: CartResponse = { items: [], itemTotal: 0, discount: 0, deliveryFee: 0, handlingCharge: 0, tax: 0, total: 0 };
 
 /**
- * The legacy service computed totals via a dynamic pricing engine (coupon/zone/payment-
- * aware) with a plain item-sum as its shadow/fallback. That pricing engine (coupons, zone
- * delivery-fee tables, payment-method surcharges) has not been ported yet — deferred to a
- * future dedicated module, same as `search`. Until then cart totals always use the plain
- * sum (== legacy's fallback path); `couponCode`/`zone`/`paymentMethod` are accepted for API
- * shape compatibility but currently have no effect on the numbers returned.
+ * Cart totals come from the same pricing engine order placement uses
+ * (`calculatePricing`). Returning a plain item-sum here while orders priced
+ * through the engine meant checkout quoted a total with no delivery fee and the
+ * order was then created with one — the customer saw one price and was charged
+ * another. Passing `mode: 'cart'` keeps the two paths in agreement.
+ *
+ * The plain sum is kept as the fallback so a pricing-engine failure degrades to
+ * the previous behaviour instead of failing the cart request outright.
  */
-function computeTotals(items: CartLineDto[]) {
+async function computeTotals(items: CartLineDto[], options: CartOptions = {}) {
   const itemTotal = items.reduce((sum, it) => sum + it.price * it.quantity, 0);
-  return { itemTotal, discount: 0, deliveryFee: 0, handlingCharge: 0, tax: 0, total: itemTotal };
+  const fallback = { itemTotal, discount: 0, deliveryFee: 0, handlingCharge: 0, tax: 0, total: itemTotal };
+
+  if (items.length === 0) return fallback;
+
+  try {
+    const result = await calculatePricing({
+      userId: options.userId || null,
+      cartItems: items.map((it) => ({
+        productId: String(it.productId),
+        variantId: it.variantId || null,
+        quantity: it.quantity,
+        baseUnitPrice: it.price,
+      })),
+      couponCode: options.couponCode || null,
+      zone: options.zone || null,
+      paymentMethod: options.paymentMethod || null,
+      mode: 'cart',
+    });
+
+    const totals = result?.totals;
+    if (!totals) return fallback;
+
+    return {
+      itemTotal: Number(totals.itemTotal) || itemTotal,
+      discount: Number(totals.discount) || 0,
+      deliveryFee: Number(totals.deliveryFee) || 0,
+      handlingCharge: Number(totals.handlingCharge) || 0,
+      tax: Number(totals.tax) || 0,
+      total: Number(totals.finalAmount) || itemTotal,
+    };
+  } catch (err) {
+    logger.warn('[cart] pricing engine failed, falling back to item sum', {
+      error: (err as Error)?.message,
+    });
+    return fallback;
+  }
 }
 
 function toObjectId(userId: string | undefined): mongoose.Types.ObjectId {
@@ -311,7 +350,7 @@ async function formatCartResponse(cart: { items: ICartItem[] }, _options: CartOp
   items = await hydrateCartItemImages(items);
   items = await hydrateCartItemStock(items);
 
-  return { items, ...computeTotals(items) };
+  return { items, ...(await computeTotals(items, _options)) };
 }
 
 /**
