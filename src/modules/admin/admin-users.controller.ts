@@ -42,8 +42,8 @@ export async function getCurrentUserProfile(req: Request, res: Response, next: N
 
 export async function sendCreateUserOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { email } = req.body as SendCreateUserOtpInput;
-    const data = await usersService.sendCreateUserOtp(email, req.user?.userId, req.user?.email);
+    const { email, name } = req.body as SendCreateUserOtpInput;
+    const data = await usersService.sendCreateUserOtp(email, req.user?.userId, req.user?.email, name);
     res.status(200).json(ResponseFormatter.success(data));
   } catch (err) {
     next(err);
@@ -80,7 +80,7 @@ export async function updateUser(req: Request, res: Response, next: NextFunction
 
 export async function deleteUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    await usersService.deleteUser(req.params.id);
+    await usersService.deleteUser(req.params.id, req.user?.email);
     res.json(ResponseFormatter.success(null, 'User deleted successfully'));
   } catch (err) {
     next(err);

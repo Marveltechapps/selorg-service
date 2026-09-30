@@ -1,13 +1,15 @@
 import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { RiderApplication } from '../rider/rider.models';
-import { PickerUser, PickerDocument, PickerActionLog, PickerNotification } from '../picker/picker.models';
-import { PickerOnboardingApplication, PickerPushToken } from '../picker/picker.rider.models';
+import { PickerUser, PickerDocument, PickerActionLog, PickerNotification, PickerAttendance } from '../picker/picker.models';
+import { PickerOnboardingApplication, PickerPushToken, PickerLocationPing } from '../picker/picker.rider.models';
+import { Order } from '../orders/order.model';
 import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { sendToTokens } from '../../services/fcm.service';
 import { getIO } from '../../services/realtime.service';
 import { ensurePublicIds } from '../../utils/publicUserId';
+import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 
 const SLA_HOURS = 48;
 
@@ -59,7 +61,7 @@ function toDirectoryShape(p: any) {
   const tab =
     statusStr === 'SUSPENDED' || statusStr === 'BLOCKED' ? 'Suspended'
     : statusStr === 'ACTIVE'
-      ? (isOnline ? 'On delivery' : 'Available')
+      ? (p.activeOrderId ? 'On delivery' : 'Available')
     : 'Offline'; // PENDING / INACTIVE / UNDER_REVIEW / REJECTED all map to Offline
 
   const rated = (p.onTimeDeliveries || 0) + (p.lateDeliveries || 0);
@@ -88,6 +90,8 @@ function toDirectoryShape(p: any) {
     ],
     status: { label: statusStr, tone },
     tab,
+    isOnline,
+    onlineSince: isOnline && p.onlineSince ? new Date(p.onlineSince).toISOString() : null,
   };
 }
 
@@ -110,19 +114,27 @@ function approvedAppToDirectoryShape(doc: any) {
     ],
     status: { label: 'ACTIVE', tone: 'green' },
     tab: 'Available',
+    isOnline: false,
+    onlineSince: null,
   };
 }
 
 /** GET /api/v1/admin/riders — Rider Directory (active workforce + approved applications) */
-export async function listRiders(_req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function listRiders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    // Active PickerUser riders
-    const pickerUsers = await PickerUser.find({ workforceRole: 'rider' }).sort({ createdAt: -1 }).limit(500).lean();
+    const scoped = await darkStoreStaffFilter(req, ['currentLocationId']);
+    const riderFilter: Record<string, unknown> = { workforceRole: 'rider', ...(scoped ?? {}) };
+    const pickerUsers = await PickerUser.find(riderFilter).sort({ createdAt: -1 }).limit(500).lean();
     await ensurePublicIds(PickerUser, pickerUsers, () => 'RDR');
     const pickerIds = new Set(pickerUsers.map((p: any) => String(p._id)));
 
     // Approved applications not yet promoted to PickerUser
-    const approvedApps = await RiderApplication.find({ status: 'approved' }).sort({ approvedAt: -1 }).lean() as any[];
+    const appFilter: Record<string, unknown> = { status: 'approved' };
+    if (scoped) {
+      const hub = (scoped.$or as Array<Record<string, unknown>> | undefined)?.find((clause) => clause.currentLocationId);
+      appFilter.hubKey = hub?.currentLocationId ?? { $in: [] };
+    }
+    const approvedApps = await RiderApplication.find(appFilter).sort({ approvedAt: -1 }).lean() as any[];
     await ensurePublicIds(RiderApplication, approvedApps, () => 'RDR');
     const appRows = approvedApps
       .filter((a: any) => !pickerIds.has(String(a._id))) // avoid duplicates
@@ -181,36 +193,51 @@ function pickerAppToApprovalShape(app: any, user: any, kycStatus?: string): Retu
   };
 }
 
+/** Rider onboarding uses vehicle/personal/hub. Picker onboarding uses profile/kyc/face. */
+export function isRiderOnboarding(app: { stepsAtSubmission?: Record<string, boolean> } | null | undefined, user?: { workforceRole?: string | null }): boolean {
+  if (user?.workforceRole === 'rider') return true;
+  const steps = app?.stepsAtSubmission || {};
+  const riderFlow = Boolean(steps.vehicle || steps.personal || steps.hub);
+  const pickerFlow = Boolean(steps.profile || steps.kyc || steps.face || steps.bank || steps.work);
+  return riderFlow && !pickerFlow;
+}
+
 /** GET /api/v1/admin/rider-applications — Rider Approval queue */
 export async function listRiderApplications(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    // Fetch rider-tagged PickerUser IDs first, then find their applications.
-    const riderUsers = await PickerUser.find({ workforceRole: 'rider' })
-      .select('_id name phone vehicleType vehicleRegistrationNumber currentLocationId')
-      .lean();
-    const riderUserIds = riderUsers.map((u: any) => u._id);
-    const userMap = new Map(riderUsers.map((u: any) => [String(u._id), u]));
-
-    const [legacyDocs, pickerApps, kycCounts] = await Promise.all([
+    const [legacyDocs, onboardingApps] = await Promise.all([
       RiderApplication.find().sort({ createdAt: -1 }).lean(),
-      riderUserIds.length
-        ? PickerOnboardingApplication.find({
-            pickerId: { $in: riderUserIds },
-            status: { $nin: ['cancelled'] },
-          }).sort({ createdAt: -1 }).lean()
-        : Promise.resolve([]),
-      // Compute KYC status per rider from their documents
-      riderUserIds.length
-        ? PickerDocument.aggregate([
-            { $match: { userId: { $in: riderUserIds }, supersededBy: null } },
-            { $group: {
-              _id: '$userId',
-              total: { $sum: 1 },
-              approved: { $sum: { $cond: [{ $eq: ['$status', 'approved'] }, 1, 0] } },
-            }},
-          ])
-        : Promise.resolve([]),
+      PickerOnboardingApplication.find({ status: { $nin: ['cancelled'] } }).sort({ createdAt: -1 }).lean(),
     ]);
+
+    const applicantIds = onboardingApps.map((app: any) => app.pickerId).filter(Boolean);
+    const users = applicantIds.length
+      ? await PickerUser.find({ _id: { $in: applicantIds } })
+          .select('_id name phone vehicleType vehicleRegistrationNumber currentLocationId workforceRole')
+          .lean()
+      : [];
+    const userMap = new Map(users.map((user: any) => [String(user._id), user]));
+    const pickerApps = onboardingApps.filter((app: any) => isRiderOnboarding(app, userMap.get(String(app.pickerId))));
+
+    const mistaggedIds = pickerApps
+      .map((app: any) => userMap.get(String(app.pickerId)))
+      .filter((user: any) => user && user.workforceRole !== 'rider')
+      .map((user: any) => user._id);
+    if (mistaggedIds.length > 0) {
+      await PickerUser.updateMany({ _id: { $in: mistaggedIds } }, { $set: { workforceRole: 'rider' } });
+    }
+
+    const riderUserIds = pickerApps.map((app: any) => app.pickerId).filter(Boolean);
+    const kycCounts = riderUserIds.length
+      ? await PickerDocument.aggregate([
+          { $match: { userId: { $in: riderUserIds }, supersededBy: null } },
+          { $group: {
+            _id: '$userId',
+            total: { $sum: 1 },
+            approved: { $sum: { $cond: [{ $eq: ['$status', 'approved'] }, 1, 0] } },
+          }},
+        ])
+      : [];
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const kycMap = new Map<string, string>((kycCounts as any[]).map((d: any) => [
@@ -233,13 +260,120 @@ export async function listRiderApplications(_req: Request, res: Response, next: 
   }
 }
 
+function addressLine(address?: { line1?: string; city?: string; pincode?: string } | null): string {
+  if (!address) return '—';
+  const parts = [address.line1, address.city, address.pincode].map((part) => String(part || '').trim()).filter(Boolean);
+  return parts.join(', ') || '—';
+}
+
+function minutesBetween(start?: Date | string | null, end?: Date | string | null): number {
+  if (!start) return 0;
+  const from = new Date(start).getTime();
+  const to = end ? new Date(end).getTime() : Date.now();
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return 0;
+  return Math.round((to - from) / 60000);
+}
+
+function inr(amount: unknown): string {
+  return `₹${Math.round(Number(amount) || 0).toLocaleString('en-IN')}`;
+}
+
+/** Online time, GPS trail, and order history for a rider account. */
+async function buildRiderDashboard(account: any) {
+  const riderId = account._id;
+  const [documents, orders, pings, sessions] = await Promise.all([
+    PickerDocument.find({ userId: riderId, supersededBy: null })
+      .select('_id type side url fileName status rejectionReason createdAt')
+      .sort({ createdAt: 1 })
+      .lean(),
+    Order.find({ $or: [{ pickerId: riderId }, { riderId: String(riderId) }] })
+      .select('orderNumber status riderStage customerName deliveryAddress totalBill createdAt acceptedAt pickedUpAt deliveredAt riderCancelledAt distanceKm')
+      .sort({ updatedAt: -1 })
+      .limit(40)
+      .lean(),
+    PickerLocationPing.find({ pickerId: riderId })
+      .select('latitude longitude accuracy speed recordedAt orderId')
+      .sort({ recordedAt: -1 })
+      .limit(30)
+      .lean(),
+    PickerAttendance.find({ userId: riderId })
+      .select('punchIn punchOut status totalWorkedMinutes ordersCompleted')
+      .sort({ punchIn: -1 })
+      .limit(20)
+      .lean(),
+  ]);
+
+  const tracking = (pings as any[]).map((ping) => ({
+    latitude: ping.latitude,
+    longitude: ping.longitude,
+    accuracy: ping.accuracy ?? null,
+    speed: ping.speed ?? null,
+    recordedAt: ping.recordedAt ? new Date(ping.recordedAt).toISOString() : null,
+    orderId: ping.orderId ? String(ping.orderId) : null,
+  }));
+
+  if (tracking.length === 0 && account.gpsLocation?.latitude != null && account.gpsLocation?.longitude != null) {
+    tracking.push({
+      latitude: account.gpsLocation.latitude,
+      longitude: account.gpsLocation.longitude,
+      accuracy: null,
+      speed: null,
+      recordedAt: account.gpsLocation.timestamp ? new Date(account.gpsLocation.timestamp).toISOString() : null,
+      orderId: account.activeOrderId ? String(account.activeOrderId) : null,
+    });
+  }
+
+  return {
+    ...toDirectoryShape(account),
+    faceImageUrl: account.faceImageUrl || null,
+    faceVerificationStatus: account.faceVerificationStatus || 'pending',
+    documents,
+    tracking,
+    orders: (orders as any[]).map((order) => ({
+      id: String(order._id),
+      orderNumber: order.orderNumber || String(order._id).slice(-6).toUpperCase(),
+      status: String(order.status || '—'),
+      riderStage: String(order.riderStage || '—'),
+      customerName: order.customerName || '—',
+      address: addressLine(order.deliveryAddress),
+      total: inr(order.totalBill),
+      distanceKm: order.distanceKm ?? null,
+      createdAt: order.createdAt ? new Date(order.createdAt).toISOString() : null,
+      acceptedAt: order.acceptedAt ? new Date(order.acceptedAt).toISOString() : null,
+      pickedUpAt: order.pickedUpAt ? new Date(order.pickedUpAt).toISOString() : null,
+      deliveredAt: order.deliveredAt ? new Date(order.deliveredAt).toISOString() : null,
+      cancelledAt: order.riderCancelledAt ? new Date(order.riderCancelledAt).toISOString() : null,
+    })),
+    sessions: (sessions as any[]).map((row) => ({
+      id: String(row._id),
+      punchIn: row.punchIn ? new Date(row.punchIn).toISOString() : null,
+      punchOut: row.punchOut ? new Date(row.punchOut).toISOString() : null,
+      status: String(row.status || 'present'),
+      minutes: row.totalWorkedMinutes || minutesBetween(row.punchIn, row.punchOut),
+      ordersCompleted: row.ordersCompleted || 0,
+    })),
+  };
+}
+
 /** GET /api/v1/admin/riders/:id */
 export async function getRiderById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) throw AppError.badRequest('Invalid rider id');
+
+    const account = await PickerUser.findOne({ _id: id, workforceRole: 'rider' })
+      .select('-sessionToken -locationOtp -locationOtpForLocationId -locationOtpExpiresAt -locationOtpAttempts')
+      .lean() as any;
+    if (account) {
+      await assertDarkStoreAccess(req, account.currentLocationId);
+      await ensurePublicIds(PickerUser, [account], () => 'RDR');
+      res.status(200).json(ResponseFormatter.success(await buildRiderDashboard(account)));
+      return;
+    }
+
     const doc = await RiderApplication.findById(id).lean();
     if (!doc) throw AppError.notFound('Rider application', id);
+    await assertDarkStoreAccess(req, (doc as { hubKey?: string }).hubKey);
     res.status(200).json(ResponseFormatter.success(toApprovalShape(doc)));
   } catch (error) {
     next(error);
@@ -266,6 +400,14 @@ export async function updateRiderStatus(req: Request, res: Response, next: NextF
     };
     const status = mapped[rawStatus] ?? (VALID.has(rawStatus) ? rawStatus : null);
     if (!status) throw AppError.badRequest('Invalid status value');
+
+    const pickerAccount = await PickerUser.findById(id).select('currentLocationId').lean() as { currentLocationId?: string } | null;
+    if (pickerAccount) {
+      await assertDarkStoreAccess(req, pickerAccount.currentLocationId);
+    } else {
+      const application = await RiderApplication.findById(id).select('hubKey').lean() as { hubKey?: string } | null;
+      if (application) await assertDarkStoreAccess(req, application.hubKey);
+    }
 
     const update: Record<string, unknown> = { status };
     if (body.note) update['notes'] = 1; // handled below via push
@@ -296,7 +438,7 @@ export async function updateRiderStatus(req: Request, res: Response, next: NextF
 
       // Approving the application activates the rider account
       if (status === 'approved' && pickerApp.pickerId) {
-        await PickerUser.findByIdAndUpdate(pickerApp.pickerId, { $set: { status: 'ACTIVE' } });
+        await PickerUser.findByIdAndUpdate(pickerApp.pickerId, { $set: { status: 'ACTIVE', workforceRole: 'rider' } });
       }
 
       const [user, kycStatus] = await Promise.all([

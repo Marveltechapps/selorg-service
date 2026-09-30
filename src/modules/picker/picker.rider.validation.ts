@@ -289,13 +289,15 @@ export const proofPhotoSchema = z.object({
 
 export const completeOrderSchema = z
   .object({
-    otp: otpCode,
+    otp: otpCode.optional(),
     photoId: objectId.optional(),
     /**
      * Transitional: the shipped app sends `photo: true` instead of a `photoId`.
      * Accepted for one release and recorded as "no verifiable proof".
      */
     photo: flexibleBoolean.optional(),
+    /** Package left at the door. Cash is not collected. */
+    noContactDelivery: flexibleBoolean.optional(),
     codCollected: z.coerce.number().min(0).optional(),
     location: locationPoint,
   })
@@ -436,6 +438,16 @@ export const recordDepositSchema = z.object({
   method: z.enum(DEPOSIT_METHODS),
   hubId: z.string().trim().max(50).optional(),
   note: z.string().trim().max(200).optional(),
+});
+
+export const completeFloatDepositSchema = z.object({
+  orderId: z.string().trim().min(1),
+  txnId: z.string().trim().min(1),
+  response: z.unknown(),
+});
+
+export const floatDepositStatusQuerySchema = z.object({
+  orderId: z.string().trim().min(1),
 });
 
 // ─── Settings, config, support (APIs 49–58) ───────────────────────────────────

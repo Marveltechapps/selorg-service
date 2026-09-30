@@ -93,6 +93,9 @@ router.post('/wallet/deposit', ...active, validate(v.recordDepositSchema), ctrl.
 // ─── Floating cash ────────────────────────────────────────────────────────────
 router.get('/cash/summary', ...active, ctrl.getCashSummary);
 router.get('/cash/transactions', ...active, validate(v.cashTransactionsQuerySchema, 'query'), ctrl.listCashTransactions);
+router.post('/cash/deposits/session', ...active, validate(v.recordDepositSchema), ctrl.startCashDepositSession);
+router.post('/cash/deposits/complete', ...active, validate(v.completeFloatDepositSchema), ctrl.completeCashDeposit);
+router.get('/cash/deposits/status', ...active, validate(v.floatDepositStatusQuerySchema, 'query'), ctrl.getCashDepositStatus);
 router.post('/cash/deposits', ...active, validate(v.recordDepositSchema), ctrl.recordCashDeposit);
 
 // ─── Documents ────────────────────────────────────────────────────────────────

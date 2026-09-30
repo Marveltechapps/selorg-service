@@ -4,14 +4,14 @@ import { AppError } from '../../utils/AppError';
 import { eventBus } from '../../events/eventBus';
 import { EVENT_TYPES } from '../../events/eventTypes';
 import { sendWebPush } from '../../services/webpush.service';
-import { Order, IOrder, OrderRiderStage } from './order.model';
+import { Order, IOrder } from './order.model';
 import { Product } from '../products/products.model';
 import { StoreInventory, WarehouseInventory } from '../products/store-inventory.model';
-import { HHDOrder, HHDItem, HHDAssignOrder, HHDUser, HHDInventory } from '../hhd/hhd.models';
+import { HHDOrder, HHDItem, HHDAssignOrder, HHDUser, HHDInventory, HHDRack } from '../hhd/hhd.models';
 import { ORDER_STATUS, ORDER_PRIORITY, ZONE, ITEM_STATUS } from '../hhd/hhd.constants';
 import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { PickerLocationPing } from '../picker/picker.rider.models';
-import { notifyRiderAssigned, broadcastOfferToHub } from '../../services/riderAssignment.notifier';
+import { notifyRiderAssigned, broadcastOfferToHub, listOnlineRiderIds } from '../../services/riderAssignment.notifier';
 import { Notification, PushToken } from '../notifications/notifications.model';
 import { NotificationHistory } from '../admin/notification-campaign.model';
 import { emitOpsUpdate } from '../../services/realtime.service';
@@ -26,7 +26,6 @@ const OFFER_TTL_MS = Math.max(
   Number(process.env.RIDER_OFFER_TTL_SECONDS || 60) * 1000,
 );
 
-const HANDED_OVER_STAGES: OrderRiderStage[] = ['offered', 'accepted', 'at_store', 'picked_up', 'delivered'];
 const PICKING_HHD_STATUSES = new Set<string>([
   ORDER_STATUS.RECEIVED,
   ORDER_STATUS.BAG_SCANNED,
@@ -96,6 +95,17 @@ export async function assertCustomerOrderPickable(hhdOrderId: string): Promise<I
 export async function isCustomerOrderCancelled(hhdOrderId: string): Promise<boolean> {
   const order = await findCustomerOrderByHhdOrderId(hhdOrderId);
   return !order || order.status === 'cancelled';
+}
+
+export async function findCancelledOrderNumbers(orderNumbers: string[]): Promise<Set<string>> {
+  if (!orderNumbers.length) return new Set();
+  const blocked = await Order.find({
+    orderNumber: { $in: orderNumbers },
+    status: 'cancelled',
+  })
+    .select('orderNumber')
+    .lean();
+  return new Set(blocked.map((o) => String(o.orderNumber)));
 }
 
 function parseBagQr(qrCode: string): { bagId: string; litres: number; size: string; sizeLabel: string } | null {
@@ -312,15 +322,9 @@ async function createHhdPickTicket(order: IOrder): Promise<void> {
   if (existing) return;
 
   const items = (order.items || []) as Array<Record<string, unknown>>;
-  const productIds = items
-    .map((it) => String(it.productId || ''))
-    .filter((id) => mongoose.isValidObjectId(id));
-  const products = productIds.length
-    ? await Product.find({ _id: { $in: productIds } }).select('_id sku name').lean()
-    : [];
-  const skuById = new Map(products.map((p) => [String(p._id), String((p as { sku?: string }).sku || '')]));
-
-  const unitCount = items.reduce((sum, it) => sum + Math.max(1, Number(it.quantity) || 1), 0) || 1;
+  const { catalogLinesForOrderItems } = await import('../hhd/hhd.catalog');
+  const lines = items.length ? await catalogLinesForOrderItems(items) : [];
+  const unitCount = lines.reduce((sum, line) => sum + line.quantity, 0) || 1;
 
   try {
     await HHDOrder.create({
@@ -342,24 +346,12 @@ async function createHhdPickTicket(order: IOrder): Promise<void> {
     return;
   }
 
-  if (items.length > 0) {
-    await HHDItem.insertMany(
-      items.map((item) => {
-        const productId = String(item.productId || '');
-        const sku = skuById.get(productId);
-        return {
-          orderId,
-          itemCode: sku || productId || String(item.productName || 'ITEM'),
-          name: String(item.productName || 'Item'),
-          quantity: Math.max(1, Number(item.quantity) || 1),
-          scannedQuantity: 0,
-          status: ITEM_STATUS.PENDING,
-          mrp: item.price != null ? Number(item.price) : undefined,
-          packSize: String(item.variantSize || ''),
-        };
-      }),
-    );
+  if (lines.length > 0) {
+    await HHDItem.insertMany(lines.map((line) => ({ ...line, orderId })));
   }
+
+  const { assignOpenTicketsToShiftPickers } = await import('../hhd/hhd.shift-assign');
+  await assignOpenTicketsToShiftPickers();
 }
 
 async function confirmAndTagOrder(orderId: string): Promise<IOrder | null> {
@@ -399,38 +391,15 @@ async function confirmAndTagOrder(orderId: string): Promise<IOrder | null> {
 }
 
 async function tryAutoAssignRiderForOrder(order: IOrder): Promise<void> {
-  const hubKey = order.offerHubKey || DEFAULT_HUB_KEY;
-  const { resolveWarehouseKey } = await import('../picker/picker.hub');
-
-  // Find online active riders at this hub.
-  const baseQuery: Record<string, unknown> = {
-    status: 'ACTIVE',
-    isOnline: true,
-    $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
-  };
-
-  // `homeStoreId` is a PREFERENCE, not a requirement. It was previously ANDed
-  // into this query, which matched zero riders whenever the field was unset —
-  // and it is unset on every rider in practice — so no order was ever offered.
-  // Hub membership is decided below by `currentLocationId`, which riders
-  // actually populate.
-  const candidates = (await PickerUser.find(baseQuery)
-    .select('_id currentLocationId homeStoreId')
-    .lean()) as Array<{ _id: mongoose.Types.ObjectId; currentLocationId?: unknown; homeStoreId?: unknown }>;
-
-  // Filter to riders who are at this hub.
-  const matched: mongoose.Types.ObjectId[] = [];
-  for (const rider of candidates) {
-    const raw = rider.currentLocationId ? String(rider.currentLocationId) : '';
-    if (!raw || raw === hubKey) {
-      matched.push(rider._id as mongoose.Types.ObjectId);
-      continue;
-    }
-    const resolved = await resolveWarehouseKey(raw, { fallbackToDefault: false });
-    if (resolved === hubKey) {
-      matched.push(rider._id as mongoose.Types.ObjectId);
-    }
+  if (order.pickerId) return;
+  if (order.riderStage && ['accepted', 'at_store', 'picked_up', 'delivered'].includes(order.riderStage)) {
+    return;
   }
+  const hubKey = order.offerHubKey || DEFAULT_HUB_KEY;
+
+  // Every online rider can accept. Hub-key matching used to drop them all when
+  // the rider's store id and the order's hub key were different strings.
+  const matched = await listOnlineRiderIds();
 
   // Mark the order offered even when nobody is online right now. Returning
   // early used to leave `riderStage: null`, which fails `availableOrdersFilter`
@@ -460,7 +429,7 @@ async function tryAutoAssignRiderForOrder(order: IOrder): Promise<void> {
   const itemCount = Array.isArray(order.items) ? order.items.length : 0;
   // Socket reaches awake apps instantly; the FCM multicast is what reaches the
   // ones that are backgrounded, killed, or in Doze.
-  const result = await broadcastOfferToHub(hubKey, matched.map(String), String(order._id), {
+  const result = await broadcastOfferToHub(hubKey, matched, String(order._id), {
     orderNum: order.orderNumber,
     pickup: hubKey,
     deliver: deliverLabel,
@@ -519,14 +488,19 @@ export async function runPostOrderIntegrations(
       notifyCustomerOrderLifecycle(confirmed, 'confirmed', { actor: 'system' }),
     );
 
-    // Push the order to an available rider at this hub.
-    fireAndForget('auto-assign-rider', () => tryAutoAssignRiderForOrder(confirmed));
   } catch (err) {
     logger.error('[fulfillment] runPostOrderIntegrations failed', {
       orderId,
       error: (err as Error)?.message,
     });
   }
+}
+
+/** Rider sees the order once a picker has accepted it. The rack is sent later, after the bag is placed. */
+export async function offerOrderWhenPickerAccepts(hhdOrderId: string): Promise<void> {
+  const order = await findCustomerOrderByHhdOrderId(hhdOrderId);
+  if (!order || order.status === 'cancelled') return;
+  await tryAutoAssignRiderForOrder(order);
 }
 
 export async function markCustomerPicking(hhdOrderId: string): Promise<void> {
@@ -577,6 +551,55 @@ export async function onHhdStatusChanged(hhdOrderId: string, hhdStatus: string):
   }
 }
 
+/** Free only the rack this order was placed on, once the rider collects the bag. */
+export async function releaseDispatchRack(order: {
+  orderNumber?: string | null;
+  dispatchBay?: string | null;
+}): Promise<void> {
+  const orderNumber = String(order.orderNumber || '').trim();
+  const bay = String(order.dispatchBay || '').trim();
+  const or: Record<string, unknown>[] = [];
+  if (orderNumber) or.push({ currentOrderId: orderNumber });
+  if (bay) or.push({ rackCode: bay });
+  if (!or.length) return;
+  await HHDRack.updateMany(
+    { $or: or },
+    {
+      $set: { isAvailable: true, riderName: null, riderId: null, assignedAt: null },
+      $unset: { currentOrderId: 1 },
+    },
+  );
+}
+
+/** True while the bag is still waiting on the rack for the rider. */
+export async function rackSlotHeldForRider(orderId: string): Promise<boolean> {
+  const customer = await findCustomerOrderByHhdOrderId(orderId);
+  if (!customer) return false;
+  const stage = String(customer.riderStage || '');
+  return stage !== 'picked_up' && stage !== 'delivered' && stage !== 'cancelled';
+}
+
+/** Empty racks whose orders have already left with a rider. */
+export async function releaseCollectedDispatchRacks(): Promise<void> {
+  const occupied = await HHDRack.find({ isAvailable: false })
+    .select('currentOrderId rackCode')
+    .lean();
+  if (!occupied.length) return;
+  const orderIds = [...new Set(occupied.map((rack) => String(rack.currentOrderId || '').trim()).filter(Boolean))];
+  const rackCodes = [...new Set(occupied.map((rack) => String(rack.rackCode || '').trim()).filter(Boolean))];
+  const match: Record<string, unknown>[] = [];
+  if (orderIds.length) match.push({ orderNumber: { $in: orderIds } });
+  if (rackCodes.length) match.push({ dispatchBay: { $in: rackCodes } });
+  if (!match.length) return;
+  const collected = await Order.find({
+    riderStage: { $in: ['picked_up', 'delivered'] },
+    $or: match,
+  })
+    .select('orderNumber dispatchBay')
+    .lean();
+  await Promise.all(collected.map((order) => releaseDispatchRack(order)));
+}
+
 export async function completeHandover(input: {
   hhdOrderId: string;
   scannedBy: string;
@@ -600,7 +623,11 @@ export async function completeHandover(input: {
     orderId: input.hhdOrderId,
     handedOver: true,
   }).lean();
-  if (existingHandover || (customer.riderStage && HANDED_OVER_STAGES.includes(customer.riderStage))) {
+  // `offered` is set when the order is confirmed, before the bag is racked.
+  // Only a finished rack scan, or a rider who already left with the bag, blocks another scan.
+  const riderHasBag =
+    customer.riderStage === 'picked_up' || customer.riderStage === 'delivered';
+  if (existingHandover || riderHasBag) {
     throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
   }
 
@@ -617,17 +644,23 @@ export async function completeHandover(input: {
   const dispatchBay =
     String(input.dispatchBay || input.rackCode || customer.dispatchBay || '').trim() || null;
 
+  const keepAssignedRider =
+    customer.riderStage === 'accepted' || customer.riderStage === 'at_store';
   const claimed = await Order.findOneAndUpdate(
     {
       _id: customer._id,
       status: { $in: ['confirmed', 'getting-packed'] },
-      $or: [{ riderStage: null }, { riderStage: { $exists: false } }],
+      $or: [
+        { riderStage: null },
+        { riderStage: { $exists: false } },
+        { riderStage: { $in: ['offered', 'accepted', 'at_store', 'cancelled'] } },
+      ],
     },
     {
       $set: {
         status: 'getting-packed',
-        riderStage: 'offered',
-        pickerId: null,
+        riderStage: keepAssignedRider ? customer.riderStage : 'offered',
+        ...(keepAssignedRider ? {} : { pickerId: null }),
         bagCode,
         ...(dispatchBay ? { dispatchBay } : {}),
         offerHubKey: input.hub || customer.offerHubKey || DEFAULT_HUB_KEY,

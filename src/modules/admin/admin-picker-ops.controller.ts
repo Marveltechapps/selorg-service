@@ -5,13 +5,18 @@ import {
   PickerUser,
   PickerAttendance,
   PickerWithdrawalRequest,
+  PickerShift,
   PickerShiftAssignment,
   PickerDocument,
   PickerActionLog,
 } from '../picker/picker.models';
+import { hubDateKey, timeRangeDisplay } from '../picker/picker.format';
 import { DashboardLoginUser } from './admin-login.model';
 import { formatInr, loadPickerPayPolicy, otPayForMinutes } from '../picker/picker.pay';
 import { ensurePublicIds, workforcePublicPrefix } from '../../utils/publicUserId';
+import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
+import { PickerOnboardingApplication } from '../picker/picker.rider.models';
+import { isRiderOnboarding } from './rider-master-data.controller';
 
 function logAdminAction(pickerId: string, action: string, details: Record<string, unknown>, req: Request) {
   const adminId = (req as any).admin?._id || (req as any).user?._id;
@@ -97,6 +102,83 @@ function toPickerShape(p: any) {
   };
 }
 
+function todaysRosterShift(selectedShifts: unknown, today: string): { name?: string; time?: string } | null {
+  if (!Array.isArray(selectedShifts)) return null;
+  const list = selectedShifts.filter((shift) => shift && typeof shift === 'object') as Array<{ name?: string; time?: string; date?: string }>;
+  return list.find((shift) => shift.date === today) ?? list.find((shift) => !shift.date) ?? null;
+}
+
+/** Shift window for pickers who are picking, plus the online clock start for every record. */
+async function shapePickers(pickers: any[]) {
+  const shaped = pickers.map(toPickerShape);
+  if (pickers.length === 0) return shaped;
+
+  const userIds = pickers.map((p) => p._id).filter(Boolean);
+  const shiftIdSet = new Set<string>();
+  for (const picker of pickers) {
+    if (picker.activeShiftId && mongoose.isValidObjectId(String(picker.activeShiftId))) {
+      shiftIdSet.add(String(picker.activeShiftId));
+    }
+  }
+
+  const openAttendance = userIds.length
+    ? await PickerAttendance.find({ userId: { $in: userIds }, punchOut: null })
+        .select('userId punchIn shiftId')
+        .lean()
+    : [];
+
+  for (const row of openAttendance as any[]) {
+    if (row.shiftId && mongoose.isValidObjectId(String(row.shiftId))) {
+      shiftIdSet.add(String(row.shiftId));
+    }
+  }
+
+  const shifts = shiftIdSet.size
+    ? await PickerShift.find({ _id: { $in: [...shiftIdSet] } }).select('name startTime endTime time').lean()
+    : [];
+  const shiftById = new Map((shifts as any[]).map((shift) => [String(shift._id), shift]));
+  const attendanceByUser = new Map((openAttendance as any[]).map((row) => [String(row.userId), row]));
+  const today = hubDateKey();
+
+  return shaped.map((row, index) => {
+    const picker = pickers[index];
+    const attendance = attendanceByUser.get(String(picker._id));
+    const isOnline = Boolean(picker.isOnline);
+    const onlineSinceDate = picker.onlineSince
+      ? new Date(picker.onlineSince)
+      : (isOnline && attendance?.punchIn ? new Date(attendance.punchIn) : null);
+
+    let shiftName = '';
+    let shiftTime = '';
+    if (isOnline) {
+      const active = picker.activeShiftId ? shiftById.get(String(picker.activeShiftId)) : undefined;
+      const fromAttendance = attendance?.shiftId ? shiftById.get(String(attendance.shiftId)) : undefined;
+      const shiftDoc = active || fromAttendance;
+      if (shiftDoc) {
+        shiftName = shiftDoc.name || '';
+        shiftTime = timeRangeDisplay(shiftDoc.startTime, shiftDoc.endTime, shiftDoc.time) || '';
+      }
+      if (!shiftTime) {
+        const rostered = todaysRosterShift(picker.selectedShifts, today);
+        if (rostered) {
+          shiftName = shiftName || rostered.name || '';
+          shiftTime = rostered.time || '';
+        }
+      }
+    }
+
+    return {
+      ...row,
+      isOnline,
+      onlineSince: isOnline && onlineSinceDate && !Number.isNaN(onlineSinceDate.getTime())
+        ? onlineSinceDate.toISOString()
+        : null,
+      shiftName,
+      shiftTime,
+    };
+  });
+}
+
 // ─── Picker Approvals & Profiles ─────────────────────────────────────────────
 
 export async function listPickerApprovals(_req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -105,7 +187,26 @@ export async function listPickerApprovals(_req: Request, res: Response, next: Ne
       .sort({ createdAt: -1 })
       .limit(200)
       .lean();
-    const data = pickers.map(toApprovalShape);
+    const pickerIds = pickers.map((picker: any) => picker._id);
+    const applications = pickerIds.length
+      ? await PickerOnboardingApplication.find({ pickerId: { $in: pickerIds } })
+          .select('pickerId stepsAtSubmission')
+          .lean()
+      : [];
+    const applicationByUser = new Map(applications.map((app: any) => [String(app.pickerId), app]));
+    const riderAccountIds: unknown[] = [];
+    const pickerApplications = pickers.filter((picker: any) => {
+      const application = applicationByUser.get(String(picker._id));
+      if (application && isRiderOnboarding(application, picker)) {
+        riderAccountIds.push(picker._id);
+        return false;
+      }
+      return true;
+    });
+    if (riderAccountIds.length > 0) {
+      await PickerUser.updateMany({ _id: { $in: riderAccountIds } }, { $set: { workforceRole: 'rider' } });
+    }
+    const data = pickerApplications.map(toApprovalShape);
     res.status(200).json({ success: true, data, total: data.length });
   } catch (error) {
     next(error);
@@ -220,19 +321,21 @@ export async function getPickerById(req: Request, res: Response, next: NextFunct
     const picker = await PickerUser.findById(req.params.id)
       .select('-sessionToken -locationOtp -locationOtpForLocationId -locationOtpExpiresAt -locationOtpAttempts')
       .lean() as any;
-    if (!picker) {
+    if (!picker || picker.workforceRole === 'rider') {
       res.status(404).json({ success: false, message: 'Picker not found' });
       return;
     }
+    await assertDarkStoreAccess(req, picker.currentLocationId);
     await ensurePublicIds(PickerUser, [picker], (p) => workforcePublicPrefix(p.workforceRole));
     const documents = await PickerDocument.find({ userId: picker._id, supersededBy: null })
       .select('_id type side url fileName status rejectionReason createdAt')
       .sort({ createdAt: 1 })
       .lean();
+    const [shaped] = await shapePickers([picker]);
     res.status(200).json({
       success: true,
       data: {
-        ...toPickerShape(picker),
+        ...shaped,
         faceImageUrl: picker.faceImageUrl || null,
         faceVerificationStatus: picker.faceVerificationStatus || 'pending',
         documents,
@@ -275,6 +378,12 @@ export async function updatePickerStatus(req: Request, res: Response, next: Next
       return;
     }
     const status = rawStatus.toUpperCase().replace(/\s+/g, '_');
+    const existing = await PickerUser.findById(req.params.id).select('currentLocationId').lean() as { currentLocationId?: string } | null;
+    if (!existing) {
+      res.status(404).json({ success: false, message: 'Picker not found' });
+      return;
+    }
+    await assertDarkStoreAccess(req, existing.currentLocationId);
     const { note } = req.body;
     const update: Record<string, unknown> = { status };
     if (status === 'SUSPENDED' && note) update.rejectedReason = note;
@@ -406,7 +515,10 @@ export async function listPickers(req: Request, res: Response, next: NextFunctio
     const { status, role, limit = '100', page = '1' } = req.query as Record<string, string>;
     const filter: Record<string, unknown> = {};
     if (status) filter.status = status;
-    if (role) filter.workforceRole = role;
+    // Picker directory is picker accounts only. Callers that need riders pass ?role=rider.
+    filter.workforceRole = role === 'rider' || role === 'picker' ? role : { $ne: 'rider' };
+    const scoped = await darkStoreStaffFilter(req, ['currentLocationId']);
+    if (scoped) Object.assign(filter, scoped);
     const skip = (parseInt(page, 10) - 1) * parseInt(limit, 10);
     const [pickers, total] = await Promise.all([
       PickerUser.find(filter)
@@ -418,7 +530,7 @@ export async function listPickers(req: Request, res: Response, next: NextFunctio
       PickerUser.countDocuments(filter),
     ]);
     await ensurePublicIds(PickerUser, pickers, (p) => workforcePublicPrefix((p as { workforceRole?: string }).workforceRole));
-    const data = pickers.map(toPickerShape);
+    const data = await shapePickers(pickers);
     res.status(200).json({ success: true, data, total, page: parseInt(page, 10), limit: parseInt(limit, 10) });
   } catch (error) {
     next(error);

@@ -1,14 +1,15 @@
 import { Request, Response, NextFunction } from 'express';
+import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { eventBus } from '../../events/eventBus';
 import { EVENT_TYPES } from '../../events/eventTypes';
 import {
   HHDRack,
-  HHDOrder,
   HHDCompletedOrder,
   HHDPhoto,
   HHDAssignOrder,
+  ensurePerStoreRackSlots,
 } from './hhd.models';
 import { ORDER_STATUS } from './hhd.constants';
 import { deriveZoneFromRackIdentifier, formatRackSlot } from './hhd.mappers';
@@ -17,36 +18,92 @@ import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
+import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
+import { StagingRack, DarkStore } from '../store/dark-store.model';
 
-interface ParsedRackQR {
+interface ParsedSlotScan {
+  kind: 'slot';
   rackIdentifier: string;
   slotNumber: number;
   riderName: string;
   rackCode: string;
 }
 
-function parseRackQR(qrCode: string): ParsedRackQR {
-  const trimmed = qrCode.trim();
-  const fullPattern = /^Rack-([A-Z0-9]+)-Slot(\d+)\s*\(([^)]+)\)$/i;
-  const match = trimmed.match(fullPattern);
-  if (!match) {
-    throw new AppError(
-      'Invalid rack QR code format. Expected format: Rack-{identifier}-Slot{number} ({rider name}). Example: Rack-D1-Slot3 (John Doe)',
-      400,
-      'INVALID_RACK_QR',
-    );
+interface ParsedRackBarcode {
+  kind: 'barcode';
+  storeCode: string;
+  rackIdentifier: string;
+  barcodeValue: string;
+}
+
+type ParsedRackScan = ParsedSlotScan | ParsedRackBarcode;
+
+function slotScan(identifier: string, slotRaw: string, riderName: string): ParsedSlotScan {
+  const rackIdentifier = identifier.toUpperCase();
+  const slotNumber = parseInt(slotRaw, 10);
+  if (!Number.isFinite(slotNumber) || slotNumber < 1) {
+    throw new AppError('Invalid slot number in rack barcode', 400, 'INVALID_RACK_QR');
   }
-  const rackIdentifier = match[1].toUpperCase();
-  const slotNumber = parseInt(match[2], 10);
-  const riderName = match[3].trim();
-  if (isNaN(slotNumber) || slotNumber < 1) {
-    throw new AppError('Invalid slot number in QR code', 400, 'INVALID_RACK_QR');
+  return {
+    kind: 'slot',
+    rackIdentifier,
+    slotNumber,
+    riderName: riderName.trim(),
+    rackCode: `Rack-${rackIdentifier}-Slot${slotNumber}`,
+  };
+}
+
+/**
+ * Accepts a CODE128 rack barcode or a typed rack code.
+ * Slot barcode: RA1-S1 (spaces optional; also Rack-A1-Slot3)
+ * Rack barcode: RACK-{store code}-{identifier}, store codes may contain hyphens
+ * Legacy QR (rider in parentheses) is still accepted.
+ */
+function parseRackScan(raw: string): ParsedRackScan {
+  const trimmed = raw.trim();
+  const withRider = trimmed.match(/^Rack-([A-Z0-9]+)-Slot(\d+)\s*\(([^)]+)\)$/i);
+  if (withRider) {
+    return slotScan(withRider[1], withRider[2], withRider[3]);
   }
-  if (!riderName) {
-    throw new AppError('Rider name is required in QR code format', 400, 'INVALID_RACK_QR');
+  const slot = trimmed.match(/^Rack-([A-Z0-9]+)-Slot(\d+)$/i);
+  if (slot) {
+    return slotScan(slot[1], slot[2], '');
   }
-  const rackCode = `Rack-${rackIdentifier}-Slot${slotNumber}`;
-  return { rackIdentifier, slotNumber, riderName, rackCode };
+  const display = trimmed.match(/^R([A-Z0-9]+)\s*-\s*S(\d+)$/i);
+  if (display) {
+    return slotScan(display[1], display[2], '');
+  }
+  const barcode = trimmed.toUpperCase().match(/^RACK-(.+)-([A-Z0-9]+)$/);
+  if (barcode) {
+    const storeCode = barcode[1].toUpperCase();
+    const rackIdentifier = barcode[2].toUpperCase();
+    return {
+      kind: 'barcode',
+      storeCode,
+      rackIdentifier,
+      barcodeValue: `RACK-${storeCode}-${rackIdentifier}`,
+    };
+  }
+  throw new AppError(
+    'Invalid rack barcode. Scan the rack barcode or enter the rack code (RA1-S1).',
+    400,
+    'INVALID_RACK_QR',
+  );
+}
+
+function storeRackCode(storeCode: string, rackIdentifier: string, slotNumber: number): string {
+  return `Rack-${storeCode}-${rackIdentifier}-Slot${slotNumber}`;
+}
+
+async function storeCodeForHub(hub: string): Promise<string> {
+  const raw = hub.trim();
+  if (!raw) return '';
+  const clauses: Record<string, unknown>[] = [{ code: raw }, { code: raw.toUpperCase() }];
+  if (mongoose.isValidObjectId(raw)) {
+    clauses.push({ _id: raw }, { warehouseId: new mongoose.Types.ObjectId(raw) });
+  }
+  const store = await DarkStore.findOne({ $or: clauses }).select('code').lean();
+  return store ? String(store.code || '').toUpperCase() : '';
 }
 
 function serializeRack(rack: {
@@ -77,6 +134,7 @@ function serializeRack(rack: {
 /**
  * POST /racks/scan
  * Body: { qrCode, orderId, riderId?, pickTime? }
+ * qrCode is the rack barcode value (Rack-A1-Slot3 or RACK-STORE-A1).
  */
 export async function scanRack(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -102,19 +160,95 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
       'racks.scan',
       idempotencyKey,
       async () => {
-        const { rackIdentifier, slotNumber, riderName, rackCode: parsedRackCode } =
-          parseRackQR(qrCode);
+        const parsed = parseRackScan(qrCode);
 
-        const order = await HHDOrder.findOne({ orderId });
-        if (!order) {
+        const found = await findHhdOrderByRef(orderId);
+        if (!found) {
           throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
         }
-        if (!order.userId || String(order.userId) !== String(userId)) {
+        if (!found.userId || String(found.userId) !== String(userId)) {
           throw new AppError('Order belongs to another operator', 403, 'ACCESS_DENIED');
+        }
+        const order = await alignHhdOrderId(found);
+        const ticketId = String(order.orderId);
+        await ensurePerStoreRackSlots();
+
+        let rackIdentifier: string;
+        let slotNumber: number;
+        let parsedRackCode: string;
+        let riderName: string;
+        let storeCode: string;
+        let stagingBarcode: string;
+
+        if (parsed.kind === 'slot') {
+          storeCode = await storeCodeForHub(String(order.hubKey || ''));
+          if (!storeCode) {
+            throw new AppError(
+              'Scan the rack barcode printed for this dark store.',
+              400,
+              'INVALID_RACK_QR',
+            );
+          }
+          const staging = await StagingRack.findOne({
+            darkStoreCode: { $regex: `^${storeCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
+            rackIdentifier: parsed.rackIdentifier,
+            status: 'active',
+          }).lean();
+          if (!staging) {
+            throw new AppError(
+              `Rack ${parsed.rackIdentifier} is not set up at this dark store.`,
+              404,
+              'INVALID_RACK_QR',
+            );
+          }
+          rackIdentifier = String(staging.rackIdentifier).toUpperCase();
+          slotNumber = parsed.slotNumber;
+          stagingBarcode = String(staging.barcode || '').toUpperCase();
+          parsedRackCode = storeRackCode(storeCode, rackIdentifier, slotNumber);
+          riderName = parsed.riderName;
+        } else {
+          const staging = await StagingRack.findOne({
+            barcode: parsed.barcodeValue,
+            status: 'active',
+          }).lean();
+          if (!staging) {
+            throw new AppError(
+              `Rack barcode ${parsed.barcodeValue} was not found`,
+              404,
+              'INVALID_RACK_QR',
+            );
+          }
+          storeCode = String(staging.darkStoreCode || '').toUpperCase();
+          rackIdentifier = String(staging.rackIdentifier).toUpperCase();
+          stagingBarcode = String(staging.barcode || parsed.barcodeValue).toUpperCase();
+          const bagSlots = Math.max(1, Number(staging.bagSlots) || 1);
+          const rows = await HHDRack.find({ storeCode, rackIdentifier })
+            .select('slotNumber isAvailable currentOrderId')
+            .lean();
+          let chosen = 0;
+          for (let n = 1; n <= bagSlots; n += 1) {
+            const row = rows.find((r) => r.slotNumber === n);
+            if (!row || row.isAvailable) {
+              chosen = n;
+              break;
+            }
+          }
+          slotNumber = chosen || 1;
+          parsedRackCode = storeRackCode(storeCode, rackIdentifier, slotNumber);
+          riderName = '';
+        }
+
+        if (!storeCode) {
+          throw new AppError('This rack is not linked to a dark store.', 409, 'INVALID_RACK_QR');
+        }
+
+        if (!riderName) {
+          riderName =
+            String(order.riderName || order.targetRiderName || '').trim() || 'Packing';
         }
 
         if (order.bagId) {
-          const photo = await HHDPhoto.findOne({ orderId, bagId: order.bagId });
+          const photo = await HHDPhoto.findOne({ orderId: ticketId, bagId: order.bagId });
           if (photo && !photo.verified) {
             throw new AppError(
               'Proof photo must be verified before handover',
@@ -124,40 +258,33 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
           }
         }
 
-        let rack = await HHDRack.findOne({ rackIdentifier, slotNumber });
+        let rack = await HHDRack.findOne({ storeCode, rackIdentifier, slotNumber });
         if (!rack) {
           const zone = deriveZoneFromRackIdentifier(rackIdentifier);
           rack = await HHDRack.create({
             rackCode: parsedRackCode,
+            storeCode,
+            barcode: stagingBarcode,
             rackIdentifier,
             slotNumber,
-            location: `${rackIdentifier}-Slot${slotNumber}`,
+            location: `${storeCode}-${rackIdentifier}-Slot${slotNumber}`,
             zone,
             isAvailable: true,
           });
         }
 
-        if (!rack.isAvailable && rack.currentOrderId && rack.currentOrderId !== orderId) {
-          const occupying = await HHDOrder.findOne({ orderId: rack.currentOrderId })
-            .select('status')
-            .lean();
-          const occupyingDone =
-            !occupying ||
-            occupying.status === ORDER_STATUS.COMPLETED ||
-            occupying.status === ORDER_STATUS.HANDED_OFF ||
-            occupying.status === ORDER_STATUS.RACK_ASSIGNED;
-          if (occupyingDone) {
-            // Previous bag already handed off / completed — free the slot for the next order
-            rack.isAvailable = true;
-            rack.currentOrderId = undefined;
-            await rack.save();
-          } else {
+        if (!rack.isAvailable && rack.currentOrderId && rack.currentOrderId !== ticketId) {
+          const held = await fulfillment.rackSlotHeldForRider(String(rack.currentOrderId));
+          if (held) {
             throw new AppError(
               `Rack ${parsedRackCode} is not available. Currently assigned to order ${rack.currentOrderId}`,
               409,
               'RACK_OCCUPIED',
             );
           }
+          rack.isAvailable = true;
+          rack.currentOrderId = undefined;
+          await rack.save();
         }
 
         const completedAt = new Date();
@@ -192,8 +319,10 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
           assertOrderTransition(order.status, ORDER_STATUS.COMPLETED);
         }
 
+        rack.storeCode = storeCode;
+        rack.barcode = stagingBarcode || rack.barcode;
         rack.isAvailable = false;
-        rack.currentOrderId = orderId;
+        rack.currentOrderId = ticketId;
         rack.riderName = riderName;
         if (riderId) rack.riderId = riderId;
         rack.assignedAt = completedAt;
@@ -214,7 +343,7 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
         const hub = await fulfillment.resolveHhdHub(userId);
         // Persist rack on CustomerOrder.dispatchBay so Rider App shows the same location.
         await fulfillment.completeHandover({
-          hhdOrderId: orderId,
+          hhdOrderId: ticketId,
           scannedBy: userId,
           hub,
           bagId: order.bagId || null,

@@ -79,8 +79,9 @@ export async function login(email: string, password: string, requestedRole = '')
   });
 
   // A location role with no resolvable location is refused outright rather than being dropped
-  // onto a default warehouse, which is what the old DASHBOARD_WAREHOUSE_KEY fallback did.
-  if (scopeIsUnassigned(scope)) {
+  // onto a default warehouse. Stall managers are the exception: they are created first and
+  // assigned to a container stall afterwards, so an empty scope must still be allowed to sign in.
+  if (scopeIsUnassigned(scope) && roleNormalized !== 'stall_manager') {
     logger.warn('Login refused: no location assigned', { email: user.email, role: roleNormalized });
     throw AppError.forbidden(
       'Your account is not assigned to a warehouse or dark store. Ask an administrator to assign one.',

@@ -54,6 +54,9 @@ async function getActivePolicy(paymentMethod?: string): Promise<EffectivePolicy>
 export async function canCustomerCancel(userId: string, orderId: string): Promise<{ allowed: boolean; reason?: string; cancellationFee?: number; isPastFreeWindow?: boolean; policy?: EffectivePolicy }> {
   const order = await orderRepo.findOneForUserLean(orderId, userId);
   if (!order) return { allowed: false, reason: 'Order not found' };
+  if (riderAlreadyPicked(order)) {
+    return { allowed: false, reason: 'This order cannot be cancelled after the rider has picked it up' };
+  }
 
   const policy = await getActivePolicy(order.paymentMethod?.methodType);
 
@@ -76,17 +79,29 @@ export async function canCustomerCancel(userId: string, orderId: string): Promis
   return { allowed: true, cancellationFee, isPastFreeWindow, policy };
 }
 
-async function createCancelRefundRequest(order: IOrder, refundAmount: number, refundMethod: string, reason: string) {
+async function createCancelRefundRequest(
+  order: IOrder,
+  refundAmount: number,
+  refundMethod: 'wallet' | 'bank_transfer' | 'original_payment',
+  reason: string,
+  bankAccount?: CancelRefundChoice['bankAccount'],
+) {
   const user = await CustomerUser.findById(order.userId).lean();
   const existing = await RefundRequest.findOne({ orderId: String(order._id), customerId: String(order.userId), status: { $in: ['pending', 'approved', 'processed'] } });
   if (existing) return existing;
+
+  const note = refundMethod === 'wallet'
+    ? 'Customer chose a Selorg Wallet refund'
+    : refundMethod === 'bank_transfer'
+      ? 'Customer chose a bank transfer and entered account details'
+      : 'Auto-created from customer order cancellation';
 
   return RefundRequest.create({
     orderId: String(order._id),
     orderNumber: order.orderNumber || '',
     customerId: String(order.userId),
     customerName: (user as { name?: string; email?: string; phoneNumber?: string })?.name || (user as { email?: string })?.email || (user as { phoneNumber?: string })?.phoneNumber || 'Customer',
-    customerEmail: (user as { email?: string })?.email || '',
+    customerEmail: (user as { email?: string })?.email || 'no-email@selorg.internal',
     customerPhone: (user as { phoneNumber?: string })?.phoneNumber || '',
     reasonCode: 'customer_cancelled',
     reasonText: reason || 'Cancelled by customer',
@@ -94,13 +109,46 @@ async function createCancelRefundRequest(order: IOrder, refundAmount: number, re
     currency: 'INR',
     status: 'pending',
     channel: 'self_service',
-    refundMethod: refundMethod === 'wallet' ? 'wallet' : 'original_payment',
-    timeline: [{ status: 'pending', timestamp: new Date(), actor: 'customer', note: 'Auto-created from customer order cancellation' }],
+    refundMethod,
+    bankDetails: refundMethod === 'bank_transfer' && bankAccount
+      ? {
+          accountHolder: bankAccount.accountHolder.trim(),
+          accountNumber: bankAccount.accountNumber.trim(),
+          ifsc: bankAccount.ifsc.trim().toUpperCase(),
+          bankName: bankAccount.bankName.trim(),
+        }
+      : undefined,
+    timeline: [{ status: 'pending', timestamp: new Date(), actor: 'customer', note }],
   });
 }
 
 function roundOrderMoney(amount: unknown): number {
   return Math.round((Number(amount) || 0) * 100) / 100;
+}
+
+const PREPAID_METHOD_TYPES = new Set(['upi', 'card', 'digital', 'wallet', 'netbanking', 'credit_card', 'debit_card']);
+
+export interface CancelRefundChoice {
+  method?: 'wallet' | 'bank_transfer';
+  bankAccount?: {
+    accountHolder: string;
+    accountNumber: string;
+    ifsc: string;
+    bankName: string;
+  };
+}
+
+function isPrepaidPaid(order: { paymentStatus?: string; paymentMethod?: { methodType?: string } }): boolean {
+  if (order.paymentStatus !== 'paid') return false;
+  const type = String(order.paymentMethod?.methodType || '').toLowerCase();
+  if (type === 'cash' || type === 'cod') return false;
+  return PREPAID_METHOD_TYPES.has(type);
+}
+
+function riderAlreadyPicked(order: { status?: string; riderStage?: string | null; pickedUpAt?: unknown }): boolean {
+  if (order.pickedUpAt) return true;
+  if (order.riderStage === 'picked_up' || order.riderStage === 'delivered') return true;
+  return order.status === 'on-the-way' || order.status === 'arrived' || order.status === 'delivered';
 }
 
 /**
@@ -114,19 +162,30 @@ function roundOrderMoney(amount: unknown): number {
  * `referenceId`s per case (`cancel-{orderId}` full refund, `cancel-wallet-{orderId}` partial
  * portion) for idempotency.
  */
-export async function executeCancellation(userId: string, orderId: string, reason = ''): Promise<IOrder | { error: string } | null> {
+export async function executeCancellation(userId: string, orderId: string, reason = '', choice?: CancelRefundChoice): Promise<IOrder | { error: string } | null> {
   const check = await canCustomerCancel(userId, orderId);
   if (!check.allowed) return { error: check.reason || 'Cannot cancel order' };
 
   const order = await orderRepo.findOneForUser(orderId, userId);
   if (!order) return { error: 'Order not found' };
 
+  if (isPrepaidPaid(order)) {
+    if (choice?.method !== 'wallet' && choice?.method !== 'bank_transfer') {
+      return { error: 'Choose Selorg Wallet or a bank transfer for the refund' };
+    }
+    if (choice.method === 'bank_transfer' && !choice.bankAccount) {
+      return { error: 'Enter the bank account for the transfer' };
+    }
+  }
+
+  const prepaidRefund = isPrepaidPaid(order);
+
   order.status = 'cancelled';
   order.cancellationReason = reason || 'Cancelled by customer';
   order.timeline.push({ status: 'cancelled', timestamp: new Date(), note: reason || 'Cancelled by customer', actor: 'customer' });
 
   const isUnreleasedGateway = order.fulfillmentReleased === false && (order.paymentMethod?.methodType === 'card' || order.paymentMethod?.methodType === 'upi' || order.paymentMethod?.methodType === 'digital');
-  if (isUnreleasedGateway) {
+  if (isUnreleasedGateway && !prepaidRefund) {
     order.paymentStatus = 'failed';
   }
 
@@ -152,7 +211,15 @@ export async function executeCancellation(userId: string, orderId: string, reaso
   let refundAmount = 0;
   let refundMethod = check.policy?.refundMethod || 'original_payment';
 
-  if (check.policy?.autoRefundOnCancel && order.paymentMethod?.methodType !== 'cash' && order.paymentStatus === 'paid') {
+  if (prepaidRefund && choice?.method) {
+    refundAmount = Math.max(0, Number(order.totalBill || 0) - (check.cancellationFee || 0));
+    if (refundAmount > 0) {
+      order.refundAmount = refundAmount;
+      order.refundStatus = 'pending';
+      const refund = await createCancelRefundRequest(order, refundAmount, choice.method, reason, choice.bankAccount);
+      order.refundId = refund._id as mongoose.Types.ObjectId;
+    }
+  } else if (check.policy?.autoRefundOnCancel && order.paymentMethod?.methodType !== 'cash' && order.paymentStatus === 'paid') {
     refundAmount = Math.max(0, Number(order.totalBill || 0) - (check.cancellationFee || 0));
     if (refundAmount > 0) {
       order.refundAmount = refundAmount;

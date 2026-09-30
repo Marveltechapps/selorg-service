@@ -241,6 +241,11 @@ export const HHDOrder =
 export interface IHHDItem extends Document {
   orderId: string;
   itemCode: string;
+  /** Catalog SKU, kept even when itemCode is the scannable barcode. */
+  sku?: string;
+  /** Printed product barcode (UPC/EAN). This is what the device must scan. */
+  barcode?: string;
+  imageUrl?: string;
   name: string;
   quantity: number;
   scannedQuantity: number;
@@ -264,6 +269,9 @@ const HHDItemSchema = new Schema<IHHDItem>(
   {
     orderId: { type: String, required: true, index: true },
     itemCode: { type: String, required: true },
+    sku: { type: String, default: '' },
+    barcode: { type: String, default: '' },
+    imageUrl: { type: String, default: '' },
     name: { type: String, required: true },
     quantity: { type: Number, required: true, min: 1, default: 1 },
     scannedQuantity: { type: Number, min: 0, default: 0 },
@@ -386,6 +394,10 @@ export const HHDTask =
 
 export interface IHHDRack extends Document {
   rackCode: string;
+  /** Dark store code so the same rack number can exist at every store. */
+  storeCode?: string;
+  /** Printed barcode, unique per dark store: RACK-{store}-{identifier}. */
+  barcode?: string;
   rackIdentifier: string;
   slotNumber: number;
   location: string;
@@ -402,6 +414,8 @@ export interface IHHDRack extends Document {
 const HHDRackSchema = new Schema<IHHDRack>(
   {
     rackCode: { type: String, required: true, unique: true, index: true },
+    storeCode: { type: String, index: true },
+    barcode: { type: String },
     rackIdentifier: { type: String, required: true, index: true },
     slotNumber: { type: Number, required: true },
     location: { type: String, required: true },
@@ -416,7 +430,29 @@ const HHDRackSchema = new Schema<IHHDRack>(
 );
 
 HHDRackSchema.index({ zone: 1, isAvailable: 1 });
-HHDRackSchema.index({ rackIdentifier: 1, slotNumber: 1 }, { unique: true });
+HHDRackSchema.index(
+  { storeCode: 1, rackIdentifier: 1, slotNumber: 1 },
+  { unique: true, partialFilterExpression: { storeCode: { $type: 'string' } } },
+);
+
+/** Drop the old global rack+slot unique index so each dark store can use rack 001. */
+let perStoreRackIndexReady = false;
+export async function ensurePerStoreRackSlots(): Promise<void> {
+  if (perStoreRackIndexReady) return;
+  const indexes = await HHDRack.collection.indexes();
+  for (const index of indexes) {
+    const key = (index.key ?? {}) as Record<string, number>;
+    const legacy =
+      index.unique &&
+      key.rackIdentifier === 1 &&
+      key.slotNumber === 1 &&
+      key.storeCode == null;
+    if (legacy && index.name) {
+      await HHDRack.collection.dropIndex(index.name);
+    }
+  }
+  perStoreRackIndexReady = true;
+}
 
 export const HHDRack =
   (mongoose.models.HHDRack as mongoose.Model<IHHDRack>) ||

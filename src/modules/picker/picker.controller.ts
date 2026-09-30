@@ -13,6 +13,7 @@ import * as appService from './picker.app.service';
 import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
 import { parseWorkforceRole } from './picker.models';
 import { readIdempotencyKey, withIdempotency } from './picker.idempotency';
+import * as worldlineService from '../payments/worldline.service';
 
 function requirePickerId(req: Request): string {
   const id = req.pickerId;
@@ -1295,16 +1296,54 @@ export async function listCashTransactions(req: Request, res: Response, next: Ne
   } catch (err) { next(err); }
 }
 
-export async function recordCashDeposit(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function recordCashDeposit(_req: Request, res: Response): Promise<void> {
+  res.status(400).json(ResponseFormatter.error(
+    'Floating cash must be paid through Worldline. Start a deposit session and finish checkout.',
+    400,
+  ));
+}
+
+export async function startCashDepositSession(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const result = await worldlineService.createFloatCashSession(requirePickerId(req), req.body);
+    if ('error' in result) {
+      res.status(400).json(ResponseFormatter.error(result.error, 400));
+      return;
+    }
+    res.status(200).json(ResponseFormatter.success(result.data));
+  } catch (err) { next(err); }
+}
+
+export async function completeCashDeposit(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const pickerId = requirePickerId(req);
-    const { result } = await withIdempotency(
-      pickerId,
-      'cash:deposit',
-      readIdempotencyKey(req),
-      () => cashService.recordDeposit(pickerId, req.body),
-    );
-    res.status(201).json(ResponseFormatter.success(result));
+    const { orderId, txnId, response } = req.body as { orderId: string; txnId: string; response: unknown };
+    const result = await worldlineService.completePayment(pickerId, { orderId, txnId, response });
+    if ('error' in result) {
+      const status = result.statusCode || 400;
+      res.status(status).json(ResponseFormatter.error(result.error, status, result.data));
+      return;
+    }
+    const deposit = await cashService.findDepositByGatewayTxn(pickerId, txnId);
+    const cashInHand = await cashService.getCashInHand(pickerId);
+    res.status(200).json(ResponseFormatter.success({ ...result.data, deposit, cashInHand }));
+  } catch (err) { next(err); }
+}
+
+export async function getCashDepositStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const pickerId = requirePickerId(req);
+    const orderId = String(req.query.orderId || '');
+    const result = await worldlineService.getStatus(pickerId, { orderId });
+    if ('error' in result) {
+      res.status(400).json(ResponseFormatter.error(result.error, 400));
+      return;
+    }
+    const latest = result.data.latestPayment as { txnId?: string } | undefined;
+    const txnId = String(latest?.txnId || '');
+    const deposit = txnId ? await cashService.findDepositByGatewayTxn(pickerId, txnId) : null;
+    const cashInHand = await cashService.getCashInHand(pickerId);
+    res.status(200).json(ResponseFormatter.success({ ...result.data, deposit, cashInHand, settled: Boolean(deposit) }));
   } catch (err) { next(err); }
 }
 

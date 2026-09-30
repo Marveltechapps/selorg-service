@@ -6,6 +6,7 @@ import type { AdminLoginInput } from './admin.validation';
 import { locationsForKeys, toScopeKey } from '../locations/location-registry.service';
 import { AdminDirectoryUser } from './admin-directory.model';
 import { claimPublicId } from '../../utils/publicUserId';
+import { getAccessMatrixForRoleKey } from './roles.service';
 
 function requesterIp(req: Request): string | undefined {
   return req.ip || req.socket?.remoteAddress || String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
@@ -116,6 +117,8 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
       }
     }
 
+    const accessMatrix = await getAccessMatrixForRoleKey(user.role);
+
     res.json(
       ResponseFormatter.success({
         user: {
@@ -127,6 +130,7 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
           uniqueId,
         },
         permissions: user.permissions,
+        accessMatrix,
         scope,
         locations,
       }),

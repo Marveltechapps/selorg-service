@@ -7,6 +7,7 @@ import { HHDPhoto, HHDOrder, HHDBag } from './hhd.models';
 import { ORDER_STATUS, BAG_STATUS } from './hhd.constants';
 import { assertOrderTransition } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
+import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
 
 function getUploadDir(): string {
   return process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
@@ -82,13 +83,15 @@ export async function uploadPhoto(
       'photos.upload',
       idempotencyKey,
       async () => {
-        const order = await HHDOrder.findOne({ orderId });
-        if (!order) {
+        const found = await findHhdOrderByRef(orderId);
+        if (!found) {
           throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
         }
-        if (!order.userId || String(order.userId) !== String(userId)) {
+        if (!found.userId || String(found.userId) !== String(userId)) {
           throw new AppError('Order belongs to another operator', 403, 'ACCESS_DENIED');
         }
+        const order = await alignHhdOrderId(found);
+        const ticketId = String(order.orderId);
 
         ensureUploadDir();
         let filename: string;
@@ -115,7 +118,7 @@ export async function uploadPhoto(
         }
 
         const photo = await HHDPhoto.create({
-          orderId,
+          orderId: ticketId,
           bagId,
           userId,
           photoUrl,
@@ -124,7 +127,7 @@ export async function uploadPhoto(
         });
 
         await HHDBag.updateOne(
-          { bagId, orderId },
+          { bagId, orderId: ticketId },
           { $set: { photoUrl, status: BAG_STATUS.PHOTO_TAKEN } },
         ).catch(() => {});
 

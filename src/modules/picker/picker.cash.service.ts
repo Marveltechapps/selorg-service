@@ -245,10 +245,51 @@ export interface DepositResultDto {
  * Records a cash hand-over and reconciles the COD orders it covers, oldest first,
  * so finance can see which specific orders a deposit settled.
  */
+export async function findDepositByGatewayTxn(
+  pickerId: string,
+  txnId: string,
+): Promise<DepositResultDto | null> {
+  const key = `worldline:${txnId}`;
+  const existing = await PickerCashLedger.findOne({
+    pickerId: new mongoose.Types.ObjectId(pickerId),
+    type: 'deposit',
+    idempotencyKey: key,
+  }).lean();
+  if (!existing) return null;
+  const cashInHand = await getCashInHand(pickerId);
+  const method = (existing.method || 'upi') as DepositMethod;
+  return {
+    ref: existing.ref || '',
+    depositId: String(existing._id),
+    amount: existing.amount,
+    method,
+    methodLabel: DEPOSIT_METHOD_LABELS[method],
+    status: 'confirmed',
+    createdAt: new Date(existing.createdAt).toISOString(),
+    cashInHand,
+    cashInHandDisplay: rupees(cashInHand),
+    receiptUrl: null,
+  };
+}
+
 export async function recordDeposit(
   pickerId: string,
-  input: { amount: number; method: DepositMethod; hubId?: string; note?: string },
+  input: {
+    amount: number;
+    method: DepositMethod;
+    hubId?: string;
+    note?: string;
+    idempotencyKey?: string;
+    label?: string;
+    /** Verified Worldline success. The deposit limit was already checked when the session opened. */
+    fromGateway?: boolean;
+  },
 ): Promise<DepositResultDto> {
+  if (input.idempotencyKey) {
+    const existing = await findDepositByGatewayTxn(pickerId, input.idempotencyKey.replace(/^worldline:/, ''));
+    if (existing) return existing;
+  }
+
   const userId = new mongoose.Types.ObjectId(pickerId);
   const cashInHand = await getCashInHand(pickerId);
 
@@ -260,7 +301,7 @@ export async function recordDeposit(
       { cashInHand },
     );
   }
-  if (input.amount > pickerConfig.codDepositLimit) {
+  if (!input.fromGateway && input.amount > pickerConfig.codDepositLimit) {
     throw new AppError(
       `A single deposit cannot exceed ${rupees(pickerConfig.codDepositLimit)}.`,
       400,
@@ -302,13 +343,14 @@ export async function recordDeposit(
     type: 'deposit',
     amount: input.amount,
     direction: 'out',
-    label: 'Deposit to Selorg wallet',
+    label: input.label || 'Deposit to Selorg wallet',
     method: input.method,
     ref,
     hubKey,
     note: input.note || '',
     status: 'confirmed',
     reconciledOrderIds,
+    idempotencyKey: input.idempotencyKey || null,
   });
 
   if (reconciledLedgerIds.length > 0) {

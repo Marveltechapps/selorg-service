@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { Order } from '../orders/order.model';
+import * as fulfillment from '../orders/fulfillment.service';
 import { Cluster } from '../rider/rider.models';
 import { PickerUser, PickerWorkLocation, deriveDeliveryMode } from './picker.models';
 import {
@@ -354,10 +355,14 @@ export async function startBatch(
   batch.currentStopId = first?.stopId || null;
   await batch.save();
 
+  const batchOrders = await Order.find({ _id: { $in: batch.stops.map((s) => s.orderId) } })
+    .select('orderNumber dispatchBay')
+    .lean();
   await Order.updateMany(
     { _id: { $in: batch.stops.map((s) => s.orderId) } },
     { $set: { status: 'on-the-way', riderStage: 'picked_up', pickedUpAt: startedAt } },
   );
+  await Promise.all(batchOrders.map((order) => fulfillment.releaseDispatchRack(order)));
   await PickerUser.updateOne({ _id: pickerId }, { $set: { activeBatchId: batch.batchId, lastSeenAt: startedAt } });
 
   return {
@@ -521,12 +526,6 @@ export async function deliverStop(
 
   const order = await Order.findById(stop.orderId);
   if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
-
-  if (stop.requiresOtp && order.deliveryOtp) {
-    if (!input.otp || String(input.otp) !== String(order.deliveryOtp)) {
-      throw new AppError('Incorrect OTP. Please try again.', 400, 'INCORRECT_OTP');
-    }
-  }
 
   const expectedCod = stop.codAmount ?? null;
   if (expectedCod != null && expectedCod > 0) {

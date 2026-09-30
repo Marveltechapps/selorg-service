@@ -34,14 +34,29 @@ export const createOrderSchema = z.object({
 });
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
 
+const bankAccountSchema = z.object({
+  accountHolder: z.string().trim().min(2).max(80),
+  accountNumber: z.string().trim().regex(/^\d{9,18}$/, 'Enter a valid account number'),
+  ifsc: z.string().trim().regex(/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/, 'Enter a valid IFSC'),
+  bankName: z.string().trim().min(2).max(80),
+});
+
 /** Accept missing/empty body (clients may POST with no JSON). */
 export const cancelOrderSchema = z.preprocess(
   (val) => (val == null || typeof val !== 'object' ? {} : val),
-  z.object({
-    reason: z.string().trim().optional(),
-  }),
+  z
+    .object({
+      reason: z.string().trim().optional(),
+      refundMethod: z.enum(['wallet', 'bank_transfer']).optional(),
+      bankAccount: bankAccountSchema.optional(),
+    })
+    .superRefine((val, ctx) => {
+      if (val.refundMethod === 'bank_transfer' && !val.bankAccount) {
+        ctx.addIssue({ code: 'custom', message: 'Bank account details are required', path: ['bankAccount'] });
+      }
+    }),
 );
-export type CancelOrderInput = { reason?: string };
+export type CancelOrderInput = z.infer<typeof cancelOrderSchema>;
 
 export const rateOrderSchema = z.object({
   rating: z.number().int().min(1).max(5),

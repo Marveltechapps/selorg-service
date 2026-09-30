@@ -11,6 +11,10 @@ import {
   sanitizeCheckoutOrigin,
 } from './paymentRedirectUrls';
 import { creditWallet, MAX_TOP_UP_AMOUNT } from '../wallet/wallet.service';
+import { PickerUser } from '../picker/picker.models';
+import { getCashInHand, recordDeposit } from '../picker/picker.cash.service';
+import { pickerConfig } from '../picker/picker.config';
+import { DEPOSIT_METHODS, type DepositMethod } from '../picker/picker.rider.models';
 import { logger } from '../../utils/logger';
 import {
   trimEnv,
@@ -592,6 +596,172 @@ export async function createWalletTopUpSession(
   };
 }
 
+function floatDepositMethod(value: unknown): DepositMethod | null {
+  const method = String(value || '').trim().toLowerCase();
+  return (DEPOSIT_METHODS as readonly string[]).includes(method) ? (method as DepositMethod) : null;
+}
+
+function paymentModeForDeposit(method: DepositMethod): string {
+  if (method === 'upi') return 'upi';
+  if (method === 'card') return 'cards';
+  return 'netbanking';
+}
+
+function depositMethodFromRef(externalOrderRef: string): DepositMethod {
+  const method = String(externalOrderRef || '').split('_')[1];
+  return floatDepositMethod(method) || 'upi';
+}
+
+/**
+ * Rider floating-cash deposit. The session is signed for the web Paynimo SDK
+ * (`WEBSH*`) because the rider app opens checkout.js inside a WebView, not the
+ * native Android/iOS kit. Cash in hand is unchanged until the payment verifies.
+ */
+export async function createFloatCashSession(
+  pickerId: string,
+  { amount, method }: { amount: unknown; method: unknown },
+): Promise<{ error: string } | { data: Record<string, unknown> }> {
+  if (!isEnabled()) return { error: 'Worldline payment is not enabled' };
+  warnWorldlineMerchantEnvMismatchOnce();
+
+  const uidRaw = pickerId != null ? String(pickerId).trim() : '';
+  if (!uidRaw || !mongoose.Types.ObjectId.isValid(uidRaw)) {
+    return { error: 'Authenticated rider id is required' };
+  }
+  const depositMethod = floatDepositMethod(method);
+  if (!depositMethod) return { error: 'Choose UPI, bank transfer, or card' };
+
+  const parsedAmount = Math.round(Number(amount));
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) return { error: 'Invalid amount' };
+
+  const cashInHand = await getCashInHand(uidRaw);
+  if (parsedAmount > cashInHand) {
+    return { error: `Amount exceeds cash in hand (₹${cashInHand}).` };
+  }
+  if (parsedAmount > pickerConfig.codDepositLimit) {
+    return { error: `A single deposit cannot exceed ₹${pickerConfig.codDepositLimit}.` };
+  }
+
+  const { min, max } = getAmountLimits();
+  if (!(parsedAmount >= min && parsedAmount <= max)) {
+    return { error: `Deposit amount must be between ₹${min} and ₹${max} in this payment environment.` };
+  }
+
+  const normalizedPlatform = 'web' as const;
+  const deviceId = deviceIdForPlatform(normalizedPlatform);
+  if (!deviceId) return { error: 'Unable to determine deviceId for platform' };
+
+  const merchantId = trimEnv(process.env.WORLDLINE_MERCHANT_ID || process.env.WORLDLINE_MERCHANT_CODE);
+  const schemeCode = trimEnv(process.env.WORLDLINE_SCHEME_CODE) || 'FIRST';
+  const salt = trimEnv(process.env.WORLDLINE_SALT);
+  const returnUrl = resolveReturnUrlForPlatform(normalizedPlatform, logger);
+  if (!merchantId || !salt || !returnUrl) return { error: 'Worldline configuration incomplete' };
+
+  const rider = await PickerUser.findById(uidRaw).select('phone email phoneIsPlaceholder').lean();
+  const mobileForHash = rider && !(rider as { phoneIsPlaceholder?: boolean }).phoneIsPlaceholder
+    ? String((rider as { phone?: string }).phone || '').trim()
+    : '';
+  const emailForHash = String((rider as { email?: string } | null)?.email || '').trim();
+
+  const userObjectId = new mongoose.Types.ObjectId(uidRaw);
+  const amountStr = formatWorldlineTxnAmount(parsedAmount);
+  const externalOrderRef = `float_${depositMethod}_${String(userObjectId).slice(-8)}_${crypto.randomUUID().slice(0, 8)}`;
+  const syntheticOrderId = syntheticOrderObjectIdForExternalRef(externalOrderRef, String(userObjectId));
+  const txnId = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-1`;
+  const attemptNo = 1;
+  const consumerId = String(userObjectId).slice(-20);
+
+  const token = computeToken({
+    merchantId,
+    txnId,
+    totalAmount: amountStr,
+    consumerId,
+    consumerMobileNo: mobileForHash,
+    consumerEmailId: emailForHash,
+    salt,
+    deviceId,
+  });
+
+  const resolvedPaymentMode = canonicalizePaynimoPaymentMode(paymentModeForDeposit(depositMethod));
+  const idempotencyKey = `worldline:float_cash:${String(userObjectId)}:${externalOrderRef}:${attemptNo}`;
+  const sessionPayload = {
+    features: buildPaynimoCheckoutFeatures(),
+    consumerData: {
+      deviceId,
+      token,
+      returnUrl,
+      paymentMode: resolvedPaymentMode,
+      merchantId,
+      currency: 'INR',
+      consumerId,
+      consumerMobileNo: mobileForHash,
+      consumerEmailId: emailForHash,
+      txnId,
+      totalAmount: amountStr,
+      items: [{ itemId: schemeCode, amount: amountStr, comAmt: '0.00' }],
+      customStyle: {
+        PRIMARY_COLOR_CODE: '#034703',
+        SECONDARY_COLOR_CODE: '#FFFFFF',
+        BUTTON_COLOR_CODE_1: '#034703',
+        BUTTON_COLOR_CODE_2: '#FFFFFF',
+      },
+    },
+  };
+
+  const doc = await WorldlinePayment.findOneAndUpdate(
+    { orderId: syntheticOrderId, attemptNo },
+    {
+      $set: {
+        token,
+        txnId,
+        deviceId,
+        amountInr: parsedAmount,
+        status: 'created',
+        sessionExpiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        rawSessionRequest: sessionPayload,
+        standaloneCheckout: true,
+        externalOrderRef,
+        purpose: 'float_cash',
+        walletCredited: false,
+        walletCreditedAt: null,
+      },
+      $setOnInsert: {
+        userId: userObjectId,
+        orderId: syntheticOrderId,
+        idempotencyKey,
+        merchantId,
+        schemeCode,
+        platform: normalizedPlatform,
+        attemptNo,
+      },
+    },
+    { upsert: true, new: true },
+  ).lean();
+
+  logger.info('Worldline payment initiated', {
+    event: 'worldline_payment_initiated',
+    purpose: 'float_cash',
+    transactionId: doc!.txnId,
+    paymentMode: resolvedPaymentMode,
+    returnUrl,
+  });
+
+  return {
+    data: {
+      paymentId: String(doc!._id),
+      purpose: 'float_cash',
+      clientOrderRef: externalOrderRef,
+      orderId: String(syntheticOrderId),
+      txnId: doc!.txnId,
+      attemptNo: doc!.attemptNo,
+      amount: parsedAmount,
+      method: depositMethod,
+      hashAlgo: resolveWorldlineHashAlgo(undefined),
+      sessionPayload,
+    },
+  };
+}
+
 /**
  * After a verified Worldline success for purpose=wallet_topup, credit the customer wallet once.
  * Safe against webhook + app complete + status poll retries.
@@ -642,6 +812,67 @@ export async function maybeCreditWalletForSuccessfulPayment(
     await WorldlinePayment.updateOne({ _id: claimed._id }, { $set: { walletCredited: false }, $unset: { walletCreditedAt: 1 } });
     logger.error('Wallet top-up credit exception', { paymentId: String(claimed._id), error: (err as Error)?.message });
     throw err;
+  }
+}
+
+/**
+ * After a verified Worldline success for purpose=float_cash, write the rider COD
+ * deposit once. `walletCredited` is the settlement claim so webhook, app complete,
+ * and status poll cannot drop cash in hand twice.
+ */
+export async function maybeSettleFloatCashForSuccessfulPayment(
+  paymentInput: { _id?: unknown; id?: unknown; purpose?: string; status?: string; verificationError?: string } | null,
+): Promise<null | { alreadySettled: true } | { error: string } | Awaited<ReturnType<typeof recordDeposit>>> {
+  if (!paymentInput) return null;
+  const paymentId = paymentInput._id || paymentInput.id;
+  if (!paymentId) return null;
+  if (String(paymentInput.purpose || '') !== 'float_cash') return null;
+  if (paymentInput.status !== 'success' || paymentInput.verificationError !== 'none') return null;
+
+  const claimed = await WorldlinePayment.findOneAndUpdate(
+    { _id: paymentId, purpose: 'float_cash', walletCredited: { $ne: true } },
+    { $set: { walletCredited: true, walletCreditedAt: new Date() } },
+    { new: true },
+  );
+  if (!claimed) return { alreadySettled: true };
+
+  try {
+    const result = await recordDeposit(String(claimed.userId), {
+      amount: Math.round(claimed.amountInr),
+      method: depositMethodFromRef(claimed.externalOrderRef),
+      note: `Worldline ${claimed.txnId}`,
+      idempotencyKey: `worldline:${claimed.txnId}`,
+      label: 'Floating cash deposit via Worldline',
+      fromGateway: true,
+    });
+    logger.info('Floating cash deposited after Worldline payment', {
+      paymentId: String(claimed._id),
+      txnId: claimed.txnId,
+      pickerId: String(claimed.userId),
+      amount: claimed.amountInr,
+      ref: result.ref,
+      cashInHand: result.cashInHand,
+    });
+    return result;
+  } catch (err) {
+    await WorldlinePayment.updateOne({ _id: claimed._id }, { $set: { walletCredited: false }, $unset: { walletCreditedAt: 1 } });
+    logger.error('Floating cash deposit failed after verified payment', {
+      paymentId: String(claimed._id),
+      txnId: claimed.txnId,
+      error: (err as Error)?.message,
+    });
+    return { error: (err as Error)?.message || 'Could not record the deposit' };
+  }
+}
+
+async function applyStandaloneSettlement(payment: { _id?: unknown; purpose?: string; status?: string; verificationError?: string } | null): Promise<void> {
+  if (!payment) return;
+  if (payment.purpose === 'wallet_topup') {
+    await maybeCreditWalletForSuccessfulPayment(payment);
+    return;
+  }
+  if (payment.purpose === 'float_cash') {
+    await maybeSettleFloatCashForSuccessfulPayment(payment);
   }
 }
 
@@ -716,11 +947,11 @@ export async function completePayment(
         } catch (e) {
           logger.warn('releaseOrderFulfillment idempotent path failed', { orderId: String(orderId), error: (e as Error)?.message });
         }
-      } else if (payment.purpose === 'wallet_topup') {
+      } else {
         try {
-          await maybeCreditWalletForSuccessfulPayment(payment);
+          await applyStandaloneSettlement(payment);
         } catch (e) {
-          logger.warn('wallet top-up credit idempotent path failed', { orderId: String(orderId), error: (e as Error)?.message });
+          logger.warn('standalone settlement idempotent path failed', { orderId: String(orderId), purpose: payment.purpose, error: (e as Error)?.message });
         }
       }
     }
@@ -859,11 +1090,11 @@ export async function completePayment(
           logger.warn('releaseOrderFulfillment failed', { orderId: String(orderId), error: (e as Error)?.message });
         }
       }
-    } else if (effectivePayment.purpose === 'wallet_topup') {
+    } else {
       try {
-        await maybeCreditWalletForSuccessfulPayment(effectivePayment);
+        await applyStandaloneSettlement(effectivePayment);
       } catch (e) {
-        logger.warn('wallet top-up credit failed', { orderId: String(orderId), error: (e as Error)?.message });
+        logger.warn('standalone settlement failed', { orderId: String(orderId), purpose: effectivePayment.purpose, error: (e as Error)?.message });
       }
     }
   } else if (effectivePayment.status === 'failed' || effectivePayment.status === 'cancelled') {
@@ -890,7 +1121,11 @@ export async function completePayment(
   }
 
   const outOrderId =
-    payment.standaloneCheckout && payment.purpose !== 'wallet_topup' && payment.externalOrderRef ? payment.externalOrderRef : String(orderId);
+    payment.purpose === 'wallet_topup' || payment.purpose === 'float_cash'
+      ? String(orderId)
+      : payment.standaloneCheckout && payment.externalOrderRef
+        ? payment.externalOrderRef
+        : String(orderId);
 
   const baseData = {
     orderId: outOrderId,
@@ -1000,17 +1235,21 @@ export async function processGatewayReturn({
         } catch (e) {
           logger.warn('releaseOrderFulfillment gateway return idempotent path failed', { orderId: String(order._id), error: (e as Error)?.message });
         }
-      } else if (payment.purpose === 'wallet_topup') {
+      } else {
         try {
-          await maybeCreditWalletForSuccessfulPayment(payment);
+          await applyStandaloneSettlement(payment);
         } catch (e) {
-          logger.warn('wallet top-up credit gateway return idempotent path failed', { orderId: String(payment.orderId), error: (e as Error)?.message });
+          logger.warn('standalone settlement gateway return idempotent path failed', { orderId: String(payment.orderId), purpose: payment.purpose, error: (e as Error)?.message });
         }
       }
     }
     return {
       data: {
-        orderId: payment.purpose === 'wallet_topup' ? String(payment.orderId) : payment.standaloneCheckout && payment.externalOrderRef ? payment.externalOrderRef : String(order!._id),
+        orderId: payment.purpose === 'wallet_topup' || payment.purpose === 'float_cash'
+          ? String(payment.orderId)
+          : payment.standaloneCheckout && payment.externalOrderRef
+            ? payment.externalOrderRef
+            : String(order!._id),
         txnId,
         status: payment.status,
         statusCode: payment.statusCode,
@@ -1100,11 +1339,11 @@ export async function processGatewayReturn({
           logger.warn('releaseOrderFulfillment gateway return failed', { orderId: String(order._id), error: (e as Error)?.message });
         }
       }
-    } else if (effectivePayment.purpose === 'wallet_topup') {
+    } else {
       try {
-        await maybeCreditWalletForSuccessfulPayment(effectivePayment);
+        await applyStandaloneSettlement(effectivePayment);
       } catch (e) {
-        logger.warn('wallet top-up credit gateway return failed', { orderId: String(payment.orderId), error: (e as Error)?.message });
+        logger.warn('standalone settlement gateway return failed', { orderId: String(payment.orderId), purpose: effectivePayment.purpose, error: (e as Error)?.message });
       }
     }
   } else if (effectivePayment.status === 'failed' || effectivePayment.status === 'cancelled') {
@@ -1142,7 +1381,11 @@ export async function processGatewayReturn({
   });
 
   const baseData = {
-    orderId: payment.purpose === 'wallet_topup' ? String(payment.orderId) : payment.standaloneCheckout && payment.externalOrderRef ? payment.externalOrderRef : logOrderId,
+    orderId: payment.purpose === 'wallet_topup' || payment.purpose === 'float_cash'
+      ? String(payment.orderId)
+      : payment.standaloneCheckout && payment.externalOrderRef
+        ? payment.externalOrderRef
+        : logOrderId,
     txnId,
     status: effectivePayment.status,
     statusCode: effectivePayment.statusCode,
@@ -1249,9 +1492,9 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
 
     if (walletPayment.status === 'success' && walletPayment.verificationError === 'none') {
       try {
-        await maybeCreditWalletForSuccessfulPayment(walletPayment);
+        await applyStandaloneSettlement(walletPayment);
       } catch (e) {
-        logger.warn('wallet top-up credit getStatus self-heal failed', { orderId: String(orderId), error: (e as Error)?.message });
+        logger.warn('standalone settlement getStatus self-heal failed', { orderId: String(orderId), purpose: walletPayment.purpose, error: (e as Error)?.message });
       }
     }
 

@@ -7,6 +7,7 @@ import { logger } from '../../utils/logger';
 import { cacheService } from '../../utils/cache';
 import { recordAuditLog } from '../../services/audit.service';
 import { AdminDirectoryUser } from './admin-directory.model';
+import { ContainerStall } from '../stall-managers/stall.model';
 import { claimPublicId, ensurePublicIds } from '../../utils/publicUserId';
 import {
   sendAdminUserOtpEmail,
@@ -14,6 +15,7 @@ import {
   sendAdminCreationConfirmationEmail,
   sendAdminPasswordResetEmail,
 } from './admin-user-emails';
+import { getDefaultPermissionsForRole } from '../../config/permissions';
 
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
@@ -151,7 +153,56 @@ export interface CreateUserInput {
   notes?: string;
   assignedStores?: string[];
   primaryStoreId?: string;
+  stallId?: string;
   emailVerifiedToken?: string;
+}
+
+function isRoleObjectId(id: string): boolean {
+  return mongoose.Types.ObjectId.isValid(id) && String(new mongoose.Types.ObjectId(id)) === id;
+}
+
+/** Accept a Role document id or a dashboard role key such as `stall_manager`. */
+async function resolveAssignedRole(roleId?: string): Promise<{
+  role: Record<string, any> | null;
+  roleObjectId: string | null;
+  dashboardRole: string | null;
+  displayName: string;
+}> {
+  const raw = roleId?.trim() || '';
+  if (!raw) return { role: null, roleObjectId: null, dashboardRole: null, displayName: 'N/A' };
+
+  if (isRoleObjectId(raw)) {
+    const role = await repo.findRoleByIdRaw(raw);
+    if (!role) throw AppError.notFound('Role', raw);
+    const dashboardRole = getDashboardRole(role.name);
+    return {
+      role,
+      roleObjectId: raw,
+      dashboardRole,
+      displayName: role.name || dashboardRole || raw,
+    };
+  }
+
+  const dashboardRole = getDashboardRole(raw);
+  if (!dashboardRole) throw AppError.badRequest('Unknown role');
+
+  const nameCandidates = [raw, dashboardRole, dashboardRole.replace(/_/g, ' ')];
+  let role: Record<string, any> | null = null;
+  for (const name of nameCandidates) {
+    const found = await repo.findRoleByName(name);
+    if (found) {
+      role = found;
+      break;
+    }
+  }
+
+  const labels: Record<string, string> = { stall_manager: 'Stall Manager' };
+  return {
+    role,
+    roleObjectId: role?._id ? String(role._id) : null,
+    dashboardRole,
+    displayName: role?.name || labels[dashboardRole] || dashboardRole,
+  };
 }
 
 export async function createUser(input: CreateUserInput, createdByEmail?: string) {
@@ -159,20 +210,57 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
   const existing = await repo.findDirectoryUserByEmail(email);
   if (existing) throw AppError.conflict('User with this email already exists', 'USER_EXISTS');
 
-  if (input.emailVerifiedToken) {
-    const verification = await repo.findVerifiedUnconsumedVerification(email, input.emailVerifiedToken);
-    if (!verification) {
-      throw AppError.badRequest('Email verification is invalid or expired. Please verify the email again.');
-    }
-    verification.consumedAt = new Date();
-    await verification.save();
+  if (!input.emailVerifiedToken) {
+    throw AppError.badRequest('Verify the code sent to the new user before creating the account.');
   }
 
-  let role: Record<string, any> | null = null;
-  if (input.roleId) {
-    role = await repo.findRoleByIdRaw(input.roleId);
-    if (!role) throw AppError.notFound('Role', input.roleId);
+  const assigned = await resolveAssignedRole(input.roleId);
+  const locationRoles = new Set(['darkstore', 'stall_manager', 'warehouse']);
+  const locationKey = (input.primaryStoreId || input.assignedStores?.[0] || '').trim();
+  if (assigned.dashboardRole && locationRoles.has(assigned.dashboardRole) && !locationKey) {
+    const place = assigned.dashboardRole === 'warehouse' ? 'warehouse' : 'dark store';
+    throw AppError.badRequest(`Choose the ${place} this user will manage.`);
   }
+
+  let stallAssignment: Record<string, string> | undefined;
+  if (assigned.dashboardRole === 'stall_manager') {
+    const stallId = input.stallId?.trim() || '';
+    if (!stallId || !mongoose.Types.ObjectId.isValid(stallId)) {
+      throw AppError.badRequest('Choose the container stall this stall manager will manage.');
+    }
+    const stall = await ContainerStall.findById(stallId);
+    if (!stall) throw AppError.notFound('Container stall', stallId);
+    if ((stall.darkStoreCode || '').trim().toLowerCase() !== locationKey.toLowerCase()) {
+      throw AppError.badRequest('That container stall is not in the chosen dark store.');
+    }
+    if (stall.status !== 'active') {
+      throw AppError.badRequest('Activate the container stall before assigning a manager.');
+    }
+    if (stall.managerUserId) {
+      const current = await AdminDirectoryUser.findById(stall.managerUserId).select('status name');
+      if (current && current.status === 'active') {
+        throw AppError.conflict(`${current.name} is already the active manager of this stall`, 'STALL_HAS_MANAGER');
+      }
+    }
+    stallAssignment = {
+      stallId: String(stall._id),
+      stallCode: stall.code,
+      stallName: stall.name,
+      darkStoreId: String(stall.darkStoreId),
+      darkStoreCode: stall.darkStoreCode,
+      darkStoreName: stall.darkStoreName,
+      areaName: stall.areaName,
+      phone: '',
+    };
+  }
+  const verification = await repo.findVerifiedUnconsumedVerification(email, input.emailVerifiedToken);
+  if (!verification) {
+    throw AppError.badRequest('Email verification is invalid or expired. Please verify the email again.');
+  }
+  verification.consumedAt = new Date();
+  await verification.save();
+  const role = assigned.role;
+  const dashboardRole = assigned.dashboardRole;
 
   const hashedPassword = await bcrypt.hash(input.password, 10);
   const created = await repo.createDirectoryUser({
@@ -180,23 +268,26 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
     password: hashedPassword,
     name: input.name,
     department: input.department || '',
-    roleId: input.roleId ? (input.roleId as any) : null,
-    role: role?.name || undefined,
-    permissions: role?.permissions || [],
+    roleId: assigned.roleObjectId ? (assigned.roleObjectId as any) : null,
+    role: dashboardRole || role?.name || undefined,
+    permissions: role?.permissions?.length ? role.permissions : getDefaultPermissionsForRole(dashboardRole),
     reportingManagerId: input.reportingManagerId ? (input.reportingManagerId as any) : undefined,
-    location: input.location || [],
     twoFactorEnabled: Boolean(input.twoFactorEnabled),
     startDate: input.startDate ? new Date(input.startDate) : new Date(),
-    notes: input.notes || '',
     assignedStores: input.assignedStores || [],
     primaryStoreId: input.primaryStoreId || '',
+    location: stallAssignment ? [stallAssignment.areaName] : input.location || [],
+    notes: input.notes || (stallAssignment ? `Stall manager for ${stallAssignment.stallCode}` : ''),
+    metadata: stallAssignment,
     status: 'active',
     emailVerified: Boolean(input.emailVerifiedToken),
   });
   const uniqueId = await claimPublicId(AdminDirectoryUser, created._id, 'USR');
   created.set('uniqueId', uniqueId);
+  if (stallAssignment) {
+    await ContainerStall.updateOne({ _id: stallAssignment.stallId }, { managerUserId: created._id });
+  }
 
-  const dashboardRole = getDashboardRole(role?.name);
   if (dashboardRole) {
     try {
       await repo.upsertDashboardLogin(
@@ -209,6 +300,7 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
           primaryStoreId: input.primaryStoreId || '',
           // The login row's own copy of the location, used to build the JWT scope at login.
           hubKey: input.primaryStoreId || input.assignedStores?.[0] || '',
+          metadata: stallAssignment,
         },
         { upsert: true },
       );
@@ -221,8 +313,24 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
   await recordAuditLog({ module: 'admin', action: 'user_create', entityType: 'User', entityId: created._id.toString(), details: { email } });
   await invalidateUsersCache();
 
-  const roleName = role?.name || 'N/A';
-  void sendAdminUserCreatedEmail({ to: email, name: created.name, roleName, department: created.department });
+  const roleName = assigned.displayName;
+  const mailed = await sendAdminUserCreatedEmail({
+    to: email,
+    name: created.name,
+    roleName,
+    department: created.department,
+    uniqueId,
+    loginEmail: email,
+    password: input.password,
+  });
+  if (!mailed.sent) {
+    logger.error('Credentials email failed after user create', { email, error: mailed.userMessage || mailed.internalError });
+    throw new AppError(
+      `The user was created, but the login email could not be sent to ${email}. ${mailed.userMessage || 'Use Reset password to send credentials again.'}`,
+      502,
+      'EMAIL_DELIVERY_FAILED',
+    );
+  }
   void sendAdminCreationConfirmationEmail({
     to: createdByEmail,
     createdUserEmail: email,
@@ -235,7 +343,7 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
   return formatDirectoryUser(obj, role);
 }
 
-export async function sendCreateUserOtp(email: string, requestedByUserId?: string, requestedByEmail?: string) {
+export async function sendCreateUserOtp(email: string, requestedByUserId?: string, requestedByEmail?: string, newUserName?: string) {
   const normalizedEmail = email.trim().toLowerCase();
   const existing = await repo.findDirectoryUserByEmail(normalizedEmail);
   if (existing) throw AppError.conflict('User with this email already exists', 'USER_EXISTS');
@@ -254,20 +362,40 @@ export async function sendCreateUserOtp(email: string, requestedByUserId?: strin
     expiresAt,
   });
 
-  try {
-    await sendAdminUserOtpEmail({ to: normalizedEmail, otp, expiresInMinutes: OTP_EXPIRY_MINUTES, requestedByEmail });
-  } catch (err) {
-    if (process.env.NODE_ENV === 'production') {
+  const mailed = await sendAdminUserOtpEmail({
+    to: normalizedEmail,
+    otp,
+    expiresInMinutes: OTP_EXPIRY_MINUTES,
+    newUserName: newUserName?.trim() || normalizedEmail,
+    newUserEmail: normalizedEmail,
+  });
+  if (!mailed.sent) {
+    const allowDevCode = process.env.NODE_ENV !== 'production' && mailed.configured === false;
+    if (!allowDevCode) {
       await repo.deleteVerification(verification._id.toString()).catch(() => undefined);
-      throw new AppError('Unable to send OTP email. Please verify SMTP settings and try again.', 502, 'EMAIL_DELIVERY_FAILED');
+      throw new AppError(
+        mailed.userMessage || `Unable to send the verification code to ${normalizedEmail}. Check email settings and try again.`,
+        502,
+        'EMAIL_DELIVERY_FAILED',
+      );
     }
-    logger.warn('SMTP unavailable in non-production; OTP verification kept for devOtp flow', { email: normalizedEmail, error: (err as Error).message });
+    logger.warn('Email is not configured; OTP kept for local dev only', { newUserEmail: normalizedEmail });
   }
 
-  await recordAuditLog({ module: 'admin', action: 'user_create_otp_sent', entityType: 'UserEmailVerification', entityId: verification._id.toString(), details: { email: normalizedEmail } });
+  await recordAuditLog({
+    module: 'admin',
+    action: 'user_create_otp_sent',
+    entityType: 'UserEmailVerification',
+    entityId: verification._id.toString(),
+    details: { email: normalizedEmail, sentTo: normalizedEmail, requestedBy: requestedByEmail || null },
+  });
 
-  const payload: Record<string, unknown> = { verificationRequestId: verification._id.toString(), expiresAt: expiresAt.toISOString() };
-  if (process.env.NODE_ENV !== 'production') payload.devOtp = otp;
+  const payload: Record<string, unknown> = {
+    verificationRequestId: verification._id.toString(),
+    expiresAt: expiresAt.toISOString(),
+    sentTo: normalizedEmail,
+  };
+  if (!mailed.sent && process.env.NODE_ENV !== 'production') payload.devOtp = otp;
   return payload;
 }
 
@@ -360,9 +488,17 @@ export async function updateUser(id: string, input: UpdateUserInput) {
   return formatDirectoryUser(user.toObject() as Record<string, any>, updatedRole);
 }
 
-export async function deleteUser(id: string) {
+export async function deleteUser(id: string, actorEmail?: string) {
   const user = await repo.findDirectoryUserByIdRaw(id);
   if (!user) throw AppError.notFound('User', id);
+  if (actorEmail && user.email.toLowerCase() === actorEmail.toLowerCase()) {
+    throw AppError.badRequest('You cannot delete your own account.');
+  }
+  const meta = user.metadata as { stallId?: string } | undefined;
+  if (meta?.stallId && mongoose.Types.ObjectId.isValid(meta.stallId)) {
+    await ContainerStall.updateOne({ _id: meta.stallId, managerUserId: user._id }, { $unset: { managerUserId: 1 } });
+  }
+  await repo.deleteDashboardLoginByEmail(user.email);
   await repo.deleteDirectoryUser(id);
   await recordAuditLog({ module: 'admin', action: 'user_delete', entityType: 'User', entityId: id, severity: 'critical', details: { email: user.email } });
   await invalidateUsersCache();

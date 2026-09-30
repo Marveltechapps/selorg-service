@@ -15,6 +15,7 @@ import { ITEM_STATUS, INVENTORY_STATUS } from './hhd.constants';
 import { mapItemView, computeOrderProgress } from './hhd.mappers';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import { registerPickScan } from './hhd.scan.service';
+import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
 
 const RESOLVED_ITEM_STATUSES = new Set<string>([
   ITEM_STATUS.SCANNED,
@@ -32,17 +33,14 @@ function requireUserId(req: Request): string {
 }
 
 async function assertOrderOwnership(orderId: string, userId: string): Promise<IHHDOrder> {
-  const order = await HHDOrder.findOne({ orderId });
-  if (!order) {
+  const found = await findHhdOrderByRef(orderId);
+  if (!found) {
     throw new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND');
   }
-  if (order.userId && String(order.userId) !== userId) {
+  if (!found.userId || String(found.userId) !== userId) {
     throw new AppError('Access denied for this order', 403, 'ACCESS_DENIED');
   }
-  if (!order.userId || String(order.userId) !== userId) {
-    throw new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND');
-  }
-  return order;
+  return alignHhdOrderId(found);
 }
 
 /**
@@ -59,9 +57,9 @@ export async function getOrderItems(
     const { orderId } = req.params;
     const { status } = req.query as { status?: string };
 
-    await assertOrderOwnership(orderId, userId);
+    const order = await assertOrderOwnership(orderId, userId);
 
-    const query: Record<string, unknown> = { orderId };
+    const query: Record<string, unknown> = { orderId: order.orderId };
     if (status) query.status = status;
 
     const items = await HHDItem.find(query).sort({ createdAt: 1 });

@@ -7,6 +7,7 @@ import { mapBagView, bagSizeLabel } from './hhd.mappers';
 import { assertOrderTransition } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
+import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
 
 interface ParsedBagQR {
   bagId: string;
@@ -41,14 +42,14 @@ function requireUserId(req: Request): string {
 }
 
 async function assertOrderOwnership(orderId: string, userId: string): Promise<IHHDOrder> {
-  const owned = await HHDOrder.findOne({ orderId, userId });
-  if (owned) return owned;
-
-  const any = await HHDOrder.findOne({ orderId });
-  if (any) {
+  const found = await findHhdOrderByRef(orderId);
+  if (!found) {
+    throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
+  }
+  if (!found.userId || String(found.userId) !== String(userId)) {
     throw new AppError('Access denied for this order', 403, 'ACCESS_DENIED');
   }
-  throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
+  return alignHhdOrderId(found);
 }
 
 const OPEN_ORDER_STATUSES = new Set<string>([
@@ -67,7 +68,9 @@ const OPEN_ORDER_STATUSES = new Set<string>([
 export async function scanBag(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requireUserId(req);
-    const { qrCode, orderId } = req.body as { qrCode?: string; orderId?: string };
+    const body = req.body as { qrCode?: string; orderId?: string };
+    const qrCode = body.qrCode;
+    let orderId = body.orderId;
 
     if (!qrCode || !orderId) {
       return next(new AppError('Please provide qrCode and orderId', 400, 'VALIDATION_ERROR'));
@@ -87,7 +90,8 @@ export async function scanBag(req: Request, res: Response, next: NextFunction): 
       `bag-scan:${orderId}:${parsed.bagId}`,
       idemKey,
       async () => {
-        const order = await assertOrderOwnership(orderId, userId);
+        const order = await assertOrderOwnership(orderId || '', userId);
+        orderId = String(order.orderId);
         await fulfillment.assertCustomerOrderPickable(orderId);
 
         const containerAfterPick = order.status === ORDER_STATUS.PICKING;

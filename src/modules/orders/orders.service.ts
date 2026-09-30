@@ -228,8 +228,6 @@ function formatOrderForApp(o: Record<string, unknown> & { _worldlinePayment?: Re
     createdAt: o.createdAt ? new Date(o.createdAt as string).toISOString() : null,
     estimatedDelivery: o.estimatedDelivery,
     deliveredAt: o.deliveredAt,
-    deliveryOtp: o.deliveryOtp,
-    otpVerified: o.otpVerified,
     refundId: o.refundId ? String(o.refundId) : null,
     refundStatus: o.refundStatus || 'none',
     refundAmount: o.refundAmount || 0,
@@ -854,8 +852,13 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
   return response;
 }
 
-export async function cancelOrder(userId: string, orderId: string, reason?: string): Promise<Record<string, unknown> | { error: string } | null> {
-  const result = await executeCancellation(userId, orderId, reason);
+export async function cancelOrder(
+  userId: string,
+  orderId: string,
+  reason?: string,
+  refundChoice?: { method?: 'wallet' | 'bank_transfer'; bankAccount?: { accountHolder: string; accountNumber: string; ifsc: string; bankName: string } },
+): Promise<Record<string, unknown> | { error: string } | null> {
+  const result = await executeCancellation(userId, orderId, reason, refundChoice);
   if (!result) return null;
   if ('error' in result) return result;
   await fulfillment.onCustomerOrderCancelled(result);

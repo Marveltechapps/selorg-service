@@ -16,11 +16,13 @@ containerStallAdminRouter.get('/dark-stores', ctrl.listDarkStores);
 containerStallAdminRouter.get('/managers', ctrl.listManagers);
 containerStallAdminRouter.post('/managers', validate(createManagerSchema), ctrl.createManager);
 containerStallAdminRouter.patch('/managers/:managerId', validate(updateManagerSchema), ctrl.updateManager);
+containerStallAdminRouter.delete('/managers/:managerId', ctrl.deleteManager);
 containerStallAdminRouter.get('/records', ctrl.listRecords);
 containerStallAdminRouter.delete('/records/:recordId', ctrl.deleteRecord);
 containerStallAdminRouter.get('/', ctrl.listStalls);
 containerStallAdminRouter.post('/', validate(createStallSchema), ctrl.createStall);
 containerStallAdminRouter.patch('/:stallId', validate(updateStallSchema), ctrl.updateStall);
+containerStallAdminRouter.delete('/:stallId', ctrl.deleteStall);
 
 /** Signed-in stall manager — own stall and own customer records only. */
 export const stallManagerSelfRouter = Router();

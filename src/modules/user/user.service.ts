@@ -6,7 +6,7 @@ import { isPlaceholderCustomerEmail, sanitizeCustomerEmail } from '../../utils/c
 import { uploadCustomerAvatarImage } from '../../services/s3.service';
 import { isPhoneLocked, normalizePhone } from '../auth/auth.service';
 import { CustomerUser } from '../auth/auth.model';
-import { claimPublicId } from '../../utils/publicUserId';
+import { claimPublicId, needsSequentialPublicId } from '../../utils/publicUserId';
 import * as userRepo from './user.repository';
 import type { UpdateProfileInput, ChangePasswordInput } from './user.validation';
 
@@ -40,7 +40,7 @@ async function invalidateCustomerProfileCache() {
 export async function getProfile(customerId: string) {
   const user = await userRepo.findProfileById(customerId);
   if (!user) throw AppError.notFound('User');
-  if (!user.uniqueId) {
+  if (needsSequentialPublicId('CUS', user.uniqueId)) {
     user.uniqueId = await claimPublicId(CustomerUser, user._id, 'CUS');
   }
   return toPublicProfile(user);

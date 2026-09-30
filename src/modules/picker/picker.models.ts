@@ -86,7 +86,7 @@ export interface IPickerOnboardingProgress {
 }
 
 export interface IPickerUser extends Document {
-  /** Short public code, PKR- for pickers and RDR- for riders. */
+  /** Short public code, PKR-0001 for pickers and RDR-0001 for riders. */
   uniqueId?: string;
   phone: string;
   status: PickerUserStatus;

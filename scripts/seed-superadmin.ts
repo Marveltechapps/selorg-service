@@ -57,7 +57,7 @@ const SUPER_ADMIN = {
   name: 'Hemanath C',
   email: 'hemanathc0112@gmail.com',
   password: 'Selorg@2024',   // ← change after first login
-  role: 'admin',             // 'admin' maps to 'Super Admin' in the frontend
+  role: 'super_admin',       // dashboard maps this to Super Admin (plain 'admin' is Operations Admin)
 };
 
 // ─── Main ─────────────────────────────────────────────────────────────────────

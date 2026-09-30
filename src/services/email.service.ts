@@ -2,6 +2,7 @@ import nodemailer, { Transporter } from 'nodemailer';
 import fetch from 'node-fetch';
 import { logger } from '../utils/logger';
 import { renderRiderVerificationEmail } from '../templates/riderVerificationEmail';
+import { renderHsdVerificationEmail } from '../templates/hsdVerificationEmail';
 
 const APP_NAME = 'Selorg';
 const DEFAULT_FROM = `"${APP_NAME}" <admin@selorg.com>`;
@@ -346,7 +347,7 @@ async function dispatch(payload: EmailPayload): Promise<EmailResult> {
   return { sent: false, configured: true, userMessage: 'Failed to send email. Please try again.', internalError: 'No email provider available' };
 }
 
-export type OtpEmailTemplate = 'default' | 'rider';
+export type OtpEmailTemplate = 'default' | 'rider' | 'hsd';
 
 export async function sendOtpEmail(params: {
   to: string;
@@ -365,6 +366,17 @@ export async function sendOtpEmail(params: {
       subject: rider.subject,
       html: rider.html,
       text: rider.text,
+      from: from || getFromAddress(),
+    });
+  }
+
+  if (template === 'hsd') {
+    const hsd = renderHsdVerificationEmail({ otp, expiresInMinutes });
+    return dispatch({
+      to,
+      subject: hsd.subject,
+      html: hsd.html,
+      text: hsd.text,
       from: from || getFromAddress(),
     });
   }

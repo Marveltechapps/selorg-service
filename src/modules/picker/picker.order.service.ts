@@ -15,9 +15,10 @@ import { logger } from '../../utils/logger';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { normalizeRiderHubKey } from './picker.hub';
-import { HHDOrder } from '../hhd/hhd.models';
+import { DarkStore } from '../store/dark-store.model';
 import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../services/realtime.service';
 import { withdrawOffer } from '../../services/riderAssignment.notifier';
+import { geocodeAddress } from '../../services/geocoding.service';
 
 /**
  * Standard (single-drop) delivery flow: APIs 26–31 and 45.
@@ -30,17 +31,11 @@ import { withdrawOffer } from '../../services/riderAssignment.notifier';
 
 /** Order states whose parcel is physically ready for a rider to take. */
 const OFFERABLE_ORDER_STATUSES = ['confirmed', 'getting-packed'];
-const MAX_OTP_ATTEMPTS = 5;
 
-/** Prefer CustomerOrder.dispatchBay; fall back to HHD rackLocation for older tickets. */
-async function resolveDispatchBay(order: { dispatchBay?: string | null; orderNumber?: string; _id?: unknown }): Promise<string | null> {
+/** Rack the picker scanned. Empty until the bag is placed, so riders are not shown a rack early. */
+async function resolveDispatchBay(order: { dispatchBay?: string | null }): Promise<string | null> {
   const direct = String(order.dispatchBay || '').trim();
-  if (direct) return direct;
-  const hhdOrderId = String(order.orderNumber || '');
-  if (!hhdOrderId) return null;
-  const hhd = await HHDOrder.findOne({ orderId: hhdOrderId }).select('rackLocation targetRackCode').lean();
-  const rack = String(hhd?.rackLocation || hhd?.targetRackCode || '').trim();
-  return rack || null;
+  return direct || null;
 }
 
 // ─── Derived per-order values ─────────────────────────────────────────────────
@@ -96,24 +91,93 @@ function bagCodeFor(order: { orderNumber?: string; bagCode?: string }): string {
   return `SG-${raw}-A`;
 }
 
-async function resolveHubForOrder(order: Pick<IOrder, 'offerHubKey'>): Promise<{
+function latLngPair(latitude?: number | null, longitude?: number | null): { latitude: number; longitude: number } | null {
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  if (lat === 0 && lng === 0) return null;
+  return { latitude: lat, longitude: lng };
+}
+
+/** GeoJSON positions are stored as [longitude, latitude]. */
+function latLngFromGeo(coordinates?: number[] | null): { latitude: number; longitude: number } | null {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return null;
+  return latLngPair(coordinates[1], coordinates[0]);
+}
+
+function addressLatLng(address?: {
+  latitude?: number | string | null;
+  longitude?: number | string | null;
+  lat?: number | string | null;
+  lng?: number | string | null;
+  location?: { coordinates?: number[] | null } | null;
+  coordinates?: number[] | null;
+} | null): { latitude: number; longitude: number } | null {
+  if (!address) return null;
+  return latLngPair(address.latitude as number | null, address.longitude as number | null)
+    || latLngPair(address.lat as number | null, address.lng as number | null)
+    || latLngFromGeo(address.location?.coordinates)
+    || latLngFromGeo(address.coordinates);
+}
+
+const geoCache = new Map<string, { latitude: number; longitude: number } | null>();
+
+/** Pin a place from stored coordinates, or geocode the label once and cache it. */
+async function ensureLatLng(
+  label: string,
+  coords: { latitude: number; longitude: number } | null,
+): Promise<{ latitude: number; longitude: number } | null> {
+  if (coords) return coords;
+  const key = label.trim().toLowerCase();
+  if (key.length < 8 || key === 'selorg darkstore') return null;
+  if (geoCache.has(key)) return geoCache.get(key) ?? null;
+  const geo = await geocodeAddress(label);
+  const pair = geo ? latLngPair(geo.latitude, geo.longitude) : null;
+  if (pair) geoCache.set(key, pair);
+  return pair;
+}
+
+async function resolveHubForOrder(order: { offerHubKey?: string | null; storeId?: unknown }): Promise<{
   key: string | null; name: string; address: string | null; latitude: number | null; longitude: number | null;
 }> {
   const fallback = { key: null, name: 'Selorg Darkstore', address: null, latitude: null, longitude: null };
-  if (!order.offerHubKey) return fallback;
+  const key = String(order.offerHubKey || '').trim();
 
-  const hub = (await PickerWorkLocation.findOne({ warehouseKey: order.offerHubKey })
-    .select('warehouseKey name address coordinates')
+  if (key) {
+    const hub = (await PickerWorkLocation.findOne({ warehouseKey: key })
+      .select('warehouseKey name address coordinates geo')
+      .lean()) as any;
+    const coords = latLngPair(hub?.coordinates?.latitude, hub?.coordinates?.longitude)
+      || latLngFromGeo(hub?.geo?.coordinates);
+    if (hub && coords) {
+      return { key: hub.warehouseKey, name: hub.name, address: hub.address || null, ...coords };
+    }
+    if (hub) {
+      const pin = await ensureLatLng([hub.name, hub.address].filter(Boolean).join(', '), null);
+      if (pin) {
+        return { key: hub.warehouseKey, name: hub.name, address: hub.address || null, ...pin };
+      }
+    }
+  }
+
+  const storeFilters: Record<string, unknown>[] = [];
+  if (order.storeId && mongoose.isValidObjectId(String(order.storeId))) storeFilters.push({ _id: order.storeId });
+  if (key && mongoose.isValidObjectId(key)) storeFilters.push({ _id: key });
+  if (key) storeFilters.push({ code: key });
+  if (storeFilters.length === 0) return fallback;
+
+  const store = (await DarkStore.findOne({ $or: storeFilters })
+    .select('name code address location')
     .lean()) as any;
-  if (!hub) return fallback;
-
-  return {
-    key: hub.warehouseKey,
-    name: hub.name,
-    address: hub.address || null,
-    latitude: hub.coordinates?.latitude ?? null,
-    longitude: hub.coordinates?.longitude ?? null,
-  };
+  const coords = latLngFromGeo(store?.location?.coordinates);
+  const address = [store?.address?.line1, store?.address?.city, store?.address?.pincode].filter(Boolean).join(', ') || null;
+  if (store && coords) {
+    return { key: store.code || key || null, name: store.name || fallback.name, address, ...coords };
+  }
+  const pin = await ensureLatLng([store?.name, address].filter(Boolean).join(', ') || address || '', null);
+  if (!store || !pin) return fallback;
+  return { key: store.code || key || null, name: store.name || fallback.name, address, ...pin };
 }
 
 // ─── Available orders (API 26) ────────────────────────────────────────────────
@@ -134,6 +198,9 @@ export interface AvailableOrderDto {
   /** Drop coordinates, so the rider's map can pin instantly without a detail fetch. */
   deliverLatitude: number | null;
   deliverLongitude: number | null;
+  /** Store coordinates for the pickup leg of the rider map. */
+  pickupLatitude: number | null;
+  pickupLongitude: number | null;
   etaMinutes: number | null;
   time: string | null;
   items: number;
@@ -150,18 +217,26 @@ export interface AvailableOrderDto {
 async function toAvailableOrderDto(
   order: any,
   pickerId: string,
-  hub: { name: string; latitude: number | null; longitude: number | null },
+  hub: { name: string; address?: string | null; latitude: number | null; longitude: number | null },
   riderPos: { lat: number; lng: number } | null = null,
 ): Promise<AvailableOrderDto> {
   const { num, raw } = orderDisplayNumbers(order.orderNumber, String(order._id));
+  const pickupPin = await ensureLatLng(
+    [hub.name, hub.address].filter(Boolean).join(', '),
+    latLngPair(hub.latitude, hub.longitude),
+  );
+  const dropPin = await ensureLatLng(
+    formatAddressLine(order.deliveryAddress),
+    addressLatLng(order.deliveryAddress),
+  );
   // Fall back to computing from hub/drop coordinates exactly like `getOrderDetail`
   // and `acceptOrder` do. Reading only the persisted field meant an order that had
   // not been accepted yet showed a blank distance and the bare base payout, then
   // jumped (e.g. blank/₹25 → 10.0 km/₹105) the moment the rider accepted it.
-  const distanceKm = order.distanceKm ?? computeDistanceKm(hub, order.deliveryAddress);
+  const distanceKm = order.distanceKm ?? computeDistanceKm(pickupPin, dropPin);
   const etaMinutes = order.etaMinutes ?? computeEtaMinutes(distanceKm);
   // Leg 1 of the offer card: how far the rider is from the pickup hub right now.
-  const pickupDistanceKm = computeDistanceKm(hub, riderPos ? { latitude: riderPos.lat, longitude: riderPos.lng } : null);
+  const pickupDistanceKm = computeDistanceKm(pickupPin, riderPos ? { latitude: riderPos.lat, longitude: riderPos.lng } : null);
   const bay = await resolveDispatchBay(order);
 
   return {
@@ -176,8 +251,10 @@ async function toAvailableOrderDto(
     distance: distanceDisplay(distanceKm),
     pickupDistanceKm,
     pickupDistance: distanceDisplay(pickupDistanceKm),
-    deliverLatitude: order.deliveryAddress?.latitude ?? null,
-    deliverLongitude: order.deliveryAddress?.longitude ?? null,
+    deliverLatitude: dropPin?.latitude ?? null,
+    deliverLongitude: dropPin?.longitude ?? null,
+    pickupLatitude: pickupPin?.latitude ?? null,
+    pickupLongitude: pickupPin?.longitude ?? null,
     etaMinutes,
     time: durationDisplay(etaMinutes),
     items: Array.isArray(order.items) ? order.items.length : 0,
@@ -215,12 +292,12 @@ function riderHubClause(hubKey: string): Record<string, unknown> {
 /**
  * The single definition of "an offer this rider may accept right now".
  *
- * Both the Live Orders feed and the Home "N new orders available" badge must use
- * this, or the two screens disagree — the badge counted expired offers while the
- * feed filtered them out, so Home showed 2 while Orders showed 0.
+ * Once a picker accepts, the order stays offered to every online rider until
+ * one of them claims it. Hub key and offer expiry are not gates — those used
+ * to hide the same order from riders who were online and ready.
  */
 export function availableOrdersFilter(
-  riderHubKey: string,
+  _riderHubKey: string,
   deliveryMode: string | null | undefined,
 ): Record<string, unknown> {
   return {
@@ -228,10 +305,6 @@ export function availableOrdersFilter(
     riderStage: 'offered',
     status: { $in: OFFERABLE_ORDER_STATUSES },
     deliveryType: deliveryMode === 'bulk' ? 'bulk' : 'standard',
-    $and: [
-      riderHubClause(riderHubKey),
-      { $or: [{ offerExpiresAt: null }, { offerExpiresAt: { $gt: new Date() } }] },
-    ],
   };
 }
 
@@ -298,10 +371,23 @@ export async function listAvailableOrders(
   // `coordinates` is selected so the DTO can compute distance/payout for offers
   // that have not been accepted yet (nothing persists `distanceKm` before accept).
   const hubs = (await PickerWorkLocation.find({ warehouseKey: { $in: hubKeys } })
-    .select('warehouseKey name coordinates')
-    .lean()) as Array<{ warehouseKey: string; name: string; coordinates?: { latitude?: number; longitude?: number } }>;
+    .select('warehouseKey name address coordinates geo')
+    .lean()) as Array<{ warehouseKey: string; name: string; address?: string | null; coordinates?: { latitude?: number; longitude?: number }; geo?: { coordinates?: number[] } }>;
   const hubByKey = new Map(hubs.map((h) => [h.warehouseKey, h]));
-  const FALLBACK_HUB = { name: 'Selorg Darkstore', latitude: null, longitude: null };
+  const storeIds = (rows as any[])
+    .map((order) => order.storeId)
+    .filter((id) => id && mongoose.isValidObjectId(String(id)));
+  const darkStores = (storeIds.length || hubKeys.length)
+    ? await DarkStore.find({
+        $or: [
+          ...(storeIds.length ? [{ _id: { $in: storeIds } }] : []),
+          ...(hubKeys.length ? [{ code: { $in: hubKeys } }] : []),
+        ],
+      }).select('name code address location').lean() as any[]
+    : [];
+  const storeById = new Map(darkStores.map((store) => [String(store._id), store]));
+  const storeByCode = new Map(darkStores.map((store) => [String(store.code), store]));
+  const FALLBACK_HUB = { name: 'Selorg Darkstore', latitude: null as number | null, longitude: null as number | null };
 
   // One lookup for the whole page — every card measures from the same position.
   const riderPos = await getRiderPosition(pickerId);
@@ -309,16 +395,20 @@ export async function listAvailableOrders(
   const orders = await Promise.all(
     (rows as any[]).map((order) => {
       const hub = hubByKey.get(order.offerHubKey);
+      const workCoords = latLngPair(hub?.coordinates?.latitude, hub?.coordinates?.longitude)
+        || latLngFromGeo(hub?.geo?.coordinates);
+      const store = storeById.get(String(order.storeId || '')) || storeByCode.get(String(order.offerHubKey || ''));
+      const storeCoords = latLngFromGeo(store?.location?.coordinates);
+      const coords = workCoords || storeCoords;
       return toAvailableOrderDto(
         order,
         pickerId,
-        hub
-          ? {
-              name: hub.name,
-              latitude: hub.coordinates?.latitude ?? null,
-              longitude: hub.coordinates?.longitude ?? null,
-            }
-          : FALLBACK_HUB,
+        {
+          name: hub?.name || store?.name || FALLBACK_HUB.name,
+          address: hub?.address || [store?.address?.line1, store?.address?.city, store?.address?.pincode].filter(Boolean).join(', ') || null,
+          latitude: coords?.latitude ?? null,
+          longitude: coords?.longitude ?? null,
+        },
         riderPos,
       );
     }),
@@ -350,8 +440,18 @@ async function loadOrderForRider(orderId: string, pickerId: string, opts: { must
 export async function getOrderDetail(orderId: string, pickerId: string) {
   const order = await loadOrderForRider(orderId, pickerId);
   const hub = await resolveHubForOrder(order);
+  const dropPin = await ensureLatLng(
+    formatAddressLine(order.deliveryAddress),
+    addressLatLng(order.deliveryAddress),
+  );
+  if (dropPin && !addressLatLng(order.deliveryAddress)) {
+    void Order.updateOne(
+      { _id: order._id },
+      { $set: { 'deliveryAddress.latitude': dropPin.latitude, 'deliveryAddress.longitude': dropPin.longitude } },
+    );
+  }
 
-  const distanceKm = order.distanceKm ?? computeDistanceKm(hub, order.deliveryAddress);
+  const distanceKm = order.distanceKm ?? computeDistanceKm(latLngPair(hub.latitude, hub.longitude), dropPin);
   const etaMinutes = order.etaMinutes ?? computeEtaMinutes(distanceKm);
   // The offers screen restores a card from this endpoint after a cold start or
   // a resume, so it must carry the same pickup leg the list does.
@@ -367,6 +467,21 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
     .findOne({ _id: order.userId }, { projection: { name: 1, mobile: 1, phone: 1 } })) as any;
 
   const bay = await resolveDispatchBay(order);
+  const rawItems = (order.items || []) as Array<Record<string, unknown>>;
+  const missingImageIds = rawItems
+    .map((item) => (!item.image && item.productId ? String(item.productId) : ''))
+    .filter((id) => mongoose.isValidObjectId(id));
+  const imageByProduct = new Map<string, string>();
+  if (missingImageIds.length) {
+    const { Product } = await import('../products/products.model');
+    const products = (await Product.find({ _id: { $in: missingImageIds } })
+      .select('imageUrl thumbnailUrl images')
+      .lean()) as Array<{ _id: unknown; imageUrl?: string; thumbnailUrl?: string; images?: string[] }>;
+    for (const product of products) {
+      const image = String(product.imageUrl || product.thumbnailUrl || product.images?.[0] || '').trim();
+      if (image) imageByProduct.set(String(product._id), image);
+    }
+  }
 
   return {
     id: String(order._id),
@@ -376,13 +491,13 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
     status: order.status,
     bagCode: bagCodeFor(order),
     bay,
-    items: (order.items || []).map((item: any) => ({
+    items: rawItems.map((item) => ({
       id: String(item._id),
       name: item.productName || 'Item',
       // `"2 bunches"` — quantity plus the pack size, as the manifest renders it.
       qty: [item.quantity, item.variantSize].filter(Boolean).join(' ').trim() || String(item.quantity ?? 1),
       quantity: item.quantity ?? 1,
-      image: item.image || null,
+      image: String(item.image || imageByProduct.get(String(item.productId || '')) || '') || null,
       itemStatus: item.itemStatus || 'pending',
     })),
     pickup: {
@@ -400,8 +515,8 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
     delivery: {
       address: formatAddressLine(order.deliveryAddress),
       landmark: order.deliveryAddress?.landmark || null,
-      latitude: order.deliveryAddress?.latitude ?? null,
-      longitude: order.deliveryAddress?.longitude ?? null,
+      latitude: dropPin?.latitude ?? null,
+      longitude: dropPin?.longitude ?? null,
     },
     payout: Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
     paymentMode: paymentModeOf(order),
@@ -569,11 +684,6 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   if (!OFFERABLE_ORDER_STATUSES.includes((existing as any).status)) {
     throw AppError.conflict('This order is no longer available.', 'INVALID_TRANSITION');
   }
-  const riderHub = await normalizeRiderHubKey(pickerId, user.currentLocationId);
-  const orderHub = String((existing as any).offerHubKey || DEFAULT_HUB_KEY).trim();
-  if (riderHub.toLowerCase() !== orderHub.toLowerCase()) {
-    throw new AppError('This order does not belong to this hub', 403, 'WRONG_HUB');
-  }
 
   const hub = await resolveHubForOrder(existing as any);
   const distanceKm = (existing as any).distanceKm ?? computeDistanceKm(hub, (existing as any).deliveryAddress);
@@ -610,7 +720,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   // otherwise they keep a dead card on screen until its timer runs out and tap
   // Accept straight into a 409. Fire-and-forget: the claim is already committed.
   void (async () => {
-    const hub = String((existing as any).offerHubKey || orderHub);
+    const hub = String((existing as any).offerHubKey || DEFAULT_HUB_KEY);
     const others = (await PickerUser.find({
       status: 'ACTIVE',
       isOnline: true,
@@ -649,6 +759,13 @@ async function confirmPickup(
   if (input.itemsVerified === false) {
     throw AppError.conflict('Verify every item in the bag before confirming pickup.', 'ITEMS_NOT_VERIFIED');
   }
+  if (!String(order.dispatchBay || '').trim()) {
+    throw new AppError(
+      'The bag is not on a rack yet. Collect it after the picker scans a rack.',
+      409,
+      'BAG_NOT_RACKED',
+    );
+  }
 
   const pickedUpAt = new Date();
   order.riderStage = 'picked_up';
@@ -662,6 +779,7 @@ async function confirmPickup(
   }));
   order.timeline.push({ status: 'on-the-way', timestamp: pickedUpAt, actor: 'rider', note: 'Rider picked up the order' });
   await order.save();
+  await fulfillment.releaseDispatchRack(order);
   void fulfillment.notifyOutForDelivery(order);
 
   return { id: orderId, riderStage: 'picked_up', status: order.status, updatedAt: new Date(order.updatedAt).toISOString() };
@@ -822,17 +940,14 @@ export interface CompleteDeliveryDto {
 }
 
 /**
- * OTP-verified delivery completion.
- *
- * Mirrors the customer-side `order.controller.verifyOtp` — attempt cap, OTP
- * comparison, status and timeline writes — but scoped by rider ownership rather
- * than customer ownership, with COD settlement and the completion summary added.
+ * Rider delivery completion. Proof is the delivery photo. Customer OTP is not required.
  */
 export async function completeDelivery(
   pickerId: string,
   orderId: string,
   input: {
-    otp: string; photoId?: string; photo?: boolean;
+    otp?: string; photoId?: string; photo?: boolean;
+    noContactDelivery?: boolean;
     codCollected?: number; location?: { latitude: number; longitude: number };
   },
 ): Promise<CompleteDeliveryDto> {
@@ -847,20 +962,7 @@ export async function completeDelivery(
     throw AppError.conflict('Complete pickup before delivering this order.', 'INVALID_ORDER_STAGE');
   }
 
-  if ((order.otpAttempts || 0) >= MAX_OTP_ATTEMPTS) {
-    throw new AppError('Too many incorrect attempts. Please contact support.', 429, 'OTP_ATTEMPTS_EXCEEDED');
-  }
-
-  if (!order.deliveryOtp || String(order.deliveryOtp) !== String(input.otp).trim()) {
-    order.otpAttempts = (order.otpAttempts || 0) + 1;
-    await order.save();
-    if (order.otpAttempts >= MAX_OTP_ATTEMPTS) {
-      throw new AppError('Too many incorrect attempts. Please contact support.', 429, 'OTP_ATTEMPTS_EXCEEDED');
-    }
-    throw new AppError('Incorrect OTP. Please try again.', 400, 'INCORRECT_OTP');
-  }
-
-  const expectedCod = codAmountOf(order);
+  const expectedCod = input.noContactDelivery ? null : codAmountOf(order);
   if (expectedCod != null && expectedCod > 0) {
     if (input.codCollected == null) {
       throw new AppError(`Record the ${expectedCod} rupees collected for this COD order.`, 400, 'VALIDATION_ERROR', { codAmount: expectedCod });
@@ -880,7 +982,7 @@ export async function completeDelivery(
   order.riderStage = 'delivered';
   order.status = 'delivered';
   order.deliveredAt = deliveredAt;
-  order.otpVerified = true;
+  order.otpVerified = false;
   order.podPhotoId = podPhotoId;
   if (expectedCod != null && expectedCod > 0) {
     order.codCollectedAmount = Math.round(input.codCollected as number);
@@ -889,8 +991,16 @@ export async function completeDelivery(
   } else if (order.paymentStatus !== 'paid') {
     order.paymentStatus = 'paid';
   }
-  order.items = (order.items || []).map((item: any) => ({ ...item, itemStatus: 'delivered' }));
-  order.timeline.push({ status: 'delivered', timestamp: deliveredAt, actor: 'rider', note: 'Delivered and verified by OTP' });
+  for (const item of order.items || []) {
+    if (item && typeof item === 'object') item.itemStatus = 'delivered';
+  }
+  order.markModified('items');
+  order.timeline.push({
+    status: 'delivered',
+    timestamp: deliveredAt,
+    actor: 'rider',
+    note: input.noContactDelivery ? 'Delivered — left at the door' : 'Delivered',
+  });
   await order.save();
 
   if (expectedCod != null && expectedCod > 0) {
@@ -904,7 +1014,14 @@ export async function completeDelivery(
   }
 
   if (order.riderPayout) {
-    await creditEarnings(pickerId, Math.round(order.riderPayout), `Delivery ${order.orderNumber || orderId}`, String(order._id));
+    try {
+      await creditEarnings(pickerId, Math.round(order.riderPayout), `Delivery ${order.orderNumber || orderId}`, String(order._id));
+    } catch (err) {
+      logger.warn('[PickerOrder] delivery saved but earnings credit failed', {
+        orderId,
+        error: (err as Error).message,
+      });
+    }
   }
 
   await PickerUser.updateOne(

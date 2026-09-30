@@ -101,12 +101,19 @@ export async function adminListBags(req: Request, res: Response, next: NextFunct
       HHDOrder.find({ orderId: { $in: orderIds } }).lean(),
       HHDItem.aggregate([
         { $match: { orderId: { $in: orderIds } } },
-        { $group: { _id: '$orderId', total: { $sum: 1 }, scanned: { $sum: { $cond: [{ $in: ['$status', ['scanned', 'found', 'completed', 'substituted']] }, 1, 0] } } } },
+        {
+          $group: {
+            _id: '$orderId',
+            total: { $sum: 1 },
+            scanned: { $sum: { $cond: [{ $in: ['$status', ['scanned', 'found', 'completed', 'substituted']] }, 1, 0] } },
+            exceptions: { $sum: { $cond: [{ $eq: ['$status', 'not_found'] }, 1, 0] } },
+          },
+        },
       ]),
     ]);
 
     const orderMap = new Map(orders.map((o) => [o.orderId, o]));
-    const countMap = new Map(itemCounts.map((c: { _id: string; total: number; scanned: number }) => [c._id, c]));
+    const countMap = new Map(itemCounts.map((c: { _id: string; total: number; scanned: number; exceptions: number }) => [c._id, c]));
 
     // Resolve picker names
     const pickerIds = [...new Set(orders.map((o) => o.userId?.toString()).filter(Boolean))] as string[];
@@ -115,13 +122,14 @@ export async function adminListBags(req: Request, res: Response, next: NextFunct
       : [];
     const pickerMap = new Map(pickerUsers.map((u) => [u._id.toString(), u.name ?? '—']));
 
-    function deriveStatus(order: typeof orders[number] | undefined): string {
-      if (!order) return 'pending';
+    function deriveStatus(order: typeof orders[number] | undefined, exceptionCount: number): string {
+      if (!order) return exceptionCount > 0 ? 'exception' : 'pending';
       const s = order.status;
-      if (s === ORDER_STATUS.COMPLETED || s === ORDER_STATUS.HANDED_OFF) return 'racked';
+      if (s === ORDER_STATUS.HANDED_OFF) return 'rider_picked';
+      if (exceptionCount > 0) return 'exception';
       if (s === ORDER_STATUS.RACK_ASSIGNED) return 'racked';
-      if (s === ORDER_STATUS.PHOTO_VERIFIED) return 'awaiting_rack';
-      if (s === ORDER_STATUS.BAG_SCANNED) return 'awaiting_rack';
+      if (s === ORDER_STATUS.COMPLETED && order.rackLocation) return 'racked';
+      if (s === ORDER_STATUS.PHOTO_VERIFIED || s === ORDER_STATUS.BAG_SCANNED) return 'awaiting_rack';
       if (s === ORDER_STATUS.PICKING || s === ORDER_STATUS.RECEIVED) return 'picking';
       return 'pending';
     }
@@ -129,17 +137,21 @@ export async function adminListBags(req: Request, res: Response, next: NextFunct
     const data = bags.map((bag) => {
       const order = orderMap.get(bag.orderId);
       const counts = countMap.get(bag.orderId);
-      const pickerId = order?.userId?.toString();
+      const pickerId = order?.userId?.toString() ?? '';
+      const riderId = order?.riderId || order?.targetRiderId || '';
       return {
         bagId: bag.bagId,
         barcode: bag.bagId,
         orderId: bag.orderId,
+        store: order?.hubKey ?? '—',
+        pickerId: pickerId || '—',
         picker: pickerId ? (pickerMap.get(pickerId) ?? '—') : '—',
         scannedCount: counts?.scanned ?? 0,
         totalCount: counts?.total ?? order?.itemCount ?? 0,
-        rack: order?.rackLocation ?? '—',
-        riderName: order?.riderName ?? '—',
-        status: deriveStatus(order),
+        rack: order?.rackLocation || order?.targetRackCode || '—',
+        riderId: riderId || '—',
+        riderName: order?.riderName || order?.targetRiderName || '—',
+        status: deriveStatus(order, counts?.exceptions ?? 0),
         createdAt: bag.createdAt,
       };
     });

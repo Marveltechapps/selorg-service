@@ -1,10 +1,20 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
-import { HHDOrder, HHDUser, IHHDOrder } from './hhd.models';
+import {
+  HHDAssignOrder,
+  HHDBag,
+  HHDItem,
+  HHDOrder,
+  HHDPhoto,
+  HHDScannedItem,
+  HHDUser,
+  IHHDOrder,
+} from './hhd.models';
 import { ORDER_STATUS, OrderStatus } from './hhd.constants';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import * as fulfillment from '../orders/fulfillment.service';
 import { Order } from '../orders/order.model';
+import { isHhdUserOnShift } from './hhd.shift-assign';
 
 export function effectiveHubKey(raw?: string | null): string {
   const v = String(raw || '').trim();
@@ -42,6 +52,7 @@ function hubEligible(orderHub: string | null | undefined, operatorHub: string): 
 }
 
 export async function listAvailableHhdOrders(userId: string, limit = 50): Promise<IHHDOrder[]> {
+  if (!(await isHhdUserOnShift(userId))) return [];
   const operatorHub = await resolveOperatorHub(userId);
   const rows = await HHDOrder.find(unassignedPendingFilter(operatorHub))
     .sort({ createdAt: 1 })
@@ -64,13 +75,66 @@ export async function listAvailableHhdOrders(userId: string, limit = 50): Promis
   });
 }
 
+/**
+ * HHD tickets are keyed by the customer order number. Older tickets were stored
+ * under the Mongo id, which is what the device was showing as a mismatched order.
+ */
+export async function findHhdOrderByRef(ref: string): Promise<IHHDOrder | null> {
+  const id = String(ref || '').trim();
+  if (!id) return null;
+  const direct = await HHDOrder.findOne({ orderId: id });
+  if (direct) return direct;
+
+  const or: Record<string, unknown>[] = [{ orderNumber: id }];
+  if (mongoose.isValidObjectId(id)) or.push({ _id: id });
+  const customer = await Order.findOne({ $or: or }).select('_id orderNumber').lean();
+  if (!customer) return null;
+  const keys = [String(customer.orderNumber || ''), String(customer._id)].filter(Boolean);
+  return HHDOrder.findOne({ orderId: { $in: keys } });
+}
+
+export async function alignHhdOrderId(ticket: IHHDOrder): Promise<IHHDOrder> {
+  const previous = String(ticket.orderId || '').trim();
+  if (!previous) return ticket;
+
+  const or: Record<string, unknown>[] = [{ orderNumber: previous }];
+  if (mongoose.isValidObjectId(previous)) or.push({ _id: previous });
+  const customer = await Order.findOne({ $or: or }).select('orderNumber').lean();
+  const canonical = String(customer?.orderNumber || '').trim();
+  if (!canonical || canonical === previous) return ticket;
+
+  const clash = await HHDOrder.findOne({ orderId: canonical, _id: { $ne: ticket._id } }).select('_id').lean();
+  if (clash) return ticket;
+
+  const updated = await HHDOrder.findOneAndUpdate(
+    { _id: ticket._id, orderId: previous },
+    { $set: { orderId: canonical } },
+    { new: true },
+  );
+  if (!updated) {
+    return (await HHDOrder.findById(ticket._id)) || ticket;
+  }
+
+  await Promise.all([
+    HHDItem.updateMany({ orderId: previous }, { $set: { orderId: canonical } }),
+    HHDBag.updateMany({ orderId: previous }, { $set: { orderId: canonical } }),
+    HHDPhoto.updateMany({ orderId: previous }, { $set: { orderId: canonical } }),
+    HHDAssignOrder.updateMany({ orderId: previous }, { $set: { orderId: canonical } }),
+    HHDScannedItem.updateMany({ orderId: previous }, { $set: { orderId: canonical } }),
+  ]);
+  return updated;
+}
+
 export async function claimHhdOrder(userId: string, orderId: string): Promise<IHHDOrder> {
   if (!orderId) {
     throw new AppError('Order id is required', 400, 'VALIDATION_ERROR');
   }
+  if (!(await isHhdUserOnShift(userId))) {
+    throw new AppError('Start your shift before accepting orders', 403, 'NOT_ON_SHIFT');
+  }
 
   const operatorHub = await resolveOperatorHub(userId);
-  const existing = await HHDOrder.findOne({ orderId });
+  const existing = await findHhdOrderByRef(orderId);
   if (!existing) {
     throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   }
@@ -85,6 +149,7 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
       await existing.save();
     }
     await fulfillment.markCustomerPicking(orderId);
+    await fulfillment.offerOrderWhenPickerAccepts(orderId);
     return existing;
   }
   if (owner) {
@@ -123,5 +188,6 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
   }
 
   await fulfillment.markCustomerPicking(orderId);
+  await fulfillment.offerOrderWhenPickerAccepts(orderId);
   return claimed;
 }

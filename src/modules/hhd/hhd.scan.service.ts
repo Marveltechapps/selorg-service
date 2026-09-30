@@ -12,6 +12,8 @@ import { ORDER_STATUS, ITEM_STATUS } from './hhd.constants';
 import { assertOrderTransition } from './hhd.order-state';
 import { computeOrderProgress, mapItemView } from './hhd.mappers';
 import { emitOpsUpdate } from '../../services/realtime.service';
+import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
+import { hydrateHhdItemsForOrder } from './hhd.catalog';
 
 const BARCODE_TYPES = new Set(['qr', 'ean13', 'ean8', 'code128', 'code39', 'upc', 'other']);
 
@@ -45,6 +47,12 @@ function assertOrderOwnership(order: IHHDOrder, userId: string): void {
   if (String(order.userId) !== String(userId)) {
     throw new AppError('Order belongs to another operator', 403, 'ACCESS_DENIED');
   }
+}
+
+function lineCodes(item: IHHDItem): string[] {
+  return [item.barcode, item.itemCode, item.sku, item.crate]
+    .map((value) => String(value || '').trim().toLowerCase())
+    .filter(Boolean);
 }
 
 function capMetadata(raw?: Record<string, unknown>): Record<string, unknown> {
@@ -111,10 +119,13 @@ export async function registerPickScan(
     throw new AppError('barcodeData must be at most 128 characters', 400, 'VALIDATION_ERROR');
   }
 
-  const order = await HHDOrder.findOne({ orderId });
-  if (!order) {
+  const found = await findHhdOrderByRef(orderId);
+  if (!found) {
     throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
   }
+  const order = await alignHhdOrderId(found);
+  const ticketId = String(order.orderId);
+  input.orderId = ticketId;
   assertOrderOwnership(order, userId);
 
   const pickable =
@@ -129,15 +140,9 @@ export async function registerPickScan(
     );
   }
 
-  const items = await HHDItem.find({ orderId }).sort({ createdAt: 1 });
-  const match = items.find((it) => {
-    const code = String(it.itemCode || '').trim();
-    const crate = String(it.crate || '').trim();
-    return (
-      code.toLowerCase() === barcodeData.toLowerCase() ||
-      (crate.length > 0 && crate.toLowerCase() === barcodeData.toLowerCase())
-    );
-  }) as IHHDItem | undefined;
+  const items = await hydrateHhdItemsForOrder(ticketId);
+  const scanned = barcodeData.toLowerCase();
+  const match = items.find((it) => lineCodes(it).includes(scanned)) as IHHDItem | undefined;
 
   const progressBefore = computeOrderProgress(items);
 
@@ -146,7 +151,7 @@ export async function registerPickScan(
     await bumpAccuracy(userId, 'misScans');
     return {
       verdict: 'reject',
-      message: `This item isn't part of ${orderId}.`,
+      message: `This barcode isn't on order ${ticketId}. Scan the barcode printed on ${items.find((it) => Number(it.scannedQuantity ?? 0) < Number(it.quantity ?? 1) && it.status !== ITEM_STATUS.NOT_FOUND)?.name || 'the next item'}.`,
       item: null,
       orderProgress: progressBefore,
       orderStatus: order.status,
@@ -185,7 +190,7 @@ export async function registerPickScan(
     await order.save();
   }
 
-  const refreshed = await HHDItem.find({ orderId }).sort({ createdAt: 1 });
+  const refreshed = await HHDItem.find({ orderId: ticketId }).sort({ createdAt: 1 });
   const orderProgress = computeOrderProgress(refreshed);
 
   await writeAuditRow(userId, input, {

@@ -1,7 +1,7 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
 export interface ICustomerUser extends Document {
-  /** Short public code shown in the console and the customer app, e.g. CUS-K7M2PQ. */
+  /** Short public code shown in the console and the customer app, e.g. CUS-0001. */
   uniqueId?: string;
   phoneNumber?: string;
   email?: string;

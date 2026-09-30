@@ -2,6 +2,7 @@ import * as repo from './admin.repository';
 import { AppError } from '../../utils/AppError';
 import { cacheService } from '../../utils/cache';
 import { recordAuditLog } from '../../services/audit.service';
+import { normalizeRoleKey } from '../../config/permissions';
 
 const ROLE_IMPORT_SCHEMA_VERSION = '1.0.0';
 
@@ -30,12 +31,52 @@ export async function getRoleById(id: string) {
   return formatRole(role, userCount);
 }
 
+/** Login role key → the name shown on the Roles & Permissions screen. */
+const DASHBOARD_ROLE_BY_KEY: Record<string, string> = {
+  super_admin: 'Super Admin',
+  superadmin: 'Super Admin',
+  admin: 'Operations Admin',
+  operations_admin: 'Operations Admin',
+  warehouse: 'Warehouse Manager',
+  warehouse_ops: 'Warehouse Manager',
+  warehouse_manager: 'Warehouse Manager',
+  darkstore: 'Dark Store Manager',
+  store_manager: 'Dark Store Manager',
+  dark_store_manager: 'Dark Store Manager',
+  rider: 'Rider Manager',
+  rider_manager: 'Rider Manager',
+  support_agent: 'Customer Support',
+  customer_support: 'Customer Support',
+  finance: 'Finance Admin',
+  finance_admin: 'Finance Admin',
+  merch: 'Catalog Manager',
+  catalog_manager: 'Catalog Manager',
+  stall_manager: 'Stall Manager',
+  container_stall_manager: 'Stall Manager',
+};
+
+function isAccessMatrix(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length === 14 && value.every((row) => typeof row === 'string' && /^[01]{8}$/.test(row));
+}
+
+/** The published matrix for this login role, if a super admin has saved one. */
+export async function getAccessMatrixForRoleKey(role?: string | null): Promise<string[] | null> {
+  if (!role) return null;
+  const trimmed = String(role).trim();
+  const name = DASHBOARD_ROLE_BY_KEY[normalizeRoleKey(trimmed)] || (Object.values(DASHBOARD_ROLE_BY_KEY).includes(trimmed) ? trimmed : '');
+  if (!name) return null;
+  const doc = await repo.findRoleByName(name);
+  const matrix = doc?.accessMatrix;
+  return isAccessMatrix(matrix) ? matrix : null;
+}
+
 export interface CreateRoleInput {
   name: string;
   description?: string;
   roleType?: string;
   permissions: string[];
   accessScope?: string;
+  accessMatrix?: string[];
   createdBy?: string;
 }
 
@@ -50,6 +91,7 @@ export async function createRole(input: CreateRoleInput) {
     roleType: (input.roleType as any) || 'custom',
     permissions: input.permissions,
     accessScope: (input.accessScope as any) || 'global',
+    accessMatrix: input.accessMatrix,
     createdBy: input.createdBy as any,
   });
 
@@ -65,6 +107,7 @@ export interface UpdateRoleInput {
   permissions?: string[];
   accessScope?: string;
   isActive?: boolean;
+  accessMatrix?: string[];
 }
 
 export async function updateRole(id: string, input: UpdateRoleInput) {
@@ -85,6 +128,10 @@ export async function updateRole(id: string, input: UpdateRoleInput) {
   if (input.permissions) role.permissions = input.permissions;
   if (input.accessScope) role.accessScope = input.accessScope as any;
   if (input.isActive !== undefined) role.isActive = input.isActive;
+  if (input.accessMatrix) {
+    role.accessMatrix = input.accessMatrix;
+    role.markModified('accessMatrix');
+  }
 
   await role.save();
   const userCount = await repo.countActiveUsersForRole(id);

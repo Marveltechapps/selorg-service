@@ -20,7 +20,7 @@ export interface IWorldlinePayment extends Document {
   currency: string;
   standaloneCheckout: boolean;
   externalOrderRef: string;
-  purpose: 'order' | 'wallet_topup';
+  purpose: 'order' | 'wallet_topup' | 'float_cash';
   walletCredited: boolean;
   walletCreditedAt: Date | null;
   status: 'created' | 'initiated' | 'success' | 'failed' | 'cancelled' | 'pending' | 'unknown';
@@ -70,8 +70,9 @@ const worldlinePaymentSchema = new Schema<IWorldlinePayment>(
     /**
      * `order` — grocery CustomerOrder checkout.
      * `wallet_topup` — Paynimo payment that credits Selorg Wallet after verification.
+     * `float_cash` — rider COD deposit. Cash in hand drops only after verification.
      */
-    purpose: { type: String, enum: ['order', 'wallet_topup'], default: 'order', index: true },
+    purpose: { type: String, enum: ['order', 'wallet_topup', 'float_cash'], default: 'order', index: true },
     walletCredited: { type: Boolean, default: false },
     walletCreditedAt: { type: Date, default: null },
 

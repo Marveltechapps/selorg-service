@@ -531,7 +531,7 @@ export interface IRiderAppDocument {
 }
 
 export interface IRiderApplication extends Document {
-  /** Short public code when this application is listed before a rider account exists. */
+  /** Short public code when this application is listed before a rider account exists, e.g. RDR-0001. */
   uniqueId?: string;
   name: string;
   phone: string;

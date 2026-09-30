@@ -495,7 +495,7 @@ export async function updateTrainingProgress(userId: string, videoId: string, pr
 
 export async function listPickers(filters: { status?: string; search?: string; warehouseKey?: string; page?: number; limit?: number } = {}) {
   const { status, search, warehouseKey, page = 1, limit = 50 } = filters;
-  const query: Record<string, unknown> = {};
+  const query: Record<string, unknown> = { workforceRole: { $ne: 'rider' } };
   if (status) query.status = status;
   if (warehouseKey) query.currentLocationId = warehouseKey;
   if (search) query.$or = [{ name: { $regex: search, $options: 'i' } }, { phone: { $regex: search, $options: 'i' } }];

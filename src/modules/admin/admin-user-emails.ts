@@ -1,4 +1,4 @@
-import { sendTransactionalEmail } from '../../services/email.service';
+import { sendTransactionalEmail, type EmailResult } from '../../services/email.service';
 import { logger } from '../../utils/logger';
 
 /**
@@ -9,41 +9,57 @@ import { logger } from '../../utils/logger';
  * fire-and-forget from the caller's perspective; failures are logged, never thrown.
  */
 
+/** Verification code for the person whose account is being created. */
 export async function sendAdminUserOtpEmail(params: {
   to: string;
   otp: string;
   expiresInMinutes: number;
-  requestedByEmail?: string;
-}): Promise<void> {
+  newUserName: string;
+  newUserEmail: string;
+}): Promise<EmailResult> {
   try {
-    await sendTransactionalEmail({
+    return await sendTransactionalEmail({
       to: params.to,
-      subject: 'Verify your email — Selorg Admin',
-      text: `Your email verification code is ${params.otp}. It expires in ${params.expiresInMinutes} minutes.${
-        params.requestedByEmail ? ` Requested by ${params.requestedByEmail}.` : ''
-      }`,
+      subject: 'Your Selorg verification code',
+      text: `Hi ${params.newUserName}, a Selorg admin is creating your dashboard account for ${params.newUserEmail}. Your verification code is ${params.otp}. It expires in ${params.expiresInMinutes} minutes. Share this code with the admin so they can finish creating your account. Your user ID and password will be emailed to you after that.`,
     });
   } catch (err) {
     logger.warn('sendAdminUserOtpEmail failed', { error: (err as Error).message, to: params.to });
+    return { sent: false, configured: true, userMessage: (err as Error).message || 'Unable to send the verification code.' };
   }
 }
 
+/** Login details for the new user, sent to their own mailbox. */
 export async function sendAdminUserCreatedEmail(params: {
   to: string;
   name: string;
   roleName: string;
   department?: string;
-}): Promise<void> {
+  uniqueId: string;
+  loginEmail: string;
+  password: string;
+}): Promise<EmailResult> {
+  const text = [
+    `Hi ${params.name},`,
+    '',
+    'Your Selorg dashboard account is ready.',
+    '',
+    `User ID: ${params.uniqueId}`,
+    `Login email: ${params.loginEmail}`,
+    `Password: ${params.password}`,
+    `Role: ${params.roleName}${params.department ? ` (${params.department})` : ''}`,
+    '',
+    'Sign in with this email and password. Change the password after your first login.',
+  ].join('\n');
   try {
-    await sendTransactionalEmail({
+    return await sendTransactionalEmail({
       to: params.to,
-      subject: 'Your Selorg admin account has been created',
-      text: `Hi ${params.name}, your Selorg dashboard account has been created with role "${params.roleName}"${
-        params.department ? ` in ${params.department}` : ''
-      }. Contact your administrator for your login credentials.`,
+      subject: 'Your Selorg login ID and password',
+      text,
     });
   } catch (err) {
     logger.warn('sendAdminUserCreatedEmail failed', { error: (err as Error).message, to: params.to });
+    return { sent: false, configured: true, userMessage: (err as Error).message || 'Unable to send the login email.' };
   }
 }
 

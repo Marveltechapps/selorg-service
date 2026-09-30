@@ -11,7 +11,7 @@ import { HHDOrder } from '../hhd/hhd.models';
 import { Order } from '../orders/order.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { AppError } from '../../utils/AppError';
-import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
+import { claimPublicId, needsSequentialPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 import { pickerConfig } from './picker.config';
 import { loadPickerPayPolicy, otPayForMinutes } from './picker.pay';
 import { sendOtpSms } from '../../services/sms.service';
@@ -184,8 +184,9 @@ function scheduledMinutes(shift?: { startTime?: string; endTime?: string } | nul
 export async function getAppProfile(pickerId: string) {
   const user = await PickerUser.findById(pickerId).lean() as any;
   if (!user) throw AppError.notFound('User');
-  if (!user.uniqueId) {
-    user.uniqueId = await claimPublicId(PickerUser, user._id, workforcePublicPrefix(user.workforceRole));
+  const publicPrefix = workforcePublicPrefix(user.workforceRole);
+  if (needsSequentialPublicId(publicPrefix, user.uniqueId)) {
+    user.uniqueId = await claimPublicId(PickerUser, user._id, publicPrefix);
   }
   const hub = await resolveHub(user.currentLocationId);
 

@@ -31,8 +31,18 @@ export interface IRefundRequest extends Document {
   status: 'pending' | 'approved' | 'rejected' | 'processed' | 'escalated' | 'completed';
   channel: 'customer_support' | 'self_service' | 'ops_adjustment' | 'auto_missing_item';
   refundMethod: 'original_payment' | 'wallet' | 'bank_transfer' | 'manual';
+  bankDetails?: {
+    accountHolder: string;
+    accountNumber: string;
+    ifsc: string;
+    bankName: string;
+  };
   paymentId?: string;
   transactionId?: string;
+  /** Bank gateway that sends the money. Worldline refunds the captured payment. */
+  provider?: string;
+  providerReference?: string;
+  providerStatus?: string;
   ticketId?: mongoose.Types.ObjectId;
   timeline: Array<Record<string, unknown>>;
   missingItems: Array<Record<string, unknown>>;
@@ -65,8 +75,17 @@ const refundRequestSchema = new Schema<IRefundRequest>(
     status: { type: String, required: true, enum: ['pending', 'approved', 'rejected', 'processed', 'escalated', 'completed'], index: true },
     channel: { type: String, required: true, enum: ['customer_support', 'self_service', 'ops_adjustment', 'auto_missing_item'] },
     refundMethod: { type: String, enum: ['original_payment', 'wallet', 'bank_transfer', 'manual'], default: 'original_payment' },
+    bankDetails: {
+      accountHolder: { type: String, default: '' },
+      accountNumber: { type: String, default: '' },
+      ifsc: { type: String, default: '' },
+      bankName: { type: String, default: '' },
+    },
     paymentId: { type: String },
     transactionId: { type: String },
+    provider: { type: String, default: '' },
+    providerReference: { type: String, default: '' },
+    providerStatus: { type: String, default: '' },
     ticketId: { type: Schema.Types.ObjectId, ref: 'AdminSupportTicket' },
     timeline: [refundTimelineSchema],
     missingItems: [

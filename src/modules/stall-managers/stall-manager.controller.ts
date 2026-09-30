@@ -59,6 +59,22 @@ export async function createManager(req: Request, res: Response, next: NextFunct
   }
 }
 
+export async function deleteManager(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(ResponseFormatter.success(await service.deleteManager(req.params.managerId)));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function deleteStall(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(ResponseFormatter.success(await service.deleteStall(req.params.stallId)));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function updateManager(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     res.json(ResponseFormatter.success(await service.updateManager(req.params.managerId, req.body as UpdateManagerInput)));

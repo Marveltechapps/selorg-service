@@ -33,6 +33,12 @@ async function bootstrap() {
     await waitForConnection(30000);
     const { ensurePickerDocumentIndexes } = await import('./modules/picker/picker.models');
     await ensurePickerDocumentIndexes();
+    try {
+      const { backfillSequentialPublicIds } = await import('./utils/publicUserId');
+      await backfillSequentialPublicIds();
+    } catch (err) {
+      logger.error('Sequential public id backfill failed', { error: (err as Error).message });
+    }
   } catch (dbErr) {
     logger.error('Cannot start server without database', {
       error: (dbErr as Error).message,

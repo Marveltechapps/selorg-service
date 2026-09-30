@@ -11,10 +11,8 @@
  * unclaimed, and re-broadcasts them to whoever is online now — riders change
  * between waves, so the second attempt usually reaches a different set.
  */
-import mongoose from 'mongoose';
 import { Order } from '../modules/orders/order.model';
-import { PickerUser } from '../modules/picker/picker.models';
-import { broadcastOfferToHub } from './riderAssignment.notifier';
+import { broadcastOfferToHub, listOnlineRiderIds } from './riderAssignment.notifier';
 import { logger } from '../utils/logger';
 
 const SWEEP_INTERVAL_MS = Math.max(
@@ -32,28 +30,9 @@ const BATCH_LIMIT = 50;
 let timer: NodeJS.Timeout | null = null;
 let running = false;
 
-/** Online riders at a hub, matching the filter `tryAutoAssignRiderForOrder` uses. */
-async function onlineRidersAtHub(hubKey: string): Promise<string[]> {
-  const candidates = (await PickerUser.find({
-    status: 'ACTIVE',
-    isOnline: true,
-    $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
-  })
-    .select('_id currentLocationId')
-    .lean()) as Array<{ _id: mongoose.Types.ObjectId; currentLocationId?: unknown }>;
-
-  const { resolveWarehouseKey } = await import('../modules/picker/picker.hub');
-  const matched: string[] = [];
-  for (const rider of candidates) {
-    const raw = rider.currentLocationId ? String(rider.currentLocationId) : '';
-    if (!raw || raw === hubKey) {
-      matched.push(String(rider._id));
-      continue;
-    }
-    const resolved = await resolveWarehouseKey(raw, { fallbackToDefault: false });
-    if (resolved === hubKey) matched.push(String(rider._id));
-  }
-  return matched;
+/** Every online rider, matching the set `tryAutoAssignRiderForOrder` notifies. */
+async function onlineRidersAtHub(_hubKey: string): Promise<string[]> {
+  return listOnlineRiderIds();
 }
 
 async function sweepOnce(): Promise<void> {

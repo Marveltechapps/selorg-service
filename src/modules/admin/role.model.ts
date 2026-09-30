@@ -10,6 +10,8 @@ export interface IRole extends Document {
   riskLevel: 'low' | 'medium' | 'high';
   roleType: 'system' | 'custom';
   permissions: string[];
+  /** Published Roles & Permissions grid: 14 rows, each 8 chars of 0/1 matching the dashboard matrix. */
+  accessMatrix?: string[];
   accessScope: 'global' | 'zone' | 'store';
   isActive: boolean;
   createdBy?: Types.ObjectId;
@@ -29,6 +31,7 @@ const RoleSchema = new Schema<IRole>(
     riskLevel: { type: String, enum: ['low', 'medium', 'high'], default: 'medium', index: true },
     roleType: { type: String, enum: ['system', 'custom'], default: 'custom', index: true },
     permissions: [{ type: String, required: true }],
+    accessMatrix: [{ type: String }],
     accessScope: { type: String, enum: ['global', 'zone', 'store'], default: 'global', index: true },
     isActive: { type: Boolean, default: true, index: true },
     createdBy: { type: Schema.Types.ObjectId, ref: 'AdminUser' },

@@ -44,6 +44,7 @@ import {
   updateAssignOrderStatus,
   getCompletedOrders,
   getCurrentOrder,
+  getOrderQueue,
   getAvailableOrders,
   acceptAvailableOrder,
   getOrderSummary,
@@ -128,6 +129,7 @@ const orderRouter = Router();
 orderRouter.use(protect);
 orderRouter.route('/').get(getOrders).post(createOrder);
 orderRouter.get('/current', getCurrentOrder);
+orderRouter.get('/queue', getOrderQueue);
 orderRouter.get('/available', getAvailableOrders);
 orderRouter.get('/completed', getCompletedOrders);
 orderRouter.get(

@@ -10,7 +10,7 @@ import {
   ONBOARDING_STEP_KEYS, ONBOARDING_STEP_LABELS, type OnboardingStepKey,
 } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
-import { claimPublicId } from '../../utils/publicUserId';
+import { claimPublicId, needsSequentialPublicId } from '../../utils/publicUserId';
 import { pickerConfig, toApiAccountStatus, VEHICLE_LABELS } from './picker.config';
 import { distanceDisplay, haversineKm, hasCoords, maskDocumentNumber } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
@@ -94,7 +94,7 @@ function averageRating(sum: number, count: number): number | null {
 export async function getRiderProfile(pickerId: string): Promise<RiderProfileDto> {
   const user = (await PickerUser.findById(pickerId).lean()) as any;
   if (!user) throw AppError.notFound('Picker');
-  if (!user.uniqueId) {
+  if (needsSequentialPublicId('RDR', user.uniqueId)) {
     user.uniqueId = await claimPublicId(PickerUser, user._id, 'RDR');
   }
 
@@ -806,12 +806,15 @@ export async function submitOnboarding(
 
   // Mirrored onto the user so the admin review queue and the auth response can
   // read consent without joining the application.
+  const riderFlow = steps.some((step) => step.key === 'vehicle' || step.key === 'personal' || step.key === 'hub');
+  const pickerFlow = steps.some((step) => step.key === 'profile' || step.key === 'kyc' || step.key === 'face' || step.key === 'bank' || step.key === 'work');
   await PickerUser.updateOne(
     { _id: userId },
     {
       $set: {
         ...(input.acceptedTermsVersion ? { acceptedTermsVersion: input.acceptedTermsVersion } : {}),
         ...(input.acceptedPrivacyVersion ? { acceptedPrivacyVersion: input.acceptedPrivacyVersion } : {}),
+        ...(riderFlow && !pickerFlow ? { workforceRole: 'rider' } : {}),
       },
     },
   );

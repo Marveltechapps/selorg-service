@@ -13,6 +13,7 @@ import type { AssignmentAction } from '../hhd/hhd.models';
 import { PickerUser } from '../picker/picker.models';
 import { scopeKeys } from '../../middleware/scope.middleware';
 import { identifiersForKeys } from '../locations/location-registry.service';
+import { assertDarkStoreAccess } from './staff-scope';
 
 /**
  * Constrain an order filter to the caller's own stores.
@@ -110,6 +111,7 @@ export async function getAdminOrder(req: Request, res: Response, next: NextFunct
       res.status(404).json({ success: false, error: 'Order not found' });
       return;
     }
+    await assertDarkStoreAccess(req, order.storeId);
     const user = order.userId
       ? await CustomerUser.findById(order.userId).select('name phoneNumber savedCheckoutContact').lean() as { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } } | null
       : null;
@@ -543,22 +545,15 @@ export async function autoAssignPickerToOrder(req: Request, res: Response, next:
     const hubKey = await resolveHubKey(storeId);
     if (!hubKey) { res.status(404).json({ success: false, error: 'Store not found' }); return; }
 
-    const [pickers, currentOrder] = await Promise.all([
-      HHDUser.find({ darkstore: hubKey, isActive: true, role: 'picker' }).select('_id name mobile').lean(),
-      HHDOrder.findOne({ orderId }).lean(),
-    ]);
+    const currentOrder = await HHDOrder.findOne({ orderId }).lean();
     if (!currentOrder) { res.status(404).json({ success: false, error: 'Order not found' }); return; }
-    if (pickers.length === 0) { res.status(409).json({ success: false, error: 'No active pickers at this store' }); return; }
 
-    const pickerIds = pickers.map((p) => p._id) as mongoose.Types.ObjectId[];
-    const { countMap } = await findLeastBusyPicker(pickerIds);
-
-    // Sort by fewest active orders, then alphabetically to break ties deterministically
-    const sorted = [...pickers].sort((a, b) =>
-      (countMap.get(String(a._id)) ?? 0) - (countMap.get(String(b._id)) ?? 0) ||
-      ((a as unknown as { name?: string }).name ?? '').localeCompare((b as unknown as { name?: string }).name ?? '')
-    );
-    const best = sorted[0];
+    const { chooseOnShiftHhdPicker } = await import('../hhd/hhd.shift-assign');
+    const best = await chooseOnShiftHhdPicker(String(currentOrder.hubKey || hubKey));
+    if (!best) {
+      res.status(409).json({ success: false, error: 'No picker is on shift for this store' });
+      return;
+    }
 
     const isReassign = !!currentOrder.userId;
     const prevPickerId = currentOrder.userId ?? null;
@@ -570,7 +565,7 @@ export async function autoAssignPickerToOrder(req: Request, res: Response, next:
 
     await HHDOrder.findOneAndUpdate(
       { orderId },
-      { $set: { userId: best._id, status: 'received', assignedAt: new Date() } },
+      { $set: { userId: new mongoose.Types.ObjectId(best.hhdUserId), status: 'received', assignedAt: new Date() } },
     );
 
     await logAssignment({
@@ -579,18 +574,16 @@ export async function autoAssignPickerToOrder(req: Request, res: Response, next:
       action: isReassign ? 'auto_reassigned' : 'auto_assigned',
       fromPickerId: prevPickerId as mongoose.Types.ObjectId | null,
       fromPickerName: prevPickerName,
-      toPickerId: best._id as mongoose.Types.ObjectId,
-      toPickerName: (best as unknown as { name?: string }).name,
+      toPickerId: new mongoose.Types.ObjectId(best.hhdUserId),
+      toPickerName: best.name,
       adminId: req.user?.userId,
-      note: `Auto-assigned (${countMap.get(String(best._id)) ?? 0} active orders at time of assignment)`,
+      note: 'Assigned to the picker who is on shift',
     });
 
     res.status(200).json(ResponseFormatter.success({
       orderId,
       action: isReassign ? 'auto_reassigned' : 'auto_assigned',
-      pickerName: (best as unknown as { name?: string }).name,
-      pickerMobile: (best as unknown as { mobile?: string }).mobile,
-      activeOrders: countMap.get(String(best._id)) ?? 0,
+      pickerName: best.name,
       status: 'received',
     }));
   } catch (err) { next(err); }

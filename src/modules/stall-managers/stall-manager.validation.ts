@@ -46,6 +46,7 @@ export const recordSchema = z
     appDownloaded: z.boolean(),
     orderPlaced: z.boolean(),
     notes: z.string().trim().max(300).optional(),
+    stallId: z.string().trim().min(1).optional(),
   })
   .refine((value) => !value.orderPlaced || value.appDownloaded, {
     message: 'A customer who placed an order has already downloaded the app',

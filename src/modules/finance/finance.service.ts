@@ -9,6 +9,11 @@ import {
 } from './finance.models';
 import { PickerAttendance, PickerTransaction, PickerWithdrawalRequest } from '../picker/picker.models';
 import { getEarningsSummary, getWalletBalance } from '../picker/picker.dashboard.service';
+import { AppError } from '../../utils/AppError';
+import { Order } from '../orders/order.model';
+import { RefundRequest as CustomerRefund } from '../orders/refund-request.model';
+import { creditWallet } from '../wallet/wallet.service';
+import { refundWorldlinePayment } from '../payments/worldline-refund.service';
 
 function genId(prefix: string) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
 
@@ -278,30 +283,58 @@ export async function getWalletTransactions(filters: Record<string, string> = {}
   return { items: [], total: 0, page: 1, limit: 50 };
 }
 
-export async function getRefundsSummary(entityId?: string) {
-  const query: any = {};
-  if (entityId) query.entityId = entityId;
+function mapRefundForDashboard(refund: Record<string, any>) {
+  return {
+    id: String(refund._id),
+    orderNumber: refund.orderNumber || '',
+    customerName: refund.customerName || '',
+    customerEmail: refund.customerEmail || '',
+    customerPhone: refund.customerPhone || '',
+    reason: refund.reasonText || refund.reason || '',
+    amount: Number(refund.amount) || 0,
+    status: refund.status === 'processed' ? 'completed' : refund.status,
+    channel: refund.channel || '',
+    refundMethod: refund.refundMethod || 'original_payment',
+    bankDetails: refund.bankDetails?.accountNumber ? refund.bankDetails : null,
+    provider: refund.provider || '',
+    providerReference: refund.providerReference || '',
+    providerStatus: refund.providerStatus || '',
+    createdAt: refund.createdAt || refund.requestedAt,
+    completedAt: refund.completedAt,
+  };
+}
+
+async function syncOrderRefundStatus(orderId: unknown, orderNumber: string, refundStatus: 'pending' | 'processed') {
+  const match: Record<string, unknown>[] = [];
+  if (orderId && mongoose.Types.ObjectId.isValid(String(orderId))) match.push({ _id: orderId });
+  if (orderNumber) match.push({ orderNumber });
+  if (match.length === 0) return;
+  await Order.updateOne({ $or: match }, { $set: { refundStatus } });
+}
+
+export async function getRefundsSummary(_entityId?: string) {
   const [total, pending, approved, completed, rejected] = await Promise.all([
-    RefundRequest.countDocuments(query),
-    RefundRequest.countDocuments({ ...query, status: 'pending' }),
-    RefundRequest.countDocuments({ ...query, status: 'approved' }),
-    RefundRequest.countDocuments({ ...query, status: 'completed' }),
-    RefundRequest.countDocuments({ ...query, status: 'rejected' }),
+    CustomerRefund.countDocuments({}),
+    CustomerRefund.countDocuments({ status: 'pending' }),
+    CustomerRefund.countDocuments({ status: 'approved' }),
+    CustomerRefund.countDocuments({ status: { $in: ['completed', 'processed'] } }),
+    CustomerRefund.countDocuments({ status: 'rejected' }),
   ]);
   return { total, pending, approved, completed, rejected };
 }
 
-export async function getRefundQueue(filters: Record<string, string> = {}, entityId?: string) {
-  const query: any = {};
-  if (filters.status && filters.status !== 'all') query.status = filters.status;
-  if (entityId) query.entityId = entityId;
+export async function getRefundQueue(filters: Record<string, string> = {}, _entityId?: string) {
+  const query: Record<string, unknown> = {};
+  if (filters.status && filters.status !== 'all') {
+    query.status = filters.status === 'completed' ? { $in: ['completed', 'processed'] } : filters.status;
+  }
   const page = parseInt(filters.page) || 1;
   const limit = parseInt(filters.limit) || 50;
-  const [items, total] = await Promise.all([
-    RefundRequest.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
-    RefundRequest.countDocuments(query),
+  const [rows, total] = await Promise.all([
+    CustomerRefund.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    CustomerRefund.countDocuments(query),
   ]);
-  return { items, total, page, limit };
+  return { items: rows.map((row) => mapRefundForDashboard(row as Record<string, any>)), total, page, limit };
 }
 
 export async function getChargebacks(entityId?: string) {
@@ -311,19 +344,98 @@ export async function getChargebacks(entityId?: string) {
 }
 
 export async function getRefundById(id: string) {
-  return RefundRequest.findById(id).lean();
+  const refund = await CustomerRefund.findById(id).lean();
+  return refund ? mapRefundForDashboard(refund as Record<string, any>) : null;
 }
 
 export async function approveRefund(id: string, approvedBy: string) {
-  return RefundRequest.findByIdAndUpdate(id, { status: 'approved', approvedBy }, { new: true }).lean();
+  return initiateRefund(id, approvedBy);
 }
 
 export async function rejectRefund(id: string, rejectedBy: string, reason: string) {
-  return RefundRequest.findByIdAndUpdate(id, { status: 'rejected', rejectedBy, rejectionReason: reason }, { new: true }).lean();
+  const refund = await CustomerRefund.findById(id);
+  if (!refund) throw AppError.notFound('Refund');
+  if (refund.status === 'completed' || refund.status === 'processed') throw AppError.badRequest('This refund is already finished');
+  refund.status = 'rejected';
+  refund.rejectionReason = reason;
+  refund.timeline.push({ status: 'rejected', timestamp: new Date(), actor: rejectedBy, note: reason || 'Rejected' });
+  await refund.save();
+  await Order.updateOne(
+    mongoose.Types.ObjectId.isValid(String(refund.orderId)) ? { _id: refund.orderId } : { orderNumber: refund.orderNumber },
+    { $set: { refundStatus: 'rejected' } },
+  );
+  return mapRefundForDashboard(refund.toObject());
+}
+
+export async function initiateRefund(id: string, actorName: string) {
+  const refund = await CustomerRefund.findById(id);
+  if (!refund) throw AppError.notFound('Refund');
+  if (refund.status === 'completed' || refund.status === 'processed' || refund.status === 'rejected') {
+    throw AppError.badRequest('This refund is already finished');
+  }
+
+  if (refund.refundMethod === 'wallet') {
+    const result = await creditWallet(String(refund.customerId), refund.amount, {
+      source: 'refund',
+      description: `Selorg Wallet refund for cancelled order ${refund.orderNumber || refund.orderId}`,
+      referenceId: `dash-refund-${refund._id}`,
+      referenceType: 'order',
+    });
+    if (result && 'error' in result) throw AppError.badRequest(result.error);
+    refund.status = 'completed';
+    refund.processedAt = new Date();
+    refund.completedAt = new Date();
+    refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: 'Credited to Selorg Wallet from the dashboard' });
+    await refund.save();
+    await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
+    return mapRefundForDashboard(refund.toObject());
+  }
+
+  if (refund.refundMethod === 'bank_transfer') {
+    if (!refund.bankDetails?.accountNumber) throw AppError.badRequest('Bank account details are missing');
+    if (refund.providerReference) return mapRefundForDashboard(refund.toObject());
+    const sent = await refundWorldlinePayment({
+      orderId: String(refund.orderId || ''),
+      amountInr: Number(refund.amount) || 0,
+    });
+    refund.provider = 'worldline';
+    refund.providerReference = sent.reference;
+    refund.providerStatus = sent.statusCode;
+    refund.transactionId = sent.reference;
+    if (sent.outcome === 'completed') {
+      refund.status = 'completed';
+      refund.processedAt = new Date();
+      refund.completedAt = new Date();
+      refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: sent.message });
+      await refund.save();
+      await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
+      return mapRefundForDashboard(refund.toObject());
+    }
+    refund.status = 'approved';
+    refund.timeline.push({ status: 'approved', timestamp: new Date(), actor: actorName, note: sent.message });
+    await refund.save();
+    return mapRefundForDashboard(refund.toObject());
+  }
+
+  refund.status = 'approved';
+  refund.timeline.push({ status: 'approved', timestamp: new Date(), actor: actorName, note: 'Refund approved' });
+  await refund.save();
+  return mapRefundForDashboard(refund.toObject());
 }
 
 export async function markRefundCompleted(id: string) {
-  return RefundRequest.findByIdAndUpdate(id, { status: 'completed', completedAt: new Date() }, { new: true }).lean();
+  const refund = await CustomerRefund.findById(id);
+  if (!refund) throw AppError.notFound('Refund');
+  if (refund.refundMethod === 'bank_transfer' && refund.status === 'pending') {
+    throw AppError.badRequest('Initiate the bank transfer before marking it sent');
+  }
+  refund.status = 'completed';
+  refund.completedAt = new Date();
+  refund.processedAt = refund.processedAt || new Date();
+  refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: 'dashboard', note: 'Refund marked sent' });
+  await refund.save();
+  await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
+  return mapRefundForDashboard(refund.toObject());
 }
 
 // ─── Rider Cash ───────────────────────────────────────────────────────────────

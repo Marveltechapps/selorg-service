@@ -154,6 +154,7 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
               expiresInMinutes: OTP_EXPIRE_MINUTES,
               appName: HHD_APP_NAME,
               from: hhdEmailFrom(),
+              template: 'hsd',
             }),
           )
         : await awaitOtpDelivery(`HHD ${deliveryChannel.toUpperCase()} OTP`, identifier, () =>

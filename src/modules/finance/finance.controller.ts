@@ -193,6 +193,10 @@ export async function approveRefund(req: Request, res: Response, next: NextFunct
   try { res.json(ResponseFormatter.success(await svc.approveRefund(req.params.id, actor(req)))); } catch (err) { next(err); }
 }
 
+export async function initiateRefund(req: Request, res: Response, next: NextFunction) {
+  try { res.json(ResponseFormatter.success(await svc.initiateRefund(req.params.id, actor(req)))); } catch (err) { next(err); }
+}
+
 export async function rejectRefund(req: Request, res: Response, next: NextFunction) {
   try { res.json(ResponseFormatter.success(await svc.rejectRefund(req.params.id, actor(req), req.body.reason || ''))); } catch (err) { next(err); }
 }

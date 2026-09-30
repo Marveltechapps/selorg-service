@@ -7,12 +7,16 @@ export const adminLoginSchema = z.object({
 });
 export type AdminLoginInput = z.infer<typeof adminLoginSchema>;
 
+/** 14 modules × 8 actions, matching the dashboard Roles & Permissions grid. */
+const accessMatrixSchema = z.array(z.string().regex(/^[01]{8}$/)).length(14);
+
 export const createRoleSchema = z.object({
   name: z.string().trim().min(1),
   description: z.string().trim().optional(),
   roleType: z.enum(['system', 'custom']).optional(),
   permissions: z.array(z.string()).min(1),
   accessScope: z.enum(['global', 'zone', 'store']).optional(),
+  accessMatrix: accessMatrixSchema.optional(),
 });
 export type CreateRoleInput = z.infer<typeof createRoleSchema>;
 
@@ -23,6 +27,7 @@ export const updateRoleSchema = z.object({
   permissions: z.array(z.string()).optional(),
   accessScope: z.enum(['global', 'zone', 'store']).optional(),
   isActive: z.boolean().optional(),
+  accessMatrix: accessMatrixSchema.optional(),
 });
 export type UpdateRoleInput = z.infer<typeof updateRoleSchema>;
 
@@ -91,6 +96,7 @@ export const createUserSchema = z.object({
   notes: z.string().optional(),
   assignedStores: z.array(z.string()).optional(),
   primaryStoreId: z.string().optional(),
+  stallId: z.string().trim().optional(),
   emailVerifiedToken: z.string().optional(),
 });
 export type CreateUserInput = z.infer<typeof createUserSchema>;
@@ -135,6 +141,7 @@ export type BulkUserActionInput = z.infer<typeof bulkUserActionSchema>;
 
 export const sendCreateUserOtpSchema = z.object({
   email: z.string().trim().email('Email is required'),
+  name: z.string().trim().min(1).optional(),
 });
 export type SendCreateUserOtpInput = z.infer<typeof sendCreateUserOtpSchema>;
 

@@ -14,7 +14,7 @@ export function upsertDashboardLogin(
   email: string,
   // `hubKey` is part of the set: it is what authenticateAdmin resolves a warehouse user's
   // location scope from, so omitting it here left warehouse logins with no location.
-  set: Partial<Pick<IDashboardLoginUser, 'password' | 'name' | 'role' | 'assignedStores' | 'primaryStoreId' | 'hubKey'>>,
+  set: Partial<Pick<IDashboardLoginUser, 'password' | 'name' | 'role' | 'assignedStores' | 'primaryStoreId' | 'hubKey' | 'metadata'>>,
   opts: { upsert: boolean },
 ) {
   return DashboardLoginUser.findOneAndUpdate(
@@ -72,6 +72,10 @@ export function createDirectoryUser(data: Partial<IAdminDirectoryUser>) {
 
 export function deleteDirectoryUser(id: string) {
   return AdminDirectoryUser.findByIdAndDelete(id);
+}
+
+export function deleteDashboardLoginByEmail(email: string) {
+  return DashboardLoginUser.deleteOne({ email: email.toLowerCase().trim() });
 }
 
 // --- Roles -------------------------------------------------------------------------------

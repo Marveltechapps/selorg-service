@@ -204,13 +204,26 @@ export async function notifyDispatchRiderAssigned(
   }
 }
 
+/** Every rider who is online and not on break. They can all be offered the same order. */
+export async function listOnlineRiderIds(): Promise<string[]> {
+  const rows = (await PickerUser.find({
+    isOnline: true,
+    onBreak: { $ne: true },
+    $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
+  })
+    .select('_id')
+    .lean()) as Array<{ _id: unknown }>;
+  return rows.map((row) => String(row._id));
+}
+
 /**
- * Broadcasts one offer to every online rider at a darkstore.
+ * Broadcasts one offer to every online rider.
  *
  * This is the open-offer model: no rider is pre-assigned, all of them are shown
  * the same order, and `acceptOrder`'s conditional claim decides the winner. A
  * single multicast carries every device token, so 20 riders cost one FCM call,
- * not 20.
+ * not 20. Each rider also gets the event on their personal socket room, because
+ * hub-room membership often does not match the order's hub key.
  */
 export async function broadcastOfferToHub(
   hubKey: string,
@@ -222,6 +235,9 @@ export async function broadcastOfferToHub(
 
   // Socket first: instant for anyone with the app awake.
   try {
+    for (const riderId of riderIds) {
+      emitOrderAssigned(orderId, riderId, payload);
+    }
     emitToHubRiders(hubKey, 'order:assigned', { orderId, ...payload });
   } catch (err) {
     logger.warn('[offer] hub socket emit failed', { hubKey, orderId, error: (err as Error).message });
