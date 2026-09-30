@@ -292,7 +292,7 @@ export async function createManager(input: CreateManagerInput) {
     notes: `Stall manager for ${stall.code}`,
     metadata: assignment,
   });
-  await claimPublicId(AdminDirectoryUser as unknown as mongoose.Model<unknown>, created._id, 'USR');
+  await claimPublicId(AdminDirectoryUser, created._id, 'USR');
 
   await DashboardLoginUser.findOneAndUpdate(
     { email },

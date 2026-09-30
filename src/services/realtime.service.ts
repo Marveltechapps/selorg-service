@@ -248,7 +248,7 @@ export function emitOrderStatus(orderId: string, payload: Record<string, unknown
   io.to('admin').emit('order:status', { orderId, ...payload, ts: Date.now() });
 }
 
-export function emitOrderAssigned(orderId: string, riderId: string, payload: Record<string, unknown> = {}): void {
+export function emitOrderAssigned(orderId: string, riderId: string, payload: object = {}): void {
   if (!io) return;
   io.to(`rider:${riderId}`).emit('order:assigned', { orderId, ...payload, ts: Date.now() });
   io.to('admin').emit('order:assigned', { orderId, riderId, ...payload, ts: Date.now() });
@@ -260,7 +260,7 @@ export function emitOrderAssigned(orderId: string, riderId: string, payload: Rec
  * Used for the open-offer model: one order is shown to all online riders at the
  * darkstore, and the first to accept claims it.
  */
-export function emitToHubRiders(hubKey: string, event: string, payload: Record<string, unknown>): void {
+export function emitToHubRiders(hubKey: string, event: string, payload: object): void {
   if (!io || !hubKey) return;
   io.to(`hub:${hubKey}`).emit(event, { ...payload, ts: Date.now() });
 }

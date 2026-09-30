@@ -29,7 +29,8 @@ export type CatalogPickLine = {
   scannedQuantity: number;
 };
 
-function productImage(product: CatalogProduct): string {
+function productImage(product?: Partial<CatalogProduct> | null): string {
+  if (!product) return '';
   return String(product.imageUrl || product.thumbnailUrl || (product.images && product.images[0]) || '').trim();
 }
 
@@ -80,7 +81,7 @@ export async function catalogLinesForOrderItems(
       itemCode: barcode || sku || productId || name,
       sku,
       barcode,
-      imageUrl: String(item.image || productImage(product || {}) || ''),
+      imageUrl: String(item.image || productImage(product) || ''),
       name,
       quantity: Math.max(1, Number(item.quantity) || 1),
       location: product ? productBin(product) : '',

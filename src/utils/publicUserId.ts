@@ -64,7 +64,11 @@ export function workforcePublicPrefix(role?: string | null): 'PKR' | 'RDR' {
   return role === 'rider' ? 'RDR' : 'PKR';
 }
 
-function ensureUniqueIdPath(model: mongoose.Model<unknown>): void {
+// Mongoose `Model<T>` is invariant in T, so a concrete model such as
+// `Model<ICustomerUser>` cannot be passed where `Model<unknown>` is expected.
+type AnyModel = mongoose.Model<any>;
+
+function ensureUniqueIdPath(model: AnyModel): void {
   if (!model.schema.path('uniqueId')) {
     model.schema.add({ uniqueId: { type: String } });
   }
@@ -80,7 +84,7 @@ async function nextSequentialPublicId(prefix: PublicIdPrefix): Promise<string> {
 }
 
 async function claimSequentialPublicId(
-  model: mongoose.Model<unknown>,
+  model: AnyModel,
   id: unknown,
   prefix: PublicIdPrefix,
 ): Promise<string> {
@@ -116,7 +120,7 @@ async function claimSequentialPublicId(
  * random code is replaced the next time this runs for that person.
  */
 export async function claimPublicId(
-  model: mongoose.Model<unknown>,
+  model: AnyModel,
   id: unknown,
   prefix: PublicIdPrefix,
 ): Promise<string> {
@@ -149,7 +153,7 @@ export async function claimPublicId(
 }
 
 export async function ensurePublicIds<T extends IdDoc>(
-  model: mongoose.Model<unknown>,
+  model: AnyModel,
   docs: T[],
   prefixFor: (doc: T) => PublicIdPrefix,
 ): Promise<void> {
@@ -166,7 +170,7 @@ export async function ensurePublicIds<T extends IdDoc>(
 }
 
 async function highestSequentialSeq(
-  model: mongoose.Model<unknown>,
+  model: AnyModel,
   prefix: PublicIdPrefix,
   filter: Record<string, unknown>,
 ): Promise<number> {
@@ -190,7 +194,7 @@ async function highestSequentialSeq(
 }
 
 async function resequence(
-  model: mongoose.Model<unknown>,
+  model: AnyModel,
   prefix: PublicIdPrefix,
   filter: Record<string, unknown>,
 ): Promise<number> {
@@ -223,7 +227,7 @@ export async function backfillSequentialPublicIds(): Promise<void> {
   await counterModel().updateOne({ _id: 'RDR' }, { $max: { seq: riderFloor } }, { upsert: true });
   const riders = await resequence(PickerUser, 'RDR', { workforceRole: 'rider' });
   const applications = await resequence(RiderApplication, 'RDR', {});
-  const customers = await resequence(CustomerUser as unknown as mongoose.Model<unknown>, 'CUS', {});
+  const customers = await resequence(CustomerUser, 'CUS', {});
 
   if (pickers || riders || applications || customers) {
     logger.info('Assigned sequential public ids', { pickers, riders, applications, customers });

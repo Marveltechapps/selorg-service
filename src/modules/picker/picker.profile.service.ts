@@ -804,17 +804,16 @@ export async function submitOnboarding(
     });
   }
 
-  // Mirrored onto the user so the admin review queue and the auth response can
-  // read consent without joining the application.
-  const riderFlow = steps.some((step) => step.key === 'vehicle' || step.key === 'personal' || step.key === 'hub');
-  const pickerFlow = steps.some((step) => step.key === 'profile' || step.key === 'kyc' || step.key === 'face' || step.key === 'bank' || step.key === 'work');
+  // This submit path only evaluates rider steps, so a completed application is a rider.
+  // Consent is mirrored onto the user so the admin queue and auth response can
+  // read it without joining the application.
   await PickerUser.updateOne(
     { _id: userId },
     {
       $set: {
         ...(input.acceptedTermsVersion ? { acceptedTermsVersion: input.acceptedTermsVersion } : {}),
         ...(input.acceptedPrivacyVersion ? { acceptedPrivacyVersion: input.acceptedPrivacyVersion } : {}),
-        ...(riderFlow && !pickerFlow ? { workforceRole: 'rider' } : {}),
+        workforceRole: 'rider',
       },
     },
   );
