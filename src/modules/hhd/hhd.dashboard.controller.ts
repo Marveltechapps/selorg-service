@@ -4,6 +4,8 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { HHDUser, HHDOrder, HHDCompletedOrder, IHHDCompletedOrder } from './hhd.models';
 import { ORDER_STATUS } from './hhd.constants';
+import { accuracyPercent, summarizePickTiming } from './hhd.metrics';
+import { hubDayStart, hubDayEnd } from '../picker/picker.format';
 
 const ACTIVE_STATUSES = [
   ORDER_STATUS.RECEIVED,
@@ -11,25 +13,6 @@ const ACTIVE_STATUSES = [
   ORDER_STATUS.PICKING,
   ORDER_STATUS.PHOTO_VERIFIED,
 ];
-
-function resolvePickTimeSeconds(order: IHHDCompletedOrder | Record<string, unknown>): number | null {
-  const o = order as Record<string, unknown>;
-  if (o.pickTimeSeconds != null && Number(o.pickTimeSeconds) > 0) {
-    return Math.round(Number(o.pickTimeSeconds));
-  }
-  if (o.startedAt && o.completedAt) {
-    const secs = Math.round(
-      (new Date(o.completedAt as string).getTime() - new Date(o.startedAt as string).getTime()) /
-        1000,
-    );
-    if (secs > 0) return secs;
-  }
-  if (o.pickTime != null && Number(o.pickTime) > 0) {
-    // Legacy: pickTime stored as minutes
-    return Math.round(Number(o.pickTime) * 60);
-  }
-  return null;
-}
 
 function parseShiftHour(hhmm?: string, fallback = 9): number {
   if (!hhmm || !/^\d{1,2}:\d{2}$/.test(hhmm)) return fallback;
@@ -65,57 +48,18 @@ export async function getDashboard(
     ).catch(() => {});
 
     const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
     const todayCompletedOrders: IHHDCompletedOrder[] = await HHDCompletedOrder.find({
       userId: new mongoose.Types.ObjectId(userId),
-      completedAt: { $gte: startOfDay, $lte: endOfDay },
+      completedAt: { $gte: hubDayStart(now), $lte: hubDayEnd(now) },
     }).lean();
 
     const todayCompleted = todayCompletedOrders.length;
-
-    let totalPickTimeSeconds = 0;
-    let validPickTimeCount = 0;
-    for (const order of todayCompletedOrders) {
-      const pickTimeSeconds = resolvePickTimeSeconds(order);
-      if (pickTimeSeconds !== null && pickTimeSeconds > 0) {
-        totalPickTimeSeconds += pickTimeSeconds;
-        validPickTimeCount++;
-      }
-    }
-    const averagePickTimeSeconds =
-      validPickTimeCount > 0 ? Math.round(totalPickTimeSeconds / validPickTimeCount) : 0;
-
-    let slaCompliance: number | null = null;
-    if (todayCompleted > 0) {
-      let eligible = 0;
-      let compliant = 0;
-      for (const order of todayCompletedOrders) {
-        if (order.targetTime == null || Number(order.targetTime) <= 0) {
-          continue;
-        }
-        const pickSecs = resolvePickTimeSeconds(order);
-        if (pickSecs == null) continue;
-        eligible += 1;
-        const targetSecs = Number(order.targetTime) * 60;
-        if (pickSecs <= targetSecs) compliant += 1;
-      }
-      slaCompliance = eligible > 0 ? Math.round((compliant / eligible) * 100) : null;
-    }
-
-    const stats = user.accuracyStats || {
-      successfulUnits: 0,
-      misScans: 0,
-      shortPicks: 0,
-      rescans: 0,
-      substitutions: 0,
-    };
-    const successful = Number(stats.successfulUnits || 0);
-    const misScans = Number(stats.misScans || 0);
-    const shortPicks = Number(stats.shortPicks || 0);
-    const denom = successful + misScans + shortPicks;
-    const accuracyPercent = denom === 0 ? 100 : Math.round((successful / denom) * 100);
+    const timing = summarizePickTiming(todayCompletedOrders);
+    const averagePickTimeSeconds = timing.averagePickTimeSeconds ?? 0;
+    const slaCompliance = timing.slaCompliance;
+    // HSD contract: accuracy is a number; 100 until the picker has scanned anything.
+    const accuracy = accuracyPercent(user.accuracyStats) ?? 100;
 
     const activeOrder = await HHDOrder.findOne({
       userId: new mongoose.Types.ObjectId(userId),
@@ -169,7 +113,7 @@ export async function getDashboard(
       },
       statistics: {
         todayCompleted,
-        accuracyPercent,
+        accuracyPercent: accuracy,
         averagePickTimeSeconds,
         slaCompliance,
       },

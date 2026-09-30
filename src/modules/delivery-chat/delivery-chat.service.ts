@@ -28,10 +28,10 @@ export async function listMessages(
   opts: { limit?: number; before?: string } = {},
 ): Promise<DeliveryMessageDto[]> {
   const { limit = 50, before } = opts;
-  const q: { orderId: string; createdAt?: { $lt: Date } } = { orderId };
+  const q: Record<string, unknown> = { orderId };
   if (before) q.createdAt = { $lt: new Date(before) };
 
-  const rows = await DeliveryMessage.find(q)
+  const rows = await DeliveryMessage.find(q as Parameters<typeof DeliveryMessage.find>[0])
     .sort({ createdAt: -1 })
     .limit(Math.min(limit, 100))
     .lean();

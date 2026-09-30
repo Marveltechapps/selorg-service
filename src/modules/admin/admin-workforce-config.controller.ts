@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { EarningRule, ShiftTemplate } from './admin-workforce.models';
 import { ensurePickerPayRules } from '../picker/picker.pay';
+import { invalidateTemplateShiftCache } from '../picker/picker.shift-template.service';
 
 const DEFAULT_EARNING_RULES = [
   { name: 'Base delivery', appliesTo: 'Rider', component: 'Base order earning', condition: 'Every completed delivery', amount: '₹32', scope: 'Global', version: 'v4', statusLabel: 'Active', statusTone: 'green' },
@@ -9,12 +10,6 @@ const DEFAULT_EARNING_RULES = [
   { name: 'Late penalty', appliesTo: 'Rider', component: 'Deduction', condition: 'Delivery over promise by 10 min', amount: '₹10', scope: 'Global', version: 'v2', statusLabel: 'Active', statusTone: 'green' },
   { name: 'Fixed monthly salary', appliesTo: 'Picker', component: 'Fixed salary', condition: 'Every calendar month', amount: '₹13,000', scope: 'Global', version: 'v1', statusLabel: 'Active', statusTone: 'green' },
   { name: 'Overtime', appliesTo: 'Picker', component: 'Overtime', condition: 'Minutes worked beyond the scheduled shift', amount: '1.5x', scope: 'Global', version: 'v1', statusLabel: 'Active', statusTone: 'green' },
-];
-
-const DEFAULT_SHIFT_TEMPLATES = [
-  { name: 'Shift 1 · Early', appliesTo: 'Picker', hours: '06:00 – 14:00', days: 'Mon–Sun', breakTime: '30 min', headcountTarget: '8 per store', scope: 'All dark stores', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Shift 2 · Peak', appliesTo: 'Picker', hours: '14:00 – 22:00', days: 'Mon–Sun', breakTime: '30 min', headcountTarget: '12 per store', scope: 'All dark stores', statusLabel: 'Active', statusTone: 'green' },
-  { name: 'Shift 3 · Night', appliesTo: 'Picker', hours: '22:00 – 06:00', days: 'Mon–Sun', breakTime: '45 min', headcountTarget: '4 per store', scope: 'DS-01, DS-02', statusLabel: 'Active', statusTone: 'green' },
 ];
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -124,12 +119,7 @@ export async function deleteEarningRule(req: Request, res: Response, next: NextF
 
 export async function listShiftTemplates(_req: Request, res: Response, next: NextFunction) {
   try {
-    await ShiftTemplate.deleteMany({ appliesTo: 'Rider' });
-    let templates = await ShiftTemplate.find({ appliesTo: 'Picker' }).sort({ createdAt: -1 }).lean();
-    if (templates.length === 0) {
-      await ShiftTemplate.insertMany(DEFAULT_SHIFT_TEMPLATES);
-      templates = await ShiftTemplate.find({ appliesTo: 'Picker' }).sort({ createdAt: -1 }).lean();
-    }
+    const templates = await ShiftTemplate.find({ appliesTo: 'Picker' }).sort({ createdAt: -1 }).lean();
     res.json({ success: true, data: templates.map(toShiftShape) });
   } catch (err) { next(err); }
 }
@@ -149,6 +139,7 @@ export async function createShiftTemplate(req: Request, res: Response, next: Nex
       statusLabel: 'Draft',
       statusTone: 'grey',
     });
+    invalidateTemplateShiftCache();
     res.status(201).json({ success: true, data: toShiftShape(template) });
   } catch (err) { next(err); }
 }
@@ -168,6 +159,7 @@ export async function updateShiftTemplate(req: Request, res: Response, next: Nex
       { new: true }
     ).lean();
     if (!updated) { res.status(404).json({ success: false, message: 'Template not found' }); return; }
+    invalidateTemplateShiftCache();
     res.json({ success: true, data: toShiftShape(updated) });
   } catch (err) { next(err); }
 }
@@ -180,6 +172,7 @@ export async function activateShiftTemplate(req: Request, res: Response, next: N
       { new: true }
     ).lean();
     if (!updated) { res.status(404).json({ success: false, message: 'Template not found' }); return; }
+    invalidateTemplateShiftCache();
     res.json({ success: true, data: toShiftShape(updated) });
   } catch (err) { next(err); }
 }
@@ -195,6 +188,7 @@ export async function duplicateShiftTemplate(req: Request, res: Response, next: 
       statusLabel: 'Draft',
       statusTone: 'grey',
     });
+    invalidateTemplateShiftCache();
     res.status(201).json({ success: true, data: toShiftShape(copy) });
   } catch (err) { next(err); }
 }
@@ -202,6 +196,7 @@ export async function duplicateShiftTemplate(req: Request, res: Response, next: 
 export async function deleteShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
     await ShiftTemplate.findByIdAndDelete(req.params.id);
+    invalidateTemplateShiftCache();
     res.json({ success: true });
   } catch (err) { next(err); }
 }

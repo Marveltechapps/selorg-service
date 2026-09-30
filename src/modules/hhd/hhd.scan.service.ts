@@ -1,19 +1,17 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import {
-  HHDOrder,
   HHDItem,
   HHDScannedItem,
   HHDUser,
   IHHDItem,
-  IHHDOrder,
 } from './hhd.models';
 import { ORDER_STATUS, ITEM_STATUS } from './hhd.constants';
 import { assertOrderTransition } from './hhd.order-state';
 import { computeOrderProgress, mapItemView } from './hhd.mappers';
 import { emitOpsUpdate } from '../../services/realtime.service';
-import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
 import { hydrateHhdItemsForOrder } from './hhd.catalog';
+import { touchAssignment } from './hhd.assignment.service';
 
 const BARCODE_TYPES = new Set(['qr', 'ean13', 'ean8', 'code128', 'code39', 'upc', 'other']);
 
@@ -32,21 +30,14 @@ export type RegisterPickScanInput = {
   barcodeData: string;
   barcodeType?: string;
   deviceId?: string;
+  /** Line the operator is picking; a code for any other line is rejected without counting. */
+  expectedItemId?: string;
   metadata?: Record<string, unknown>;
 };
 
 function normalizeBarcodeType(raw?: string): string {
   const t = String(raw || 'other').toLowerCase();
   return BARCODE_TYPES.has(t) ? t : 'other';
-}
-
-function assertOrderOwnership(order: IHHDOrder, userId: string): void {
-  if (!order.userId) {
-    throw new AppError('Order is not assigned', 403, 'ACCESS_DENIED');
-  }
-  if (String(order.userId) !== String(userId)) {
-    throw new AppError('Order belongs to another operator', 403, 'ACCESS_DENIED');
-  }
 }
 
 function lineCodes(item: IHHDItem): string[] {
@@ -119,14 +110,7 @@ export async function registerPickScan(
     throw new AppError('barcodeData must be at most 128 characters', 400, 'VALIDATION_ERROR');
   }
 
-  const found = await findHhdOrderByRef(orderId);
-  if (!found) {
-    throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
-  }
-  const order = await alignHhdOrderId(found);
-  const ticketId = String(order.orderId);
-  input.orderId = ticketId;
-  assertOrderOwnership(order, userId);
+  const order = await touchAssignment(orderId, userId);
 
   const pickable =
     order.status === ORDER_STATUS.RECEIVED ||
@@ -140,9 +124,16 @@ export async function registerPickScan(
     );
   }
 
-  const items = await hydrateHhdItemsForOrder(ticketId);
-  const scanned = barcodeData.toLowerCase();
-  const match = items.find((it) => lineCodes(it).includes(scanned)) as IHHDItem | undefined;
+  const items = await hydrateHhdItemsForOrder(orderId);
+  const code = barcodeData.toLowerCase();
+  const matchesCode = (it: IHHDItem): boolean => lineCodes(it).includes(code);
+  const expectedItemId = String(input.expectedItemId || '').trim();
+  const expected = expectedItemId
+    ? items.find((it) => String(it._id) === expectedItemId)
+    : undefined;
+  const match = (expected && matchesCode(expected) ? expected : items.find(matchesCode)) as
+    | IHHDItem
+    | undefined;
 
   const progressBefore = computeOrderProgress(items);
 
@@ -151,17 +142,43 @@ export async function registerPickScan(
     await bumpAccuracy(userId, 'misScans');
     return {
       verdict: 'reject',
-      message: `This barcode isn't on order ${ticketId}. Scan the barcode printed on ${items.find((it) => Number(it.scannedQuantity ?? 0) < Number(it.quantity ?? 1) && it.status !== ITEM_STATUS.NOT_FOUND)?.name || 'the next item'}.`,
+      message: `This barcode isn't on order ${orderId}. Scan the barcode printed on ${items.find((it) => Number(it.scannedQuantity ?? 0) < Number(it.quantity ?? 1) && it.status !== ITEM_STATUS.NOT_FOUND)?.name || 'the next item'}.`,
       item: null,
       orderProgress: progressBefore,
       orderStatus: order.status,
     };
   }
 
-  const qty = Number(match.quantity ?? 1);
-  const scannedQty = Number(match.scannedQuantity ?? 0);
+  if (expectedItemId && String(match._id) !== expectedItemId) {
+    await writeAuditRow(userId, input, {
+      verdict: 'reject',
+      itemId: String(match._id),
+      expectedItemId,
+    });
+    await bumpAccuracy(userId, 'misScans');
+    return {
+      verdict: 'reject',
+      message: expected
+        ? `That is ${match.name || match.itemCode}. Scan ${expected.name || expected.itemCode} first.`
+        : `That is ${match.name || match.itemCode}, not the item being picked.`,
+      item: mapItemView(match),
+      orderProgress: progressBefore,
+      orderStatus: order.status,
+    };
+  }
 
-  if (scannedQty >= qty) {
+  const qty = Number(match.quantity ?? 1);
+  const updated = await HHDItem.findOneAndUpdate(
+    {
+      _id: match._id,
+      orderId,
+      $expr: { $lt: [{ $ifNull: ['$scannedQuantity', 0] }, { $ifNull: ['$quantity', 1] }] },
+    },
+    { $inc: { scannedQuantity: 1 }, $set: { scannedAt: new Date() } },
+    { new: true },
+  );
+
+  if (!updated) {
     await writeAuditRow(userId, input, { verdict: 'duplicate', itemId: String(match._id) });
     await bumpAccuracy(userId, 'rescans');
     return {
@@ -173,12 +190,10 @@ export async function registerPickScan(
     };
   }
 
-  match.scannedQuantity = scannedQty + 1;
-  match.scannedAt = new Date();
-  if (match.scannedQuantity >= qty) {
-    match.status = ITEM_STATUS.SCANNED;
+  if (Number(updated.scannedQuantity ?? 0) >= qty && updated.status !== ITEM_STATUS.SCANNED) {
+    updated.status = ITEM_STATUS.SCANNED;
+    await updated.save();
   }
-  await match.save();
 
   if (
     order.status === ORDER_STATUS.BAG_SCANNED ||
@@ -190,19 +205,19 @@ export async function registerPickScan(
     await order.save();
   }
 
-  const refreshed = await HHDItem.find({ orderId: ticketId }).sort({ createdAt: 1 });
+  const refreshed = await HHDItem.find({ orderId }).sort({ createdAt: 1 });
   const orderProgress = computeOrderProgress(refreshed);
 
   await writeAuditRow(userId, input, {
     verdict: 'success',
-    itemId: String(match._id),
-    scannedQuantity: match.scannedQuantity,
+    itemId: String(updated._id),
+    scannedQuantity: updated.scannedQuantity,
   });
   await bumpAccuracy(userId, 'successfulUnits');
 
   return {
     verdict: 'success',
-    item: mapItemView(match),
+    item: mapItemView(updated),
     orderProgress,
     orderStatus: order.status,
   };

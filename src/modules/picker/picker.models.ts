@@ -272,6 +272,8 @@ const PickerUserSchema = new Schema<IPickerUser>(
 );
 PickerUserSchema.index({ status: 1 });
 PickerUserSchema.index({ lastSeenAt: -1 });
+// HSD resolves the linked workforce account on every authenticated request.
+PickerUserSchema.index({ hhdUserId: 1 }, { sparse: true });
 // Email login looks accounts up by address. Non-unique: legacy rows may share one.
 PickerUserSchema.index({ email: 1 }, { sparse: true });
 PickerUserSchema.index({ uniqueId: 1 }, { unique: true, sparse: true });
@@ -332,6 +334,10 @@ export interface IPickerShift extends Document {
   isSurge: boolean;
   color?: string;
   locationType?: string;
+  /** Which workforce may book this slot. Unset on legacy rows, which stay visible to both roles. */
+  workforceRole?: WorkforceRole;
+  /** Set when the slot was generated from an admin Shift Template. */
+  templateId?: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -357,11 +363,18 @@ const PickerShiftSchema = new Schema<IPickerShift>(
     isSurge: { type: Boolean, default: false },
     color: { type: String },
     locationType: { type: String },
+    workforceRole: { type: String, enum: ['picker', 'rider'], index: true },
+    templateId: { type: Schema.Types.ObjectId },
   },
   { timestamps: true, collection: 'picker_shifts' },
 );
 PickerShiftSchema.index({ warehouseKey: 1, siteId: 1, status: 1 });
 PickerShiftSchema.index({ status: 1, date: 1 });
+// One generated slot per template, dark store and day.
+PickerShiftSchema.index(
+  { templateId: 1, warehouseKey: 1, date: 1 },
+  { unique: true, partialFilterExpression: { templateId: { $exists: true } } },
+);
 
 export const PickerShift = mongoose.models.PickerShift || mongoose.model<IPickerShift>('PickerShift', PickerShiftSchema);
 
@@ -375,10 +388,17 @@ export interface IPickerShiftAssignment extends Document {
   status: 'ASSIGNED' | 'STARTED' | 'COMPLETED' | 'CANCELLED' | 'NO_SHOW';
   startedAt?: Date;
   completedAt?: Date;
+  /** `manual` = worker checked out; `auto_shift_end` = closed by the server at the slot's end. */
+  completionType?: CheckoutType;
+  /** Capacity seat (0 … capacity-1) held while the booking is live; unique per slot. */
+  seat?: number;
   cancelledAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
+
+export type CheckoutType = 'manual' | 'auto_shift_end';
+const CHECKOUT_TYPES: CheckoutType[] = ['manual', 'auto_shift_end'];
 
 const PickerShiftAssignmentSchema = new Schema<IPickerShiftAssignment>(
   {
@@ -389,6 +409,8 @@ const PickerShiftAssignmentSchema = new Schema<IPickerShiftAssignment>(
     status: { type: String, enum: ['ASSIGNED', 'STARTED', 'COMPLETED', 'CANCELLED', 'NO_SHOW'], default: 'ASSIGNED', index: true },
     startedAt: { type: Date },
     completedAt: { type: Date },
+    completionType: { type: String, enum: CHECKOUT_TYPES },
+    seat: { type: Number },
     cancelledAt: { type: Date },
   },
   { timestamps: true, collection: 'picker_shift_assignments' },
@@ -397,6 +419,11 @@ PickerShiftAssignmentSchema.index({ userId: 1, date: 1 });
 PickerShiftAssignmentSchema.index(
   { userId: 1, shiftId: 1, date: 1 },
   { unique: true, partialFilterExpression: { status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED'] } } },
+);
+// Capacity guard: at most one live booking per seat, and seats only go up to capacity - 1.
+PickerShiftAssignmentSchema.index(
+  { shiftId: 1, seat: 1 },
+  { unique: true, partialFilterExpression: { status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED'] }, seat: { $exists: true } } },
 );
 
 export const PickerShiftAssignment = mongoose.models.PickerShiftAssignment || mongoose.model<IPickerShiftAssignment>('PickerShiftAssignment', PickerShiftAssignmentSchema);
@@ -411,6 +438,9 @@ export interface IPickerAttendance extends Document {
   locationIn?: Record<string, unknown>;
   locationOut?: Record<string, unknown>;
   shiftId?: string;
+  /** The shift booking this attendance belongs to; one attendance per booking. */
+  assignmentId?: mongoose.Types.ObjectId;
+  checkoutType?: CheckoutType;
   status: 'present' | 'half-day' | 'absent' | 'ON_DUTY' | 'COMPLETED' | 'ON_BREAK';
   breaks: Array<{ startTime: Date; endTime?: Date }>;
   lateByMinutes: number;
@@ -432,6 +462,8 @@ const PickerAttendanceSchema = new Schema<IPickerAttendance>(
     locationIn: { type: Schema.Types.Mixed },
     locationOut: { type: Schema.Types.Mixed },
     shiftId: { type: String },
+    assignmentId: { type: Schema.Types.ObjectId, ref: 'PickerShiftAssignment' },
+    checkoutType: { type: String, enum: CHECKOUT_TYPES },
     status: { type: String, enum: ['present', 'half-day', 'absent', 'ON_DUTY', 'COMPLETED', 'ON_BREAK'], default: 'present' },
     breaks: [{ startTime: { type: Date, required: true }, endTime: Date, _id: false }],
     lateByMinutes: { type: Number, default: 0 },
@@ -445,6 +477,10 @@ const PickerAttendanceSchema = new Schema<IPickerAttendance>(
 );
 PickerAttendanceSchema.index({ userId: 1, punchIn: -1 });
 PickerAttendanceSchema.index({ warehouseKey: 1, punchIn: -1 });
+PickerAttendanceSchema.index(
+  { assignmentId: 1 },
+  { unique: true, partialFilterExpression: { assignmentId: { $exists: true } } },
+);
 
 export const PickerAttendance = mongoose.models.PickerAttendance || mongoose.model<IPickerAttendance>('PickerAttendance', PickerAttendanceSchema);
 
@@ -601,6 +637,8 @@ export async function ensurePickerDocumentIndexes(): Promise<void> {
     { userId: 1, type: 1, side: 1 },
     { name: 'userId_1_type_1_side_1', background: true },
   ).catch(() => undefined);
+  // Booking seats and attendance-per-booking are enforced only by unique indexes.
+  await Promise.all([PickerShiftAssignment.createIndexes(), PickerAttendance.createIndexes()]);
 }
 
 // ─── Picker Device ────────────────────────────────────────────────────────────

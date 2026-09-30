@@ -199,6 +199,7 @@ export const listShiftsQuerySchema = withOrderedRange(
     date: isoDate.optional(),
     dateFrom: isoDate.optional(),
     dateTo: isoDate.optional(),
+    view: z.enum(['upcoming']).optional(),
   }),
 );
 
@@ -218,6 +219,7 @@ export const startShiftSchema = z.object({
   longitude: longitude.optional(),
   lat: latitude.optional(),
   lng: longitude.optional(),
+  accuracyM: z.coerce.number().min(0).max(100000).optional(),
 });
 
 export const endShiftSchema = z.object({

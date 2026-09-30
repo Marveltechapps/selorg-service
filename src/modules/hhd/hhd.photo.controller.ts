@@ -3,11 +3,12 @@ import fs from 'fs';
 import path from 'path';
 import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
-import { HHDPhoto, HHDOrder, HHDBag } from './hhd.models';
+import { HHDPhoto, HHDBag } from './hhd.models';
 import { ORDER_STATUS, BAG_STATUS } from './hhd.constants';
 import { assertOrderTransition } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
-import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
+import { assertAllItemsResolved, assertBagMatchesOrder } from './hhd.scan-guards';
+import { touchAssignment } from './hhd.assignment.service';
 
 function getUploadDir(): string {
   return process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
@@ -83,15 +84,8 @@ export async function uploadPhoto(
       'photos.upload',
       idempotencyKey,
       async () => {
-        const found = await findHhdOrderByRef(orderId);
-        if (!found) {
-          throw new AppError(`Order not found with id of ${orderId}`, 404, 'ORDER_NOT_FOUND');
-        }
-        if (!found.userId || String(found.userId) !== String(userId)) {
-          throw new AppError('Order belongs to another operator', 403, 'ACCESS_DENIED');
-        }
-        const order = await alignHhdOrderId(found);
-        const ticketId = String(order.orderId);
+        const order = await touchAssignment(orderId, userId);
+        assertBagMatchesOrder(bagId, order);
 
         ensureUploadDir();
         let filename: string;
@@ -118,7 +112,7 @@ export async function uploadPhoto(
         }
 
         const photo = await HHDPhoto.create({
-          orderId: ticketId,
+          orderId,
           bagId,
           userId,
           photoUrl,
@@ -127,7 +121,7 @@ export async function uploadPhoto(
         });
 
         await HHDBag.updateOne(
-          { bagId, orderId: ticketId },
+          { bagId, orderId },
           { $set: { photoUrl, status: BAG_STATUS.PHOTO_TAKEN } },
         ).catch(() => {});
 
@@ -207,18 +201,19 @@ export async function verifyPhoto(
       return next(new AppError('Photo belongs to another operator', 403, 'ACCESS_DENIED'));
     }
 
+    const order = await touchAssignment(photo.orderId, userId);
+    assertBagMatchesOrder(photo.bagId, order);
+    await assertAllItemsResolved(order.orderId);
+
     photo.verified = true;
     photo.verifiedAt = new Date();
     await photo.save();
 
-    const order = await HHDOrder.findOne({ orderId: photo.orderId, userId });
-    if (
-      order &&
-      (order.status === ORDER_STATUS.PICKING || order.status === ORDER_STATUS.BAG_SCANNED)
-    ) {
+    if (order.status === ORDER_STATUS.PICKING || order.status === ORDER_STATUS.BAG_SCANNED) {
       try {
         assertOrderTransition(order.status, ORDER_STATUS.PHOTO_VERIFIED);
         order.status = ORDER_STATUS.PHOTO_VERIFIED;
+        if (!order.pickCompletedAt) order.pickCompletedAt = new Date();
         await order.save();
       } catch {
         // Transition may already be past photo_verified; ignore.

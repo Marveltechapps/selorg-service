@@ -22,65 +22,30 @@ import {
   ITEM_STATUS,
   OrderStatus,
 } from './hhd.constants';
-import { computeOrderProgress, mapOrderView, mapItemView } from './hhd.mappers';
+import { mapOrderView, mapItemView } from './hhd.mappers';
 import { assertOrderTransition, isValidOrderStatus } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
-import { alignHhdOrderId, claimHhdOrder, findHhdOrderByRef, listAvailableHhdOrders } from './hhd.claim';
-import { hydrateHhdItemsForOrder } from './hhd.catalog';
-import { assignOpenTicketsToShiftPickers, isHhdUserOnShift, releaseOffShiftPending } from './hhd.shift-assign';
+import { claimHhdOrder, listAvailableHhdOrders } from './hhd.claim';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
+import { assertAllItemsResolved } from './hhd.scan-guards';
+import {
+  adminAssignOrder,
+  countActiveAssignments,
+  getPickerQueue,
+  touchAssignment,
+  withPickerLock,
+  HSD_MAX_ACTIVE_ORDERS,
+  HSD_ASSIGNMENT_TTL_MINUTES,
+} from './hhd.assignment.service';
+import { getPickerAvailability } from './hhd.availability.service';
 
-const ACTIVE_CURRENT_STATUSES: OrderStatus[] = [
-  ORDER_STATUS.PENDING,
-  ORDER_STATUS.RECEIVED,
+const SCAN_GATED_STATUSES = new Set<string>([
   ORDER_STATUS.BAG_SCANNED,
-  ORDER_STATUS.PICKING,
-  ORDER_STATUS.PHOTO_VERIFIED,
-];
-
-/** Owned tickets still on the device. Rack assignment is still open work. */
-const QUEUE_STATUSES: OrderStatus[] = [...ACTIVE_CURRENT_STATUSES, ORDER_STATUS.RACK_ASSIGNED];
-
-const STARTED_STATUSES = new Set<string>([
-  ORDER_STATUS.RECEIVED,
-  ORDER_STATUS.BAG_SCANNED,
-  ORDER_STATUS.PICKING,
   ORDER_STATUS.PHOTO_VERIFIED,
   ORDER_STATUS.RACK_ASSIGNED,
-]);
-
-const QUEUE_MAX_ACTIVE = 10;
-const QUEUE_TTL_MINUTES = 20;
-
-function assignmentStepForStatus(status: string, pickComplete = false): string {
-  // Barcode picking is finished. The next device step is the rack scan, not a
-  // "pick complete" stop. Rack assignment is what closes the order.
-  if (
-    pickComplete &&
-    (status === ORDER_STATUS.BAG_SCANNED || status === ORDER_STATUS.PICKING)
-  ) {
-    return 'rack_scan';
-  }
-  switch (status) {
-    case ORDER_STATUS.RECEIVED:
-      return 'bag_scan';
-    case ORDER_STATUS.BAG_SCANNED:
-    case ORDER_STATUS.PICKING:
-      return 'product_scan';
-    case ORDER_STATUS.PHOTO_VERIFIED:
-    case ORDER_STATUS.RACK_ASSIGNED:
-      return 'rack_scan';
-    default:
-      return 'assigned';
-  }
-}
-
-const RESOLVED_ITEM_STATUSES = new Set<string>([
-  ITEM_STATUS.SCANNED,
-  ITEM_STATUS.NOT_FOUND,
-  ITEM_STATUS.SUBSTITUTED,
-  ITEM_STATUS.COMPLETED,
+  ORDER_STATUS.COMPLETED,
+  ORDER_STATUS.HANDED_OFF,
 ]);
 
 function requireUserId(req: Request): string {
@@ -213,28 +178,17 @@ export async function getOrder(req: Request, res: Response, next: NextFunction):
     const userId = requireUserId(req);
     const { orderId } = req.params;
 
-    const found = await findHhdOrderByRef(orderId);
-    if (!found) {
-      return next(new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND'));
-    }
-    if (!found.userId || String(found.userId) !== userId) {
-      return next(new AppError('Access denied for this order', 403, 'ACCESS_DENIED'));
-    }
-    const owned = await alignHhdOrderId(found);
+    const owned = await touchAssignment(orderId, userId, { read: true });
 
     const [items, bag] = await Promise.all([
-      hydrateHhdItemsForOrder(owned.orderId),
+      HHDItem.find({ orderId }).sort({ createdAt: 1 }),
       loadBagForOrder(owned),
     ]);
     const zoneCategory = mostCommonCategory(items);
-    const pickComplete = computeOrderProgress(items).pickComplete;
 
     res.status(200).json(
       ResponseFormatter.success({
-        order: {
-          ...mapOrderView(owned, { bag, zoneCategory }),
-          currentStep: assignmentStepForStatus(owned.status, pickComplete),
-        },
+        order: mapOrderView(owned, { bag, zoneCategory }),
         items: items.map((i) => mapItemView(i)),
       }),
     );
@@ -329,9 +283,24 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
       slaDueAt = new Date(now.getTime() + Number(targetTime) * 60 * 1000);
     }
 
-    const order = await HHDOrder.create({
+    const order = await withPickerLock(userId, async () => {
+      if ((await countActiveAssignments(userId)) >= HSD_MAX_ACTIVE_ORDERS) {
+        throw new AppError(
+          `You already have ${HSD_MAX_ACTIVE_ORDERS} active orders.`,
+          409,
+          'ORDER_CAP_REACHED',
+        );
+      }
+      return HHDOrder.create({
       orderId,
       userId,
+      acceptedAt: now,
+      lastActivityAt: now,
+      assignmentExpiresAt: new Date(now.getTime() + HSD_ASSIGNMENT_TTL_MINUTES * 60_000),
+      assignmentVersion: 1,
+      assignmentHistory: [
+        { version: 1, userId, source: 'manual', assignedAt: now, outcome: 'active' },
+      ],
       zone,
       itemCount: unitCount || itemCount || lineCount,
       lineCount,
@@ -349,6 +318,7 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
       assignedAt: now,
       slaDueAt,
       startedAt: now,
+      });
     });
 
     if (items && Array.isArray(items) && items.length > 0) {
@@ -432,8 +402,8 @@ export async function acceptAvailableOrder(
 
 /**
  * GET /orders/queue
- * Orders already assigned to this operator. Must be registered before /:orderId,
- * otherwise "queue" is looked up as an order id.
+ * The caller's active assignments (at most HSD_MAX_ACTIVE_ORDERS), the one in
+ * progress first, plus shift/online availability and recent expiries.
  */
 export async function getOrderQueue(
   req: Request,
@@ -442,64 +412,19 @@ export async function getOrderQueue(
 ): Promise<void> {
   try {
     const userId = requireUserId(req);
-    await releaseOffShiftPending();
-    const onShift = await isHhdUserOnShift(userId);
-    if (onShift) {
-      await assignOpenTicketsToShiftPickers();
-    }
-    const owned = onShift
-      ? await HHDOrder.find({
-          userId,
-          status: { $in: QUEUE_STATUSES },
-        }).sort({ assignedAt: 1, createdAt: 1 })
-      : [];
-
-    const aligned = await Promise.all(owned.map((order) => alignHhdOrderId(order)));
-    const numbers = aligned.map((o) => o.orderId);
-    const cancelled = numbers.length
-      ? await fulfillment.findCancelledOrderNumbers(numbers)
-      : new Set<string>();
-    const open = aligned.filter((o) => !cancelled.has(o.orderId));
-
-    const bagIds = open.map((o) => o.bagId).filter(Boolean) as string[];
-    const bags = bagIds.length ? await HHDBag.find({ bagId: { $in: bagIds } }) : [];
-    const bagById = new Map(bags.map((b) => [b.bagId, b]));
-
-    const started = open.filter((o) => STARTED_STATUSES.has(o.status));
-    const waiting = open.filter((o) => !STARTED_STATUSES.has(o.status));
-    const ordered = [...started, ...waiting];
-
-    const itemRows = numbers.length
-      ? await HHDItem.find({ orderId: { $in: numbers } })
-          .select('orderId status quantity scannedQuantity')
-          .lean()
-      : [];
-    const itemsByOrder = new Map<string, typeof itemRows>();
-    for (const row of itemRows) {
-      const id = String(row.orderId || '');
-      const list = itemsByOrder.get(id) ?? [];
-      list.push(row);
-      itemsByOrder.set(id, list);
-    }
-
-    const orders = ordered.map((order) => {
-      const lines = itemsByOrder.get(order.orderId) ?? [];
-      const pickComplete = lines.length > 0 && computeOrderProgress(lines).pickComplete;
-      return {
-        ...mapOrderView(order, { bag: order.bagId ? bagById.get(order.bagId) ?? null : null }),
-        currentStep: assignmentStepForStatus(order.status, pickComplete),
-      };
-    });
-
+    const [queue, availability] = await Promise.all([
+      getPickerQueue(userId),
+      getPickerAvailability(userId),
+    ]);
     res.status(200).json(
       ResponseFormatter.success({
-        orders,
-        inProgressOrderId: started[0]?.orderId ?? null,
-        activeCount: orders.length,
-        maxActive: QUEUE_MAX_ACTIVE,
-        assignmentTtlMinutes: QUEUE_TTL_MINUTES,
-        recentlyExpired: [],
-        availability: null,
+        orders: queue.orders.map((o) => mapOrderView(o)),
+        inProgressOrderId: queue.inProgressOrderId,
+        activeCount: queue.activeCount,
+        maxActive: HSD_MAX_ACTIVE_ORDERS,
+        assignmentTtlMinutes: HSD_ASSIGNMENT_TTL_MINUTES,
+        recentlyExpired: queue.recentlyExpired,
+        availability,
       }),
     );
   } catch (error) {
@@ -509,7 +434,8 @@ export async function getOrderQueue(
 
 /**
  * GET /orders/current
- * Returns the caller's in-progress order only. Does not claim from the pool.
+ * The order the caller should be working on: the one in progress, else the
+ * oldest assigned one. Never claims from the pool.
  */
 export async function getCurrentOrder(
   req: Request,
@@ -521,17 +447,8 @@ export async function getCurrentOrder(
     const { includeItems } = req.query as { includeItems?: string };
     const withItems = includeItems !== 'false';
 
-    let order =
-      (await HHDOrder.findOne({
-        userId,
-        status: { $in: ACTIVE_CURRENT_STATUSES },
-      }).sort({ assignedAt: 1, createdAt: 1 })) || null;
-
-    if (order && (await fulfillment.isCustomerOrderCancelled(order.orderId))) {
-      await HHDOrder.deleteOne({ _id: order._id });
-      await HHDItem.deleteMany({ orderId: order.orderId });
-      order = null;
-    }
+    const queue = await getPickerQueue(userId);
+    const order = queue.orders[0] ?? null;
 
     if (!order) {
       res.status(200).json(ResponseFormatter.success({ order: null, items: [] }));
@@ -543,14 +460,10 @@ export async function getCurrentOrder(
       : [];
     const bag = await loadBagForOrder(order);
     const zoneCategory = mostCommonCategory(items);
-    const pickComplete = withItems && computeOrderProgress(items).pickComplete;
 
     res.status(200).json(
       ResponseFormatter.success({
-        order: {
-          ...mapOrderView(order, { bag, zoneCategory }),
-          currentStep: assignmentStepForStatus(order.status, pickComplete),
-        },
+        order: mapOrderView(order, { bag, zoneCategory }),
         items: withItems ? items.map((i) => mapItemView(i)) : [],
       }),
     );
@@ -644,6 +557,24 @@ export async function updateOrderStatus(
     if (!isValidOrderStatus(status)) {
       return next(new AppError(`Invalid status '${status}'`, 400, 'VALIDATION_ERROR'));
     }
+    if (SCAN_GATED_STATUSES.has(status)) {
+      return next(
+        new AppError(
+          `Status '${status}' can only be reached through its scan step (bag / pick / photo / rack)`,
+          409,
+          'SCAN_REQUIRED',
+        ),
+      );
+    }
+    if (bagId || rackLocation || riderName || riderId) {
+      return next(
+        new AppError(
+          'bagId, rackLocation, riderName and riderId are set by the bag and rack scans only',
+          400,
+          'SCAN_REQUIRED',
+        ),
+      );
+    }
 
     const idemKey = readIdempotencyKey(req);
     const result = await withHhdIdempotency(
@@ -651,29 +582,17 @@ export async function updateOrderStatus(
       `order-status:${orderId}`,
       idemKey,
       async () => {
-        const owned = await HHDOrder.findOne({ orderId, userId });
-        if (!owned) {
-          const any = await HHDOrder.findOne({ orderId });
-          if (any) {
-            throw new AppError('Access denied for this order', 403, 'ACCESS_DENIED');
-          }
-          throw new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND');
+        const owned = await touchAssignment(orderId, userId);
+        // Replayed "start picking" after the scan already moved it on.
+        if (status === ORDER_STATUS.PICKING && owned.status === ORDER_STATUS.PICKING) {
+          const bag = await loadBagForOrder(owned);
+          return { body: mapOrderView(owned, { bag }), statusCode: 200 };
         }
 
         assertOrderTransition(owned.status, status);
         await fulfillment.assertCustomerOrderPickable(orderId);
 
         owned.status = status as OrderStatus;
-        if (bagId) owned.bagId = bagId;
-        if (rackLocation) owned.rackLocation = rackLocation;
-        if (riderName) {
-          owned.riderName = riderName;
-          owned.targetRiderName = riderName;
-        }
-        if (riderId) {
-          owned.riderId = riderId;
-          owned.targetRiderId = riderId;
-        }
         if (pickTime != null) {
           owned.pickTime = pickTime;
           owned.pickTimeSeconds = Math.round(Number(pickTime) * 60);
@@ -684,13 +603,6 @@ export async function updateOrderStatus(
         if (status === ORDER_STATUS.PICKING && !owned.startedAt) {
           owned.startedAt = new Date();
         }
-        if (
-          status === ORDER_STATUS.COMPLETED ||
-          status === ORDER_STATUS.PHOTO_VERIFIED
-        ) {
-          if (!owned.completedAt) owned.completedAt = new Date();
-        }
-
         await owned.save();
         await fulfillment.onHhdStatusChanged(orderId, status);
         const bag = await loadBagForOrder(owned);
@@ -706,7 +618,9 @@ export async function updateOrderStatus(
 
 /**
  * PUT /orders/assignorders/:orderId/status
- * Body: { status } — uses HHDOrder as source of truth; syncs HHDAssignOrder.
+ * Body: { status } — "completed" (or "photo_verified") from the device means
+ * the pick list is done. It records `pickCompletedAt` and moves the order to
+ * the photo step; the order itself completes only at the rack scan.
  */
 export async function updateAssignOrderStatus(
   req: Request,
@@ -731,56 +645,55 @@ export async function updateAssignOrderStatus(
       `assign-order-status:${orderId}`,
       idemKey,
       async () => {
-        const order = await HHDOrder.findOne({ orderId });
-        if (!order) {
-          throw new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND');
-        }
-        const owner = order.userId ? String(order.userId) : null;
-        if (owner && owner !== userId) {
-          throw new AppError('Access denied for this order', 403, 'ACCESS_DENIED');
-        }
-        if (!owner) {
-          throw new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND');
-        }
+        const order = await touchAssignment(orderId, userId);
+        const pickDoneBody = () => ({
+          body: {
+            id: orderId,
+            status: order.status,
+            currentStep: order.currentStep,
+            pickCompletedAt: order.pickCompletedAt ?? null,
+            completedAt: order.completedAt ?? null,
+          },
+          statusCode: 200,
+        });
 
-        if (status === ORDER_STATUS.COMPLETED || status === ORDER_STATUS.PHOTO_VERIFIED) {
-          const items = await HHDItem.find({ orderId });
-          const unresolved = items.filter((it) => !RESOLVED_ITEM_STATUSES.has(String(it.status)));
-          if (unresolved.length > 0) {
-            throw new AppError(
-              'Cannot complete pick until all items are resolved',
-              409,
-              'INVALID_TRANSITION',
-            );
+        if (status !== ORDER_STATUS.COMPLETED && status !== ORDER_STATUS.PHOTO_VERIFIED) {
+          throw new AppError(
+            `Status '${status}' is not set through this endpoint`,
+            409,
+            'SCAN_REQUIRED',
+          );
+        }
+        // Replay after the pick was already confirmed (or the flow moved on).
+        if (order.pickCompletedAt || order.status !== ORDER_STATUS.PICKING) {
+          if (
+            order.pickCompletedAt ||
+            order.status === ORDER_STATUS.PHOTO_VERIFIED ||
+            order.status === ORDER_STATUS.RACK_ASSIGNED ||
+            order.status === ORDER_STATUS.COMPLETED ||
+            order.status === ORDER_STATUS.HANDED_OFF
+          ) {
+            return pickDoneBody();
           }
+          assertOrderTransition(order.status, ORDER_STATUS.COMPLETED);
         }
 
-        // Frontend sends "completed" for confirm-to-photo; allow picking → completed
-        // (also allow picking → photo_verified if client sends that explicitly).
-        const targetStatus =
-          status === ORDER_STATUS.COMPLETED && order.status === ORDER_STATUS.PICKING
-            ? ORDER_STATUS.COMPLETED
-            : status;
-
-        assertOrderTransition(order.status, targetStatus);
+        if (!order.bagId) {
+          throw new AppError(`Scan a bag for order ${orderId} first`, 409, 'BAG_NOT_SCANNED');
+        }
+        await assertAllItemsResolved(orderId);
         await fulfillment.assertCustomerOrderPickable(orderId);
 
-        const completedAt = new Date();
-        order.status = targetStatus as OrderStatus;
-        if (
-          targetStatus === ORDER_STATUS.COMPLETED ||
-          targetStatus === ORDER_STATUS.PHOTO_VERIFIED
-        ) {
-          order.completedAt = completedAt;
-          if (order.startedAt) {
-            order.pickTimeSeconds = Math.round(
-              (completedAt.getTime() - new Date(order.startedAt).getTime()) / 1000,
-            );
-            order.pickTime = Math.round((order.pickTimeSeconds / 60) * 100) / 100;
-          }
+        const pickDoneAt = new Date();
+        order.pickCompletedAt = pickDoneAt;
+        if (order.startedAt) {
+          order.pickTimeSeconds = Math.round(
+            (pickDoneAt.getTime() - new Date(order.startedAt).getTime()) / 1000,
+          );
+          order.pickTime = Math.round((order.pickTimeSeconds / 60) * 100) / 100;
         }
         await order.save();
-        await fulfillment.onHhdStatusChanged(orderId, targetStatus);
+        await fulfillment.onHhdStatusChanged(orderId, ORDER_STATUS.COMPLETED);
 
         await HHDAssignOrder.findOneAndUpdate(
           { orderId },
@@ -788,12 +701,8 @@ export async function updateAssignOrderStatus(
             $set: {
               orderId,
               userId: order.userId,
-              status: targetStatus,
-              completedAt:
-                targetStatus === ORDER_STATUS.COMPLETED ||
-                targetStatus === ORDER_STATUS.PHOTO_VERIFIED
-                  ? completedAt
-                  : undefined,
+              status: ORDER_STATUS.COMPLETED,
+              completedAt: pickDoneAt,
             },
           },
           { upsert: true, new: true },
@@ -802,27 +711,15 @@ export async function updateAssignOrderStatus(
         eventBus.emit(EVENT_TYPES.ORDER_PICKED, {
           orderId,
           userId,
-          status: targetStatus,
-          completedAt,
+          status: ORDER_STATUS.COMPLETED,
+          completedAt: pickDoneAt,
         });
 
-        // Mirror onto the customer order so the rider and the customer apps see
-        // picking/packing progress. The emit above carries no hubKey/pickerId,
-        // so on its own it reaches no rider socket.
-        void syncHsdStatusToOrder(orderId, targetStatus);
+        // Mirror onto the customer order ("packed") so the rider and customer
+        // apps see progress. The emit above carries no hubKey/pickerId.
+        void syncHsdStatusToOrder(orderId, ORDER_STATUS.COMPLETED);
 
-        return {
-          body: {
-            id: orderId,
-            status: targetStatus,
-            completedAt:
-              targetStatus === ORDER_STATUS.COMPLETED ||
-              targetStatus === ORDER_STATUS.PHOTO_VERIFIED
-                ? completedAt
-                : order.completedAt ?? null,
-          },
-          statusCode: 200,
-        };
+        return pickDoneBody();
       },
     );
 
@@ -898,7 +795,22 @@ export async function getCompletedOrders(
       HHDCompletedOrder.countDocuments(query),
     ]);
 
-    const data = completedOrders.map((o) => mapOrderView(o as unknown as IHHDOrder));
+    const data = completedOrders.map((o) => ({
+      ...mapOrderView(o as unknown as IHHDOrder),
+      status: ORDER_STATUS.COMPLETED,
+      currentStep: 'completed',
+      picker: { id: String(o.userId), name: o.pickerName ?? null },
+      hubKey: o.hubKey ?? null,
+      acceptedAt: o.acceptedAt ?? null,
+      pickCompletedAt: o.pickCompletedAt ?? null,
+      rackAssignedAt: o.rackAssignedAt ?? null,
+      rack: {
+        code: o.rackLocation ?? null,
+        rider: o.riderName ?? null,
+        riderId: o.riderId ?? null,
+      },
+      scanSummary: o.scanSummary ?? null,
+    }));
     res
       .status(200)
       .json(ResponseFormatter.paginated(data, total, page, limit, 'Completed orders fetched'));
@@ -999,33 +911,7 @@ export async function assignOrder(
       return next(new AppError('userId must be a valid ObjectId', 400, 'VALIDATION_ERROR'));
     }
 
-    const order = await HHDOrder.findOne({ orderId });
-    if (!order) {
-      return next(new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND'));
-    }
-
-    const now = new Date();
-    order.userId = new mongoose.Types.ObjectId(assigneeId);
-    order.assignedAt = now;
-    if (order.targetTime != null && order.targetTime > 0) {
-      order.slaDueAt = new Date(now.getTime() + order.targetTime * 60 * 1000);
-    }
-    if (order.status === ORDER_STATUS.PENDING) {
-      // Keep pending or leave as-is; assignment alone does not force received
-    }
-    await order.save();
-
-    await HHDAssignOrder.findOneAndUpdate(
-      { orderId },
-      {
-        $set: {
-          orderId,
-          userId: order.userId,
-          status: order.status,
-        },
-      },
-      { upsert: true },
-    );
+    const order = await adminAssignOrder(orderId, assigneeId, { adminId: req.hhdUser?.id });
 
     logger.info('[HHD Order] Assigned', { orderId, userId: assigneeId });
     res.status(200).json(ResponseFormatter.success(mapOrderView(order), 'Order assigned'));

@@ -21,11 +21,12 @@ export async function createScannedItem(
       return next(new AppError('User not authenticated', 401, 'AUTH_REQUIRED'));
     }
 
-    const { barcodeData, barcodeType, orderId, deviceId, metadata } = req.body as {
+    const { barcodeData, barcodeType, orderId, deviceId, expectedItemId, metadata } = req.body as {
       barcodeData?: string;
       barcodeType?: string;
       orderId?: string;
       deviceId?: string;
+      expectedItemId?: string;
       metadata?: Record<string, unknown>;
       userId?: string;
     };
@@ -47,6 +48,7 @@ export async function createScannedItem(
             barcodeData,
             barcodeType,
             deviceId,
+            expectedItemId,
             metadata,
           });
           return { body, statusCode: 200 };

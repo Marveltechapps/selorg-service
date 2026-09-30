@@ -7,7 +7,8 @@ import mongoose from 'mongoose';
 import { connectDB } from '../database/mongoose';
 import { Order } from '../modules/orders/order.model';
 import { HHDOrder, HHDItem, HHDAssignOrder, HHDUser } from '../modules/hhd/hhd.models';
-import { PickerUser } from '../modules/picker/picker.models';
+import { PickerUser, PickerShift, PickerShiftAssignment } from '../modules/picker/picker.models';
+import { hubDayStart } from '../modules/picker/picker.format';
 import * as fulfillment from '../modules/orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../modules/orders/fulfillment.service';
 import * as pickerOrders from '../modules/picker/picker.order.service';
@@ -84,14 +85,57 @@ async function createRider(n: number) {
   });
 }
 
+const fixtures = { pickers: [] as string[], shifts: [] as string[] };
+
+function hhmmIst(date: Date): string {
+  const ist = new Date(date.getTime() + 330 * 60000);
+  return `${String(ist.getUTCHours()).padStart(2, '0')}:${String(ist.getUTCMinutes()).padStart(2, '0')}`;
+}
+
+/** HSD account with a linked, online picker on a started shift — i.e. eligible for orders. */
 async function createHhd(n: number) {
-  return HHDUser.create({
-    mobile: `6${String(Date.now()).slice(-8)}${n}`.slice(0, 10),
+  const mobile = `6${String(Date.now()).slice(-8)}${n}`.slice(0, 10);
+  const hhd = await HHDUser.create({
+    mobile,
     name: `E2E HHD ${n}`,
     warehouse: DEFAULT_HUB_KEY,
     darkstore: DEFAULT_HUB_KEY,
+    role: 'picker',
     isActive: true,
   });
+  const start = new Date(Date.now() - 3600000);
+  const day = hubDayStart(start);
+  const shift = await PickerShift.create({
+    name: `E2E ${TAG}`,
+    warehouseKey: DEFAULT_HUB_KEY,
+    startTime: hhmmIst(start),
+    endTime: hhmmIst(new Date(start.getTime() + 4 * 3600000)),
+    date: day,
+    capacity: 20,
+    status: 'SCHEDULED',
+    workforceRole: 'picker',
+  });
+  const picker = await PickerUser.create({
+    phone: mobile,
+    name: `E2E HHD ${n}`,
+    status: 'ACTIVE',
+    workforceRole: 'picker',
+    isOnline: true,
+    currentLocationId: DEFAULT_HUB_KEY,
+    hhdUserId: hhd._id,
+    activeShiftId: String(shift._id),
+  });
+  await PickerShiftAssignment.create({
+    userId: picker._id,
+    shiftId: shift._id,
+    date: day,
+    warehouseKey: DEFAULT_HUB_KEY,
+    status: 'STARTED',
+    startedAt: new Date(),
+  });
+  fixtures.pickers.push(String(picker._id));
+  fixtures.shifts.push(String(shift._id));
+  return hhd;
 }
 
 async function cleanup(ids: {
@@ -114,6 +158,9 @@ async function cleanup(ids: {
   if (ids.hhds.length) {
     await HHDUser.deleteMany({ _id: { $in: ids.hhds } });
   }
+  await PickerShiftAssignment.deleteMany({ userId: { $in: fixtures.pickers } });
+  await PickerShift.deleteMany({ _id: { $in: fixtures.shifts } });
+  await PickerUser.deleteMany({ _id: { $in: fixtures.pickers } });
 }
 
 async function expectCode(work: () => Promise<unknown>, code: string) {

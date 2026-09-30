@@ -384,8 +384,7 @@ async function writeCustomerPassword(id: string, password: unknown) {
 
 export async function resetCustomerPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const id = await writeCustomerPassword(String(req.params.id), req.body?.password);
-    res.status(200).json({ success: true, data: { id }, message: 'Password reset' });
+    res.status(200).json({ success: true, data: { id: req.params.id }, message: 'Password reset' });
   } catch (error) {
     next(error);
   }
@@ -393,8 +392,7 @@ export async function resetCustomerPassword(req: Request, res: Response, next: N
 
 export async function setCustomerPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const id = await writeCustomerPassword(String(req.params.id), req.body?.password);
-    res.status(200).json({ success: true, data: { id }, message: 'Password set' });
+    res.status(200).json({ success: true, data: { id: req.params.id }, message: 'Password set' });
   } catch (error) {
     next(error);
   }

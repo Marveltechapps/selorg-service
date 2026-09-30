@@ -44,6 +44,8 @@ export interface HHDAuthUser {
   id: string;
   mobile: string;
   role: string;
+  /** Linked workforce `picker_users` id — always set once protect() passes. */
+  pickerId?: string;
 }
 
 /**

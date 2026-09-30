@@ -70,19 +70,17 @@ const HHDUserSchema = new Schema<IHHDUser>(
     mobile: {
       type: String,
       required: false,
-      unique: true,
-      sparse: true,
       match: [/^[6-9]\d{9}$/, 'Please add a valid 10-digit mobile number'],
-      index: true,
     },
     name: { type: String, trim: true },
     email: { type: String, trim: true, lowercase: true, sparse: true, unique: true, index: true },
     warehouse: { type: String, trim: true },
     darkstore: { type: String, trim: true },
+    // No default: HSD access must never be granted by an implicit role.
     role: {
       type: String,
       enum: Object.values(USER_ROLE),
-      default: USER_ROLE.PICKER,
+      required: true,
     },
     password: { type: String, select: false },
     isActive: { type: Boolean, default: true },
@@ -106,6 +104,14 @@ const HHDUserSchema = new Schema<IHHDUser>(
   },
   { timestamps: true, collection: 'hhd_users' },
 );
+
+// Email-only Picker accounts have no mobile: uniqueness applies to real numbers only.
+const HHD_USER_MOBILE_INDEX = {
+  name: 'mobile_1',
+  unique: true,
+  partialFilterExpression: { mobile: { $type: 'string' } },
+};
+HHDUserSchema.index({ mobile: 1 }, HHD_USER_MOBILE_INDEX);
 
 HHDUserSchema.pre('save', async function (next) {
   if (!this.isModified('password')) return next();
@@ -132,7 +138,7 @@ HHDUserSchema.methods.getSignedJwtToken = function (): string {
   }
   const sid = this.sessionToken || undefined;
   return jwt.sign(
-    { id: this._id, sid, typ: 'hhd', role: this.role || USER_ROLE.PICKER },
+    { id: this._id, sid, typ: 'hhd', role: this.role },
     secret,
     { expiresIn: (process.env.JWT_EXPIRE || '7d') as any },
   );
@@ -141,7 +147,7 @@ HHDUserSchema.methods.getSignedJwtToken = function (): string {
 HHDUserSchema.methods.getSignedRefreshToken = function (): string {
   const sid = this.sessionToken || undefined;
   return jwt.sign(
-    { id: this._id, sid, typ: 'hhd_refresh', role: this.role || USER_ROLE.PICKER },
+    { id: this._id, sid, typ: 'hhd_refresh', role: this.role },
     process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET || '',
     { expiresIn: (process.env.JWT_REFRESH_EXPIRE || '30d') as any },
   );
@@ -150,6 +156,19 @@ HHDUserSchema.methods.getSignedRefreshToken = function (): string {
 export const HHDUser =
   (mongoose.models.HHDUser as mongoose.Model<IHHDUser>) ||
   mongoose.model<IHHDUser>('HHDUser', HHDUserSchema);
+
+/**
+ * Older deployments built `mobile_1` as a plain unique index, which lets only
+ * one HSD account exist without a mobile. Rebuild it as the partial index.
+ */
+export async function ensureHhdUserIndexes(): Promise<void> {
+  const col = HHDUser.collection;
+  const existing = (await col.indexes().catch(() => [])).find((i) => i.name === 'mobile_1');
+  if (existing && !existing.partialFilterExpression) {
+    await col.dropIndex('mobile_1').catch(() => undefined);
+  }
+  await col.createIndex({ mobile: 1 }, HHD_USER_MOBILE_INDEX);
+}
 
 // ─── HHD Order ────────────────────────────────────────────────────────────────
 
@@ -184,9 +203,63 @@ export interface IHHDOrder extends Document {
   targetRiderId?: string;
   startedAt?: Date;
   completedAt?: Date;
+  /** Workflow step the owner resumes at; derived from status on every transition. */
+  currentStep?: AssignmentStep | null;
+  /** Picker tapped Accept/Start (pending → received). */
+  acceptedAt?: Date | null;
+  /** Every line resolved and confirmed; the order is waiting for photo + rack. */
+  pickCompletedAt?: Date | null;
+  /** Last owner action; the assignment lease is measured from here. */
+  lastActivityAt?: Date | null;
+  /** Lease deadline. Past it the sweeper takes the order back and reassigns it. */
+  assignmentExpiresAt?: Date | null;
+  /** Bumped on every (re)assignment so stale writers can be fenced out. */
+  assignmentVersion?: number;
+  reassignCount?: number;
+  assignmentHistory?: IHHDAssignmentHistoryEntry[];
   createdAt: Date;
   updatedAt: Date;
 }
+
+export const ASSIGNMENT_STEP = {
+  ASSIGNED: 'assigned',
+  BAG_SCAN: 'bag_scan',
+  PRODUCT_SCAN: 'product_scan',
+  PHOTO: 'photo',
+  RACK_SCAN: 'rack_scan',
+  COMPLETED: 'completed',
+} as const;
+export type AssignmentStep = (typeof ASSIGNMENT_STEP)[keyof typeof ASSIGNMENT_STEP];
+
+export type AssignmentOutcome = 'active' | 'completed' | 'expired' | 'released' | 'reassigned';
+
+export interface IHHDAssignmentHistoryEntry {
+  version: number;
+  userId: mongoose.Types.ObjectId;
+  source: 'auto' | 'manual' | 'admin';
+  assignedAt: Date;
+  endedAt?: Date | null;
+  outcome: AssignmentOutcome;
+  /** Step the order had reached when this assignment ended. */
+  endedAtStep?: AssignmentStep | null;
+}
+
+const AssignmentHistorySchema = new Schema<IHHDAssignmentHistoryEntry>(
+  {
+    version: { type: Number, required: true },
+    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', required: true },
+    source: { type: String, enum: ['auto', 'manual', 'admin'], required: true },
+    assignedAt: { type: Date, required: true },
+    endedAt: { type: Date, default: null },
+    outcome: {
+      type: String,
+      enum: ['active', 'completed', 'expired', 'released', 'reassigned'],
+      default: 'active',
+    },
+    endedAtStep: { type: String, default: null },
+  },
+  { _id: false },
+);
 
 const HHDOrderSchema = new Schema<IHHDOrder>(
   {
@@ -224,6 +297,14 @@ const HHDOrderSchema = new Schema<IHHDOrder>(
     targetRiderId: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },
+    currentStep: { type: String, enum: [...Object.values(ASSIGNMENT_STEP), null], default: null },
+    acceptedAt: { type: Date, default: null },
+    pickCompletedAt: { type: Date, default: null },
+    lastActivityAt: { type: Date, default: null },
+    assignmentExpiresAt: { type: Date, default: null },
+    assignmentVersion: { type: Number, default: 0 },
+    reassignCount: { type: Number, default: 0 },
+    assignmentHistory: { type: [AssignmentHistorySchema], default: [] },
   },
   { timestamps: true, collection: 'hhd_orders' },
 );
@@ -231,6 +312,45 @@ const HHDOrderSchema = new Schema<IHHDOrder>(
 HHDOrderSchema.index({ userId: 1, status: 1 });
 HHDOrderSchema.index({ status: 1, createdAt: -1 });
 HHDOrderSchema.index({ hubKey: 1, status: 1, userId: 1 });
+HHDOrderSchema.index({ assignmentExpiresAt: 1, status: 1 }, { sparse: true });
+HHDOrderSchema.index({ 'assignmentHistory.userId': 1, 'assignmentHistory.outcome': 1 });
+
+/** Step an owner resumes at, from the persisted status (never from client state). */
+export function deriveAssignmentStep(o: {
+  userId?: unknown;
+  status?: string | null;
+  pickCompletedAt?: Date | null;
+  rackLocation?: string | null;
+}): AssignmentStep | null {
+  if (!o.userId) return null;
+  switch (o.status) {
+    case ORDER_STATUS.PENDING:
+      return ASSIGNMENT_STEP.ASSIGNED;
+    case ORDER_STATUS.RECEIVED:
+      return ASSIGNMENT_STEP.BAG_SCAN;
+    case ORDER_STATUS.BAG_SCANNED:
+      return ASSIGNMENT_STEP.PRODUCT_SCAN;
+    case ORDER_STATUS.PICKING:
+      return o.pickCompletedAt ? ASSIGNMENT_STEP.PHOTO : ASSIGNMENT_STEP.PRODUCT_SCAN;
+    case ORDER_STATUS.PHOTO_VERIFIED:
+    case ORDER_STATUS.RACK_ASSIGNED:
+      return ASSIGNMENT_STEP.RACK_SCAN;
+    case ORDER_STATUS.COMPLETED:
+      // Pre-fix clients marked "completed" at pick-confirm, before photo + rack.
+      return o.rackLocation ? ASSIGNMENT_STEP.COMPLETED : ASSIGNMENT_STEP.PHOTO;
+    case ORDER_STATUS.HANDED_OFF:
+      return ASSIGNMENT_STEP.COMPLETED;
+    default:
+      return null;
+  }
+}
+
+HHDOrderSchema.pre('save', function syncAssignmentStep(next) {
+  if (this.isModified('status') || this.isModified('pickCompletedAt') || this.isModified('userId') || this.isModified('rackLocation')) {
+    this.currentStep = deriveAssignmentStep(this);
+  }
+  next();
+});
 
 export const HHDOrder =
   (mongoose.models.HHDOrder as mongoose.Model<IHHDOrder>) ||
@@ -672,6 +792,17 @@ export interface IHHDCompletedOrder extends Document {
   startedAt?: Date;
   completedAt?: Date;
   rackAssignedAt?: Date;
+  hubKey?: string | null;
+  pickerName?: string | null;
+  acceptedAt?: Date | null;
+  pickCompletedAt?: Date | null;
+  scanSummary?: {
+    lines: number;
+    units: number;
+    scannedUnits: number;
+    notFoundLines: number;
+    substitutedLines: number;
+  };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -703,6 +834,17 @@ const HHDCompletedOrderSchema = new Schema<IHHDCompletedOrder>(
     startedAt: { type: Date },
     completedAt: { type: Date },
     rackAssignedAt: { type: Date },
+    hubKey: { type: String, default: null },
+    pickerName: { type: String, default: null },
+    acceptedAt: { type: Date, default: null },
+    pickCompletedAt: { type: Date, default: null },
+    scanSummary: {
+      lines: { type: Number, default: 0 },
+      units: { type: Number, default: 0 },
+      scannedUnits: { type: Number, default: 0 },
+      notFoundLines: { type: Number, default: 0 },
+      substitutedLines: { type: Number, default: 0 },
+    },
   },
   { timestamps: true, collection: 'hhd_completed_orders' },
 );
@@ -710,6 +852,8 @@ const HHDCompletedOrderSchema = new Schema<IHHDCompletedOrder>(
 HHDCompletedOrderSchema.index({ userId: 1, status: 1 });
 HHDCompletedOrderSchema.index({ status: 1, createdAt: -1 });
 HHDCompletedOrderSchema.index({ orderId: 1 });
+
+HHDCompletedOrderSchema.index({ userId: 1, completedAt: -1 });
 
 export const HHDCompletedOrder =
   (mongoose.models.HHDCompletedOrder as mongoose.Model<IHHDCompletedOrder>) ||
@@ -826,4 +970,59 @@ HHDAssignmentLogSchema.index({ hubKey: 1, createdAt: -1 });
 export const HHDAssignmentLog =
   (mongoose.models.HHDAssignmentLog as mongoose.Model<IHHDAssignmentLog>) ||
   mongoose.model<IHHDAssignmentLog>('HHDAssignmentLog', HHDAssignmentLogSchema);
+
+// ─── HHD Assignment Lock ──────────────────────────────────────────────────────
+
+/**
+ * Short lease serialising assignment per picker across processes, so the
+ * "count active, then assign" step cannot overshoot the per-picker cap.
+ * A crashed holder is recovered once `expiresAt` passes.
+ */
+export interface IHHDAssignmentLock extends Document {
+  key: string;
+  holder: string;
+  expiresAt: Date;
+}
+
+const HHDAssignmentLockSchema = new Schema<IHHDAssignmentLock>(
+  {
+    key: { type: String, required: true, unique: true },
+    holder: { type: String, required: true },
+    expiresAt: { type: Date, required: true },
+  },
+  { collection: 'hhd_assignment_locks' },
+);
+HHDAssignmentLockSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 60 });
+
+export const HHDAssignmentLock =
+  (mongoose.models.HHDAssignmentLock as mongoose.Model<IHHDAssignmentLock>) ||
+  mongoose.model<IHHDAssignmentLock>('HHDAssignmentLock', HHDAssignmentLockSchema);
+
+let lockIndexesReady: Promise<void> | null = null;
+
+/**
+ * Mutual exclusion depends on the unique `key` index. Mongoose auto-indexing is
+ * fire-and-forget, and a build racing the first concurrent upserts fails on the
+ * duplicates they insert, so the index must exist before any lock is taken.
+ */
+export function ensureHhdAssignmentLockIndexes(): Promise<void> {
+  if (!lockIndexesReady) {
+    lockIndexesReady = (async () => {
+      const col = HHDAssignmentLock.collection;
+      try {
+        await col.createIndex({ key: 1 }, { unique: true });
+      } catch (err) {
+        if ((err as { code?: number }).code !== 11000) throw err;
+        // Duplicates left by an unindexed race; only lapsed leases are removed.
+        await col.deleteMany({ expiresAt: { $lte: new Date() } });
+        await col.createIndex({ key: 1 }, { unique: true });
+      }
+      await col.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 60 });
+    })().catch((err) => {
+      lockIndexesReady = null;
+      throw err;
+    });
+  }
+  return lockIndexesReady;
+}
 

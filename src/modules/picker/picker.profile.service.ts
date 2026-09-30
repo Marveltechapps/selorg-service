@@ -53,9 +53,7 @@ async function resolveHub(warehouseKey?: string | null): Promise<{ id: string | 
   const key = await resolveWarehouseKey(warehouseKey, { fallbackToDefault: false });
   if (!key) return { id: null, name: null };
   const hub = (await PickerWorkLocation.findOne({ warehouseKey: key }).select('warehouseKey name').lean()) as { name?: string } | null;
-  if (hub) return { id: key, name: hub.name || null };
-  if (key === DEFAULT_HUB_KEY) return { id: key, name: 'Adyar Darkstore' };
-  return { id: key, name: null };
+  return { id: key, name: hub?.name || null };
 }
 
 /** True when every required KYC document (including both Aadhaar and PAN sides) is approved. */
@@ -202,66 +200,6 @@ export interface HubDto {
   isActive: boolean;
 }
 
-const DEFAULT_DARKSTORES: Array<{
-  warehouseKey: string;
-  name: string;
-  address: string;
-  type: 'darkstore';
-  isActive: boolean;
-  coordinates: { latitude: number; longitude: number };
-  geo: { type: 'Point'; coordinates: [number, number] };
-  geofenceRadius: number;
-  dispatchBays: number;
-}> = [
-  {
-    warehouseKey: 'kor',
-    name: 'Koramangala Darkstore',
-    address: '80 Feet Rd, 4th Block, Koramangala',
-    type: 'darkstore',
-    isActive: true,
-    coordinates: { latitude: 12.9352, longitude: 77.6245 },
-    geo: { type: 'Point', coordinates: [77.6245, 12.9352] },
-    geofenceRadius: 200,
-    dispatchBays: 6,
-  },
-  {
-    warehouseKey: 'hsr',
-    name: 'HSR Layout Darkstore',
-    address: '27th Main, Sector 2, HSR Layout',
-    type: 'darkstore',
-    isActive: true,
-    coordinates: { latitude: 12.9116, longitude: 77.6473 },
-    geo: { type: 'Point', coordinates: [77.6473, 12.9116] },
-    geofenceRadius: 200,
-    dispatchBays: 4,
-  },
-  {
-    warehouseKey: 'ind',
-    name: 'Indiranagar Darkstore',
-    address: '100 Feet Rd, Indiranagar',
-    type: 'darkstore',
-    isActive: true,
-    coordinates: { latitude: 12.9784, longitude: 77.6408 },
-    geo: { type: 'Point', coordinates: [77.6408, 12.9784] },
-    geofenceRadius: 200,
-    dispatchBays: 5,
-  },
-];
-
-/**
- * Bootstraps Bangalore darkstores only in non-production environments when the
- * collection is empty, and always ensures the Adyar operational hub exists.
- */
-async function ensureDefaultHubs(): Promise<void> {
-  if (process.env.NODE_ENV !== 'production') {
-    const count = await PickerWorkLocation.countDocuments();
-    if (count === 0) {
-      await PickerWorkLocation.insertMany(DEFAULT_DARKSTORES, { ordered: false }).catch(() => undefined);
-    }
-  }
-  await ensureOperationalHubs();
-}
-
 /**
  * Syncs admin-managed darkstores (DarkStore collection, dark_stores) into
  * PickerWorkLocation so downstream routing (resolveWarehouseKey, order assignment)
@@ -301,11 +239,10 @@ async function syncAdminDarkstores(): Promise<void> {
 export async function listHubs(params: {
   type?: string; lat?: number; lng?: number; radiusKm?: number;
 }): Promise<HubDto[]> {
-  await ensureDefaultHubs();
+  await ensureOperationalHubs();
   await syncAdminDarkstores();
 
-  // In production, return only admin-managed darkstores (Store collection).
-  // In dev/test, fall back to PickerWorkLocation seeds when no admin stores exist.
+  // Prefer admin-managed darkstores; fall back to PickerWorkLocation when none exist.
   const adminDarkStores = await DarkStore.find({ isActive: true })
     .select('_id name address location')
     .lean();
@@ -333,7 +270,7 @@ export async function listHubs(params: {
       };
     });
   } else {
-    // No admin-managed darkstores — fall back to PickerWorkLocation (dev seeds).
+    // No admin-managed darkstores — fall back to PickerWorkLocation (operational hubs).
     const query: Record<string, unknown> = { isActive: true };
     if (params.type) query.type = params.type;
     locations = (await PickerWorkLocation.find(query).lean()) as typeof locations;
@@ -740,7 +677,7 @@ export async function getOnboardingState(pickerId: string): Promise<OnboardingSt
  * number of applications already on record, so ids are sequential and unique;
  * a collision (concurrent submits) is retried against the unique index.
  */
-async function generateApplicationId(): Promise<string> {
+export async function generateApplicationId(): Promise<string> {
   const count = await PickerOnboardingApplication.countDocuments();
   return `SL-RA-${2000 + count + 1}`;
 }

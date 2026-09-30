@@ -487,34 +487,12 @@ interface CreateOrderBody {
   deliveryMode?: 'express' | 'scheduled';
 }
 
-export async function createOrder(userId: string, body: CreateOrderBody): Promise<Record<string, unknown> | { error: string; statusCode?: number; code?: string }> {
-  const items = body?.items;
-  if (!items || !Array.isArray(items) || items.length === 0) return { error: 'Items required' };
-  return runWithPlacementLock(userId, () => placeOrderForUser(userId, body));
-}
-
 async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise<Record<string, unknown> | { error: string }> {
   const { items, addressId, paymentMethodId, paymentMethodType, couponCode, deliveryTip } = body || {};
   if (!items || !Array.isArray(items) || items.length === 0) return { error: 'Items required' };
 
   const address = await CustomerAddress.findOne({ _id: addressId, userId }).lean();
   if (!address) return { error: 'Address not found' };
-
-  const account = await CustomerUser.findById(userId).select('name phoneNumber').lean();
-  const accountPhone = normalizeIndianMobile(account?.phoneNumber);
-  const customerName = String(body.customerName || account?.name || '').trim();
-  const requestedPhone = String(body.customerPhone || '').trim();
-  let customerPhone = accountPhone || '';
-  if (requestedPhone) {
-    const receiverPhone = normalizeIndianMobile(requestedPhone);
-    if (!receiverPhone) {
-      return { error: 'Enter a valid 10-digit mobile number starting with 6, 7, 8, or 9.' };
-    }
-    if (customerName.length < 2) {
-      return { error: 'Receiver name is required when ordering for someone else.' };
-    }
-    customerPhone = receiverPhone;
-  }
 
   const { resolveDeliverySlotOption } = await import('../delivery/delivery.service');
   const slotOptionId = String(body.deliverySlotOptionId || (body.deliveryMode === 'scheduled' ? '' : 'now')).trim() || 'now';
@@ -771,8 +749,6 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
               longitude: deliveryLongitude,
             },
             deliveryNotes: body.deliveryNotes || '',
-            customerName,
-            customerPhone,
             deliveryMode,
             deliverySlotId,
             deliverySlotLabel,
@@ -1146,22 +1122,6 @@ export async function adminGetOrderById(orderId: string): Promise<Record<string,
     customer_name: user?.name || user?.savedCheckoutContact?.fullName || '',
     customer_phone: user?.phoneNumber || user?.savedCheckoutContact?.phone || '',
   };
-}
-
-export async function adminAddOrderNote(orderId: string, note: string, visibility: string): Promise<Array<Record<string, unknown>> | null> {
-  const filter = mongoose.Types.ObjectId.isValid(orderId)
-    ? { _id: orderId }
-    : { orderNumber: orderId };
-  const order = await Order.findOne(filter);
-  if (!order) return null;
-  order.timeline.push({
-    status: order.status,
-    timestamp: new Date(),
-    note: `[${visibility}] ${note}`,
-    actor: 'admin',
-  });
-  await order.save();
-  return adminGetOrderLogs(orderId);
 }
 
 export async function adminGetOrderLogs(orderId: string): Promise<Array<Record<string, unknown>> | null> {

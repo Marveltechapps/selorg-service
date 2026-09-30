@@ -10,6 +10,8 @@ export type PublicIdPrefix = 'CUS' | 'PKR' | 'RDR' | 'USR';
 const SEQUENTIAL_PREFIXES = new Set<PublicIdPrefix>(['CUS', 'PKR', 'RDR']);
 
 type IdDoc = { _id: unknown; uniqueId?: string | null };
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyModel = mongoose.Model<any>;
 
 interface CounterDoc {
   _id: string;
@@ -64,7 +66,11 @@ export function workforcePublicPrefix(role?: string | null): 'PKR' | 'RDR' {
   return role === 'rider' ? 'RDR' : 'PKR';
 }
 
-function ensureUniqueIdPath(model: mongoose.Model<unknown>): void {
+/**
+ * Writes a stable public id the first time a person is seen. Later calls return
+ * the id already stored, so the code does not change if their role does.
+ */
+function ensureUniqueIdPath(model: AnyModel): void {
   if (!model.schema.path('uniqueId')) {
     model.schema.add({ uniqueId: { type: String } });
   }
@@ -116,7 +122,7 @@ async function claimSequentialPublicId(
  * random code is replaced the next time this runs for that person.
  */
 export async function claimPublicId(
-  model: mongoose.Model<unknown>,
+  model: AnyModel,
   id: unknown,
   prefix: PublicIdPrefix,
 ): Promise<string> {
@@ -149,7 +155,7 @@ export async function claimPublicId(
 }
 
 export async function ensurePublicIds<T extends IdDoc>(
-  model: mongoose.Model<unknown>,
+  model: AnyModel,
   docs: T[],
   prefixFor: (doc: T) => PublicIdPrefix,
 ): Promise<void> {

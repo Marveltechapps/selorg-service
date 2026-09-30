@@ -10,6 +10,8 @@ import { ResponseFormatter } from '../../utils/response';
 import { DarkStore } from '../store/dark-store.model';
 import { HHDOrder, HHDUser, HHDItem, HHDBag, HHDPhoto, HHDAssignOrder, HHDAssignmentLog } from '../hhd/hhd.models';
 import type { AssignmentAction } from '../hhd/hhd.models';
+import { ACTIVE_ASSIGNMENT_STATUSES, adminAssignOrder } from '../hhd/hhd.assignment.service';
+import { listEligibleHhdPickers } from '../hhd/hhd.availability.service';
 import { PickerUser } from '../picker/picker.models';
 import { scopeKeys } from '../../middleware/scope.middleware';
 import { identifiersForKeys } from '../locations/location-registry.service';
@@ -441,7 +443,7 @@ export async function getDarkstoreOrderDetail(req: Request, res: Response, next:
 /** Shared helper: find least-busy picker from a list */
 async function findLeastBusyPicker(pickerIds: mongoose.Types.ObjectId[]) {
   const activeCounts = await HHDOrder.aggregate([
-    { $match: { userId: { $in: pickerIds }, status: { $in: ['received', 'picking', 'bag_scanned', 'photo_verified', 'rack_assigned'] } } },
+    { $match: { userId: { $in: pickerIds }, status: { $in: ACTIVE_ASSIGNMENT_STATUSES } } },
     { $group: { _id: '$userId', count: { $sum: 1 } } },
   ]);
   const countMap = new Map(activeCounts.map((r) => [String(r._id), r.count as number]));
@@ -502,30 +504,9 @@ export async function assignPickerToOrder(req: Request, res: Response, next: Nex
     if (!picker) { res.status(404).json({ success: false, error: 'Picker not found' }); return; }
     if (!currentOrder) { res.status(404).json({ success: false, error: 'Order not found' }); return; }
 
-    const hubKey = await resolveHubKey(storeId);
     const isReassign = !!currentOrder.userId;
-    const prevPickerId = currentOrder.userId ?? null;
-
-    // Fetch previous picker name if reassigning
-    let prevPickerName: string | undefined;
-    if (prevPickerId) {
-      const prev = await HHDUser.findById(prevPickerId).select('name').lean();
-      prevPickerName = (prev as unknown as { name?: string } | null)?.name;
-    }
-
-    await HHDOrder.findOneAndUpdate(
-      { orderId },
-      { $set: { userId: picker._id, status: 'received', assignedAt: new Date() } },
-    );
-
-    await logAssignment({
-      orderId,
-      hubKey: hubKey ?? undefined,
-      action: isReassign ? 'reassigned' : 'assigned',
-      fromPickerId: prevPickerId as mongoose.Types.ObjectId | null,
-      fromPickerName: prevPickerName,
-      toPickerId: picker._id as mongoose.Types.ObjectId,
-      toPickerName: (picker as unknown as { name?: string }).name,
+    // Same cap / shift / lock rules as auto-assignment; logs the move itself.
+    const assigned = await adminAssignOrder(orderId, String(picker._id), {
       adminId: req.user?.userId,
       note,
     });
@@ -534,7 +515,7 @@ export async function assignPickerToOrder(req: Request, res: Response, next: Nex
       orderId,
       action: isReassign ? 'reassigned' : 'assigned',
       pickerName: (picker as unknown as { name?: string }).name,
-      status: 'received',
+      status: assigned.status,
     }));
   } catch (err) { next(err); }
 }
@@ -548,43 +529,45 @@ export async function autoAssignPickerToOrder(req: Request, res: Response, next:
     const currentOrder = await HHDOrder.findOne({ orderId }).lean();
     if (!currentOrder) { res.status(404).json({ success: false, error: 'Order not found' }); return; }
 
-    const { chooseOnShiftHhdPicker } = await import('../hhd/hhd.shift-assign');
-    const best = await chooseOnShiftHhdPicker(String(currentOrder.hubKey || hubKey));
-    if (!best) {
-      res.status(409).json({ success: false, error: 'No picker is on shift for this store' });
-      return;
-    }
+    // Only pickers who are on shift and online can take orders.
+    const eligible = (await listEligibleHhdPickers(hubKey)).filter(
+      (p) => p.hhdUserId !== String(currentOrder.userId ?? ''),
+    );
+    if (eligible.length === 0) { res.status(409).json({ success: false, error: 'No pickers on shift at this store' }); return; }
 
-    const isReassign = !!currentOrder.userId;
-    const prevPickerId = currentOrder.userId ?? null;
-    let prevPickerName: string | undefined;
-    if (prevPickerId) {
-      const prev = await HHDUser.findById(prevPickerId).select('name').lean();
-      prevPickerName = (prev as unknown as { name?: string } | null)?.name;
-    }
-
-    await HHDOrder.findOneAndUpdate(
-      { orderId },
-      { $set: { userId: new mongoose.Types.ObjectId(best.hhdUserId), status: 'received', assignedAt: new Date() } },
+    const pickerIds = eligible.map((p) => new mongoose.Types.ObjectId(p.hhdUserId));
+    const { countMap } = await findLeastBusyPicker(pickerIds);
+    const sorted = [...eligible].sort(
+      (a, b) => (countMap.get(a.hhdUserId) ?? 0) - (countMap.get(b.hhdUserId) ?? 0),
     );
 
-    await logAssignment({
-      orderId,
-      hubKey,
-      action: isReassign ? 'auto_reassigned' : 'auto_assigned',
-      fromPickerId: prevPickerId as mongoose.Types.ObjectId | null,
-      fromPickerName: prevPickerName,
-      toPickerId: new mongoose.Types.ObjectId(best.hhdUserId),
-      toPickerName: best.name,
-      adminId: req.user?.userId,
-      note: 'Assigned to the picker who is on shift',
-    });
+    const isReassign = !!currentOrder.userId;
+    let assignedTo: string | null = null;
+    let lastError: unknown = null;
+    for (const candidate of sorted) {
+      try {
+        await adminAssignOrder(orderId, candidate.hhdUserId, {
+          adminId: req.user?.userId,
+          note: `Auto-assigned (${countMap.get(candidate.hhdUserId) ?? 0} active orders at time of assignment)`,
+        });
+        assignedTo = candidate.hhdUserId;
+        break;
+      } catch (err) {
+        lastError = err;
+        if ((err as AppError).code !== 'ORDER_CAP_REACHED') break;
+      }
+    }
+    if (!assignedTo) throw lastError ?? new AppError('Every picker on shift is at capacity', 409, 'ORDER_CAP_REACHED');
 
+    const best = await HHDUser.findById(assignedTo).select('name mobile').lean();
+    const assigned = await HHDOrder.findOne({ orderId }).select('status').lean();
     res.status(200).json(ResponseFormatter.success({
       orderId,
       action: isReassign ? 'auto_reassigned' : 'auto_assigned',
-      pickerName: best.name,
-      status: 'received',
+      pickerName: (best as unknown as { name?: string } | null)?.name,
+      pickerMobile: (best as unknown as { mobile?: string } | null)?.mobile,
+      activeOrders: (countMap.get(assignedTo) ?? 0) + 1,
+      status: assigned?.status,
     }));
   } catch (err) { next(err); }
 }

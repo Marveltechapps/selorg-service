@@ -21,12 +21,19 @@ import { ocrKycNumber } from './picker.ocr';
 import * as shiftService from './picker.shift.service';
 import * as supportService from './picker.support.service';
 import * as pickerService from './picker.service';
+import { getTodayIncentive } from './picker.dashboard.service';
+import { closeAttendance, scheduledMinutes } from './picker.attendance.service';
 import {
   rupees, haversineKm, hasCoords, timeRangeDisplay, formatHhMm, dateDisplay,
   monthLabel, hoursMinutesDisplay, elapsedClock, relativeTimeAgo, formatPhoneDisplay,
   memberSinceDisplay, parseYearMonth, maskAccountNumber, bankLabel, maskDocumentNumber,
-  titleCase, hubDayStart, hubDayEnd, hubDateKey, hubMonthBounds, durationDisplay,
+  titleCase, hubDayStart, hubDayEnd, hubDateKey, hubMonthBounds, durationDisplay, timeOfDayDisplay,
 } from './picker.format';
+import { isWithin } from '../hhd/hhd.availability.service';
+import { evaluateGeofence, loadHubGeofence } from './picker.geofence';
+import { generateApplicationId } from './picker.profile.service';
+import { bankGapReason, isUsableBankAccount, loadPickerBankAccounts } from './picker.eligibility';
+import { getPickerMetrics } from './picker.metrics.service';
 
 /**
  * Workforce picker-app contract layer. Shapes responses for Selorg PickerApp V1.3
@@ -126,18 +133,6 @@ function tenDigitPhone(value?: string | null): string | undefined {
   return digits;
 }
 
-function parseHhMmToMinutes(hhmm?: string | null): number | null {
-  if (!hhmm) return null;
-  const match = /^(\d{1,2}):(\d{2})/.exec(String(hhmm).trim());
-  if (!match) return null;
-  return Number(match[1]) * 60 + Number(match[2]);
-}
-
-function hubMinutesNow(date = new Date()): number {
-  const shifted = new Date(date.getTime() + 330 * 60000);
-  return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
-}
-
 export function readCoords(body?: Record<string, unknown> | null): { latitude: number; longitude: number } | undefined {
   if (!body) return undefined;
   const nested = body.location as { latitude?: number; longitude?: number } | undefined;
@@ -172,13 +167,6 @@ function nextPayDate(from = new Date()): Date {
   return new Date(Date.UTC(y, m, day) - 330 * 60000);
 }
 
-function scheduledMinutes(shift?: { startTime?: string; endTime?: string } | null): number {
-  const start = parseHhMmToMinutes(shift?.startTime);
-  const end = parseHhMmToMinutes(shift?.endTime);
-  if (start == null || end == null) return pickerConfig.defaultShiftMinutes;
-  return end > start ? end - start : end + 24 * 60 - start;
-}
-
 // ─── Profile ──────────────────────────────────────────────────────────────────
 
 export async function getAppProfile(pickerId: string) {
@@ -198,9 +186,12 @@ export async function getAppProfile(pickerId: string) {
     if (app?.status === 'docs_required') effectiveStatus = 'docs_required';
   }
 
+  const employeeId = String(user.employment?.employeeId || '').trim() || null;
   return {
-    id: user.uniqueId,
+    // HR-assigned employee ID when set, else the system-issued public ID (PKR-…).
+    id: employeeId || user.uniqueId,
     uniqueId: user.uniqueId,
+    employeeId,
     name: user.name || null,
     phone: user.phoneIsPlaceholder ? null : formatPhoneDisplay(user.phone),
     email: user.email || null,
@@ -435,9 +426,9 @@ function approvalTone(accountState: AppOnboardingState, submitted?: boolean): Ve
 }
 
 /**
- * Auto-activates a picker who submitted for review once the short review
- * window has elapsed. Status polling from the app is the trigger, so the
- * under-review screen can animate under review → pending → successful.
+ * Opt-in (PICKER_AUTO_APPROVE_AFTER_MS >= 0) auto-activation of a picker whose
+ * formal application has been under review for the configured window. Only
+ * applications that still pass every submission requirement are eligible.
  */
 export async function autoApproveSubmittedPicker(pickerId: string): Promise<boolean> {
   const delayMs = pickerConfig.autoApproveAfterMs;
@@ -447,9 +438,14 @@ export async function autoApproveSubmittedPicker(pickerId: string): Promise<bool
   if (!user) return false;
   if (String(user.status || '').toUpperCase() !== 'PENDING') return false;
 
-  const submittedAt = user.onboarding?.submittedForReviewAt;
+  const application = await PickerOnboardingApplication.findOne({ pickerId: oid(pickerId), status: 'under_review' })
+    .select('submittedAt').lean() as any;
+  const submittedAt = application?.submittedAt || null;
   if (!submittedAt) return false;
   if (Date.now() - new Date(submittedAt).getTime() < delayMs) return false;
+
+  const { gaps } = await evaluatePickerSubmission(pickerId);
+  if (gaps.length > 0) return false;
 
   const now = new Date();
   user.status = 'ACTIVE';
@@ -477,17 +473,22 @@ export async function getAppOnboardingState(pickerId: string) {
   const state = mapAccountStatus(user.status);
   const accountStatus = mapPickerStatus(user.status);
   const completedSteps: number[] = user.onboarding?.completedSteps || [];
-  const submittedForReviewAt = user.onboarding?.submittedForReviewAt
-    ? new Date(user.onboarding.submittedForReviewAt).toISOString()
-    : null;
 
-  const [docs, bank, device] = await Promise.all([
+  const [docs, bankAccounts, device, submission] = await Promise.all([
     PickerDocument.find({ userId: oid(pickerId), supersededBy: null })
       .select('type status url documentNumber')
       .lean() as Promise<any[]>,
-    PickerBankAccount.findOne({ userId: oid(pickerId) }).select('_id').lean(),
+    loadPickerBankAccounts(pickerId),
     PickerDevice.findOne({ assignedTo: oid(pickerId), status: 'assigned' }).select('_id deviceId').lean() as Promise<any>,
+    evaluatePickerSubmission(pickerId),
   ]);
+  const missingSteps = submission.gaps;
+  // A stored submit timestamp only counts while every requirement is still met;
+  // otherwise the app must reopen the first missing step instead of "under review".
+  const onboardingState = state === 'ONBOARDING';
+  const submittedForReviewAt = user.onboarding?.submittedForReviewAt && !(onboardingState && missingSteps.length > 0)
+    ? new Date(user.onboarding.submittedForReviewAt).toISOString()
+    : null;
 
   const aadhaar = findIdentityDoc(docs, ['aadhar', 'aadhaar']);
   const pan = findIdentityDoc(docs, ['pan']);
@@ -502,22 +503,22 @@ export async function getAppOnboardingState(pickerId: string) {
     verificationItem('approval', 'Manager approval', approvalTone(state, submitted)),
   ];
 
-  const bankDetailsComplete = Boolean(bank);
+  const bankDetailsComplete = bankAccounts.some(isUsableBankAccount);
   const deviceCollected = Boolean(device || user.activeDeviceId);
-  let nextAction: 'bank_details' | 'collect_device' | 'enter_app' | null = null;
-  if (state === 'ACTIVE') {
-    if (!bankDetailsComplete) nextAction = 'bank_details';
-    else if (!deviceCollected) nextAction = 'collect_device';
-    else nextAction = 'enter_app';
-  }
+  let nextAction: 'bank_details' | 'enter_app' | null = null;
+  if (state === 'ACTIVE') nextAction = bankDetailsComplete ? 'enter_app' : 'bank_details';
 
   const rejectionReason = user.rejectedReason || null;
   const restricted = state === 'REJECTED' || state === 'BLOCKED' || state === 'SUSPENDED';
 
+  let step = user.onboarding?.currentStep || 1;
+  if (state === 'ACTIVE' && !bankDetailsComplete) step = PICKER_SUBMIT_WIZARD_STEP.bank;
+  else if (onboardingState && missingSteps.length > 0) step = missingSteps[0].wizardStep;
+
   return {
     state,
     accountStatus,
-    step: user.onboarding?.currentStep || 1,
+    step,
     completedSteps,
     submittedForReviewAt,
     rejectionReason,
@@ -525,6 +526,9 @@ export async function getAppOnboardingState(pickerId: string) {
     verification,
     nextAction,
     bankDetailsComplete,
+    onboardingComplete: missingSteps.length === 0,
+    missingSteps,
+    canEnterApp: nextAction === 'enter_app',
     deviceCollected,
     canReapply: false,
     requiredItems: state === 'DOCS_REQUIRED' ? (user.infoRequest?.items ?? []) : undefined,
@@ -559,8 +563,12 @@ export async function listWorkLocationCards(params: { type?: string; lat?: numbe
   });
 }
 
-export async function listAvailableShiftCards(pickerId: string, query: { warehouseKey?: string; date?: string } = {}) {
-  const slots = await shiftService.listAvailableShifts(pickerId, query);
+export async function listAvailableShiftCards(
+  pickerId: string,
+  query: shiftService.ListShiftsParams = {},
+  ctx: shiftService.ShiftCallerContext = {},
+) {
+  const slots = await shiftService.listAvailableShifts(pickerId, query, ctx);
   return slots.map((s) => ({
     ...s,
     title: `${s.label} · ${s.timeDisplay}`,
@@ -754,23 +762,163 @@ export async function uploadGenericFile(
 export async function submitFaceVerification(pickerId: string, imageUrl?: string) {
   const user = await PickerUser.findById(pickerId);
   if (!user) throw AppError.notFound('User');
-  if (user.onboarding?.submittedForReviewAt && user.status === 'PENDING') {
+  if (user.status === 'PENDING' && await PickerOnboardingApplication.exists({ pickerId: user._id, status: 'under_review' })) {
     throw AppError.conflict('Your application is already under review.', 'ALREADY_SUBMITTED');
   }
-  const now = new Date();
   user.faceVerificationStatus = 'pending';
   if (imageUrl) user.faceImageUrl = imageUrl;
+  // Face capture completes step 7 only; submission happens via POST /onboarding/submit.
   user.onboarding = {
-    currentStep: user.onboarding?.currentStep || 7,
-    completedSteps: Array.from(new Set([...(user.onboarding?.completedSteps || []), 7])),
-    submittedForReviewAt: now,
+    currentStep: Math.max(8, user.onboarding?.currentStep || 1),
+    completedSteps: Array.from(new Set([...(user.onboarding?.completedSteps || []), 7])).sort((a, b) => a - b),
+    submittedForReviewAt: user.onboarding?.submittedForReviewAt ?? null,
   };
   await user.save();
   return {
     faceVerificationStatus: user.faceVerificationStatus,
-    submittedForReviewAt: now.toISOString(),
+    submittedForReviewAt: null,
     state: mapAccountStatus(user.status),
   };
+}
+
+// ─── Picker application submit ────────────────────────────────────────────────
+
+/** Picker app wizard sections (Profile → Work → KYC → Face → Bank), all required before review. */
+export type PickerSubmitStep = 'profile' | 'work' | 'kyc' | 'face' | 'bank';
+
+/** Wizard step number the app opens to fix each section. */
+const PICKER_SUBMIT_WIZARD_STEP: Record<PickerSubmitStep, number> = { profile: 1, work: 3, kyc: 6, face: 7, bank: 8 };
+
+export interface PickerSubmitGap {
+  step: PickerSubmitStep;
+  wizardStep: number;
+  reason: string;
+}
+
+const REJECTED_FACE = new Set(['rejected', 'overridden_rejected']);
+
+function identityDocGap(doc: any, label: string): string | null {
+  if (!doc) return `Upload your ${label} card.`;
+  if (String(doc.status || '').toLowerCase() === 'rejected') {
+    return doc.rejectionReason ? `${label} was rejected: ${doc.rejectionReason}` : `${label} was rejected. Upload it again.`;
+  }
+  if (!doc.url) return `Upload your ${label} card image.`;
+  if (!doc.documentNumber) return `Enter your ${label} number.`;
+  return null;
+}
+
+/** Picker submission requirements, evaluated from stored data only. */
+export async function evaluatePickerSubmission(pickerId: string): Promise<{ user: any; gaps: PickerSubmitGap[] }> {
+  const [user, docs, bankAccounts] = await Promise.all([
+    PickerUser.findById(pickerId).lean() as Promise<any>,
+    PickerDocument.find({ userId: oid(pickerId), supersededBy: null })
+      .select('type status url documentNumber rejectionReason')
+      .lean() as Promise<any[]>,
+    loadPickerBankAccounts(pickerId),
+  ]);
+  if (!user) throw AppError.notFound('Picker');
+
+  const gaps: PickerSubmitGap[] = [];
+  const add = (step: PickerSubmitStep, reason: string) => gaps.push({ step, wizardStep: PICKER_SUBMIT_WIZARD_STEP[step], reason });
+
+  if (!String(user.name || '').trim() || !user.dob) add('profile', 'Complete your profile details.');
+  if (!user.currentLocationId) add('work', 'Select your work location.');
+
+  const kycReason = identityDocGap(findIdentityDoc(docs, ['aadhar', 'aadhaar']), 'Aadhaar')
+    || identityDocGap(findIdentityDoc(docs, ['pan']), 'PAN');
+  if (kycReason) add('kyc', kycReason);
+
+  if (!user.faceImageUrl) add('face', 'Complete face verification.');
+  else if (REJECTED_FACE.has(String(user.faceVerificationStatus || '').toLowerCase())) {
+    add('face', 'Face verification failed. Please capture your face again.');
+  }
+
+  const bankReason = bankGapReason(bankAccounts);
+  if (bankReason) add('bank', bankReason);
+
+  return { user, gaps };
+}
+
+/**
+ * Admin-side guard: a picker can only be activated when every submission
+ * requirement (including bank details) is met. Rider accounts keep their own
+ * checklist and are not evaluated here.
+ */
+export async function assertPickerApprovable(pickerId: string): Promise<void> {
+  if (!mongoose.isValidObjectId(pickerId)) return;
+  const role = await PickerUser.findById(pickerId).select('workforceRole').lean() as any;
+  if (!role || String(role.workforceRole || '').toLowerCase() === 'rider') return;
+  const { gaps } = await evaluatePickerSubmission(pickerId);
+  if (gaps.length > 0) {
+    throw new AppError(
+      `Picker onboarding is incomplete: ${gaps.map((g) => g.reason).join(' ')}`,
+      409,
+      'ONBOARDING_INCOMPLETE',
+      gaps,
+    );
+  }
+}
+
+/**
+ * Formal Picker application submit (`POST /onboarding/submit` from the Picker
+ * app). Validates the Picker wizard's own requirements, opens the review
+ * application and returns the Picker onboarding state.
+ */
+export async function submitPickerOnboarding(
+  pickerId: string,
+  input: { acceptedTermsVersion?: string; acceptedPrivacyVersion?: string } = {},
+) {
+  const { user, gaps } = await evaluatePickerSubmission(pickerId);
+  if (String(user.status || '').toUpperCase() === 'ACTIVE') {
+    throw AppError.conflict('Your account is already approved.', 'ALREADY_APPROVED');
+  }
+
+  const existing = await PickerOnboardingApplication.findOne({ pickerId: oid(pickerId) });
+  if (existing && existing.status === 'under_review') {
+    throw AppError.conflict('Your application is already under review.', 'ALREADY_SUBMITTED');
+  }
+
+  if (gaps.length > 0) {
+    throw new AppError(gaps[0].reason, 400, 'ONBOARDING_INCOMPLETE', gaps);
+  }
+
+  const now = new Date();
+  const stepsAtSubmission = { profile: true, work: true, kyc: true, face: true, bank: true };
+  if (existing) {
+    existing.status = 'under_review';
+    existing.submittedAt = now;
+    existing.hubKey = user.currentLocationId;
+    existing.stepsAtSubmission = stepsAtSubmission;
+    existing.reviewedAt = undefined;
+    existing.rejectionReason = undefined;
+    if (input.acceptedTermsVersion) existing.acceptedTermsVersion = input.acceptedTermsVersion;
+    if (input.acceptedPrivacyVersion) existing.acceptedPrivacyVersion = input.acceptedPrivacyVersion;
+    await existing.save();
+  } else {
+    await PickerOnboardingApplication.create({
+      applicationId: await generateApplicationId(),
+      pickerId: oid(pickerId),
+      status: 'under_review',
+      hubKey: user.currentLocationId,
+      submittedAt: now,
+      stepsAtSubmission,
+      acceptedTermsVersion: input.acceptedTermsVersion,
+      acceptedPrivacyVersion: input.acceptedPrivacyVersion,
+    });
+  }
+
+  const completedSteps = Array.from(new Set([...(user.onboarding?.completedSteps || []), 7])).sort((a, b) => a - b);
+  await PickerUser.updateOne({ _id: oid(pickerId) }, {
+    $set: {
+      'onboarding.completedSteps': completedSteps,
+      'onboarding.currentStep': Math.max(7, user.onboarding?.currentStep || 1),
+      'onboarding.submittedForReviewAt': now,
+      ...(input.acceptedTermsVersion ? { acceptedTermsVersion: input.acceptedTermsVersion } : {}),
+      ...(input.acceptedPrivacyVersion ? { acceptedPrivacyVersion: input.acceptedPrivacyVersion } : {}),
+    },
+  });
+
+  return getAppOnboardingState(pickerId);
 }
 
 // ─── Manager OTP / devices ────────────────────────────────────────────────────
@@ -964,101 +1112,105 @@ export async function getShiftReadiness(
   pickerId: string,
   coords?: { latitude: number; longitude: number },
   accuracyM?: number,
+  shiftId?: string,
 ) {
   const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as any;
-  const assignment = await resolveTodaysAssignment(pickerId);
+  const assignment = shiftId && mongoose.isValidObjectId(shiftId)
+    ? await PickerShiftAssignment.findOne({
+      userId: oid(pickerId), shiftId: oid(shiftId), status: { $in: ['ASSIGNED', 'STARTED'] },
+    }).populate('shiftId').exec()
+    : await resolveTodaysAssignment(pickerId);
   const warehouseKey = (assignment as any)?.warehouseKey || (assignment as any)?.shiftId?.warehouseKey || user?.currentLocationId;
-  const hub = await resolveHub(warehouseKey);
-  const geofenceM = hub?.geofenceRadius || pickerConfig.geofenceMeters;
+  const hub = await loadHubGeofence(warehouseKey);
   const blockers: string[] = [];
-  if (!assignment) blockers.push('You have no shift scheduled today.');
-  if (!coords) blockers.push('Location is required to start a shift.');
+  if (!assignment) blockers.push(shiftId ? 'Unable to start this shift. Please refresh and try again.' : 'You have no shift scheduled today.');
 
-  let distanceM: number | null = null;
-  let onSite = false;
-  if (coords && hub && hasCoords(hub.coordinates?.latitude, hub.coordinates?.longitude)) {
-    distanceM = Math.round(haversineKm(coords.latitude, coords.longitude, hub.coordinates!.latitude!, hub.coordinates!.longitude!) * 1000);
-    onSite = distanceM <= geofenceM;
-    if (!onSite) blockers.push(`You are ${distanceM} m from ${hub.name}. Move within ${geofenceM} m.`);
+  const now = new Date();
+  const window = assignment && (assignment as any).status === 'ASSIGNED'
+    ? shiftService.slotWindow((assignment as any).shiftId, (assignment as any).date, now)
+    : null;
+  if (window) {
+    const opensAt = shiftService.startOpensAt(window);
+    if (now.getTime() < opensAt.getTime()) {
+      blockers.push(`Your shift has not started yet. You can start from ${timeOfDayDisplay(opensAt)}, ${dateDisplay(opensAt)}.`);
+    } else if (now.getTime() >= window.endAt.getTime()) {
+      blockers.push('This shift has expired.');
+    }
   }
+  const geofence = evaluateGeofence(hub, coords, accuracyM);
+  const onSite = geofence.status === 'inside';
+  if (!onSite && geofence.message) blockers.push(geofence.message);
 
   return {
     ready: blockers.length === 0 && onSite,
     accuracyM: accuracyM ?? 0,
     onSite,
-    distanceM,
-    geofenceM,
+    distanceM: geofence.distanceM,
+    geofenceM: geofence.radiusM,
+    maxAccuracyM: geofence.maxAccuracyM,
+    locationStatus: geofence.status,
+    locationMessage: geofence.message,
     hub: hub?.name || null,
     blockers,
   };
 }
 
-export async function resolveTodaysAssignment(pickerId: string) {
-  const from = hubDayStart();
-  const to = hubDayEnd();
-  return PickerShiftAssignment.findOne({
-    userId: oid(pickerId),
-    status: { $in: ['STARTED', 'ASSIGNED'] },
-    $or: [{ date: { $gte: from, $lte: to } }, { date: null }],
-  })
-    .sort({ status: -1 })
+/**
+ * The assignment "Start My Shift" refers to right now: a STARTED one first,
+ * else a booked slot whose window contains now (including an overnight slot
+ * booked for yesterday), else the next booked slot starting later today.
+ */
+export async function resolveTodaysAssignment(pickerId: string, now: Date = new Date()) {
+  const started = await PickerShiftAssignment.findOne({ userId: oid(pickerId), status: 'STARTED' })
     .populate('shiftId')
     .exec();
-}
+  if (started) return started;
 
-async function ensureAttendanceOnStart(pickerId: string, shiftId: string, location?: { latitude: number; longitude: number }) {
-  const existing = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
-  if (existing) return existing;
-  const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as any;
-  const shift = await PickerShift.findById(shiftId).lean() as any;
-  const lateByMinutes = computeLateness(shift);
-  return PickerAttendance.create({
+  const candidates = await PickerShiftAssignment.find({
     userId: oid(pickerId),
-    punchIn: new Date(),
-    locationIn: location,
-    shiftId,
-    warehouseKey: shift?.warehouseKey || user?.currentLocationId,
-    status: 'ON_DUTY',
-    lateByMinutes,
-  });
-}
+    status: 'ASSIGNED',
+    $or: [
+      { date: { $gte: hubDayStart(new Date(now.getTime() - 86400000)), $lte: hubDayEnd(now) } },
+      { date: null },
+    ],
+  })
+    .populate('shiftId')
+    .exec();
 
-function computeLateness(shift?: { startTime?: string } | null): number {
-  const start = parseHhMmToMinutes(shift?.startTime);
-  if (start == null) return 0;
-  return Math.max(0, hubMinutesNow() - start);
-}
-
-function computeOvertime(workedMinutes: number, shift?: { startTime?: string; endTime?: string } | null): number {
-  const scheduled = scheduledMinutes(shift);
-  return Math.max(0, workedMinutes - scheduled);
-}
-
-async function creditShiftEarnings(pickerId: string, attendance: any, _shift: any) {
-  const worked = attendance.totalWorkedMinutes || 0;
-  if (worked <= 0) return;
-  const policy = await loadPickerPayPolicy();
-  const amount = otPayForMinutes(policy, attendance.overtimeMinutes || 0);
-  if (amount > 0) {
-    await pickerService.creditEarnings(pickerId, amount, `Overtime ${hubDateKey()}`, String(attendance._id));
+  const todayKey = hubDateKey(now);
+  let upcoming: { doc: (typeof candidates)[number]; startAt: number } | null = null;
+  let untimedToday: (typeof candidates)[number] | null = null;
+  for (const doc of candidates) {
+    const window = shiftService.slotWindow((doc as any).shiftId, (doc as any).date, now);
+    if (!window) {
+      if (!untimedToday && (!(doc as any).date || hubDateKey(new Date((doc as any).date)) === todayKey)) untimedToday = doc;
+      continue;
+    }
+    if (isWithin(window, now)) return doc;
+    const startAt = window.startAt.getTime();
+    if (startAt > now.getTime() && hubDateKey(window.startAt) === todayKey && (!upcoming || startAt < upcoming.startAt)) {
+      upcoming = { doc, startAt };
+    }
   }
+  return upcoming?.doc || untimedToday;
 }
 
-export async function startAppShift(pickerId: string, shiftId?: string, body?: Record<string, unknown>) {
+export async function startAppShift(
+  pickerId: string,
+  shiftId?: string,
+  body?: Record<string, unknown>,
+  ctx: shiftService.ShiftCallerContext = {},
+) {
   const location = readCoords(body);
+  const accuracyM = Number(body?.accuracyM ?? (body?.location as { accuracyM?: unknown } | undefined)?.accuracyM);
+  ctx = { ...ctx, enforceGeofence: true, accuracyM: Number.isFinite(accuracyM) && accuracyM >= 0 ? accuracyM : undefined };
   let resolved = shiftId;
   if (!resolved || !mongoose.isValidObjectId(resolved)) {
     const assignment = await resolveTodaysAssignment(pickerId);
     if (!assignment) throw new AppError('You have no shift scheduled today.', 404, 'ASSIGNMENT_NOT_FOUND');
     resolved = String((assignment.shiftId as any)?._id || assignment.shiftId);
-    if ((assignment as any).status === 'STARTED') {
-      await ensureAttendanceOnStart(pickerId, resolved, location);
-      return shiftService.startShift(pickerId, resolved, location);
-    }
   }
-  const result = await shiftService.startShift(pickerId, resolved, location);
-  await ensureAttendanceOnStart(pickerId, resolved, location);
-  return result;
+  return shiftService.startShift(pickerId, resolved, location, ctx);
 }
 
 export async function endAppShift(pickerId: string, shiftId?: string, body?: Record<string, unknown>) {
@@ -1071,10 +1223,6 @@ export async function endAppShift(pickerId: string, shiftId?: string, body?: Rec
     }).populate('shiftId');
     if (!assignment) throw new AppError('This shift has not been started.', 404, 'SHIFT_NOT_STARTED');
     resolved = String((assignment.shiftId as any)?._id || assignment.shiftId);
-  }
-  const attendance = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
-  if (attendance) {
-    await punchOutInternal(pickerId, location);
   }
   return shiftService.endShift(pickerId, resolved, location);
 }
@@ -1097,28 +1245,18 @@ export async function punchInApp(pickerId: string, body: Record<string, unknown>
   return pickerService.punchIn(pickerId, location, shiftId);
 }
 
-async function punchOutInternal(pickerId: string, location?: { latitude: number; longitude: number }) {
-  const attendance = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
-  if (!attendance) throw Object.assign(new Error('Not punched in'), { statusCode: 400 });
-  attendance.punchOut = new Date();
-  attendance.locationOut = location;
-  const worked = Math.floor((attendance.punchOut.getTime() - attendance.punchIn.getTime()) / 60000);
-  const breakTime = attendance.breaks.reduce((s: number, b: any) => s + (b.endTime ? Math.floor((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 60000) : 0), 0);
-  attendance.totalWorkedMinutes = Math.max(0, worked - breakTime);
-  const shift = attendance.shiftId ? await PickerShift.findById(attendance.shiftId).lean() as any : null;
-  if (!attendance.lateByMinutes) attendance.lateByMinutes = computeLateness(shift);
-  attendance.overtimeMinutes = computeOvertime(attendance.totalWorkedMinutes, shift);
-  attendance.overtimeHours = Math.round((attendance.overtimeMinutes / 60) * 10) / 10;
-  attendance.regularHours = Math.round(((attendance.totalWorkedMinutes - attendance.overtimeMinutes) / 60) * 10) / 10;
-  const halfDayThreshold = scheduledMinutes(shift) * 0.5;
-  attendance.status = attendance.totalWorkedMinutes < halfDayThreshold ? 'half-day' : 'present';
-  await attendance.save();
-  await creditShiftEarnings(pickerId, attendance, shift);
-  return attendance;
-}
-
+/**
+ * Legacy punch-out. A running booked shift is ended through the shift flow so
+ * booking and attendance close together; otherwise the booking-less punch-in closes.
+ */
 export async function punchOutApp(pickerId: string, body: Record<string, unknown> = {}) {
-  return punchOutInternal(pickerId, readCoords(body));
+  const location = readCoords(body);
+  const running = await PickerShiftAssignment.findOne({ userId: oid(pickerId), status: 'STARTED' }).select('shiftId').lean() as any;
+  if (running) return shiftService.endShift(pickerId, String(running.shiftId), location);
+  const open = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null }).select('_id').lean() as any;
+  if (!open) throw new AppError('Not punched in', 400, 'NOT_PUNCHED_IN');
+  const result = await closeAttendance({ _id: open._id }, new Date(), { checkoutType: 'manual', location });
+  return result.attendance;
 }
 
 export async function registerAtLocation(pickerId: string, body: Record<string, unknown> = {}) {
@@ -1203,24 +1341,69 @@ export async function getWorkHistory(pickerId: string, month?: string) {
 
 export async function getAttendanceSummary(pickerId: string, month?: string) {
   const { from, to, label } = monthWindow(month);
-  const [records, user, assignment] = await Promise.all([
-    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: from, $lte: to } }).lean() as Promise<any[]>,
+  const [records, openRecord, user, assignment] = await Promise.all([
+    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: from, $lte: to } }).sort({ punchIn: -1 }).lean() as Promise<any[]>,
+    PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null }).sort({ punchIn: -1 }).lean() as Promise<any>,
     PickerUser.findById(pickerId).select('currentLocationId onBreak').lean() as Promise<any>,
     resolveTodaysAssignment(pickerId),
   ]);
-  const hub = await resolveHub(user?.currentLocationId);
-  const shift = (assignment as any)?.shiftId;
-  const todayKey = hubDateKey();
-  const today = records.find((r) => hubDateKey(new Date(r.punchIn)) === todayKey);
-  const scheduled = scheduledMinutes(shift);
+  const now = new Date();
+  const todayKey = hubDateKey(now);
+  // An overnight shift checked in yesterday stays "today's" attendance while open,
+  // and still counts today after it closes past midnight.
+  const today = openRecord || records.find((r) =>
+    hubDateKey(new Date(r.punchIn)) === todayKey || (r.punchOut && hubDateKey(new Date(r.punchOut)) === todayKey));
+
+  // The shift behind today's attendance is its own booking; with no attendance
+  // it is the booking the picker can work today (started or upcoming).
+  const linked = today?.assignmentId
+    ? await PickerShiftAssignment.findById(today.assignmentId).populate('shiftId').lean() as any
+    : null;
+  const booking: any = linked || (!today || (assignment as any)?.status === 'STARTED' ? assignment : null);
+  const shift = booking?.shiftId && typeof booking.shiftId === 'object' ? booking.shiftId : null;
+  const slot = shift ? shiftService.slotWindow(shift, booking.date, now) : null;
+  const hub = await resolveHub(user?.currentLocationId) || await resolveHub(shift?.warehouseKey);
+
+  const scheduled = slot
+    ? Math.round((slot.endAt.getTime() - slot.startAt.getTime()) / 60000)
+    : scheduledMinutes(shift);
   const window = timeRangeDisplay(shift?.startTime, shift?.endTime, shift?.time) || null;
+  const atDisplay = (d: Date) => (hubDateKey(d) === todayKey ? timeOfDayDisplay(d) : `${timeOfDayDisplay(d)}, ${dateDisplay(d)}`);
+  const expectedOut = slot
+    ? hubDateKey(slot.endAt) === hubDateKey(slot.startAt)
+      ? timeOfDayDisplay(slot.endAt)
+      : `${timeOfDayDisplay(slot.endAt)}, ${dateDisplay(slot.endAt)}`
+    : formatHhMm(shift?.endTime);
+
+  let workedSeconds = 0;
   let hoursToday = '00:00:00';
   let pct = 0;
+  const onBreak = Boolean(today && !today.punchOut && (user?.onBreak || (today.breaks || []).some((b: any) => !b.endTime)));
   if (today) {
-    const end = today.punchOut ? new Date(today.punchOut) : new Date();
-    const secs = Math.max(0, Math.floor((end.getTime() - new Date(today.punchIn).getTime()) / 1000));
-    hoursToday = elapsedClock(secs);
-    pct = Math.min(100, Math.round((secs / (scheduled * 60)) * 100));
+    const punchInMs = new Date(today.punchIn).getTime();
+    const endMs = today.punchOut ? new Date(today.punchOut).getTime() : now.getTime();
+    const breakSecs = (today.breaks || []).reduce((s: number, b: any) => {
+      const bStart = new Date(b.startTime).getTime();
+      const bEnd = Math.min(b.endTime ? new Date(b.endTime).getTime() : endMs, endMs);
+      return s + Math.max(0, Math.floor((bEnd - bStart) / 1000));
+    }, 0);
+    workedSeconds = Math.max(0, Math.floor((endMs - punchInMs) / 1000) - breakSecs);
+    hoursToday = elapsedClock(workedSeconds);
+    pct = scheduled > 0 ? Math.min(100, Math.round((workedSeconds / (scheduled * 60)) * 100)) : 0;
+  }
+
+  type PresentState = 'on_duty' | 'on_break' | 'completed' | 'booked' | 'none';
+  let state: PresentState = 'none';
+  let statusLabel = 'Not punched in';
+  if (today && !today.punchOut) {
+    state = onBreak ? 'on_break' : 'on_duty';
+    statusLabel = onBreak ? 'On break' : 'On duty';
+  } else if (today) {
+    state = 'completed';
+    statusLabel = today.checkoutType === 'auto_shift_end' ? 'Completed · auto checkout' : 'Completed';
+  } else if (booking?.status === 'ASSIGNED') {
+    state = 'booked';
+    statusLabel = slot && slot.startAt > now ? `Booked · starts ${atDisplay(slot.startAt)}` : 'Booked · not started';
   }
 
   const otMinutes = records.reduce((s, r) => s + (r.overtimeMinutes || 0), 0);
@@ -1271,17 +1454,40 @@ export async function getAttendanceSummary(pickerId: string, month?: string) {
   return {
     present: {
       window,
+      state,
+      statusLabel,
+      punchedIn: Boolean(today),
+      onDuty: Boolean(today && !today.punchOut),
+      onBreak,
       punchedInOnTime: today ? (today.lateByMinutes || 0) <= 5 : false,
       hoursToday,
+      workedSeconds,
       pct,
+      checkInAt: today ? new Date(today.punchIn).toISOString() : null,
+      checkOutAt: today?.punchOut ? new Date(today.punchOut).toISOString() : null,
+      checkoutType: (today?.checkoutType as 'manual' | 'auto_shift_end' | undefined) || null,
+      shiftStartAt: slot ? slot.startAt.toISOString() : null,
+      shiftEndAt: slot ? slot.endAt.toISOString() : null,
+      scheduledMinutes: shift ? scheduled : null,
     },
     detailsRows: [
       { k: 'Warehouse / Darkstore', v: hub?.name || '—' },
-      { k: 'Punch In', v: today ? formatHhMm(
-        `${String(new Date(new Date(today.punchIn).getTime() + 330 * 60000).getUTCHours()).padStart(2, '0')}:${String(new Date(new Date(today.punchIn).getTime() + 330 * 60000).getUTCMinutes()).padStart(2, '0')}`,
-      ) : '—' },
-      { k: 'Expected Punch Out', v: formatHhMm(shift?.endTime) || '—' },
-      { k: 'Scheduled Hours', v: `${Math.round(scheduled / 60)} hrs` },
+      ...(window ? [{ k: 'Shift', v: window }] : []),
+      { k: 'Punch In', v: today ? atDisplay(new Date(today.punchIn)) : '—' },
+      ...(today?.punchOut
+        ? [{
+          k: 'Punch Out',
+          v: `${atDisplay(new Date(today.punchOut))}${today.checkoutType === 'auto_shift_end' ? ' · auto (shift ended)' : ''}`,
+        }]
+        : []),
+      { k: 'Expected Punch Out', v: expectedOut || '—' },
+      { k: 'Scheduled Hours', v: shift ? durationDisplay(scheduled) || '—' : '—' },
+      ...(today?.punchOut
+        ? [{ k: 'Worked Hours', v: hoursMinutesDisplay(today.totalWorkedMinutes ?? Math.floor(workedSeconds / 60)) }]
+        : []),
+      ...(today?.punchOut && (today.overtimeMinutes || 0) > 0
+        ? [{ k: 'Overtime', v: hoursMinutesDisplay(today.overtimeMinutes) }]
+        : []),
     ],
     ot: {
       totalHrs: `${Math.round((otMinutes / 60) * 10) / 10} hrs`,
@@ -1680,60 +1886,79 @@ export async function requestAccountDeletion(pickerId: string, reason?: string) 
 
 // ─── Performance / home ───────────────────────────────────────────────────────
 
+function pickSecondsDisplay(seconds: number | null): string | null {
+  if (seconds == null) return null;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
+}
+
 export async function getPerformanceView(pickerId: string) {
-  const user = await PickerUser.findById(pickerId).select('currentLocationId onTimeDeliveries lateDeliveries totalTrips').lean() as any;
-  if (!user) throw AppError.notFound('User');
-  const hub = await resolveHub(user.currentLocationId);
-  const from = hubDayStart();
-  const to = hubDayEnd();
-  const weekStart = new Date(from.getTime() - ((new Date(from.getTime() + 330 * 60000).getUTCDay() + 6) % 7) * 86400000);
-
-  const [todayAgg, weekDocs, walletToday] = await Promise.all([
-    PickerAttendance.aggregate<{ orders: number; minutes: number }>([
-      { $match: { userId: oid(pickerId), punchIn: { $gte: from, $lte: to } } },
-      { $group: { _id: null, orders: { $sum: { $ifNull: ['$ordersCompleted', 0] } }, minutes: { $sum: '$totalWorkedMinutes' } } },
-    ]),
-    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: weekStart, $lte: new Date(weekStart.getTime() + 7 * 86400000 - 1) } }).lean() as Promise<any[]>,
-    PickerTransaction.aggregate<{ total: number }>([
-      { $match: { userId: oid(pickerId), type: 'credit', createdAt: { $gte: from, $lte: to } } },
-      { $group: { _id: null, total: { $sum: '$amount' } } },
-    ]),
-  ]);
-
-  const ordersToday = todayAgg[0]?.orders || 0;
-  const minutesToday = todayAgg[0]?.minutes || 0;
-  const rated = (user.onTimeDeliveries || 0) + (user.lateDeliveries || 0);
-  const accuracy = rated === 0 ? 100 : Math.round(((user.onTimeDeliveries || 0) / rated) * 100);
-  const speed = minutesToday > 0 ? Math.round((ordersToday / (minutesToday / 60)) * 10) / 10 : 0;
-  const rankLabel = accuracy >= 90 ? 'Top 12%' : accuracy >= 75 ? 'Top 25%' : 'Rising';
-
-  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const weekBars = [];
-  const todayIdx = new Date(Date.now() + 330 * 60000).getUTCDay();
-  for (let i = 0; i < 7; i++) {
-    const dayFrom = new Date(weekStart.getTime() + i * 86400000);
-    const key = hubDateKey(dayFrom);
-    const recs = weekDocs.filter((r) => hubDateKey(new Date(r.punchIn)) === key);
-    const mins = recs.reduce((s, r) => s + (r.totalWorkedMinutes || 0), 0);
-    weekBars.push({
-      d: dayNames[new Date(dayFrom.getTime() + 330 * 60000).getUTCDay()],
-      pct: Math.min(100, Math.round((mins / pickerConfig.defaultShiftMinutes) * 100)),
-      highlight: new Date(dayFrom.getTime() + 330 * 60000).getUTCDay() === todayIdx,
-    });
-  }
+  const m = await getPickerMetrics(pickerId, { fullShiftMinutes: pickerConfig.defaultShiftMinutes });
+  const acc = m.accuracy;
+  const countedUnits = acc.successfulUnits + acc.misScans + acc.shortPicks;
+  const avgPick = pickSecondsDisplay(m.speed.averagePickTimeSeconds);
+  const sla = m.speed.slaCompliance;
 
   return {
     cards: [
-      { icon: 'package', color: '#0E8F8A', bg: '#E0F2F0', value: String(ordersToday), label: "Today's Orders" },
-      { icon: 'target', color: '#1E8E43', bg: '#EAF5EC', value: `${accuracy}%`, label: 'Accuracy' },
-      { icon: 'zap', color: '#E8A317', bg: '#FCF2DC', value: String(Math.round(speed) || 0), label: 'Speed Score' },
-      { icon: 'trophy', color: '#1E8E43', bg: '#EAF5EC', value: rankLabel, label: 'Performance' },
+      {
+        icon: 'package', color: '#0E8F8A', bg: '#E0F2F0',
+        value: String(m.completedToday),
+        label: "Today's Orders",
+        caption: m.hsdLinked ? 'Completed on HSD' : 'HSD account not linked yet',
+      },
+      {
+        icon: 'target', color: '#1E8E43', bg: '#EAF5EC',
+        value: acc.percent == null ? '—' : `${acc.percent}%`,
+        label: 'Accuracy',
+        caption: acc.percent == null ? 'No scans recorded yet' : `${acc.successfulUnits} of ${countedUnits} units correct`,
+      },
+      {
+        icon: 'zap', color: '#E8A317', bg: '#FCF2DC',
+        value: sla == null ? '—' : `${sla}%`,
+        label: 'Speed Score',
+        caption: sla == null
+          ? 'No timed picks today'
+          : `${m.speed.slaMet}/${m.speed.slaEligible} within target${avgPick ? ` · avg ${avgPick}` : ''}`,
+      },
+      {
+        icon: 'trophy', color: '#1E8E43', bg: '#EAF5EC',
+        value: m.rank ?? '—',
+        label: 'Performance',
+        caption: m.rank ? 'Rank by scan accuracy' : 'Needs scan data to rank',
+      },
     ],
-    todaysEarnings: rupees(walletToday[0]?.total || 0),
-    hub: hub?.name || null,
-    weekBars,
-    home: { rank: rankLabel, accuracy, speedLabel: `${Math.round(speed) || 0} items/hr`, speedPct: Math.min(100, Math.round(speed)) },
+    todaysEarnings: rupees(m.earnings.todayAmount),
+    todaysEarningsAmount: m.earnings.todayAmount,
+    hub: m.hub.name,
+    weekBars: m.week.days.map((d) => ({
+      d: d.d,
+      date: d.date,
+      minutes: d.minutes,
+      label: d.minutes > 0 ? durationDisplay(d.minutes) : null,
+      pct: d.pct,
+      highlight: d.highlight,
+    })),
+    weekTotalMinutes: m.week.totalMinutes,
+    weekTotalLabel: m.week.totalMinutes > 0 ? durationDisplay(m.week.totalMinutes) : null,
+    metrics: m,
+    home: {
+      rank: m.rank,
+      accuracy: acc.percent,
+      speedLabel: sla == null ? null : `${sla}% within target`,
+      speedPct: sla ?? 0,
+      completedToday: m.completedToday,
+    } as HomePerformance,
   };
+}
+
+export interface HomePerformance {
+  rank: string | null;
+  accuracy: number | null;
+  speedLabel: string | null;
+  speedPct: number;
+  completedToday: number;
 }
 
 // ─── Admin: Roster ────────────────────────────────────────────────────────────
@@ -1912,14 +2137,20 @@ export async function getHomeSummary(
   if (!user) throw AppError.notFound('User');
 
   const emptyPerf = {
-    cards: [] as unknown[],
-    todaysEarnings: rupees(0),
-    hub: null as string | null,
-    weekBars: [] as unknown[],
-    home: { rank: '—', accuracy: 0, speedLabel: '0 items/hr', speedPct: 0 },
+    todaysEarnings: null as string | null,
+    home: { rank: null, accuracy: null, speedLabel: null, speedPct: 0, completedToday: 0 } as HomePerformance,
   };
 
-  const [profile, wallet, device, assignment, unread, readiness, perf, hub, hhdPending, hubOrders] = await Promise.all([
+  // Orders without a hub key are routed to DEFAULT_HUB_KEY by fulfillment, so they
+  // only count toward that hub. A picker with no assigned hub sees no hub orders.
+  const pickerHub = user.currentLocationId ? String(user.currentLocationId) : null;
+  const hubOrderScope = (field: 'hubKey' | 'offerHubKey') => (
+    pickerHub === DEFAULT_HUB_KEY
+      ? { $or: [{ [field]: pickerHub }, { [field]: null }, { [field]: { $exists: false } }] }
+      : { [field]: pickerHub }
+  );
+
+  const [profile, wallet, device, assignment, unread, readiness, perf, hub, hhdPending, hubOrders, incentive] = await Promise.all([
     settle('profile', getAppProfile(pickerId), null),
     settle('wallet', getWalletBalanceView(pickerId), null),
     settle('device', getAssignedDeviceView(pickerId), { device: null, rows: [] }),
@@ -1927,49 +2158,50 @@ export async function getHomeSummary(
     settle('unread', PickerNotification.countDocuments({ userId: oid(pickerId), read: false }), 0),
     settle('readiness', getShiftReadiness(pickerId, coords, accuracyM), {
       ready: false, accuracyM: 0, onSite: false, distanceM: null, geofenceM: 0, hub: null, blockers: [],
+      maxAccuracyM: pickerConfig.maxGpsAccuracyMeters, locationStatus: 'no_location' as const, locationMessage: null,
     }),
     settle('performance', getPerformanceView(pickerId), emptyPerf),
     settle('hub', resolveHub(user.currentLocationId), null),
     settle(
       'hhdPending',
-      HHDOrder.countDocuments({
-        status: { $in: ['pending', 'received', 'bag_scanned', 'picking'] },
-        $or: [
-          { hubKey: user.currentLocationId || DEFAULT_HUB_KEY },
-          { hubKey: null },
-          { hubKey: { $exists: false } },
-        ],
-      }),
+      pickerHub
+        ? HHDOrder.countDocuments({
+          status: { $in: ['pending', 'received', 'bag_scanned', 'picking'] },
+          ...hubOrderScope('hubKey'),
+        })
+        : Promise.resolve(0),
       0,
     ),
     settle(
       'hubOrders',
-      Order.countDocuments({
-        status: { $in: ['confirmed', 'getting-packed'] },
-        $or: [
-          { offerHubKey: user.currentLocationId || DEFAULT_HUB_KEY },
-          { offerHubKey: null },
-          { offerHubKey: { $exists: false } },
-        ],
-      }),
+      pickerHub
+        ? Order.countDocuments({
+          status: { $in: ['confirmed', 'getting-packed'] },
+          ...hubOrderScope('offerHubKey'),
+        })
+        : Promise.resolve(0),
       0,
     ),
+    settle('incentive', getTodayIncentive(pickerId), null),
   ]);
 
   const shift = (assignment as any)?.shiftId;
   const startedAt = (assignment as any)?.startedAt ? new Date((assignment as any).startedAt) : null;
   const active = (assignment as any)?.status === 'STARTED';
   const elapsedSeconds = startedAt && active ? Math.max(0, Math.floor((Date.now() - startedAt.getTime()) / 1000)) : 0;
-  const ordersCount = Number(hubOrders) || Number((perf as any)?.cards?.[0]?.value) || 0;
+  const hubOpenOrders = Number(hubOrders) || 0;
   const pending = Number(hhdPending) || 0;
-  const progress = ordersCount > 0 ? 100 : 0;
+  const completedToday = perf.home.completedToday;
+  const progress = completedToday + pending > 0
+    ? Math.round((completedToday / (completedToday + pending)) * 100)
+    : 0;
   const displayName = profile?.name || user.name || null;
 
   return {
     picker: {
-      id: profile?.id || String(user._id).slice(-4),
+      id: profile?.id ?? null,
       name: firstName(displayName),
-      initials: initialsFromName(displayName) || 'SP',
+      initials: initialsFromName(displayName),
       role: profile?.role || pickerDisplayRole(user),
     },
     hub: {
@@ -1977,6 +2209,9 @@ export async function getHomeSummary(
       address: hub?.address || null,
       accuracy: accuracyM != null ? `±${Math.round(accuracyM)} m` : null,
       onSite: Boolean(readiness?.onSite),
+      accuracyM: coords && accuracyM != null ? Math.round(accuracyM) : null,
+      distanceM: readiness?.distanceM ?? null,
+      locationStatus: readiness?.locationStatus ?? null,
     },
     shift: {
       window: timeRangeDisplay(shift?.startTime, shift?.endTime, shift?.time) || null,
@@ -1991,16 +2226,18 @@ export async function getHomeSummary(
       availableAmount: wallet?.availableAmount || 0,
     },
     orders: {
-      count: ordersCount,
+      count: completedToday,
+      completedToday,
       pending,
-      syncedLabel: 'Orders synced from HHD',
+      hubOpen: hubOpenOrders,
+      syncedLabel: pending > 0 ? `${pending} waiting in the hub pick queue` : null,
       progress,
     },
     metrics: {
-      todaysEarnings: (perf as any)?.todaysEarnings || rupees(0),
-      incentivesToday: rupees(0),
+      todaysEarnings: perf.todaysEarnings,
+      incentivesToday: incentive ? rupees(incentive.earnedAmount || 0) : null,
     },
-    performance: (perf as any)?.home || emptyPerf.home,
+    performance: perf.home,
     device: {
       collected: Boolean(device?.device),
       id: device?.device?.id || null,

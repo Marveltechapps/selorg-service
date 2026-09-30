@@ -3,9 +3,14 @@ import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { ResponseFormatter } from '../../utils/response';
-import { HHDUser } from './hhd.models';
-import { mapUserView } from './hhd.mappers';
+import { HHDUser, IHHDUser } from './hhd.models';
 import { PickerUser } from '../picker/picker.models';
+import {
+  buildHsdProfile,
+  loadEligiblePicker,
+  normalizeHsdMobile,
+  refreshHhdIdentity,
+} from './hhd.access.service';
 
 /**
  * GET /users/profile
@@ -17,17 +22,18 @@ export async function getProfile(req: Request, res: Response, next: NextFunction
       req.query?.sync === '1' || req.query?.sync === 'true' || (req.query?.sync as unknown) === true;
     const userId = req.hhdUser?.id;
 
-    const user = await HHDUser.findById(userId).select('-password');
+    const user = (await HHDUser.findById(userId).select('-password')) as IHHDUser | null;
     if (!user) {
-      return next(new AppError('User not found', 404, 'NOT_FOUND'));
+      return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
     }
+    const picker = await loadEligiblePicker(user);
 
     if (touchPresence) {
-      await HHDUser.updateOne({ _id: userId }, { $set: { lastLogin: new Date() } }).catch(() => {});
       user.lastLogin = new Date();
     }
+    await refreshHhdIdentity(user, picker);
 
-    res.status(200).json(ResponseFormatter.success(mapUserView(user)));
+    res.status(200).json(ResponseFormatter.success(buildHsdProfile(user, picker)));
   } catch (error) {
     next(error);
   }
@@ -59,16 +65,33 @@ export async function updateProfile(
       };
     };
 
-    const user = await HHDUser.findById(req.hhdUser?.id);
+    const user = (await HHDUser.findById(req.hhdUser?.id)) as IHHDUser | null;
     if (!user) {
-      return next(new AppError('User not found', 404, 'NOT_FOUND'));
+      return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
+    }
+    const picker = await loadEligiblePicker(user);
+    const current = buildHsdProfile(user, picker);
+
+    // Name / email / phone are the Picker account's login identity; HSD only
+    // echoes them. Unchanged values are accepted so full-form saves still work.
+    const changesIdentity =
+      (name !== undefined && String(name).trim() !== String(current.name ?? '')) ||
+      (email !== undefined &&
+        String(email).trim().toLowerCase() !== String(current.email ?? '')) ||
+      (mobile !== undefined &&
+        (normalizeHsdMobile(mobile) ?? String(mobile).trim()) !== String(current.mobile ?? ''));
+    if (changesIdentity) {
+      return next(
+        new AppError(
+          'Name, email and phone are managed by your Picker account and cannot be changed on HSD.',
+          403,
+          'IDENTITY_READ_ONLY',
+        ),
+      );
     }
 
-    if (name !== undefined) user.name = name;
-    if (email !== undefined) user.email = email;
     if (warehouse !== undefined) user.warehouse = warehouse;
     if (darkstore !== undefined) user.darkstore = darkstore;
-    if (mobile !== undefined) user.mobile = mobile;
     if (deviceId !== undefined) user.deviceId = deviceId;
     if (shift && typeof shift === 'object') {
       user.shift = {
@@ -81,7 +104,7 @@ export async function updateProfile(
     }
 
     await user.save();
-    res.status(200).json(ResponseFormatter.success(mapUserView(user)));
+    res.status(200).json(ResponseFormatter.success(buildHsdProfile(user, picker)));
   } catch (error) {
     next(error);
   }
