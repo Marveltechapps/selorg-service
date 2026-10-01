@@ -68,7 +68,7 @@ export function findProductsPaged(query: Record<string, unknown>, sort: Record<s
     .sort(sort)
     .skip(skip)
     .limit(limit)
-    .select('_id sku name size tag price mrp taxPercent imageUrl thumbnailUrl cardImageUrl images isSaleable isActive status stock stockQuantity fixedStock categoryId subcategoryId maxOrderLimit')
+    .select('_id sku name size tag price mrp taxPercent imageUrl thumbnailUrl cardImageUrl images isSaleable isActive status stock stockQuantity fixedStock categoryId subcategoryId maxOrderLimit cleanFood')
     .lean();
 }
 

@@ -1,0 +1,241 @@
+/**
+ * API → module policy for every dashboard endpoint. `rbacGuard` evaluates the first entry whose
+ * pattern matches the path (relative to `/api/v1`). This is the one place API access is decided:
+ * the action comes from the HTTP method or the path verb, and the caller needs that action on at
+ * least one of the listed modules. `read` widens GET access for pages that only look data up.
+ */
+import type { RbacAction } from './rbac';
+
+export type ReadAccess = string[] | 'any';
+
+export interface RoutePolicy {
+  pattern: RegExp;
+  /** Modules that own the endpoint. A function receives the regex match (e.g. `ops-routes/:route`). */
+  modules?: string[] | ((match: RegExpExecArray) => string[]);
+  /** Extra modules (or any signed-in dashboard user) allowed to read. */
+  read?: ReadAccess;
+  /** Forces one action regardless of method/verb. */
+  action?: RbacAction;
+  /** Any authenticated dashboard user, whatever the method (own identity, own preferences). */
+  anyAuthenticated?: boolean;
+  /** Not enforced here — the route authenticates itself (login, device and rider APIs). */
+  skip?: boolean;
+}
+
+const DELIVERY = ['riders', 'deliveries', 'bd-overview', 'bd-queue', 'bulk-orders', 'bd-batches', 'bulk-dispatch', 'bd-stops', 'bd-route', 'bd-track', 'bd-ops', 'bd-exceptions', 'vehicles', 'zones'];
+const WAREHOUSE = ['wh-create', 'wh-products', 'wh', 'wh-inv', 'inbound', 'inbound-asn', 'wh-approvals', 'transfers', 'wh-transfer', 'wh-transfer-approve', 'wh-audit', 'wh-users', 'vendors'];
+const DARKSTORE = ['ds-overview', 'ds-orders', 'stores', 'ds-users', 'ds-products', 'store-inv', 'ds-request', 'racks', 'ds-receive', 'ds-audit'];
+const REPORTS = ['rpt-overall', 'rpt-sales', 'rpt-ops', 'rpt-people', 'rpt-customer', 'reports'];
+const STALLS = ['stall-overview', 'stall-areas', 'stalls', 'stall-staff', 'stall-conv', 'stall-orders', 'stall-ads', 'stall-samples', 'stall-incentives', 'stall-earnings'];
+const ORDER_READERS = ['customers', 'support', 'returns', 'payments', 'picking', 'bags', 'riders', 'deliveries', 'ds-orders', 'exceptions', 'rider-support', 'picker-support'];
+const PICKER_PEOPLE = ['picker-dir', 'picker-approvals'];
+const PICKER_READERS = ['orders', 'picking', 'roster', 'ds-orders', 'picker-support', 'picker-earn', 'shifts', 'riders', 'rpt-people'];
+const RIDER_PEOPLE = ['rider-dir', 'riders'];
+const RIDER_READERS = ['orders', 'deliveries', 'rider-support', 'roster', 'bd-ops', 'ds-orders', 'rider-approvals', 'rider-earn', 'bulk-orders', 'bd-queue', 'bd-batches', 'rpt-people'];
+const PRODUCT_READERS = ['ds-products', 'wh-products', 'promotions', 'mastersheet', 'barcodes', 'store-inv', 'wh-inv', 'orders', 'cms-home', 'categories', 'bulk-orders', 'stall-samples', 'stall-ads'];
+
+/** Delivery & container-stall resource mounts (delivery-stalls/ops-catalog.ts) → page module. */
+const OPS_RESOURCES: [RegExp, string][] = [
+  [/^\/admin\/deliveries(\/|$)/, 'deliveries'],
+  [/^\/admin\/bulk-delivery\/overview(\/|$)/, 'bd-overview'],
+  [/^\/admin\/bulk-delivery\/queue(\/|$)/, 'bd-queue'],
+  [/^\/admin\/bulk-delivery\/batches\/[^/]+\/stops(\/|$)/, 'bd-stops'],
+  [/^\/admin\/bulk-delivery\/batches\/[^/]+\/route(\/|$)/, 'bd-route'],
+  [/^\/admin\/bulk-delivery\/batches(\/|$)/, 'bd-batches'],
+  [/^\/admin\/bulk-delivery\/trips(\/|$)/, 'bd-track'],
+  [/^\/admin\/bulk-delivery\/operators(\/|$)/, 'bd-ops'],
+  [/^\/admin\/bulk-delivery\/exceptions(\/|$)/, 'bd-exceptions'],
+  [/^\/admin\/fleet\/vehicles(\/|$)/, 'vehicles'],
+  [/^\/admin\/bulk-orders\/load-plans(\/|$)/, 'bulk-dispatch'],
+  [/^\/admin\/bulk-orders\/consignments(\/|$)/, 'bulk-orders'],
+  [/^\/admin\/stalls\/overview(\/|$)/, 'stall-overview'],
+  [/^\/admin\/stall-areas(\/|$)/, 'stall-areas'],
+  [/^\/admin\/stalls(\/|$)/, 'stalls'],
+  [/^\/admin\/stall-employees(\/|$)/, 'stall-staff'],
+  [/^\/admin\/(stall-conversions|conversions|interactions)(\/|$)/, 'stall-conv'],
+  [/^\/admin\/stall-orders(\/|$)/, 'stall-orders'],
+  [/^\/admin\/stall-ads(\/|$)/, 'stall-ads'],
+  [/^\/admin\/stall-sample-allocations(\/|$)/, 'stall-samples'],
+  [/^\/admin\/stall-incentive-rules(\/|$)/, 'stall-incentives'],
+  [/^\/admin\/stall-earnings(\/|$)/, 'stall-earnings'],
+];
+
+export const ROUTE_POLICIES: readonly RoutePolicy[] = [
+  // Identity & self-service
+  { pattern: /^\/admin\/auth(\/|$)/, skip: true },
+  { pattern: /^\/admin\/rbac\/catalog$/, anyAuthenticated: true },
+  { pattern: /^\/admin\/rbac(\/|$)/, modules: ['roles'] },
+  { pattern: /^\/admin\/platform-config\/admin\.notification-prefs$/, anyAuthenticated: true },
+  { pattern: /^\/admin\/platform-config\/workspace\.([a-z0-9-]+)$/, modules: (m) => [m[1]!] },
+
+  // System
+  { pattern: /^\/admin\/users\/managers$/, modules: ['users'], read: ['wh-users', 'ds-users', 'stall-managers'] },
+  { pattern: /^\/admin\/users$/, modules: ['users'], read: ['wh-users'] },
+  { pattern: /^\/admin\/users(\/|$)/, modules: ['users'] },
+  { pattern: /^\/admin\/(roles|permissions)(\/|$)/, modules: ['roles'] },
+  { pattern: /^\/admin\/integrations(\/|$)/, modules: ['integrations'] },
+  { pattern: /^\/admin\/(platform-config|app-settings|system|cache|applications|compliance|fraud)(\/|$)/, modules: ['settings'] },
+  { pattern: /^\/admin\/(sessions|access-logs|audit)(\/|$)/, modules: ['audit'] },
+  { pattern: /^\/admin\/notifications(\/|$)/, modules: ['notifications'] },
+
+  // Analytics (all reads; export is its own action)
+  { pattern: /^\/admin\/analytics\/export(\/|$)/, modules: REPORTS, action: 'export' },
+  { pattern: /^\/admin\/analytics\/live-exceptions(\/|$)/, modules: ['exceptions'], read: ['dashboard'] },
+  { pattern: /^\/admin\/analytics\/scanner-live(\/|$)/, modules: ['scanner'], read: ['dashboard'], action: 'view' },
+  { pattern: /^\/admin\/analytics\/revenue(\/|$)/, modules: [...REPORTS, 'dashboard', 'promotions'], action: 'view' },
+  { pattern: /^\/admin\/analytics(\/|$)/, modules: [...REPORTS, 'dashboard'], action: 'view' },
+
+  // Customers & support
+  { pattern: /^\/admin\/customers\/[^/]+\/(wallet\/credit|reset-password|set-password)$/, modules: ['customers'], action: 'edit' },
+  { pattern: /^\/admin\/customers(\/|$)/, modules: ['customers'], read: ['support', 'returns', 'payments'] },
+  { pattern: /^\/admin\/support\/tickets\/[^/]+\/(notes|close|escalate|redelivery)$/, modules: ['support'], action: 'edit' },
+  { pattern: /^\/admin\/support(\/|$)/, modules: ['support'], read: ['customers'] },
+  { pattern: /^\/admin\/support-chat(\/|$)/, modules: ['rider-support', 'picker-support', 'support'] },
+
+  // Orders
+  { pattern: /^\/admin\/orders\/[^/]+\/(notes|update-status)$/, modules: ['orders', 'ds-orders'], action: 'edit' },
+  { pattern: /^\/admin\/orders(\/|$)/, modules: ['orders', 'ds-orders'], read: ORDER_READERS },
+
+  // Finance
+  { pattern: /^\/admin\/finance\/refunds\/[^/]+\/(initiate|mark-completed|complete)$/, modules: ['returns', 'payments'], action: 'refund' },
+  { pattern: /^\/admin\/finance\/refunds(\/|$)/, modules: ['returns', 'payments'], read: ['customers', 'support'] },
+  { pattern: /^\/admin\/finance\/(approvals|picker-withdrawals|picker-earnings|picker-transactions|picker-attendance)(\/|$)/, modules: ['rider-earn', 'picker-earn'] },
+  { pattern: /^\/admin\/finance\/vendor-payments(\/|$)/, modules: ['rider-earn', 'picker-earn', 'payments'] },
+  { pattern: /^\/admin\/finance\/rider-cash(\/|$)/, modules: ['payments', 'rider-earn'], read: ['riders'] },
+  { pattern: /^\/admin\/finance\/[^/]+\/export$/, modules: ['payments'], action: 'export' },
+  { pattern: /^\/admin\/finance(\/|$)/, modules: ['payments'] },
+
+  // Workforce
+  { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(approve|reject)$/, modules: ['picker-approvals'] },
+  { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(documents|bank|upi|face-verification|request-info|resubmit)(\/|$)/, modules: ['picker-approvals'], read: ['picker-dir'] },
+  { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(assignment|push|link-hhd|status)$/, modules: PICKER_PEOPLE, action: 'edit' },
+  { pattern: /^\/admin\/(picker\/)?pickers(\/|$)/, modules: PICKER_PEOPLE, read: PICKER_READERS },
+  { pattern: /^\/admin\/picker\/approvals(\/|$)/, modules: ['picker-approvals'] },
+  { pattern: /^\/admin\/picker\/earnings(\/|$)/, modules: ['picker-earn'], read: ['riders', 'rider-earn'] },
+  { pattern: /^\/admin\/picker\/(withdrawals|payout-verifications)(\/|$)/, modules: ['picker-earn', 'rider-earn'] },
+  { pattern: /^\/admin\/picker\/(ot-requests|shift-change-requests)\/[^/]+\/decision$/, modules: ['roster'], action: 'approve' },
+  { pattern: /^\/admin\/picker\/(roster|shifts|ot-requests|shift-change-requests|stores|attendance|devices)(\/|$)/, modules: ['roster', 'shifts'], read: ['picker-dir'] },
+  { pattern: /^\/admin\/picker\/agencies(\/|$)/, modules: PICKER_PEOPLE },
+  { pattern: /^\/admin\/picker(\/|$)/, modules: PICKER_PEOPLE },
+  { pattern: /^\/admin\/(training-videos|picker-config|picker-action-logs)(\/|$)/, modules: PICKER_PEOPLE, read: ['picker-support'] },
+  { pattern: /^\/admin\/riders\/earnings(\/|$)/, modules: ['rider-earn'], read: ['riders'] },
+  { pattern: /^\/admin\/riders(\/|$)/, modules: RIDER_PEOPLE, read: RIDER_READERS },
+  { pattern: /^\/admin\/rider-applications(\/|$)/, modules: ['rider-approvals'], read: ['rider-dir'] },
+  { pattern: /^\/admin\/config\/earning-rules(\/|$)/, modules: ['earn-rules'], read: ['rider-earn', 'picker-earn'] },
+  { pattern: /^\/admin\/config\/shift-templates(\/|$)/, modules: ['shifts'], read: ['roster'] },
+
+  // Locations & master data (reference lists are readable by every dashboard user)
+  { pattern: /^\/admin\/(cities|zones)(\/|$)/, modules: ['zones'], read: 'any' },
+  { pattern: /^\/admin\/vehicle-types(\/|$)/, modules: ['vehicles'], read: 'any' },
+  { pattern: /^\/admin\/sku-units(\/|$)/, modules: ['catalog'], read: 'any' },
+  { pattern: /^\/admin\/stores(\/|$)/, modules: ['stores'], read: 'any' },
+  { pattern: /^\/admin\/(warehouses|warehouses-legacy)(\/|$)/, modules: ['wh-create'], read: 'any' },
+  { pattern: /^\/admin\/warehouse-users(\/|$)/, modules: ['wh-users'] },
+  { pattern: /^\/admin\/darkstore-users(\/|$)/, modules: ['ds-users'] },
+  { pattern: /^\/admin\/staff(\/|$)/, modules: ['ds-users', 'stores'] },
+  { pattern: /^\/admin\/store-warehouse\/inventories(\/|$)/, modules: ['store-inv', 'ds-products'], read: ['ds-request'] },
+  { pattern: /^\/admin\/store-warehouse\/warehouse-inventory(\/|$)/, modules: ['wh-inv', 'wh-products'], read: ['ds-request', 'transfers', 'wh-approvals'] },
+  { pattern: /^\/admin\/store-warehouse(\/|$)/, modules: ['wh-create', 'stores'] },
+
+  // Delivery & container stalls
+  { pattern: /^\/admin\/ops-routes\/([a-z0-9-]+)\/records\/[^/]+$/, modules: (m) => [m[1]!] },
+  { pattern: /^\/admin\/ops-routes\/([a-z0-9-]+)\/(actions|records|records\/[^/]+\/advance)$/, modules: (m) => [m[1]!], action: 'edit' },
+  { pattern: /^\/admin\/ops-routes\/([a-z0-9-]+)(\/kpis)?$/, modules: (m) => [m[1]!], action: 'view' },
+  { pattern: /^\/admin\/routing\/calculate$/, modules: ['bd-route', 'bd-batches', 'bulk-dispatch'], action: 'view' },
+  { pattern: /^\/admin\/stall-orders\/attribute$/, modules: ['stall-orders'], action: 'edit' },
+  { pattern: /^\/admin\/stall-incentive-rules\/preview$/, modules: ['stall-incentives'], action: 'view' },
+  { pattern: /^\/admin\/stall-earnings\/release$/, modules: ['stall-earnings'], action: 'approve' },
+  ...OPS_RESOURCES.map(([pattern, moduleId]): RoutePolicy => ({ pattern, modules: [moduleId] })),
+  { pattern: /^\/admin\/bulk-orders\/[^/]+\/(status|payment-status)$/, modules: ['bulk-orders'], action: 'edit' },
+  { pattern: /^\/admin\/bulk-orders(\/|$)/, modules: ['bulk-orders'], read: ['bd-queue', 'bulk-dispatch', 'bd-batches'] },
+  { pattern: /^\/admin\/container-stalls\/records(\/|$)/, modules: ['stall-records'] },
+  { pattern: /^\/admin\/container-stalls(\/|$)/, modules: ['stall-managers'], read: ['stall-records'] },
+
+  // Dark stores & HHD
+  { pattern: /^\/admin\/darkstores\/[^/]+\/orders(\/|$)/, modules: ['ds-orders', 'orders'] },
+  { pattern: /^\/admin\/darkstores(\/|$)/, modules: ['ds-overview', 'stores'], read: ['ds-orders', 'orders', 'picking', 'bags', 'store-inv', 'racks'] },
+  { pattern: /^\/admin\/staging-racks(\/|$)/, modules: ['racks'], read: ['bags', 'picking'] },
+  { pattern: /^\/admin\/hhd(\/|$)/, modules: ['bags', 'picking', 'racks'], read: ['scanner'] },
+
+  // Catalog
+  { pattern: /^\/admin\/products\/barcodes(\/|$)/, modules: ['barcodes'], read: ['catalog'] },
+  { pattern: /^\/admin\/products\/bulk-upload(\/|$)/, modules: ['catalog'], action: 'import' },
+  { pattern: /^\/admin\/products\/upload-image$/, modules: ['catalog'], action: 'edit' },
+  { pattern: /^\/admin\/products(\/|$)/, modules: ['catalog'], read: PRODUCT_READERS },
+  { pattern: /^\/admin\/mastersheet\/(prepare|process)(\/|$)/, modules: ['mastersheet'], action: 'import' },
+  { pattern: /^\/admin\/mastersheet(\/|$)/, modules: ['mastersheet'] },
+  { pattern: /^\/admin\/vendor(\/|$)/, modules: ['vendors'], read: ['wh', 'inbound', 'inbound-asn'] },
+
+  // Warehouse ops API
+  { pattern: /^\/warehouse\/darkstore-requests(\/|$)/, modules: ['wh-approvals'], read: ['ds-request'] },
+  { pattern: /^\/warehouse\/(inbound|qc)(\/|$)/, modules: ['inbound', 'inbound-asn'] },
+  { pattern: /^\/warehouse\/transfers(\/|$)/, modules: ['transfers', 'wh-transfer', 'wh-transfer-approve'] },
+  { pattern: /^\/warehouse(\/|$)/, modules: WAREHOUSE },
+
+  // Dark store ops API
+  { pattern: /^\/darkstore\/transfer-requests(\/|$)/, modules: ['ds-request'], read: ['wh-approvals'] },
+  { pattern: /^\/darkstore\/inbound(\/|$)/, modules: ['ds-receive', 'inbound'] },
+  { pattern: /^\/darkstore\/inventory(\/|$)/, modules: ['store-inv', 'ds-products'] },
+  { pattern: /^\/darkstore\/utilities\/audit-logs(\/|$)/, modules: ['scanner', 'ds-audit'], action: 'view' },
+  { pattern: /^\/darkstore(\/|$)/, modules: DARKSTORE },
+
+  // Rider ops API. Public legal pages, the rider app's chat and a rider's own shift selection
+  // authenticate themselves and are left alone.
+  { pattern: /^\/rider\/(health|legal|support-chat)(\/|$)/, skip: true },
+  { pattern: /^\/rider\/shifts\/(available|my|select|cancel|start|end)(\/|$)/, skip: true },
+  { pattern: /^\/rider\/(dispatch\/(assign|batch-assign|batch-assign-by-store|auto-assign)|orders\/[^/]+\/assign)$/, modules: ['riders', 'deliveries', 'orders'], action: 'assign' },
+  { pattern: /^\/rider\/(hr|compliance|contracts|training|kit)(\/|$)/, modules: ['rider-dir', 'rider-approvals', 'riders'], read: ['rider-support'] },
+  { pattern: /^\/rider\/shifts(\/|$)/, modules: ['shifts', 'roster', 'riders'] },
+  { pattern: /^\/rider\/fleet(\/|$)/, modules: ['vehicles', 'riders'], read: DELIVERY },
+  { pattern: /^\/rider\/orders(\/|$)/, modules: DELIVERY, read: ['orders', 'ds-orders'] },
+  { pattern: /^\/rider(\/|$)/, modules: DELIVERY, read: ['rider-dir'] },
+
+  // Stall manager self-service
+  { pattern: /^\/(stall-manager|stall-app)(\/|$)/, modules: ['stall-home', 'stall-my-records'] },
+
+  // Storefront content administration
+  { pattern: /^\/customer\/admin\/categories(\/|$)/, modules: ['categories'], read: ['catalog', 'promotions', 'cms-home', 'mastersheet'] },
+  { pattern: /^\/customer\/admin\/cms(\/|$)/, modules: ['cms-home', 'cms-media'] },
+  { pattern: /^\/customer\/admin\/coupons(\/|$)/, modules: ['promotions'] },
+  { pattern: /^\/customer\/admin\/(home|collections|pages)(\/|$)/, modules: ['cms-home'] },
+  { pattern: /^\/customer\/admin\/banners(\/|$)/, modules: ['promotions', 'cms-home'] },
+  { pattern: /^\/customer\/admin\/merch(\/|$)/, modules: ['catalog', 'promotions'] },
+  { pattern: /^\/customer\/admin\/faq(\/|$)/, modules: ['support'] },
+  { pattern: /^\/customer\/admin\/notifications(\/|$)/, modules: ['notifications'] },
+  { pattern: /^\/customer\/admin(\/|$)/, modules: ['settings'] },
+
+  // Anything else under /admin is Super Admin territory until it is mapped above.
+  { pattern: /^\/admin(\/|$)/, modules: ['settings'] },
+];
+
+/** Verbs in the last path segments that name the action more precisely than the method. */
+const VERB_ACTIONS: [RegExp, RbacAction][] = [
+  [/\/(approve|bulk-approve|decision)$/, 'approve'],
+  [/\/reject$/, 'reject'],
+  [/\/(assign|assign-picker|assign-rider|reassign|unassign|roster\/assign|roster\/remove)$/, 'assign'],
+  [/\/cancel$/, 'cancel'],
+  [/\/refund$/, 'refund'],
+  [/\/(export|attendance\/export)$/, 'export'],
+  [/\/(import|bulk-upload)$/, 'import'],
+  [/\/publish$/, 'publish'],
+];
+
+export function actionFor(method: string, path: string, policy: RoutePolicy): RbacAction {
+  if (policy.action) return policy.action;
+  const m = method.toUpperCase();
+  for (const [re, action] of VERB_ACTIONS) {
+    if (re.test(path) && (m !== 'GET' || action === 'export')) return action;
+  }
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return 'view';
+  if (m === 'DELETE') return 'delete';
+  if (m === 'POST') return 'create';
+  return 'edit';
+}
+
+export function matchPolicy(path: string): { policy: RoutePolicy; match: RegExpExecArray } | null {
+  for (const policy of ROUTE_POLICIES) {
+    const match = policy.pattern.exec(path);
+    if (match) return { policy, match };
+  }
+  return null;
+}

@@ -3,6 +3,8 @@ import mongoose, { Schema, Document, Types } from 'mongoose';
 export interface IRole extends Document {
   name: string;
   description?: string;
+  /** Canonical dashboard role key (`config/rbac.ts` ROLE_KEYS) for the nine built-in roles. */
+  systemKey?: string;
   templateKey?: string;
   isTemplate: boolean;
   isSystemTemplate: boolean;
@@ -24,6 +26,7 @@ const RoleSchema = new Schema<IRole>(
   {
     name: { type: String, required: true, unique: true, trim: true, index: true },
     description: { type: String, trim: true },
+    systemKey: { type: String, trim: true, unique: true, sparse: true },
     templateKey: { type: String, trim: true, lowercase: true, sparse: true, index: true },
     isTemplate: { type: Boolean, default: false, index: true },
     isSystemTemplate: { type: Boolean, default: false, index: true },

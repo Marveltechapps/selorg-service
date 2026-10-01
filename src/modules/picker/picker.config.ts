@@ -81,6 +81,13 @@ export const pickerConfig = {
   get payoutDayOfMonth() { return num('PICKER_PAYOUT_DAY_OF_MONTH', 5); },
   get defaultShiftMinutes() { return num('PICKER_DEFAULT_SHIFT_MINUTES', 9 * 60); },
   get defaultHourlyRate() { return num('PICKER_DEFAULT_HOURLY_RATE', 100); },
+  /** Pick speed (units/hour) that fills the Home speed bar to 100%. */
+  get targetUnitsPerHour() { return num('PICKER_TARGET_UNITS_PER_HOUR', 60); },
+  /** Fallbacks when a hub has no `PickerSlaConfig` row. */
+  get lateToleranceMinutes() { return num('PICKER_LATE_TOLERANCE_MINUTES', 5); },
+  get overtimeGraceMinutes() { return num('PICKER_OT_GRACE_MINUTES', 10); },
+  /** A session still open this long after its shift end is checked out at the shift end. */
+  get autoCheckoutAfterMinutes() { return num('PICKER_AUTO_CHECKOUT_AFTER_MINUTES', 120); },
 };
 
 export const PICKER_LANGUAGE_CATALOG = [

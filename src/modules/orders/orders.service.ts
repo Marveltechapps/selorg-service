@@ -1079,11 +1079,12 @@ export async function reorderItems(userId: string, orderId: string): Promise<Rec
 export async function adminListOrders(
   page = 1,
   limit = 20,
-  filters: { status?: string; storeId?: string; riderId?: string; search?: string; date?: string } = {},
+  filters: { status?: string; storeId?: string; storeFilter?: unknown; riderId?: string; search?: string; date?: string } = {},
 ): Promise<{ data: Record<string, unknown>[]; pagination: { page: number; limit: number; total: number; totalPages: number } }> {
   const query: Record<string, unknown> = {};
   if (filters.status) query.status = filters.status;
-  if (filters.storeId) query.storeId = filters.storeId;
+  if (filters.storeFilter !== undefined) query.storeId = filters.storeFilter;
+  else if (filters.storeId) query.storeId = filters.storeId;
   if (filters.riderId) query.riderId = filters.riderId;
   if (filters.search) {
     const rx = new RegExp(filters.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');

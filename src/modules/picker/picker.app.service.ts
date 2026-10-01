@@ -4,10 +4,10 @@ import {
   PickerUser, PickerDocument, PickerWorkLocation, PickerShift, PickerShiftAssignment,
   PickerAttendance, PickerWallet, PickerTransaction, PickerWithdrawalRequest,
   PickerBankAccount, PickerDevice, PickerNotification, PickerTrainingVideo,
-  PickerIssue, pickerDisplayRole,
+  PickerIssue, PickerSlaConfig, pickerDisplayRole,
 } from './picker.models';
 import { PickerOnboardingApplication } from './picker.rider.models';
-import { HHDOrder } from '../hhd/hhd.models';
+import { HHDOrder, HHDCompletedOrder, HHDUser } from '../hhd/hhd.models';
 import { Order } from '../orders/order.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { AppError } from '../../utils/AppError';
@@ -25,7 +25,7 @@ import {
   rupees, haversineKm, hasCoords, timeRangeDisplay, formatHhMm, dateDisplay,
   monthLabel, hoursMinutesDisplay, elapsedClock, relativeTimeAgo, formatPhoneDisplay,
   memberSinceDisplay, parseYearMonth, maskAccountNumber, bankLabel, maskDocumentNumber,
-  titleCase, hubDayStart, hubDayEnd, hubDateKey, hubMonthBounds, durationDisplay,
+  titleCase, hubDayStart, hubDayEnd, hubDateKey, hubMonthBounds, durationDisplay, relativeDateTimeDisplay,
 } from './picker.format';
 
 /**
@@ -504,12 +504,9 @@ export async function getAppOnboardingState(pickerId: string) {
 
   const bankDetailsComplete = Boolean(bank);
   const deviceCollected = Boolean(device || user.activeDeviceId);
-  let nextAction: 'bank_details' | 'collect_device' | 'enter_app' | null = null;
-  if (state === 'ACTIVE') {
-    if (!bankDetailsComplete) nextAction = 'bank_details';
-    else if (!deviceCollected) nextAction = 'collect_device';
-    else nextAction = 'enter_app';
-  }
+  // The HHD is collected from inside the app (Home device card), so it never gates entry.
+  let nextAction: 'bank_details' | 'enter_app' | null = null;
+  if (state === 'ACTIVE') nextAction = bankDetailsComplete ? 'enter_app' : 'bank_details';
 
   const rejectionReason = user.rejectedReason || null;
   const restricted = state === 'REJECTED' || state === 'BLOCKED' || state === 'SUSPENDED';
@@ -964,14 +961,31 @@ export async function getShiftReadiness(
   pickerId: string,
   coords?: { latitude: number; longitude: number },
   accuracyM?: number,
+  shiftId?: string,
 ) {
+  const now = new Date();
   const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as any;
-  const assignment = await resolveTodaysAssignment(pickerId);
+  const assignment = shiftId && mongoose.isValidObjectId(shiftId)
+    ? await PickerShiftAssignment.findOne({
+      userId: oid(pickerId), shiftId: oid(shiftId), status: { $in: ['STARTED', 'ASSIGNED'] },
+    }).populate('shiftId').exec()
+    : await resolveTodaysAssignment(pickerId, now);
   const warehouseKey = (assignment as any)?.warehouseKey || (assignment as any)?.shiftId?.warehouseKey || user?.currentLocationId;
   const hub = await resolveHub(warehouseKey);
   const geofenceM = hub?.geofenceRadius || pickerConfig.geofenceMeters;
   const blockers: string[] = [];
   if (!assignment) blockers.push('You have no shift scheduled today.');
+
+  const shift = (assignment as any)?.shiftId;
+  const window = shift && typeof shift === 'object' ? shiftService.shiftStartWindow(shift, now) : null;
+  const opensAt = window?.opensAt ?? null;
+  if ((assignment as any)?.status === 'ASSIGNED' && window) {
+    if (opensAt && now < opensAt) {
+      blockers.push(`${shift.name || 'Your shift'} starts at ${formatHhMm(shift.startTime)}. You can start it from ${relativeDateTimeDisplay(opensAt, now)}.`);
+    } else if (window.endAt && now >= window.endAt) {
+      blockers.push('This shift has already ended.');
+    }
+  }
   if (!coords) blockers.push('Location is required to start a shift.');
 
   let distanceM: number | null = null;
@@ -990,20 +1004,38 @@ export async function getShiftReadiness(
     geofenceM,
     hub: hub?.name || null,
     blockers,
+    shiftId: shift?._id ? String(shift._id) : null,
+    startOpensAt: opensAt ? opensAt.toISOString() : null,
+    startOpensDisplay: opensAt ? relativeDateTimeDisplay(opensAt, now) : null,
+    shiftStatus: shiftService.shiftStatusFor(assignment, now),
+    serverNow: now.toISOString(),
   };
 }
 
-export async function resolveTodaysAssignment(pickerId: string) {
-  const from = hubDayStart();
-  const to = hubDayEnd();
-  return PickerShiftAssignment.findOne({
+/**
+ * Today's relevant booking: the running one, else the next ASSIGNED slot that
+ * has not ended (earliest start first), else the latest leftover.
+ */
+export async function resolveTodaysAssignment(pickerId: string, now: Date = new Date()) {
+  const from = hubDayStart(now);
+  const to = hubDayEnd(now);
+  const rows = await PickerShiftAssignment.find({
     userId: oid(pickerId),
     status: { $in: ['STARTED', 'ASSIGNED'] },
     $or: [{ date: { $gte: from, $lte: to } }, { date: null }],
   })
-    .sort({ status: -1 })
     .populate('shiftId')
     .exec();
+  if (rows.length === 0) return null;
+  const started = rows.find((r) => r.status === 'STARTED');
+  if (started) return started;
+  const timed = rows.map((r) => {
+    const s = r.shiftId as any;
+    const w = s && typeof s === 'object' ? shiftService.shiftStartWindow(s, now) : null;
+    return { r, startMs: w?.startAt?.getTime() ?? Infinity, endMs: w?.endAt?.getTime() ?? Infinity };
+  });
+  const upcoming = timed.filter((t) => t.endMs > now.getTime()).sort((a, b) => a.startMs - b.startMs);
+  return (upcoming[0] ?? timed.sort((a, b) => b.startMs - a.startMs)[0]).r;
 }
 
 async function ensureAttendanceOnStart(pickerId: string, shiftId: string, location?: { latitude: number; longitude: number }) {
@@ -1012,15 +1044,22 @@ async function ensureAttendanceOnStart(pickerId: string, shiftId: string, locati
   const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as any;
   const shift = await PickerShift.findById(shiftId).lean() as any;
   const lateByMinutes = computeLateness(shift);
-  return PickerAttendance.create({
-    userId: oid(pickerId),
-    punchIn: new Date(),
-    locationIn: location,
-    shiftId,
-    warehouseKey: shift?.warehouseKey || user?.currentLocationId,
-    status: 'ON_DUTY',
-    lateByMinutes,
-  });
+  // Upsert on the open session so a retried / concurrent start reuses one record.
+  return PickerAttendance.findOneAndUpdate(
+    { userId: oid(pickerId), punchOut: null },
+    {
+      $setOnInsert: {
+        punchIn: new Date(),
+        locationIn: location,
+        shiftId,
+        warehouseKey: shift?.warehouseKey || user?.currentLocationId,
+        status: 'ON_DUTY',
+        lateByMinutes,
+        breaks: [],
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
 }
 
 function computeLateness(shift?: { startTime?: string } | null): number {
@@ -1029,9 +1068,192 @@ function computeLateness(shift?: { startTime?: string } | null): number {
   return Math.max(0, hubMinutesNow() - start);
 }
 
-function computeOvertime(workedMinutes: number, shift?: { startTime?: string; endTime?: string } | null): number {
-  const scheduled = scheduledMinutes(shift);
-  return Math.max(0, workedMinutes - scheduled);
+/** Extra minutes only count as OT once they exceed the hub's grace window; then all of them count. */
+function computeOvertime(
+  workedMinutes: number,
+  shift?: { startTime?: string; endTime?: string } | null,
+  graceMinutes = 0,
+): number {
+  const extra = workedMinutes - scheduledMinutes(shift);
+  return extra > graceMinutes ? extra : 0;
+}
+
+async function loadHubSla(warehouseKey?: string | null) {
+  const cfg = warehouseKey
+    ? await PickerSlaConfig.findOne({ warehouseKey }).select('lateToleranceMinutes overtimeGraceMinutes').lean() as any
+    : null;
+  return {
+    lateToleranceMinutes: cfg?.lateToleranceMinutes ?? pickerConfig.lateToleranceMinutes,
+    overtimeGraceMinutes: cfg?.overtimeGraceMinutes ?? pickerConfig.overtimeGraceMinutes,
+  };
+}
+
+function breakSecondsOf(rec: any, now = new Date()): number {
+  return (rec.breaks || []).reduce((s: number, b: any) => {
+    const end = b.endTime ? new Date(b.endTime) : rec.punchOut ? new Date(rec.punchOut) : now;
+    return s + Math.max(0, Math.floor((end.getTime() - new Date(b.startTime).getTime()) / 1000));
+  }, 0);
+}
+
+/** Worked seconds excluding breaks; live for an open record. */
+function workedSecondsOf(rec: any, now = new Date()): number {
+  if (rec.punchOut && (rec.totalWorkedMinutes || 0) > 0) return rec.totalWorkedMinutes * 60;
+  const end = rec.punchOut ? new Date(rec.punchOut) : now;
+  const gross = Math.floor((end.getTime() - new Date(rec.punchIn).getTime()) / 1000);
+  return Math.max(0, gross - breakSecondsOf(rec, now));
+}
+
+async function loadShiftsFor(records: any[]): Promise<Map<string, any>> {
+  const ids = [...new Set(records.map((r) => r?.shiftId).filter((id) => id && mongoose.isValidObjectId(String(id))).map(String))];
+  if (!ids.length) return new Map();
+  const shifts = await PickerShift.find({ _id: { $in: ids } }).select('startTime endTime time date warehouseKey').lean() as any[];
+  return new Map(shifts.map((s) => [String(s._id), s]));
+}
+
+interface AttendanceDay {
+  key: string;
+  firstIn: Date;
+  lastOut: Date | null;
+  open: boolean;
+  workedMinutes: number;
+  overtimeMinutes: number;
+  breakMinutes: number;
+  scheduledMinutes: number;
+  lateByMinutes: number;
+  warehouseKey: string | null;
+  tone: 'present' | 'half';
+}
+
+/**
+ * Collapses attendance sessions into hub-local days. Closed sessions keep the OT that was
+ * paid at checkout; an open session adds live OT on top of the day's closed total.
+ */
+function groupAttendanceDays(records: any[], shifts: Map<string, any>, graceMinutes: number, now = new Date()) {
+  const days = new Map<string, AttendanceDay & { closedOt: number; shift: any }>();
+  const sorted = [...records].sort((a, b) => new Date(a.punchIn).getTime() - new Date(b.punchIn).getTime());
+  for (const rec of sorted) {
+    const key = hubDateKey(new Date(rec.punchIn));
+    const shift = rec.shiftId ? shifts.get(String(rec.shiftId)) || null : null;
+    const worked = Math.floor(workedSecondsOf(rec, now) / 60);
+    const breaks = Math.floor(breakSecondsOf(rec, now) / 60);
+    let day = days.get(key);
+    if (!day) {
+      day = {
+        key,
+        firstIn: new Date(rec.punchIn),
+        lastOut: null,
+        open: false,
+        workedMinutes: 0,
+        overtimeMinutes: 0,
+        breakMinutes: 0,
+        scheduledMinutes: scheduledMinutes(shift),
+        lateByMinutes: rec.lateByMinutes || 0,
+        warehouseKey: rec.warehouseKey || null,
+        tone: 'present',
+        closedOt: 0,
+        shift,
+      };
+      days.set(key, day);
+    }
+    day.workedMinutes += worked;
+    day.breakMinutes += breaks;
+    if (rec.punchOut) {
+      day.closedOt += rec.overtimeMinutes || 0;
+      const out = new Date(rec.punchOut);
+      if (!day.lastOut || out > day.lastOut) day.lastOut = out;
+    } else {
+      day.open = true;
+    }
+  }
+  for (const day of days.values()) {
+    const liveOt = day.open ? Math.max(0, computeOvertime(day.workedMinutes, day.shift, graceMinutes) - day.closedOt) : 0;
+    day.overtimeMinutes = day.closedOt + liveOt;
+    day.tone = !day.open && day.workedMinutes < day.scheduledMinutes * 0.5 ? 'half' : 'present';
+  }
+  return days as Map<string, AttendanceDay>;
+}
+
+function hubClock(date?: Date | string | null): string | null {
+  if (!date) return null;
+  const s = new Date(new Date(date).getTime() + 330 * 60000);
+  return formatHhMm(`${String(s.getUTCHours()).padStart(2, '0')}:${String(s.getUTCMinutes()).padStart(2, '0')}`);
+}
+
+/** Scheduled start/end instants of a shift on its hub-local day (overnight aware). */
+function shiftInstants(shift: any, onDay: Date): { startAt: Date | null; endAt: Date | null } {
+  const start = parseHhMmToMinutes(shift?.startTime);
+  const end = parseHhMmToMinutes(shift?.endTime);
+  if (start == null || end == null) return { startAt: null, endAt: null };
+  const base = hubDayStart(shift?.date ? new Date(shift.date) : onDay).getTime();
+  const startAt = new Date(base + start * 60000);
+  const endAt = new Date(base + (end > start ? end : end + 24 * 60) * 60000);
+  return { startAt, endAt };
+}
+
+// ─── HSD pick stats (orders are picked on the HHD device) ─────────────────────
+
+interface PickStats {
+  linked: boolean;
+  orders: number;
+  units: number;
+  pickSeconds: number;
+  timedOrders: number;
+  lastCompletedAt: Date | null;
+  byDay: Map<string, { orders: number; units: number }>;
+}
+
+function pickSecondsOf(o: any): number {
+  if (Number(o.pickTimeSeconds) > 0) return Math.round(Number(o.pickTimeSeconds));
+  if (o.startedAt && o.completedAt) {
+    const secs = Math.round((new Date(o.completedAt).getTime() - new Date(o.startedAt).getTime()) / 1000);
+    if (secs > 0) return secs;
+  }
+  if (Number(o.pickTime) > 0) return Math.round(Number(o.pickTime) * 60);
+  return 0;
+}
+
+async function hhdPickStats(hhdUserId: unknown, from: Date, to: Date): Promise<PickStats> {
+  const stats: PickStats = { linked: false, orders: 0, units: 0, pickSeconds: 0, timedOrders: 0, lastCompletedAt: null, byDay: new Map() };
+  if (!hhdUserId || !mongoose.isValidObjectId(String(hhdUserId))) return stats;
+  stats.linked = true;
+  const rows = await HHDCompletedOrder.find({
+    userId: oid(String(hhdUserId)),
+    completedAt: { $gte: from, $lte: to },
+  }).select('unitCount itemCount pickTimeSeconds pickTime startedAt completedAt').lean() as any[];
+  for (const o of rows) {
+    const units = Number(o.unitCount ?? o.itemCount ?? 0) || 0;
+    const secs = pickSecondsOf(o);
+    stats.orders += 1;
+    stats.units += units;
+    if (secs > 0) { stats.pickSeconds += secs; stats.timedOrders += 1; }
+    const done = new Date(o.completedAt);
+    if (!stats.lastCompletedAt || done > stats.lastCompletedAt) stats.lastCompletedAt = done;
+    const key = hubDateKey(done);
+    const day = stats.byDay.get(key) || { orders: 0, units: 0 };
+    day.orders += 1;
+    day.units += units;
+    stats.byDay.set(key, day);
+  }
+  return stats;
+}
+
+/** Rank by orders picked in the window among pickers at the same hub with a linked HSD. */
+async function hubPickRank(user: any, from: Date, to: Date): Promise<{ rank: number; of: number } | null> {
+  if (!user?.hhdUserId || !user.currentLocationId) return null;
+  const peers = await PickerUser.find({
+    currentLocationId: user.currentLocationId,
+    hhdUserId: { $ne: null },
+    workforceRole: { $ne: 'rider' },
+  }).select('hhdUserId').lean() as any[];
+  const ids = peers.map((p) => p.hhdUserId).filter(Boolean);
+  if (!ids.length) return null;
+  const counts = await HHDCompletedOrder.aggregate<{ _id: mongoose.Types.ObjectId; n: number }>([
+    { $match: { userId: { $in: ids }, completedAt: { $gte: from, $lte: to } } },
+    { $group: { _id: '$userId', n: { $sum: 1 } } },
+  ]);
+  const mine = counts.find((c) => String(c._id) === String(user.hhdUserId))?.n || 0;
+  if (!mine) return null;
+  return { rank: 1 + counts.filter((c) => c.n > mine).length, of: ids.length };
 }
 
 async function creditShiftEarnings(pickerId: string, attendance: any, _shift: any) {
@@ -1094,24 +1316,56 @@ export async function punchInApp(pickerId: string, body: Record<string, unknown>
   }
   const shift = (assignment as any)?.shiftId;
   const shiftId = body.shiftId ? String(body.shiftId) : shift ? String(shift._id || shift) : undefined;
+  if ((assignment as any)?.status !== 'STARTED' && shiftId && mongoose.isValidObjectId(shiftId)) {
+    const target = shift && String(shift._id) === shiftId ? shift : await PickerShift.findById(shiftId).lean();
+    shiftService.assertShiftStartWindow(target as any);
+  }
   return pickerService.punchIn(pickerId, location, shiftId);
 }
 
-async function punchOutInternal(pickerId: string, location?: { latitude: number; longitude: number }) {
+async function punchOutInternal(
+  pickerId: string,
+  location?: { latitude: number; longitude: number },
+  opts: { at?: Date; checkoutType?: 'manual' | 'auto_shift_end' } = {},
+) {
   const attendance = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
   if (!attendance) throw Object.assign(new Error('Not punched in'), { statusCode: 400 });
-  attendance.punchOut = new Date();
+  const punchOut = opts.at && opts.at > attendance.punchIn ? opts.at : new Date();
+  attendance.punchOut = punchOut;
   attendance.locationOut = location;
-  const worked = Math.floor((attendance.punchOut.getTime() - attendance.punchIn.getTime()) / 60000);
-  const breakTime = attendance.breaks.reduce((s: number, b: any) => s + (b.endTime ? Math.floor((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 60000) : 0), 0);
+  attendance.checkoutType = opts.checkoutType || 'manual';
+  for (const b of attendance.breaks as any[]) {
+    if (!b.endTime) b.endTime = punchOut;
+  }
+  const worked = Math.floor((punchOut.getTime() - attendance.punchIn.getTime()) / 60000);
+  const breakTime = Math.floor(breakSecondsOf(attendance, punchOut) / 60);
   attendance.totalWorkedMinutes = Math.max(0, worked - breakTime);
-  const shift = attendance.shiftId ? await PickerShift.findById(attendance.shiftId).lean() as any : null;
+
+  const [shift, user, earlierToday] = await Promise.all([
+    attendance.shiftId && mongoose.isValidObjectId(attendance.shiftId)
+      ? PickerShift.findById(attendance.shiftId).lean() as Promise<any>
+      : Promise.resolve(null),
+    PickerUser.findById(pickerId).select('currentLocationId hhdUserId').lean() as Promise<any>,
+    PickerAttendance.find({
+      userId: oid(pickerId),
+      _id: { $ne: attendance._id },
+      punchIn: { $gte: hubDayStart(attendance.punchIn), $lte: hubDayEnd(attendance.punchIn) },
+      punchOut: { $ne: null },
+    }).select('totalWorkedMinutes overtimeMinutes').lean() as Promise<any[]>,
+  ]);
+  const sla = await loadHubSla(attendance.warehouseKey || user?.currentLocationId);
   if (!attendance.lateByMinutes) attendance.lateByMinutes = computeLateness(shift);
-  attendance.overtimeMinutes = computeOvertime(attendance.totalWorkedMinutes, shift);
+
+  // OT is a whole-day figure: split shifts on one day share a single schedule.
+  const dayWorked = earlierToday.reduce((s, r) => s + (r.totalWorkedMinutes || 0), 0) + attendance.totalWorkedMinutes;
+  const dayOtPaid = earlierToday.reduce((s, r) => s + (r.overtimeMinutes || 0), 0);
+  attendance.overtimeMinutes = Math.max(0, computeOvertime(dayWorked, shift, sla.overtimeGraceMinutes) - dayOtPaid);
   attendance.overtimeHours = Math.round((attendance.overtimeMinutes / 60) * 10) / 10;
   attendance.regularHours = Math.round(((attendance.totalWorkedMinutes - attendance.overtimeMinutes) / 60) * 10) / 10;
-  const halfDayThreshold = scheduledMinutes(shift) * 0.5;
-  attendance.status = attendance.totalWorkedMinutes < halfDayThreshold ? 'half-day' : 'present';
+  attendance.status = dayWorked < scheduledMinutes(shift) * 0.5 ? 'half-day' : 'present';
+
+  const picks = await hhdPickStats(user?.hhdUserId, attendance.punchIn, punchOut);
+  if (picks.linked) attendance.ordersCompleted = picks.orders;
   await attendance.save();
   await creditShiftEarnings(pickerId, attendance, shift);
   return attendance;
@@ -1119,6 +1373,72 @@ async function punchOutInternal(pickerId: string, location?: { latitude: number;
 
 export async function punchOutApp(pickerId: string, body: Record<string, unknown> = {}) {
   return punchOutInternal(pickerId, readCoords(body));
+}
+
+/** Scheduled end of the shift an open session belongs to; falls back to punch-in + default shift. */
+function sessionShiftEnd(rec: any, shift: any): Date {
+  const punchIn = new Date(rec.punchIn);
+  let { startAt, endAt } = shiftInstants(shift, punchIn);
+  // Punched in after midnight for a shift that started the previous evening.
+  if (startAt && endAt && startAt.getTime() - punchIn.getTime() > 12 * 3600000) {
+    startAt = new Date(startAt.getTime() - 86400000);
+    endAt = new Date(endAt.getTime() - 86400000);
+  }
+  return endAt && endAt > punchIn ? endAt : new Date(punchIn.getTime() + scheduledMinutes(shift) * 60000);
+}
+
+/**
+ * Checks out pickers who forgot to: a session still open `autoCheckoutAfterMinutes` past its
+ * shift end is closed at the scheduled end, so a forgotten checkout never becomes overtime.
+ * Pass a pickerId to sweep just that picker (read paths), or omit it for the periodic job.
+ */
+export async function autoCheckoutStaleAttendance(pickerId?: string): Promise<number> {
+  const now = Date.now();
+  const graceMs = pickerConfig.autoCheckoutAfterMinutes * 60000;
+  const open = await PickerAttendance.find({
+    punchOut: null,
+    ...(pickerId ? { userId: oid(pickerId) } : {}),
+    punchIn: { $lte: new Date(now - graceMs) },
+  }).limit(200).lean() as any[];
+  if (!open.length) return 0;
+
+  const [shifts, riders] = await Promise.all([
+    loadShiftsFor(open),
+    PickerUser.find({ _id: { $in: open.map((r) => r.userId) }, workforceRole: 'rider' }).select('_id').lean() as Promise<any[]>,
+  ]);
+  const riderIds = new Set(riders.map((r) => String(r._id)));
+
+  let closed = 0;
+  for (const rec of open) {
+    const uid = String(rec.userId);
+    if (riderIds.has(uid)) continue;
+    const shift = rec.shiftId ? shifts.get(String(rec.shiftId)) || null : null;
+    const endAt = sessionShiftEnd(rec, shift);
+    if (now < endAt.getTime() + graceMs) continue;
+    try {
+      await punchOutInternal(uid, undefined, { at: endAt, checkoutType: 'auto_shift_end' });
+      if (rec.shiftId && mongoose.isValidObjectId(String(rec.shiftId))) {
+        await PickerShiftAssignment.updateMany(
+          { userId: rec.userId, shiftId: oid(String(rec.shiftId)), status: 'STARTED' },
+          { $set: { status: 'COMPLETED', completedAt: endAt } },
+        );
+      }
+      await PickerUser.updateOne(
+        { _id: rec.userId },
+        { $set: { isOnline: false, onlineSince: null, activeShiftId: null, onBreak: false } },
+      );
+      closed += 1;
+    } catch (err) {
+      console.error('[autoCheckoutStaleAttendance]', uid, (err as Error).message);
+    }
+  }
+  return closed;
+}
+
+async function sweepStaleAttendance(pickerId: string) {
+  await autoCheckoutStaleAttendance(pickerId).catch((err) => {
+    console.error('[autoCheckoutStaleAttendance]', pickerId, (err as Error).message);
+  });
 }
 
 export async function registerAtLocation(pickerId: string, body: Record<string, unknown> = {}) {
@@ -1147,150 +1467,223 @@ function monthWindow(month?: string) {
   return { ...bounds, label: monthLabel(parsed || new Date()) };
 }
 
-function classifyDay(rec?: any): { badge: string; tone: string; hrs: string } {
-  if (!rec) return { badge: 'Absent', tone: 'danger', hrs: '—' };
-  const ot = (rec.overtimeMinutes || 0) > 0;
-  if (rec.status === 'half-day' || rec.status === 'half-day') return { badge: 'Half day', tone: 'warning', hrs: hoursMinutesDisplay(rec.totalWorkedMinutes) };
-  if (['absent'].includes(rec.status) && !rec.punchIn) return { badge: 'Absent', tone: 'danger', hrs: '—' };
-  if (ot) return { badge: 'Present +OT', tone: 'success', hrs: hoursMinutesDisplay(rec.totalWorkedMinutes) };
-  if (['present', 'COMPLETED', 'ON_DUTY', 'ON_BREAK'].includes(rec.status) || rec.punchIn) {
-    return { badge: 'Present', tone: 'success', hrs: hoursMinutesDisplay(rec.totalWorkedMinutes) };
-  }
-  return { badge: 'Absent', tone: 'danger', hrs: '—' };
+function classifyDay(day: AttendanceDay | undefined, hadShift: boolean): { badge: string; tone: string; hrs: string } {
+  if (!day) return hadShift ? { badge: 'Absent', tone: 'danger', hrs: '—' } : { badge: 'Off', tone: 'neutral', hrs: '—' };
+  const hrs = hoursMinutesDisplay(day.workedMinutes);
+  if (day.open) return { badge: 'On duty', tone: 'info', hrs };
+  if (day.tone === 'half') return { badge: 'Half day', tone: 'warning', hrs };
+  if (day.overtimeMinutes > 0) return { badge: 'Present +OT', tone: 'success', hrs };
+  return { badge: 'Present', tone: 'success', hrs };
+}
+
+function hoursShort(minutes: number): string {
+  return `${Math.round((minutes / 60) * 10) / 10}h`.replace(/\.0h$/, 'h');
+}
+
+/** Month attendance grouped by day, plus the days a shift was booked (to tell Absent from Off). */
+async function loadMonthAttendance(pickerId: string, from: Date, to: Date) {
+  await sweepStaleAttendance(pickerId);
+  const now = new Date();
+  const [records, user, assignments] = await Promise.all([
+    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: from, $lte: to } }).lean() as Promise<any[]>,
+    PickerUser.findById(pickerId).select('currentLocationId onBreak hhdUserId createdAt').lean() as Promise<any>,
+    PickerShiftAssignment.find({
+      userId: oid(pickerId),
+      date: { $gte: from, $lte: to },
+      status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED', 'NO_SHOW'] },
+    }).select('date').lean() as Promise<any[]>,
+  ]);
+  const [shifts, sla, hub] = await Promise.all([
+    loadShiftsFor(records),
+    loadHubSla(user?.currentLocationId),
+    resolveHub(user?.currentLocationId),
+  ]);
+  const days = groupAttendanceDays(records, shifts, sla.overtimeGraceMinutes, now);
+  const bookedDays = new Set(assignments.filter((a) => a.date).map((a) => hubDateKey(new Date(a.date))));
+  return { records, user, days, bookedDays, sla, hub, now };
 }
 
 export async function getWorkHistory(pickerId: string, month?: string) {
   const { from, to, label } = monthWindow(month);
-  const records = await PickerAttendance.find({
-    userId: oid(pickerId),
-    punchIn: { $gte: from, $lte: to },
-  }).sort({ punchIn: -1 }).lean() as any[];
-
-  const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as any;
-  const hub = await resolveHub(user?.currentLocationId);
-  const byDay = new Map<string, any>();
-  for (const r of records) byDay.set(hubDateKey(new Date(r.punchIn)), r);
+  const { user, days, bookedDays, hub, now } = await loadMonthAttendance(pickerId, from, to);
+  const joinedFrom = user?.createdAt ? hubDayStart(new Date(user.createdAt)).getTime() : from.getTime();
 
   const rows: any[] = [];
-  for (let t = from.getTime(); t <= to.getTime(); t += 86400000) {
-    const day = new Date(t);
-    if (day > new Date()) continue;
-    const rec = byDay.get(hubDateKey(day));
-    const cls = classifyDay(rec);
+  for (let t = Math.max(from.getTime(), joinedFrom); t <= to.getTime(); t += 86400000) {
+    const date = new Date(t);
+    if (date > now) break;
+    const key = hubDateKey(date);
+    const day = days.get(key);
+    const isToday = key === hubDateKey(now);
+    // Today without a punch yet is not an absence.
+    if (!day && isToday) continue;
+    const cls = classifyDay(day, bookedDays.has(key));
     rows.push({
-      date: dateDisplay(day),
-      hub: hub?.name || rec?.warehouseKey || null,
+      date: dateDisplay(date),
+      hub: hub?.name || day?.warehouseKey || '—',
       hrs: cls.hrs,
       badge: cls.badge,
       tone: cls.tone,
     });
   }
-
-  const overtimeMin = records.reduce((s, r) => s + (r.overtimeMinutes || 0), 0);
-  const totalMin = records.reduce((s, r) => s + (r.totalWorkedMinutes || 0), 0);
-
   rows.reverse();
+
+  const all = [...days.values()];
   return {
     month: label,
+    monthKey: hubDateKey(from).slice(0, 7),
     summary: {
-      present: String(records.filter((r) => ['present', 'COMPLETED', 'ON_DUTY', 'ON_BREAK', 'half-day'].includes(r.status) || r.punchIn).length),
-      overtime: `${Math.round((overtimeMin / 60) * 10) / 10}h`.replace(/\.0h$/, 'h'),
-      total: `${Math.round((totalMin / 60) * 10) / 10}h`.replace(/\.0h$/, 'h'),
+      present: String(all.length),
+      overtime: hoursShort(all.reduce((s, d) => s + d.overtimeMinutes, 0)),
+      total: hoursShort(all.reduce((s, d) => s + d.workedMinutes, 0)),
     },
     rows,
   };
 }
 
-export async function getAttendanceSummary(pickerId: string, month?: string) {
-  const { from, to, label } = monthWindow(month);
-  const [records, user, assignment] = await Promise.all([
-    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: from, $lte: to } }).lean() as Promise<any[]>,
-    PickerUser.findById(pickerId).select('currentLocationId onBreak').lean() as Promise<any>,
+const PRESENT_STATUS_LABEL: Record<string, string> = {
+  on_duty: 'On duty',
+  on_break: 'On break',
+  completed: 'Checked out',
+  booked: 'Shift booked',
+  none: 'Not checked in',
+};
+
+/** Today's live attendance block — independent of the month being viewed. */
+async function buildPresentToday(pickerId: string, user: any, sla: { lateToleranceMinutes: number; overtimeGraceMinutes: number }, now: Date) {
+  const [todayRecords, openRecord, assignment] = await Promise.all([
+    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: hubDayStart(now), $lte: hubDayEnd(now) } }).lean() as Promise<any[]>,
+    PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null }).sort({ punchIn: -1 }).lean() as Promise<any>,
     resolveTodaysAssignment(pickerId),
   ]);
-  const hub = await resolveHub(user?.currentLocationId);
-  const shift = (assignment as any)?.shiftId;
-  const todayKey = hubDateKey();
-  const today = records.find((r) => hubDateKey(new Date(r.punchIn)) === todayKey);
+  // An overnight session that began yesterday still counts as today's duty.
+  const sessions = [...todayRecords];
+  if (openRecord && !sessions.some((r) => String(r._id) === String(openRecord._id))) sessions.push(openRecord);
+  sessions.sort((a, b) => new Date(a.punchIn).getTime() - new Date(b.punchIn).getTime());
+
+  const shifts = await loadShiftsFor(sessions);
+  const assignedShift = (assignment as any)?.shiftId && typeof (assignment as any).shiftId === 'object' ? (assignment as any).shiftId : null;
+  const sessionShift = (r: any) => (r?.shiftId ? shifts.get(String(r.shiftId)) : null) || null;
+  const shift = sessionShift(openRecord) || assignedShift || sessionShift(sessions[0]) || null;
+
+  const onBreak = Boolean(openRecord && (
+    openRecord.status === 'ON_BREAK' || (openRecord.breaks || []).some((b: any) => !b.endTime) || user?.onBreak
+  ));
+  const state = openRecord ? (onBreak ? 'on_break' : 'on_duty') : sessions.length ? 'completed' : assignment ? 'booked' : 'none';
+
+  const workedSeconds = sessions.reduce((s, r) => s + workedSecondsOf(r, now), 0);
+  const breakSeconds = sessions.reduce((s, r) => s + breakSecondsOf(r, now), 0);
   const scheduled = scheduledMinutes(shift);
-  const window = timeRangeDisplay(shift?.startTime, shift?.endTime, shift?.time) || null;
-  let hoursToday = '00:00:00';
-  let pct = 0;
-  if (today) {
-    const end = today.punchOut ? new Date(today.punchOut) : new Date();
-    const secs = Math.max(0, Math.floor((end.getTime() - new Date(today.punchIn).getTime()) / 1000));
-    hoursToday = elapsedClock(secs);
-    pct = Math.min(100, Math.round((secs / (scheduled * 60)) * 100));
+  const first = sessions[0] || null;
+  const lastSession = openRecord ? null : sessions.reduce<any>((latest, r) => (
+    r.punchOut && (!latest || new Date(r.punchOut) > new Date(latest.punchOut)) ? r : latest
+  ), null);
+  const lastOut = lastSession ? new Date(lastSession.punchOut) : null;
+  const { startAt, endAt } = shiftInstants(shift, first ? new Date(first.punchIn) : now);
+  const todayDays = groupAttendanceDays(sessions, shifts, sla.overtimeGraceMinutes, now);
+  const otTodayMinutes = [...todayDays.values()].reduce((s, d) => s + d.overtimeMinutes, 0);
+
+  return {
+    shift,
+    workedSeconds,
+    breakSeconds,
+    otTodayMinutes,
+    first,
+    lastOut,
+    open: Boolean(openRecord),
+    present: {
+      window: timeRangeDisplay(shift?.startTime, shift?.endTime, shift?.time) || null,
+      state,
+      statusLabel: PRESENT_STATUS_LABEL[state],
+      punchedIn: sessions.length > 0,
+      onDuty: Boolean(openRecord),
+      onBreak,
+      punchedInOnTime: first ? (first.lateByMinutes || 0) <= sla.lateToleranceMinutes : false,
+      hoursToday: elapsedClock(workedSeconds),
+      workedSeconds,
+      pct: scheduled > 0 ? Math.min(100, Math.round((workedSeconds / (scheduled * 60)) * 100)) : 0,
+      checkInAt: first ? new Date(first.punchIn).toISOString() : null,
+      checkOutAt: lastOut ? lastOut.toISOString() : null,
+      checkoutType: lastSession ? (lastSession.checkoutType || 'manual') as 'manual' | 'auto_shift_end' : null,
+      shiftStartAt: startAt ? startAt.toISOString() : null,
+      shiftEndAt: endAt ? endAt.toISOString() : null,
+      scheduledMinutes: shift ? scheduled : null,
+    },
+  };
+}
+
+export async function getAttendanceSummary(pickerId: string, month?: string) {
+  const { from, to, label } = monthWindow(month);
+  const { user, days, sla, hub, now } = await loadMonthAttendance(pickerId, from, to);
+  const todayFrom = hubDayStart(now);
+  const [today, policy, picksToday] = await Promise.all([
+    buildPresentToday(pickerId, user, sla, now),
+    loadPickerPayPolicy(),
+    hhdPickStats(user?.hhdUserId, todayFrom, now),
+  ]);
+
+  const all = [...days.values()];
+  const otMinutes = all.reduce((s, d) => s + d.overtimeMinutes, 0);
+  const monthShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(hubDateKey(from).slice(5, 7)) - 1];
+  // `to` is the last millisecond of the month, so floor (not round) the span.
+  const daysInMonth = Math.floor((to.getTime() - from.getTime()) / 86400000) + 1;
+
+  const weeks: { week: string; range: string; hrs: string; amt: string; minutes: number }[] = [];
+  if (otMinutes > 0) {
+    for (let i = 0; i * 7 < daysInMonth; i++) {
+      const d1 = i * 7 + 1;
+      const d2 = Math.min(d1 + 6, daysInMonth);
+      const mins = all
+        .filter((d) => { const n = Number(d.key.slice(8, 10)); return n >= d1 && n <= d2; })
+        .reduce((s, d) => s + d.overtimeMinutes, 0);
+      weeks.push({
+        week: `Week ${i + 1}`,
+        range: `${monthShort} ${d1}-${d2}`,
+        hrs: `${Math.round((mins / 60) * 10) / 10} hrs`,
+        amt: rupees(otPayForMinutes(policy, mins)),
+        minutes: mins,
+      });
+    }
   }
 
-  const otMinutes = records.reduce((s, r) => s + (r.overtimeMinutes || 0), 0);
-  const policy = await loadPickerPayPolicy();
-  const otEarnings = otPayForMinutes(policy, otMinutes);
-
-  const weeks: { week: string; range: string; hrs: string; amt: string }[] = [];
-  const start = new Date(from);
-  for (let i = 0; i < 6; i++) {
-    const wFrom = new Date(start.getTime() + i * 7 * 86400000);
-    if (wFrom > to) break;
-    const wTo = new Date(Math.min(wFrom.getTime() + 7 * 86400000 - 1, to.getTime()));
-    const slice = records.filter((r) => {
-      const t = new Date(r.punchIn).getTime();
-      return t >= wFrom.getTime() && t <= wTo.getTime();
-    });
-    const mins = slice.reduce((s, r) => s + (r.overtimeMinutes || 0), 0);
-    const amt = otPayForMinutes(policy, mins);
-    const fromShifted = new Date(wFrom.getTime() + 330 * 60000);
-    const toShifted = new Date(wTo.getTime() + 330 * 60000);
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    weeks.push({
-      week: `Week ${i + 1}`,
-      range: `${months[fromShifted.getUTCMonth()]} ${fromShifted.getUTCDate()}-${toShifted.getUTCDate()}`,
-      hrs: `${Math.round((mins / 60) * 10) / 10} hrs`,
-      amt: rupees(amt),
-    });
-  }
-
-  const presentDays = records.filter((r) => classifyDay(r).badge.startsWith('Present')).length;
-  const halfDays = records.filter((r) => r.status === 'half-day').length;
+  const presentDays = all.filter((d) => d.tone === 'present').length;
+  const halfDays = all.filter((d) => d.tone === 'half').length;
 
   const firstWeekday = new Date(from.getTime() + 330 * 60000).getUTCDay();
   const cells: { n: string; tone: string; selected: boolean }[] = [];
   for (let i = 0; i < firstWeekday; i++) cells.push({ n: '', tone: 'empty', selected: false });
-  const daysInMonth = Math.round((to.getTime() - from.getTime()) / 86400000) + 1;
-  const todayNum = new Date(Date.now() + 330 * 60000).getUTCDate();
-  const viewingCurrent = monthLabel() === label;
+  const todayKey = hubDateKey(now);
   for (let d = 1; d <= daysInMonth; d++) {
-    const dayDate = new Date(from.getTime() + (d - 1) * 86400000);
-    const rec = records.find((r) => hubDateKey(new Date(r.punchIn)) === hubDateKey(dayDate));
-    let tone = 'none';
-    if (rec) tone = rec.status === 'half-day' ? 'half' : 'present';
-    cells.push({ n: String(d), tone, selected: viewingCurrent && d === todayNum });
+    const key = hubDateKey(new Date(from.getTime() + (d - 1) * 86400000));
+    const day = days.get(key);
+    cells.push({ n: String(d), tone: day ? day.tone : 'none', selected: key === todayKey });
   }
   while (cells.length % 7 !== 0) cells.push({ n: '', tone: 'empty', selected: false });
 
+  const t = today;
   return {
-    present: {
-      window,
-      punchedInOnTime: today ? (today.lateByMinutes || 0) <= 5 : false,
-      hoursToday,
-      pct,
-    },
+    present: t.present,
     detailsRows: [
       { k: 'Warehouse / Darkstore', v: hub?.name || '—' },
-      { k: 'Punch In', v: today ? formatHhMm(
-        `${String(new Date(new Date(today.punchIn).getTime() + 330 * 60000).getUTCHours()).padStart(2, '0')}:${String(new Date(new Date(today.punchIn).getTime() + 330 * 60000).getUTCMinutes()).padStart(2, '0')}`,
-      ) : '—' },
-      { k: 'Expected Punch Out', v: formatHhMm(shift?.endTime) || '—' },
-      { k: 'Scheduled Hours', v: `${Math.round(scheduled / 60)} hrs` },
+      { k: 'Punch In', v: hubClock(t.first?.punchIn) || '—' },
+      { k: 'Punch Out', v: t.open ? 'On duty' : hubClock(t.lastOut) || '—' },
+      { k: 'Expected Punch Out', v: formatHhMm(t.shift?.endTime) || '—' },
+      { k: 'Scheduled Hours', v: t.shift ? durationDisplay(scheduledMinutes(t.shift)) || '—' : '—' },
+      { k: 'Break Time', v: t.first ? durationDisplay(Math.floor(t.breakSeconds / 60)) || '—' : '—' },
+      { k: 'Overtime Today', v: t.first ? durationDisplay(t.otTodayMinutes) || '—' : '—' },
+      { k: 'Orders Picked Today', v: picksToday.linked ? String(picksToday.orders) : 'HSD not linked' },
     ],
     ot: {
       totalHrs: `${Math.round((otMinutes / 60) * 10) / 10} hrs`,
+      totalMinutes: otMinutes,
       rate: policy.otAmountLabel,
-      totalEarnings: rupees(otEarnings),
+      totalEarnings: rupees(otPayForMinutes(policy, otMinutes)),
+      graceMinutes: sla.overtimeGraceMinutes,
       weeks,
     },
     history: {
       month: label,
+      monthKey: hubDateKey(from).slice(0, 7),
       dow: ['S', 'M', 'T', 'W', 'T', 'F', 'S'],
       cells,
       presentDays,
@@ -1680,59 +2073,161 @@ export async function requestAccountDeletion(pickerId: string, reason?: string) 
 
 // ─── Performance / home ───────────────────────────────────────────────────────
 
-export async function getPerformanceView(pickerId: string) {
-  const user = await PickerUser.findById(pickerId).select('currentLocationId onTimeDeliveries lateDeliveries totalTrips').lean() as any;
-  if (!user) throw AppError.notFound('User');
-  const hub = await resolveHub(user.currentLocationId);
-  const from = hubDayStart();
-  const to = hubDayEnd();
-  const weekStart = new Date(from.getTime() - ((new Date(from.getTime() + 330 * 60000).getUTCDay() + 6) % 7) * 86400000);
+function pickAccuracy(stats?: any): number | null {
+  const successful = Number(stats?.successfulUnits || 0);
+  const denom = successful + Number(stats?.misScans || 0) + Number(stats?.shortPicks || 0);
+  return denom === 0 ? null : Math.round((successful / denom) * 100);
+}
 
-  const [todayAgg, weekDocs, walletToday] = await Promise.all([
-    PickerAttendance.aggregate<{ orders: number; minutes: number }>([
-      { $match: { userId: oid(pickerId), punchIn: { $gte: from, $lte: to } } },
-      { $group: { _id: null, orders: { $sum: { $ifNull: ['$ordersCompleted', 0] } }, minutes: { $sum: '$totalWorkedMinutes' } } },
-    ]),
-    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: weekStart, $lte: new Date(weekStart.getTime() + 7 * 86400000 - 1) } }).lean() as Promise<any[]>,
+function avgPickLabel(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = Math.round(seconds % 60);
+  return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
+}
+
+export async function getPerformanceView(pickerId: string) {
+  await sweepStaleAttendance(pickerId);
+  const user = await PickerUser.findById(pickerId).select('currentLocationId hhdUserId').lean() as any;
+  if (!user) throw AppError.notFound('User');
+  const now = new Date();
+  const from = hubDayStart(now);
+  const to = hubDayEnd(now);
+  const weekStart = new Date(from.getTime() - ((new Date(from.getTime() + 330 * 60000).getUTCDay() + 6) % 7) * 86400000);
+  const weekEnd = new Date(weekStart.getTime() + 7 * 86400000 - 1);
+
+  const [hub, weekDocs, walletToday, picksToday, hhdUser, rank] = await Promise.all([
+    resolveHub(user.currentLocationId),
+    PickerAttendance.find({ userId: oid(pickerId), punchIn: { $gte: weekStart, $lte: weekEnd } }).lean() as Promise<any[]>,
     PickerTransaction.aggregate<{ total: number }>([
-      { $match: { userId: oid(pickerId), type: 'credit', createdAt: { $gte: from, $lte: to } } },
+      { $match: { userId: oid(pickerId), type: 'credit', status: 'completed', createdAt: { $gte: from, $lte: to } } },
       { $group: { _id: null, total: { $sum: '$amount' } } },
     ]),
+    hhdPickStats(user.hhdUserId, from, to),
+    user.hhdUserId ? HHDUser.findById(user.hhdUserId).select('accuracyStats shift').lean() as Promise<any> : Promise.resolve(null),
+    hubPickRank(user, from, to),
   ]);
 
-  const ordersToday = todayAgg[0]?.orders || 0;
-  const minutesToday = todayAgg[0]?.minutes || 0;
-  const rated = (user.onTimeDeliveries || 0) + (user.lateDeliveries || 0);
-  const accuracy = rated === 0 ? 100 : Math.round(((user.onTimeDeliveries || 0) / rated) * 100);
-  const speed = minutesToday > 0 ? Math.round((ordersToday / (minutesToday / 60)) * 10) / 10 : 0;
-  const rankLabel = accuracy >= 90 ? 'Top 12%' : accuracy >= 75 ? 'Top 25%' : 'Rising';
+  const minutesToday = weekDocs
+    .filter((r) => hubDateKey(new Date(r.punchIn)) === hubDateKey(now) || !r.punchOut)
+    .reduce((s, r) => s + Math.floor(workedSecondsOf(r, now) / 60), 0);
+  const accuracy = pickAccuracy(hhdUser?.accuracyStats);
+  const pickHours = picksToday.pickSeconds > 0 ? picksToday.pickSeconds / 3600 : minutesToday / 60;
+  const speed = picksToday.units > 0 && pickHours > 0 ? Math.round(picksToday.units / pickHours) : null;
+  const avgPick = picksToday.timedOrders > 0 ? picksToday.pickSeconds / picksToday.timedOrders : null;
+  const rankLabel = rank ? `#${rank.rank} of ${rank.of}` : null;
+  const dailyTarget = Number(hhdUser?.shift?.dailyTarget) || 0;
 
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const todayKey = hubDateKey(now);
   const weekBars = [];
-  const todayIdx = new Date(Date.now() + 330 * 60000).getUTCDay();
+  let weekTotalMinutes = 0;
   for (let i = 0; i < 7; i++) {
     const dayFrom = new Date(weekStart.getTime() + i * 86400000);
     const key = hubDateKey(dayFrom);
-    const recs = weekDocs.filter((r) => hubDateKey(new Date(r.punchIn)) === key);
-    const mins = recs.reduce((s, r) => s + (r.totalWorkedMinutes || 0), 0);
+    const mins = weekDocs
+      .filter((r) => hubDateKey(new Date(r.punchIn)) === key)
+      .reduce((s, r) => s + Math.floor(workedSecondsOf(r, now) / 60), 0);
+    weekTotalMinutes += mins;
     weekBars.push({
       d: dayNames[new Date(dayFrom.getTime() + 330 * 60000).getUTCDay()],
+      date: key,
+      minutes: mins,
+      label: mins > 0 ? durationDisplay(mins) : null,
       pct: Math.min(100, Math.round((mins / pickerConfig.defaultShiftMinutes) * 100)),
-      highlight: new Date(dayFrom.getTime() + 330 * 60000).getUTCDay() === todayIdx,
+      highlight: key === todayKey,
     });
   }
 
   return {
     cards: [
-      { icon: 'package', color: '#0E8F8A', bg: '#E0F2F0', value: String(ordersToday), label: "Today's Orders" },
-      { icon: 'target', color: '#1E8E43', bg: '#EAF5EC', value: `${accuracy}%`, label: 'Accuracy' },
-      { icon: 'zap', color: '#E8A317', bg: '#FCF2DC', value: String(Math.round(speed) || 0), label: 'Speed Score' },
-      { icon: 'trophy', color: '#1E8E43', bg: '#EAF5EC', value: rankLabel, label: 'Performance' },
+      {
+        icon: 'package', color: '#0E8F8A', bg: '#E0F2F0',
+        value: String(picksToday.orders),
+        label: "Today's Orders",
+        caption: picksToday.linked
+          ? `${picksToday.units} items picked${dailyTarget ? ` · target ${dailyTarget}` : ''}`
+          : 'Link your HSD to track picks',
+      },
+      {
+        icon: 'target', color: '#1E8E43', bg: '#EAF5EC',
+        value: accuracy != null ? `${accuracy}%` : '—',
+        label: 'Pick Accuracy',
+        caption: accuracy != null ? 'Correct scans on HSD' : 'No scans recorded yet',
+      },
+      {
+        icon: 'zap', color: '#E8A317', bg: '#FCF2DC',
+        value: speed != null ? String(speed) : '—',
+        label: 'Items / Hour',
+        caption: avgPick != null ? `Avg ${avgPickLabel(avgPick)} per order` : 'No timed picks today',
+      },
+      {
+        icon: 'trophy', color: '#1E8E43', bg: '#EAF5EC',
+        value: rank ? `#${rank.rank}` : '—',
+        label: 'Hub Rank',
+        caption: rank ? `of ${rank.of} pickers today` : 'Complete picks to get ranked',
+      },
     ],
     todaysEarnings: rupees(walletToday[0]?.total || 0),
+    todaysEarningsAmount: Math.round(walletToday[0]?.total || 0),
     hub: hub?.name || null,
     weekBars,
-    home: { rank: rankLabel, accuracy, speedLabel: `${Math.round(speed) || 0} items/hr`, speedPct: Math.min(100, Math.round(speed)) },
+    weekTotalMinutes,
+    weekTotalLabel: weekTotalMinutes > 0 ? durationDisplay(weekTotalMinutes) : null,
+    home: {
+      rank: rankLabel,
+      accuracy,
+      speedLabel: speed != null ? `${speed} items/hr` : null,
+      speedPct: speed != null ? Math.min(100, Math.round((speed / pickerConfig.targetUnitsPerHour) * 100)) : 0,
+      completedToday: picksToday.orders,
+    },
+    orders: {
+      linked: picksToday.linked,
+      completedToday: picksToday.orders,
+      unitsToday: picksToday.units,
+      dailyTarget: dailyTarget || null,
+      lastCompletedAt: picksToday.lastCompletedAt ? picksToday.lastCompletedAt.toISOString() : null,
+    },
+  };
+}
+
+/** Day-by-day hours, OT and HSD picks for a month (`month=YYYY-MM`, defaults to current). */
+export async function getPerformanceHistoryView(pickerId: string, month?: string) {
+  const { from, to, label } = monthWindow(month);
+  const { user, days, now } = await loadMonthAttendance(pickerId, from, to);
+  const until = to > now ? now : to;
+  const picks = await hhdPickStats(user?.hhdUserId, from, until);
+
+  const rows: any[] = [];
+  for (let t = from.getTime(); t <= until.getTime(); t += 86400000) {
+    const date = new Date(t);
+    const key = hubDateKey(date);
+    const day = days.get(key);
+    const p = picks.byDay.get(key);
+    if (!day && !p) continue;
+    rows.push({
+      date: key,
+      dateDisplay: dateDisplay(date),
+      workedMinutes: day?.workedMinutes || 0,
+      workedLabel: day ? hoursMinutesDisplay(day.workedMinutes) : '—',
+      overtimeMinutes: day?.overtimeMinutes || 0,
+      orders: p?.orders || 0,
+      units: p?.units || 0,
+    });
+  }
+  rows.reverse();
+
+  return {
+    month: label,
+    monthKey: hubDateKey(from).slice(0, 7),
+    hhdLinked: picks.linked,
+    totals: {
+      daysWorked: days.size,
+      workedMinutes: [...days.values()].reduce((s, d) => s + d.workedMinutes, 0),
+      overtimeMinutes: [...days.values()].reduce((s, d) => s + d.overtimeMinutes, 0),
+      orders: picks.orders,
+      units: picks.units,
+    },
+    history: rows,
   };
 }
 
@@ -1745,7 +2240,7 @@ export async function getAdminRoster(dateStr?: string) {
 
   const [shifts, assignments, attendances] = await Promise.all([
     PickerShift.find({
-      status: { $in: ['SCHEDULED', 'ACTIVE'] },
+      status: { $in: ['SCHEDULED', 'ACTIVE', 'COMPLETED'] },
       $or: [{ date: { $gte: dayStart, $lte: dayEnd } }, { date: null }, { date: { $exists: false } }],
     }).lean() as Promise<any[]>,
     PickerShiftAssignment.find({ date: { $gte: dayStart, $lte: dayEnd } })
@@ -1908,6 +2403,7 @@ export async function getHomeSummary(
   coords?: { latitude: number; longitude: number },
   accuracyM?: number,
 ) {
+  await sweepStaleAttendance(pickerId);
   const user = await PickerUser.findById(pickerId).lean() as any;
   if (!user) throw AppError.notFound('User');
 
@@ -1919,7 +2415,7 @@ export async function getHomeSummary(
     home: { rank: '—', accuracy: 0, speedLabel: '0 items/hr', speedPct: 0 },
   };
 
-  const [profile, wallet, device, assignment, unread, readiness, perf, hub, hhdPending, hubOrders] = await Promise.all([
+  const [profile, wallet, device, assignment, unread, readiness, perf, hub, hhdPending, hubOrders, incentives] = await Promise.all([
     settle('profile', getAppProfile(pickerId), null),
     settle('wallet', getWalletBalanceView(pickerId), null),
     settle('device', getAssignedDeviceView(pickerId), { device: null, rows: [] }),
@@ -1954,15 +2450,44 @@ export async function getHomeSummary(
       }),
       0,
     ),
+    settle(
+      'incentives',
+      PickerTransaction.aggregate<{ total: number }>([
+        {
+          $match: {
+            userId: oid(pickerId),
+            type: 'credit',
+            status: 'completed',
+            description: { $regex: /incentive|bonus/i },
+            createdAt: { $gte: hubDayStart(), $lte: hubDayEnd() },
+          },
+        },
+        { $group: { _id: null, total: { $sum: '$amount' } } },
+      ]),
+      [] as { total: number }[],
+    ),
   ]);
 
   const shift = (assignment as any)?.shiftId;
   const startedAt = (assignment as any)?.startedAt ? new Date((assignment as any).startedAt) : null;
   const active = (assignment as any)?.status === 'STARTED';
+  const homeNow = new Date();
+  const startWindow = shift && typeof shift === 'object' ? shiftService.shiftStartWindow(shift, homeNow) : null;
   const elapsedSeconds = startedAt && active ? Math.max(0, Math.floor((Date.now() - startedAt.getTime()) / 1000)) : 0;
-  const ordersCount = Number(hubOrders) || Number((perf as any)?.cards?.[0]?.value) || 0;
+  const shiftStatus = shiftService.shiftStatusFor(assignment, homeNow);
+  const pickOrders = (perf as any)?.orders || {};
+  const completedToday = Number(pickOrders.completedToday) || 0;
+  const dailyTarget = Number(pickOrders.dailyTarget) || 0;
   const pending = Number(hhdPending) || 0;
-  const progress = ordersCount > 0 ? 100 : 0;
+  const progress = dailyTarget > 0
+    ? Math.min(100, Math.round((completedToday / dailyTarget) * 100))
+    : completedToday + pending > 0 ? Math.round((completedToday / (completedToday + pending)) * 100) : 0;
+  const lastPickAt = pickOrders.lastCompletedAt ? new Date(pickOrders.lastCompletedAt) : null;
+  const syncedLabel = !pickOrders.linked
+    ? 'HSD not linked yet. Ask your hub manager.'
+    : lastPickAt
+      ? `Last pick ${relativeTimeAgo(lastPickAt)}${dailyTarget ? ` · target ${dailyTarget}` : ''}`
+      : 'No picks yet today';
   const displayName = profile?.name || user.name || null;
 
   return {
@@ -1980,10 +2505,18 @@ export async function getHomeSummary(
     },
     shift: {
       window: timeRangeDisplay(shift?.startTime, shift?.endTime, shift?.time) || null,
+      /** `active` = checked in (STARTED). `status` is the full booking status. */
       active,
+      status: shiftStatus ?? 'NONE',
+      shiftId: shift?._id ? String(shift._id) : null,
+      startAt: startWindow?.startAt ? startWindow.startAt.toISOString() : null,
       startedAt: startedAt ? startedAt.toISOString() : null,
       elapsedSeconds,
       onBreak: Boolean(user.onBreak),
+      startOpensAt: startWindow?.opensAt ? startWindow.opensAt.toISOString() : null,
+      startOpensDisplay: startWindow?.opensAt ? relativeDateTimeDisplay(startWindow.opensAt, homeNow) : null,
+      endAt: startWindow?.endAt ? startWindow.endAt.toISOString() : null,
+      serverNow: homeNow.toISOString(),
     },
     balance: {
       available: wallet?.available || rupees(0),
@@ -1991,14 +2524,16 @@ export async function getHomeSummary(
       availableAmount: wallet?.availableAmount || 0,
     },
     orders: {
-      count: ordersCount,
+      count: completedToday,
+      completedToday,
       pending,
-      syncedLabel: 'Orders synced from HHD',
+      hubOpen: Number(hubOrders) || 0,
+      syncedLabel,
       progress,
     },
     metrics: {
       todaysEarnings: (perf as any)?.todaysEarnings || rupees(0),
-      incentivesToday: rupees(0),
+      incentivesToday: rupees((incentives as { total: number }[])[0]?.total || 0),
     },
     performance: (perf as any)?.home || emptyPerf.home,
     device: {

@@ -12,6 +12,7 @@ import * as supportService from './picker.support.service';
 import * as appService from './picker.app.service';
 import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
 import { parseWorkforceRole } from './picker.models';
+import { hubDateKey, hubDayEnd, hubDayStart, parseHubDate } from './picker.format';
 import { readIdempotencyKey, withIdempotency } from './picker.idempotency';
 import * as worldlineService from '../payments/worldline.service';
 
@@ -623,7 +624,7 @@ export async function acknowledgeKit(req: Request, res: Response, next: NextFunc
 
 export async function getShiftReadiness(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const q = req.query as { lat?: string; lng?: string; accuracyM?: string };
+    const q = req.query as { lat?: string; lng?: string; accuracyM?: string; shiftId?: string };
     const lat = q.lat != null ? Number(q.lat) : undefined;
     const lng = q.lng != null ? Number(q.lng) : undefined;
     const coords = lat != null && lng != null ? { latitude: lat, longitude: lng } : undefined;
@@ -631,6 +632,7 @@ export async function getShiftReadiness(req: Request, res: Response, next: NextF
       requirePickerId(req),
       coords,
       q.accuracyM != null ? Number(q.accuracyM) : undefined,
+      typeof q.shiftId === 'string' ? q.shiftId : undefined,
     )));
   } catch (err) { next(err); }
 }
@@ -898,7 +900,9 @@ export async function getPerformanceSummary(req: Request, res: Response, next: N
 }
 
 export async function getPerformanceHistory(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, history: [] })); } catch (err) { next(err); }
+  try {
+    res.json(ResponseFormatter.success(await appService.getPerformanceHistoryView(requirePickerId(req), req.query.month as string)));
+  } catch (err) { next(err); }
 }
 
 // ─── Dark Store Login ─────────────────────────────────────────────────────────
@@ -1648,10 +1652,8 @@ export async function adminListPickerShifts(req: Request, res: Response, next: N
     if (warehouseKey) query.warehouseKey = warehouseKey;
     if (status) query.status = status;
     if (date) {
-      const day = new Date(date);
-      const from = new Date(day); from.setHours(0, 0, 0, 0);
-      const to = new Date(day); to.setHours(23, 59, 59, 999);
-      query.$or = [{ date: { $gte: from, $lte: to } }, { date: null }, { date: { $exists: false } }];
+      const day = parseHubDate(date) || new Date(date);
+      query.$or = [{ date: { $gte: hubDayStart(day), $lte: hubDayEnd(day) } }, { date: null }, { date: { $exists: false } }];
     }
     const { PickerShift, PickerShiftAssignment } = await import('./picker.models');
     const shifts = await PickerShift.find(query).sort({ startTime: 1 }).lean();
@@ -1666,7 +1668,7 @@ export async function adminListPickerShifts(req: Request, res: Response, next: N
     const slots = shifts.map((s: any) => ({
       id: String(s._id),
       name: s.name,
-      date: s.date ? new Date(s.date).toISOString().slice(0, 10) : null,
+      date: s.date ? hubDateKey(new Date(s.date)) : null,
       startTime: s.startTime,
       endTime: s.endTime,
       warehouseKey: s.warehouseKey,
@@ -1691,7 +1693,7 @@ export async function adminCreatePickerShift(req: Request, res: Response, next: 
     const { PickerShift } = await import('./picker.models');
     const shift = await PickerShift.create({
       name,
-      date: date ? new Date(date) : undefined,
+      date: date ? parseHubDate(date) || new Date(date) : undefined,
       startTime,
       endTime,
       warehouseKey: warehouseKey || undefined,
@@ -1705,7 +1707,7 @@ export async function adminCreatePickerShift(req: Request, res: Response, next: 
     res.status(201).json(ResponseFormatter.success({
       id: String(shift._id),
       name: shift.name,
-      date: shift.date ? new Date(shift.date).toISOString().slice(0, 10) : null,
+      date: shift.date ? hubDateKey(new Date(shift.date)) : null,
       startTime: shift.startTime,
       endTime: shift.endTime,
       warehouseKey: shift.warehouseKey,
@@ -1718,13 +1720,29 @@ export async function adminCreatePickerShift(req: Request, res: Response, next: 
 export async function adminUpdatePickerShift(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { PickerShift } = await import('./picker.models');
-    const shift = await PickerShift.findByIdAndUpdate(
-      req.params.shiftId,
-      { $set: req.body },
-      { new: true },
-    );
+    const body = (req.body || {}) as Record<string, unknown>;
+    const editable = ['name', 'startTime', 'endTime', 'warehouseKey', 'capacity', 'basePay', 'hasIncentive', 'isSurge', 'breakDuration'];
+    const update: Record<string, unknown> = {};
+    for (const key of editable) if (body[key] !== undefined) update[key] = body[key];
+    if (body.date !== undefined) update.date = body.date ? parseHubDate(String(body.date)) || new Date(String(body.date)) : null;
+    // ACTIVE / COMPLETED follow the slot's start / end time (lifecycle sweep); admins may only cancel or reopen.
+    if (body.status !== undefined) {
+      const status = String(body.status).toUpperCase();
+      if (status !== 'SCHEDULED' && status !== 'CANCELLED') {
+        res.status(400).json(ResponseFormatter.error('status can only be set to SCHEDULED or CANCELLED', 400));
+        return;
+      }
+      update.status = status;
+    }
+    if ('startTime' in update || 'endTime' in update || 'date' in update || update.status === 'SCHEDULED') {
+      update.startAt = null;
+      update.endAt = null;
+    }
+    const shift = await PickerShift.findByIdAndUpdate(req.params.shiftId, { $set: update }, { new: true });
     if (!shift) { res.status(404).json(ResponseFormatter.error('Shift not found', 404)); return; }
-    res.json(ResponseFormatter.success({ id: String(shift._id), status: shift.status, capacity: shift.capacity }));
+    await shiftService.reconcileShiftLifecycle([shift.toObject()]);
+    const fresh = await PickerShift.findById(shift._id).select('status capacity').lean() as any;
+    res.json(ResponseFormatter.success({ id: String(shift._id), status: fresh?.status ?? shift.status, capacity: shift.capacity }));
   } catch (err) { next(err); }
 }
 

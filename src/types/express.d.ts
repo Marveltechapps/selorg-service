@@ -67,6 +67,8 @@ declare global {
       id: string;
       /** Set by middleware/auth.middleware.ts `authenticateAdmin` (dashboard JWT). */
       user?: AdminAuthUser;
+      /** Set by middleware/rbac.middleware.ts `rbacGuard` once the central policy has authorized the request. */
+      rbac?: { authorized: boolean; modules: string[]; action: string };
       /** Set by middleware/auth.middleware.ts `authenticateCustomer` / `optionalCustomerAuth`. */
       customer?: CustomerAuthUser;
       /** Set by hhd.auth.middleware.ts `protect` (HHD device JWT). */

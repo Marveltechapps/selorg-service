@@ -214,7 +214,9 @@ export async function getCustomerOrders(req: Request, res: Response, next: NextF
     const orders = await Order.find({ userId: customer._id })
       .sort({ createdAt: -1 })
       .limit(50)
-      .select('orderNumber status paymentStatus totalBill createdAt')
+      .select(
+        'orderNumber status paymentStatus totalBill itemTotal deliveryFee discount createdAt deliveredAt deliveryMode deliverySlotLabel paymentMethod.displayLabel paymentMethod.methodType deliveryAddress items.productName items.variantSize items.quantity items.price items.image',
+      )
       .lean();
     res.status(200).json({
       success: true,
@@ -224,7 +226,26 @@ export async function getCustomerOrders(req: Request, res: Response, next: NextF
         status: o.status,
         paymentStatus: o.paymentStatus,
         totalBill: o.totalBill,
+        itemTotal: o.itemTotal,
+        deliveryFee: o.deliveryFee,
+        discount: o.discount,
         createdAt: o.createdAt,
+        deliveredAt: o.deliveredAt,
+        deliveryMode: o.deliveryMode,
+        deliverySlotLabel: o.deliverySlotLabel,
+        paymentMethod: o.paymentMethod?.displayLabel || o.paymentMethod?.methodType || '',
+        deliveryAddress: o.deliveryAddress
+          ? [o.deliveryAddress.line1, o.deliveryAddress.line2, o.deliveryAddress.city, o.deliveryAddress.pincode]
+              .filter(Boolean)
+              .join(', ')
+          : '',
+        items: (o.items ?? []).map((it) => ({
+          name: String(it.productName ?? ''),
+          variant: String(it.variantSize ?? ''),
+          quantity: Number(it.quantity ?? 0),
+          price: Number(it.price ?? 0),
+          image: String(it.image ?? ''),
+        })),
       })),
       total: orders.length,
     });

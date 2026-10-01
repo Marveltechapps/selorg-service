@@ -241,6 +241,7 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
         isActive: p.isActive,
         status: p.status,
         maxOrderLimit: pickMaxOrderLimit(p),
+        cleanFood: p.cleanFood,
       };
     }),
   };
@@ -538,6 +539,7 @@ export async function getCategoryProductsBySlug(
         categoryId: p.categoryId ? String(p.categoryId) : String(category._id),
         subcategoryId: subcategoryId || undefined,
         subcategoryName: subcategoryName || undefined,
+        cleanFood: p.cleanFood,
       };
     }),
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },

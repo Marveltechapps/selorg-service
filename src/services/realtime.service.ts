@@ -61,7 +61,8 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       isPickerAud ||
       Boolean(payload.sid) ||
       rawRole === 'picker' ||
-      rawRole === 'rider' ||
+      // A dashboard Rider Manager's login role is also 'rider'; dashboard tokens carry an email.
+      (rawRole === 'rider' && !payload.email) ||
       workforce === 'picker' ||
       workforce === 'rider';
     // Dashboard JWTs use directory roles ("store manager", "finance", "super admin"),
@@ -274,6 +275,12 @@ export function emitOrderTaken(hubKey: string, orderId: string, takenBy: string)
   const body = { orderId, takenBy, ts: Date.now() };
   if (hubKey) io.to(`hub:${hubKey}`).emit('order:taken', body);
   io.to('admin').emit('order:taken', body);
+}
+
+/** Personal event for one picker/rider (`rider:{id}` room, joined by every workforce socket). */
+export function emitToPicker(pickerId: string, event: string, payload: object = {}): void {
+  if (!io || !pickerId) return;
+  io.to(`rider:${pickerId}`).emit(event, { ...payload, ts: Date.now() });
 }
 
 export function emitRiderLocation(riderId: string, lat: number, lng: number): void {

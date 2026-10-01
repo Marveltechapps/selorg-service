@@ -14,22 +14,14 @@ import { Order } from '../orders/order.model';
 import { RefundRequest as CustomerRefund } from '../orders/refund-request.model';
 import { creditWallet } from '../wallet/wallet.service';
 import { refundWorldlinePayment } from '../payments/worldline-refund.service';
+import * as customerPayments from './customer-payments.service';
 
 function genId(prefix: string) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
 
 // ─── Finance Dashboard ────────────────────────────────────────────────────────
 
-export async function getFinanceSummary(entityId?: string) {
-  const query: any = {};
-  if (entityId) query.entityId = entityId;
-  const latest = await FinanceSummary.findOne(query).sort({ date: -1 }).lean();
-  if (latest) return latest;
-  const [totalPayments, pendingPayments, failedPayments] = await Promise.all([
-    PaymentRecord.countDocuments({}),
-    PaymentRecord.countDocuments({ status: 'pending' }),
-    PaymentRecord.countDocuments({ status: 'failed' }),
-  ]);
-  return { totalReceivedToday: 0, totalReceivedChangePercent: 0, pendingSettlementsAmount: 0, pendingSettlementsGateways: 0, vendorPayoutsAmount: 0, vendorPayoutsStatusText: 'No data', failedPaymentsRatePercent: totalPayments > 0 ? (failedPayments / totalPayments) * 100 : 0, failedPaymentsCount: failedPayments };
+export async function getFinanceSummary(filters: Record<string, string> = {}) {
+  return customerPayments.getCustomerPaymentsSummary(filters);
 }
 
 export async function getPaymentMethodSplit(entityId?: string) {
@@ -91,21 +83,11 @@ export async function exportFinanceReport(filters: Record<string, unknown>) {
 // ─── Customer Payments ────────────────────────────────────────────────────────
 
 export async function listCustomerPayments(filters: Record<string, string> = {}) {
-  const query: any = {};
-  if (filters.status) query.status = filters.status;
-  if (filters.customerId) query.customerId = filters.customerId;
-  if (filters.entityId) query.entityId = filters.entityId;
-  const page = parseInt(filters.page) || 1;
-  const limit = parseInt(filters.limit) || 50;
-  const [items, total] = await Promise.all([
-    CustomerPayment.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
-    CustomerPayment.countDocuments(query),
-  ]);
-  return { items, total, page, limit };
+  return customerPayments.listCustomerPayments(filters);
 }
 
 export async function getCustomerPaymentById(paymentId: string) {
-  return CustomerPayment.findById(paymentId).lean();
+  return customerPayments.getCustomerPaymentById(paymentId);
 }
 
 export async function retryCustomerPayment(paymentId: string) {

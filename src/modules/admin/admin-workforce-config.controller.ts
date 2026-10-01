@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { EarningRule, ShiftTemplate } from './admin-workforce.models';
 import { ensurePickerPayRules } from '../picker/picker.pay';
+import { syncTemplateSlotsById, retireTemplateSlots } from '../picker/picker.shift-template.sync';
 
 const DEFAULT_EARNING_RULES = [
   { name: 'Base delivery', appliesTo: 'Rider', component: 'Base order earning', condition: 'Every completed delivery', amount: '₹32', scope: 'Global', version: 'v4', statusLabel: 'Active', statusTone: 'green' },
@@ -146,9 +147,10 @@ export async function createShiftTemplate(req: Request, res: Response, next: Nex
       breakTime: breakTime ?? '30 min',
       headcountTarget,
       scope: scope ?? 'All dark stores',
-      statusLabel: 'Draft',
-      statusTone: 'grey',
+      statusLabel: req.body.statusLabel === 'Active' ? 'Active' : 'Draft',
+      statusTone: req.body.statusLabel === 'Active' ? 'green' : 'grey',
     });
+    if (template.statusLabel === 'Active') await syncTemplateSlotsById(String(template._id));
     res.status(201).json({ success: true, data: toShiftShape(template) });
   } catch (err) { next(err); }
 }
@@ -168,6 +170,7 @@ export async function updateShiftTemplate(req: Request, res: Response, next: Nex
       { new: true }
     ).lean();
     if (!updated) { res.status(404).json({ success: false, message: 'Template not found' }); return; }
+    await syncTemplateSlotsById(String(updated._id));
     res.json({ success: true, data: toShiftShape(updated) });
   } catch (err) { next(err); }
 }
@@ -180,6 +183,7 @@ export async function activateShiftTemplate(req: Request, res: Response, next: N
       { new: true }
     ).lean();
     if (!updated) { res.status(404).json({ success: false, message: 'Template not found' }); return; }
+    await syncTemplateSlotsById(String(updated._id));
     res.json({ success: true, data: toShiftShape(updated) });
   } catch (err) { next(err); }
 }
@@ -202,6 +206,7 @@ export async function duplicateShiftTemplate(req: Request, res: Response, next: 
 export async function deleteShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
     await ShiftTemplate.findByIdAndDelete(req.params.id);
+    await retireTemplateSlots(req.params.id);
     res.json({ success: true });
   } catch (err) { next(err); }
 }
