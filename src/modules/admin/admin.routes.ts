@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { validate } from '../../middleware/validate.middleware';
-import { authenticateAdmin, requireRole, requirePermission } from '../../middleware/auth.middleware';
+import { authenticateAdmin, requirePermission } from '../../middleware/auth.middleware';
+import { requireAccess } from '../../middleware/rbac.middleware';
+import * as rbacCtrl from './rbac.controller';
 import { PERMISSIONS } from '../../config/permissions';
 import * as authController from './admin-auth.controller';
 import * as usersController from './admin-users.controller';
@@ -110,7 +112,24 @@ const router = Router();
 router.use('/auth', authRouter);
 
 const protectedRouter = Router();
-protectedRouter.use(authenticateAdmin, requireRole('admin', 'super_admin'));
+// Access is decided by the central RBAC guard (middleware/rbac.middleware.ts) mounted on
+// /api/v1; every /admin path has a policy, so nothing reaches a handler without that decision.
+protectedRouter.use(authenticateAdmin, (req, res, next) => {
+  if (req.rbac?.authorized) return next();
+  res.status(403).json({
+    success: false,
+    error: { code: 'PERMISSION_DENIED', message: 'Your role does not have access to this resource.' },
+    meta: { requestId: req.id, timestamp: new Date().toISOString() },
+  });
+});
+
+const rbacRouter = Router();
+rbacRouter.get('/catalog', rbacCtrl.getCatalog);
+rbacRouter.get('/roles', requireAccess('roles', 'view'), rbacCtrl.listRoles);
+rbacRouter.put('/roles/:key', requireAccess('roles', 'edit'), rbacCtrl.updateRole);
+rbacRouter.post('/roles/:key/reset', requireAccess('roles', 'edit'), rbacCtrl.resetRole);
+protectedRouter.use('/rbac', rbacRouter);
+
 protectedRouter.use('/users', usersRouter);
 protectedRouter.use('/roles', rolesRouter);
 protectedRouter.use('/permissions', permissionsRouter);

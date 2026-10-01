@@ -595,6 +595,20 @@ export function normalizeRow(row: Record<string, unknown>): Record<string, unkno
     payload['description'] = { about: about ?? '', nutrition: nutrition ?? '', originOfPlace: originOfPlace ?? '', healthBenefits: healthBenefits ?? '', raw: '' };
   }
 
+  // Nested: cleanFood claims (Yes/No columns)
+  const pesticideFree = bool(g(row, 'Pesticide-Free', 'Pesticide Free', 'pesticideFree'));
+  const fertilizerFree = bool(g(row, 'Fertilizer-Free', 'Fertilizer Free', 'fertilizerFree'));
+  const chemicalFree = bool(g(row, 'Chemical-Free', 'Chemical Free', 'chemicalFree'));
+  const nonGmo = bool(g(row, 'Non-GMO', 'Non GMO', 'nonGmo'));
+  if ([pesticideFree, fertilizerFree, chemicalFree, nonGmo].some((v) => v !== undefined)) {
+    payload.cleanFood = {
+      pesticideFree: pesticideFree ?? false,
+      fertilizerFree: fertilizerFree ?? false,
+      chemicalFree: chemicalFree ?? false,
+      nonGmo: nonGmo ?? false,
+    };
+  }
+
   const aisle = str(g(row, 'Aisle', 'aisle'));
   const rack = str(g(row, 'Rack', 'rack'));
   const shelf = str(g(row, 'Shelf', 'shelf'));

@@ -16,6 +16,7 @@ import {
   sendAdminPasswordResetEmail,
 } from './admin-user-emails';
 import { getDefaultPermissionsForRole } from '../../config/permissions';
+import { roleDefinitionFor } from '../../config/rbac';
 
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
@@ -24,12 +25,15 @@ const DASHBOARD_ROLES = ['darkstore', 'production', 'merch', 'rider', 'finance',
 
 function getDashboardRole(roleName?: string | null): string | null {
   if (!roleName) return null;
+  // The nine registry roles map exactly; the keyword fallbacks below only serve custom role names.
+  const registered = roleDefinitionFor(roleName);
+  if (registered) return registered.loginRole;
   const r = roleName.toLowerCase().trim();
   if (r === 'stall_manager' || r === 'stall manager' || r.includes('stall manager') || r.includes('container stall')) {
     return 'stall_manager';
   }
   if (DASHBOARD_ROLES.includes(r)) return r;
-  if (r.includes('darkstore')) return 'darkstore';
+  if (r.includes('darkstore') || r.includes('dark store')) return 'darkstore';
   if (r.includes('warehouse')) return 'warehouse';
   if (r.includes('production')) return 'production';
   if (r.includes('merch')) return 'merch';

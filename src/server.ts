@@ -7,6 +7,10 @@ import { connectDB, waitForConnection } from './database/mongoose';
 import { logger } from './utils/logger';
 import { warmSmtpConnection, logEmailProviderStatus } from './services/email.service';
 import { startOfferSweeper } from './services/offerSweeper.service';
+import { startWorldlineReconciliation } from './modules/payments/worldline-reconciliation.job';
+import { startPickerAutoCheckout } from './modules/picker/picker.autocheckout.job';
+import { startPickerShiftTemplateSync } from './modules/picker/picker.shift-template.sync';
+import { startPickerShiftLifecycle } from './modules/picker/picker.shift-lifecycle.job';
 import { initRealtime } from './services/realtime.service';
 
 async function bootstrap() {
@@ -33,6 +37,12 @@ async function bootstrap() {
     await waitForConnection(30000);
     const { ensurePickerDocumentIndexes } = await import('./modules/picker/picker.models');
     await ensurePickerDocumentIndexes();
+    try {
+      const { ensureSystemRoles } = await import('./modules/admin/rbac.service');
+      await ensureSystemRoles();
+    } catch (err) {
+      logger.error('RBAC system role seeding failed; registry defaults stay in effect', { error: (err as Error).message });
+    }
     try {
       const { backfillSequentialPublicIds } = await import('./utils/publicUserId');
       await backfillSequentialPublicIds();
@@ -61,6 +71,10 @@ async function bootstrap() {
       logEmailProviderStatus();
       warmSmtpConnection().catch(() => undefined);
       startOfferSweeper();
+      startWorldlineReconciliation();
+      startPickerAutoCheckout();
+      startPickerShiftTemplateSync();
+      startPickerShiftLifecycle();
     })
     .on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {

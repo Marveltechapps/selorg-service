@@ -1,53 +1,26 @@
 import type { Request } from 'express';
 import { AppError } from '../../utils/AppError';
-import { APPROVE_ACTIONS, CATALOG_WRITE, DELIVERY_ROUTES, FINANCE_WRITE, STALL_ROUTES, canDelete } from './ops-catalog';
+import { hasGrant, type RbacAction } from '../../config/rbac';
+import { APPROVE_ACTIONS, canDelete } from './ops-catalog';
 
 export type OpsAct = 'view' | 'mutate' | 'delete' | 'approve';
 
-function roleKey(req: Request): string {
-  const raw = String(req.user?.role || req.user?.roleId || '').trim().toLowerCase();
-  return raw.replace(/[_-]+/g, ' ');
-}
+const ACT_TO_ACTION: Record<OpsAct, RbacAction> = {
+  view: 'view',
+  mutate: 'edit',
+  delete: 'delete',
+  approve: 'approve',
+};
 
 /**
- * Mirrors the dashboard matrix. JWT role `admin` is the operations admin that already
- * passed the admin router gate, so it keeps full access. Named roles are narrowed.
+ * Ops routes are named after the dashboard page they serve, so the route is the RBAC module.
+ * An action whose label reads as an approval needs `approve` on that module.
  */
 export function assertOpsAccess(req: Request, route: string, act: OpsAct, actionLabel?: string): void {
-  const role = roleKey(req);
-  if (!role) {
-    throw AppError.forbidden('A role is required for this action');
+  const action: RbacAction = act === 'mutate' && actionLabel && APPROVE_ACTIONS.test(actionLabel) ? 'approve' : ACT_TO_ACTION[act];
+  if (!hasGrant(req.user?.permissions, route, action)) {
+    throw AppError.forbidden(`Your role does not have "${action}" access to this module`);
   }
-  const full = role === 'super admin' || role === 'superadmin' || role === 'operations admin' || role === 'admin';
-  if (act === 'delete' && role !== 'super admin' && role !== 'superadmin' && role !== 'operations admin' && role !== 'admin') {
-    throw AppError.forbidden('Delete is limited to Super Admin and Operations Admin');
-  }
-  if (full) return;
-
-  if (DELIVERY_ROUTES.has(route)) {
-    if (role === 'rider manager' && act !== 'delete') return;
-    throw AppError.forbidden('This role cannot use Delivery');
-  }
-
-  if (STALL_ROUTES.has(route)) {
-    if (act === 'delete') throw AppError.forbidden('Delete is limited to Super Admin and Operations Admin');
-    if (role === 'finance admin') {
-      if (act === 'view') return;
-      if (actionLabel && APPROVE_ACTIONS.test(actionLabel) && !FINANCE_WRITE.has(route)) {
-        throw AppError.forbidden('Finance Admin cannot approve this record');
-      }
-      if (FINANCE_WRITE.has(route)) return;
-      throw AppError.forbidden('Finance Admin can edit stall employees, incentive rules and earnings only');
-    }
-    if (role === 'catalog manager' || role === 'marketing manager') {
-      if (act === 'view') return;
-      if (CATALOG_WRITE.has(route)) return;
-      throw AppError.forbidden('Catalog Manager can edit areas, stalls, advertisements and samples only');
-    }
-    throw AppError.forbidden('This role cannot use Container Stalls');
-  }
-
-  throw AppError.forbidden('Unknown ops route');
 }
 
 export function assertCanDelete(req: Request, route: string): void {

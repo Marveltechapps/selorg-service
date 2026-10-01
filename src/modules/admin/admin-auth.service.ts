@@ -7,6 +7,7 @@ import * as repo from './admin.repository';
 import * as lockout from './admin-login-lockout';
 import { buildScopeForUser, scopeIsUnassigned } from './admin-scope.service';
 import { recordAuditLog } from '../../services/audit.service';
+import { resolvePermissionsForRole } from './rbac.service';
 
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '1d';
 
@@ -53,17 +54,16 @@ export async function login(email: string, password: string, requestedRole = '')
     }
   }
 
-  let permissions: string[] = [];
+  // The nine dashboard roles resolve their grants from the role registry (Role documents keyed
+  // by systemKey). Only a role outside that registry falls back to its own stored list.
+  let legacyPermissions: string[] = [];
   const directoryUser = await repo.findDirectoryUserByEmail(normalizedEmail);
   if (directoryUser?.roleId) {
     const roleDoc = await repo.findRoleByIdRaw(String(directoryUser.roleId));
-    if (roleDoc?.permissions?.length) permissions = roleDoc.permissions;
+    if (roleDoc?.permissions?.length) legacyPermissions = roleDoc.permissions;
   }
-  if (!permissions.length && directoryUser?.permissions?.length) permissions = directoryUser.permissions;
-
-  const adminRoles = ['admin', 'super_admin', 'Admin', 'Super Admin', 'superadmin'];
-  if (adminRoles.includes(user.role)) permissions = ['*'];
-  if (permissions.length === 0 && (user.role === 'admin' || user.role === 'Admin')) permissions = ['*'];
+  if (!legacyPermissions.length && directoryUser?.permissions?.length) legacyPermissions = directoryUser.permissions;
+  const permissions = resolvePermissionsForRole(user.role, legacyPermissions);
 
   const assignedStores = user.assignedStores || [];
   const primaryStoreId = user.primaryStoreId || assignedStores[0] || '';

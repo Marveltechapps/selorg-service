@@ -8,7 +8,7 @@ function actor(req: Request): string { return req.user?.userId || req.user?.emai
 // ─── Finance Dashboard ────────────────────────────────────────────────────────
 
 export async function getFinanceSummary(req: Request, res: Response, next: NextFunction) {
-  try { res.json(ResponseFormatter.success(await svc.getFinanceSummary(entityId(req)))); } catch (err) { next(err); }
+  try { res.json(ResponseFormatter.success(await svc.getFinanceSummary(req.query as Record<string, string>))); } catch (err) { next(err); }
 }
 
 export async function getPaymentMethodSplit(req: Request, res: Response, next: NextFunction) {

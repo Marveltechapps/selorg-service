@@ -325,13 +325,24 @@ export interface IPickerShift extends Document {
   date?: Date;
   capacity: number;
   breakDuration: number;
+  /**
+   * SCHEDULED until `startAt`, ACTIVE until `endAt`, then COMPLETED. Only the
+   * backend lifecycle sweep moves a dated slot between these three; CANCELLED is
+   * set by admins / template sync.
+   */
   status: 'SCHEDULED' | 'ACTIVE' | 'COMPLETED' | 'CANCELLED';
+  /** Absolute start / end instants (hub-local `date` + `startTime` / `endTime`), kept by the lifecycle sweep. */
+  startAt?: Date | null;
+  endAt?: Date | null;
   orders?: number;
   basePay?: number;
   hasIncentive: boolean;
   isSurge: boolean;
   color?: string;
   locationType?: string;
+  /** Admin shift template this slot was generated from. */
+  templateId?: mongoose.Types.ObjectId;
+  workforceRole?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -351,17 +362,23 @@ const PickerShiftSchema = new Schema<IPickerShift>(
     capacity: { type: Number, default: 1 },
     breakDuration: { type: Number, default: 0 },
     status: { type: String, enum: ['SCHEDULED', 'ACTIVE', 'COMPLETED', 'CANCELLED'], default: 'SCHEDULED', index: true },
+    startAt: { type: Date, default: null },
+    endAt: { type: Date, default: null },
     orders: { type: Number },
     basePay: { type: Number },
     hasIncentive: { type: Boolean, default: true },
     isSurge: { type: Boolean, default: false },
     color: { type: String },
     locationType: { type: String },
+    templateId: { type: Schema.Types.ObjectId, index: true },
+    workforceRole: { type: String },
   },
   { timestamps: true, collection: 'picker_shifts' },
 );
 PickerShiftSchema.index({ warehouseKey: 1, siteId: 1, status: 1 });
+PickerShiftSchema.index({ templateId: 1, warehouseKey: 1, date: 1 });
 PickerShiftSchema.index({ status: 1, date: 1 });
+PickerShiftSchema.index({ status: 1, startAt: 1 });
 
 export const PickerShift = mongoose.models.PickerShift || mongoose.model<IPickerShift>('PickerShift', PickerShiftSchema);
 
@@ -419,6 +436,7 @@ export interface IPickerAttendance extends Document {
   ordersCompleted?: number;
   regularHours?: number;
   overtimeHours?: number;
+  checkoutType?: 'manual' | 'auto_shift_end' | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -440,10 +458,12 @@ const PickerAttendanceSchema = new Schema<IPickerAttendance>(
     ordersCompleted: { type: Number },
     regularHours: { type: Number },
     overtimeHours: { type: Number },
+    checkoutType: { type: String, enum: ['manual', 'auto_shift_end', null], default: null },
   },
   { timestamps: true, collection: 'picker_attendance' },
 );
 PickerAttendanceSchema.index({ userId: 1, punchIn: -1 });
+PickerAttendanceSchema.index({ punchOut: 1, punchIn: 1 });
 PickerAttendanceSchema.index({ warehouseKey: 1, punchIn: -1 });
 
 export const PickerAttendance = mongoose.models.PickerAttendance || mongoose.model<IPickerAttendance>('PickerAttendance', PickerAttendanceSchema);

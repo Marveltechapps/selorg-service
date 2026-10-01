@@ -3,13 +3,26 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import * as ordersService from './orders.service';
 import { statusCodeOf } from './order-pricing-guard';
+import mongoose from 'mongoose';
 import { Order } from './order.model';
+import { scopeKeys } from '../../middleware/scope.middleware';
+import { applyStoreScope } from '../admin/admin-orders.controller';
+import { assertDarkStoreAccess } from '../admin/staff-scope';
 import type { CreateOrderInput, RateOrderInput, VerifyOrderOtpInput, UpdateOrderStatusInput } from './order.validation';
 import {
   persistCustomerOrderIdempotency,
   readCustomerIdempotencyKey,
   replayCustomerOrderIdempotency,
 } from './order.idempotency';
+
+/** A dark-store-scoped admin may only touch orders that belong to one of their stores. */
+async function assertOrderInScope(req: Request, idOrNumber: string): Promise<void> {
+  if (scopeKeys(req, 'darkstore') === null) return;
+  const filter = mongoose.Types.ObjectId.isValid(idOrNumber) ? { _id: idOrNumber } : { orderNumber: idOrNumber };
+  const order = await Order.findOne(filter).select('storeId').lean();
+  if (!order) return;
+  await assertDarkStoreAccess(req, order.storeId);
+}
 
 function requireCustomerId(req: Request): string {
   if (!req.customer?._id) throw AppError.unauthorized();
@@ -197,6 +210,7 @@ export async function updateStatus(req: Request, res: Response, next: NextFuncti
       res.status(400).json(ResponseFormatter.error('status is required', 400));
       return;
     }
+    await assertOrderInScope(req, req.params.id!);
     const result = await ordersService.updateCustomerOrderStatus(req.params.id, newStatus, { actor, note, riderId });
     const statusErr = errorOf(result);
     if (statusErr) {
@@ -231,11 +245,12 @@ export async function adminList(req: Request, res: Response, next: NextFunction)
     const page = parseInt(String(req.query.page || ''), 10) || 1;
     const limit = Math.min(parseInt(String(req.query.limit || ''), 10) || 20, 200);
     const status = (req.query.status as string) || undefined;
-    const storeId = (req.query.storeId as string) || undefined;
     const riderId = (req.query.riderId as string) || undefined;
     const search = (req.query.search as string) || undefined;
     const date = (req.query.date as string) || undefined;
-    const result = await ordersService.adminListOrders(page, limit, { status, storeId, riderId, search, date });
+    const scope: Record<string, unknown> = {};
+    await applyStoreScope(req, scope);
+    const result = await ordersService.adminListOrders(page, limit, { status, storeFilter: scope.storeId, riderId, search, date });
     res.status(200).json(ResponseFormatter.success(result));
   } catch (err) {
     next(err);
@@ -244,6 +259,7 @@ export async function adminList(req: Request, res: Response, next: NextFunction)
 
 export async function adminGetDetail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    await assertOrderInScope(req, req.params.id!);
     const order = await ordersService.adminGetOrderById(req.params.id);
     if (!order) throw AppError.notFound('Order');
     res.status(200).json(ResponseFormatter.success(order));
@@ -256,6 +272,7 @@ export async function adminAddNote(req: Request, res: Response, next: NextFuncti
   try {
     const note = String(req.body?.note || '').trim();
     if (!note) throw AppError.badRequest('note is required');
+    await assertOrderInScope(req, req.params.id!);
     const logs = await ordersService.adminAddOrderNote(req.params.id, note, String(req.body?.visibility || 'Ops team'));
     if (!logs) throw AppError.notFound('Order');
     res.status(200).json(ResponseFormatter.success({ data: logs }));
@@ -266,6 +283,7 @@ export async function adminAddNote(req: Request, res: Response, next: NextFuncti
 
 export async function adminGetLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    await assertOrderInScope(req, req.params.id!);
     const logs = await ordersService.adminGetOrderLogs(req.params.id);
     if (!logs) throw AppError.notFound('Order');
     res.status(200).json(ResponseFormatter.success({ data: logs }));

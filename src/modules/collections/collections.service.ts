@@ -8,7 +8,7 @@ const PRODUCT_SELECT = {
   name: 1, images: 1, imageUrl: 1, thumbnailUrl: 1, cardImageUrl: 1,
   price: 1, originalPrice: 1, discount: 1, quantity: 1, size: 1, tag: 1,
   mrp: 1, taxPercent: 1, isSaleable: 1, stock: 1, stockQuantity: 1, fixedStock: 1,
-  maxOrderLimit: 1, hierarchyCode: 1, sku: 1, categoryId: 1, subcategoryId: 1,
+  maxOrderLimit: 1, hierarchyCode: 1, sku: 1, categoryId: 1, subcategoryId: 1, cleanFood: 1,
 };
 
 function applySort(products: any[], sortBy: string): any[] {

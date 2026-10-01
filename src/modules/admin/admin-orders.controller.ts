@@ -26,7 +26,7 @@ import { assertDarkStoreAccess } from './staff-scope';
  * in `stores` and `dark_stores` under different _ids, so the filter matches any identifier that
  * can denote one of the caller's stores.
  */
-async function applyStoreScope(req: Request, filter: Record<string, unknown>): Promise<void> {
+export async function applyStoreScope(req: Request, filter: Record<string, unknown>): Promise<void> {
   const keys = scopeKeys(req, 'darkstore');
 
   if (keys === null) {

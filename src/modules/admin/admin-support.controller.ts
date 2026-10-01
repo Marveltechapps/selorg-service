@@ -1,11 +1,65 @@
 import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
-import { SupportTicket, SupportTicketNote } from '../support/support-ticket.model';
+import {
+  SupportTicket,
+  SupportTicketNote,
+  type SupportTicketDocument,
+  type TicketStatus,
+} from '../support/support-ticket.model';
+import { getNextTicketNumber } from '../support/support.repository';
+import { Order } from '../orders/order.model';
+import { RefundRequest } from '../orders/refund-request.model';
+import { CustomerUser } from '../auth/auth.model';
 import { FaqItem } from '../faq/faq.model';
 import { AppError } from '../../utils/AppError';
 
+const TICKET_STATUSES: TicketStatus[] = ['open', 'in_progress', 'waiting_for_customer', 'resolved', 'closed'];
+const ESCALATION_TARGETS = ['darkstore', 'rider_ops', 'finance', 'admin'] as const;
+const ADMIN_NOTE_TYPES = new Set(['agent_reply', 'internal_note']);
+const REFUND_REASON_CODES = new Set([
+  'item_damaged', 'expired', 'late_delivery', 'wrong_item', 'customer_cancelled',
+  'item_not_available', 'quality_issue', 'partial_delivery', 'other',
+]);
+const NO_EMAIL = 'no-email@selorg.internal';
+
 function actor(req: Request) {
   return { id: req.user?.userId || 'system', name: req.user?.name || req.user?.email || 'Admin' };
+}
+
+/** Tickets are addressable by Mongo `_id` or by their human `ticketNumber` (e.g. TKT-00012). */
+function ticketFilter(idOrNumber: string): Record<string, unknown> {
+  return mongoose.Types.ObjectId.isValid(idOrNumber) && /^[a-f0-9]{24}$/i.test(idOrNumber)
+    ? { _id: new mongoose.Types.ObjectId(idOrNumber) }
+    : { ticketNumber: idOrNumber };
+}
+
+async function findTicketOr404(idOrNumber: string) {
+  const ticket = await SupportTicket.findOne(ticketFilter(idOrNumber)).lean();
+  if (!ticket) throw AppError.notFound('Ticket');
+  return ticket;
+}
+
+async function updateTicketOr404(idOrNumber: string, update: Record<string, unknown>) {
+  const ticket = await SupportTicket.findOneAndUpdate(ticketFilter(idOrNumber), update, { new: true, runValidators: true }).lean();
+  if (!ticket) throw AppError.notFound('Ticket');
+  return ticket;
+}
+
+async function logNote(req: Request, ticketId: unknown, type: 'status_change' | 'assignment' | 'internal_note', content: string) {
+  await SupportTicketNote.create({
+    ticketId,
+    authorId: actor(req).id,
+    authorName: actor(req).name,
+    type,
+    content,
+    isInternal: true,
+  });
+}
+
+async function findTicketOrder(ticket: Pick<SupportTicketDocument, 'orderId' | 'orderNumber'>) {
+  if (ticket.orderId) return Order.findById(ticket.orderId).lean();
+  if (ticket.orderNumber) return Order.findOne({ orderNumber: ticket.orderNumber }).lean();
+  return null;
 }
 
 // ─── Tickets ──────────────────────────────────────────────────────────────────
@@ -13,26 +67,45 @@ function actor(req: Request) {
 export async function listTickets(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const page = Math.max(1, parseInt(req.query.page as string) || 1);
-    const limit = Math.min(100, parseInt(req.query.limit as string) || 20);
+    const limit = Math.min(200, parseInt(req.query.limit as string) || 20);
     const skip = (page - 1) * limit;
 
     const filter: Record<string, unknown> = {};
-    if (req.query.status) filter.status = req.query.status;
+    const status = String(req.query.status || '');
+    if (status === 'escalated') {
+      filter.escalatedTo = { $nin: ['', null] };
+      filter.status = { $nin: ['resolved', 'closed'] };
+    } else if (status === 'active') {
+      filter.status = { $nin: ['resolved', 'closed'] };
+    } else if (status === 'done') {
+      filter.status = { $in: ['resolved', 'closed'] };
+    } else if (status) {
+      filter.status = status;
+    }
     if (req.query.category) filter.category = req.query.category;
     if (req.query.priority) filter.priority = req.query.priority;
     if (req.query.assignedTo) filter.assignedTo = req.query.assignedTo;
     if (req.query.channel) filter.channel = req.query.channel;
     if (req.query.q) {
       const re = new RegExp(String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      filter.$or = [{ subject: re }, { ticketNumber: re }, { customerName: re }, { customerEmail: re }];
+      filter.$or = [{ subject: re }, { ticketNumber: re }, { customerName: re }, { customerEmail: re }, { customerPhone: re }, { orderNumber: re }];
     }
 
-    const [data, total] = await Promise.all([
+    const [data, total, statusCounts, escalated] = await Promise.all([
       SupportTicket.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       SupportTicket.countDocuments(filter),
+      SupportTicket.aggregate<{ _id: string; n: number }>([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+      SupportTicket.countDocuments({ escalatedTo: { $nin: ['', null] }, status: { $nin: ['resolved', 'closed'] } }),
     ]);
 
-    res.json({ success: true, data, list: data, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } });
+    const counts: Record<string, number> = { total: 0, escalated };
+    for (const s of TICKET_STATUSES) counts[s] = 0;
+    for (const row of statusCounts) {
+      counts[row._id] = row.n;
+      counts.total += row.n;
+    }
+
+    res.json({ success: true, data, list: data, counts, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } });
   } catch (err) {
     next(err);
   }
@@ -40,10 +113,34 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
 
 export async function getTicketById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await SupportTicket.findById(req.params.id).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
-    const notes = await SupportTicketNote.find({ ticketId: ticket._id }).sort({ createdAt: 1 }).lean();
-    res.json({ success: true, data: { ...ticket, notes } });
+    const ticket = await findTicketOr404(req.params.id);
+    const [notes, order, refund] = await Promise.all([
+      SupportTicketNote.find({ ticketId: ticket._id }).sort({ createdAt: 1 }).lean(),
+      findTicketOrder(ticket),
+      ticket.linkedRefundId ? RefundRequest.findById(ticket.linkedRefundId).lean() : RefundRequest.findOne({ ticketId: ticket._id }).sort({ createdAt: -1 }).lean(),
+    ]);
+    res.json({
+      success: true,
+      data: {
+        ...ticket,
+        notes,
+        order: order
+          ? {
+              _id: order._id,
+              orderNumber: order.orderNumber,
+              status: order.status,
+              paymentStatus: order.paymentStatus,
+              paymentMethod: order.paymentMethod?.methodType,
+              totalBill: order.totalBill,
+              refundAmount: order.refundAmount,
+              createdAt: order.createdAt,
+            }
+          : null,
+        refund: refund
+          ? { _id: refund._id, amount: refund.amount, status: refund.status, refundMethod: refund.refundMethod, createdAt: refund.createdAt }
+          : null,
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -51,27 +148,62 @@ export async function getTicketById(req: Request, res: Response, next: NextFunct
 
 export async function createTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { subject, description, category, priority, channel, customerName, customerEmail, customerPhone, customerId, orderId, orderNumber, tags } = req.body as Record<string, string>;
-    if (!subject || !customerName || !customerEmail) throw AppError.badRequest('subject, customerName and customerEmail are required');
+    const body = req.body as Record<string, string | string[] | undefined>;
+    const subject = String(body.subject || '').trim();
+    if (!subject) throw AppError.badRequest('subject is required');
 
-    const count = await SupportTicket.countDocuments();
-    const ticketNumber = `TKT-${String(count + 1).padStart(6, '0')}`;
+    let customerName = String(body.customerName || '').trim();
+    let customerEmail = String(body.customerEmail || '').trim();
+    let customerPhone = String(body.customerPhone || '').trim();
+    let customerId = body.customerId ? String(body.customerId) : undefined;
+    let orderId: mongoose.Types.ObjectId | undefined;
+    const orderNumber = String(body.orderNumber || '').trim() || undefined;
+
+    if (orderNumber) {
+      const order = await Order.findOne({ orderNumber }).lean();
+      if (!order) throw AppError.badRequest(`Order ${orderNumber} not found`);
+      orderId = order._id as mongoose.Types.ObjectId;
+      customerId = customerId || String(order.userId);
+      customerName = customerName || order.customerName;
+      customerPhone = customerPhone || order.customerPhone;
+      if (!customerEmail) {
+        const user = await CustomerUser.findById(order.userId).select('email name phoneNumber').lean();
+        customerEmail = user?.email || '';
+        customerName = customerName || user?.name || '';
+        customerPhone = customerPhone || user?.phoneNumber || '';
+      }
+    }
+
+    if (!customerName && !customerPhone && !customerEmail) {
+      throw AppError.badRequest('Provide an order number, or the customer name, phone or email');
+    }
 
     const ticket = await SupportTicket.create({
-      ticketNumber,
+      ticketNumber: await getNextTicketNumber(),
       subject,
-      description: description || '',
-      category: category || 'order',
-      priority: priority || 'medium',
-      channel: channel || 'in_app',
-      customerName,
-      customerEmail,
-      customerPhone: customerPhone || '',
+      description: String(body.description || ''),
+      category: body.category || 'order',
+      priority: body.priority || 'medium',
+      channel: body.channel || 'phone',
+      customerName: customerName || customerPhone || customerEmail,
+      customerEmail: customerEmail || NO_EMAIL,
+      customerPhone,
       customerId,
-      orderId: orderId && mongoose.Types.ObjectId.isValid(orderId) ? orderId : undefined,
+      orderId,
       orderNumber,
-      tags: tags ? (Array.isArray(tags) ? tags : [tags]) : [],
+      tags: body.tags ? (Array.isArray(body.tags) ? body.tags : [body.tags]) : [],
     });
+
+    if (ticket.description) {
+      await SupportTicketNote.create({
+        ticketId: ticket._id,
+        authorId: actor(req).id,
+        authorName: actor(req).name,
+        type: 'internal_note',
+        content: ticket.description,
+        isInternal: true,
+      });
+    }
 
     res.status(201).json({ success: true, data: ticket });
   } catch (err) {
@@ -86,21 +218,14 @@ export async function updateTicket(req: Request, res: Response, next: NextFuncti
     for (const key of allowed) {
       if (req.body[key] !== undefined) update[key] = req.body[key];
     }
-    if (update.status === 'resolved') update.resolvedAt = new Date();
-
-    const ticket = await SupportTicket.findByIdAndUpdate(req.params.id, { $set: update }, { new: true }).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
-
-    if (update.status) {
-      await SupportTicketNote.create({
-        ticketId: ticket._id,
-        authorId: actor(req).id,
-        authorName: actor(req).name,
-        type: 'status_change',
-        content: `Status changed to ${update.status}`,
-        isInternal: true,
-      });
+    if (update.status !== undefined && !TICKET_STATUSES.includes(update.status as TicketStatus)) {
+      throw AppError.badRequest(`status must be one of: ${TICKET_STATUSES.join(', ')}`);
     }
+    if (update.status === 'resolved' || update.status === 'closed') update.resolvedAt = new Date();
+    if (update.status === 'open' || update.status === 'in_progress') update.resolvedAt = null;
+
+    const ticket = await updateTicketOr404(req.params.id, { $set: update });
+    if (update.status) await logNote(req, ticket._id, 'status_change', `Status changed to ${update.status}`);
 
     res.json({ success: true, data: ticket });
   } catch (err) {
@@ -111,23 +236,17 @@ export async function updateTicket(req: Request, res: Response, next: NextFuncti
 export async function assignTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { agent, agentName } = req.body as { agent?: string; agentName?: string };
-    if (!agent) throw AppError.badRequest('agent (userId) is required');
+    const me = actor(req);
+    const agentId = agent || me.id;
+    const name = agentName || (agent ? agent : me.name);
 
-    const ticket = await SupportTicket.findByIdAndUpdate(
-      req.params.id,
-      { $set: { assignedTo: agent, assignedToName: agentName || agent, assignedAt: new Date(), status: 'in_progress' } },
-      { new: true },
-    ).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
+    const current = await findTicketOr404(req.params.id);
+    const set: Record<string, unknown> = { assignedToName: name, assignedAt: new Date() };
+    if (mongoose.Types.ObjectId.isValid(agentId)) set.assignedTo = agentId;
+    if (current.status === 'open') set.status = 'in_progress';
 
-    await SupportTicketNote.create({
-      ticketId: ticket._id,
-      authorId: actor(req).id,
-      authorName: actor(req).name,
-      type: 'assignment',
-      content: `Assigned to ${agentName || agent}`,
-      isInternal: true,
-    });
+    const ticket = await updateTicketOr404(req.params.id, { $set: set });
+    await logNote(req, ticket._id, 'assignment', `Assigned to ${name}`);
 
     res.json({ success: true, data: ticket });
   } catch (err) {
@@ -137,25 +256,29 @@ export async function assignTicket(req: Request, res: Response, next: NextFuncti
 
 export async function addTicketNote(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await SupportTicket.findById(req.params.id).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
+    const ticket = await findTicketOr404(req.params.id);
 
     const { text, content: bodyContent, isInternal, type } = req.body as Record<string, string | boolean>;
     const noteContent = String(text ?? bodyContent ?? '').trim();
     if (!noteContent) throw AppError.badRequest('text is required');
 
+    const internal = isInternal === true || isInternal === 'true' || type === 'internal_note';
+    const noteType = ADMIN_NOTE_TYPES.has(String(type)) ? String(type) : internal ? 'internal_note' : 'agent_reply';
+
     const note = await SupportTicketNote.create({
       ticketId: ticket._id,
       authorId: actor(req).id,
       authorName: actor(req).name,
-      type: type || 'agent_reply',
+      type: noteType,
       content: noteContent,
-      isInternal: isInternal === true || isInternal === 'true',
+      isInternal: internal,
     });
 
-    // Update ticket status if it was waiting and agent replied
-    if (!isInternal && ticket.status === 'waiting_for_customer') {
-      await SupportTicket.updateOne({ _id: ticket._id }, { $set: { status: 'in_progress' } });
+    if (!internal) {
+      const set: Record<string, unknown> = {};
+      if (ticket.status === 'open' || ticket.status === 'waiting_for_customer') set.status = 'in_progress';
+      if (ticket.responseTime == null) set.responseTime = Math.round((Date.now() - new Date(ticket.createdAt).getTime()) / 60000);
+      if (Object.keys(set).length) await SupportTicket.updateOne({ _id: ticket._id }, { $set: set });
     }
 
     res.status(201).json({ success: true, data: { ...note.toObject(), ticketId: ticket._id } });
@@ -167,22 +290,10 @@ export async function addTicketNote(req: Request, res: Response, next: NextFunct
 export async function closeTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { resolutionNote } = req.body as { resolutionNote?: string };
-    const ticket = await SupportTicket.findByIdAndUpdate(
-      req.params.id,
-      { $set: { status: 'closed', resolvedAt: new Date(), resolutionNote: resolutionNote || '' } },
-      { new: true },
-    ).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
-
-    await SupportTicketNote.create({
-      ticketId: ticket._id,
-      authorId: actor(req).id,
-      authorName: actor(req).name,
-      type: 'status_change',
-      content: resolutionNote ? `Closed: ${resolutionNote}` : 'Ticket closed',
-      isInternal: true,
+    const ticket = await updateTicketOr404(req.params.id, {
+      $set: { status: 'closed', resolvedAt: new Date(), resolutionNote: resolutionNote || '' },
     });
-
+    await logNote(req, ticket._id, 'status_change', resolutionNote ? `Closed: ${resolutionNote}` : 'Ticket closed');
     res.json({ success: true, data: ticket });
   } catch (err) {
     next(err);
@@ -192,21 +303,16 @@ export async function closeTicket(req: Request, res: Response, next: NextFunctio
 export async function escalateTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { escalateTo, reason } = req.body as { escalateTo?: string; reason?: string };
-    const ticket = await SupportTicket.findByIdAndUpdate(
-      req.params.id,
-      { $set: { escalatedTo: escalateTo || 'admin', escalationType: reason || '', priority: 'urgent' } },
-      { new: true },
-    ).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
+    const target = (ESCALATION_TARGETS as readonly string[]).includes(String(escalateTo)) ? String(escalateTo) : 'admin';
+    const current = await findTicketOr404(req.params.id);
 
-    await SupportTicketNote.create({
-      ticketId: ticket._id,
-      authorId: actor(req).id,
-      authorName: actor(req).name,
-      type: 'status_change',
-      content: `Escalated to ${escalateTo || 'admin'}${reason ? ': ' + reason : ''}`,
-      isInternal: true,
-    });
+    const set: Record<string, unknown> = { escalatedTo: target, escalationType: reason || '', priority: 'urgent' };
+    if (current.status === 'resolved' || current.status === 'closed' || current.status === 'open') {
+      set.status = 'in_progress';
+      set.resolvedAt = null;
+    }
+    const ticket = await updateTicketOr404(req.params.id, { $set: set });
+    await logNote(req, ticket._id, 'status_change', `Escalated to ${target}${reason ? ': ' + reason : ''}`);
 
     res.json({ success: true, data: ticket });
   } catch (err) {
@@ -214,21 +320,52 @@ export async function escalateTicket(req: Request, res: Response, next: NextFunc
   }
 }
 
+/**
+ * Raises a pending refund request for the ticket's order. It lands in the Returns & Refunds
+ * queue, where finance approves and initiates the actual payout.
+ */
 export async function refundTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await SupportTicket.findById(req.params.id).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
+    const ticket = await findTicketOr404(req.params.id);
+    const order = await findTicketOrder(ticket);
+    if (!order) throw AppError.badRequest('This ticket is not linked to an order, so a refund cannot be raised');
+    if (order.paymentStatus !== 'paid') throw AppError.badRequest(`Order ${order.orderNumber} is not paid (payment status: ${order.paymentStatus})`);
 
-    await SupportTicketNote.create({
+    const existing = await RefundRequest.findOne({ orderId: String(order._id), status: { $in: ['pending', 'approved', 'processed', 'escalated'] } }).lean();
+    if (existing) throw AppError.conflict(`A refund (${existing.status}) already exists for order ${order.orderNumber}`);
+
+    const maxRefundable = Math.max(0, (order.totalBill || 0) - (order.refundAmount || 0));
+    const amount = req.body.amount != null ? Number(req.body.amount) : maxRefundable;
+    if (!Number.isFinite(amount) || amount <= 0) throw AppError.badRequest('amount must be greater than 0');
+    if (amount > maxRefundable) throw AppError.badRequest(`amount cannot exceed ₹${maxRefundable}`);
+
+    const reasonCode = REFUND_REASON_CODES.has(String(req.body.reasonCode)) ? String(req.body.reasonCode) : 'other';
+    const refundMethod = ['original_payment', 'wallet'].includes(String(req.body.refundMethod)) ? String(req.body.refundMethod) : 'original_payment';
+    const reasonText = String(req.body.reason || ticket.subject || 'Raised from support ticket');
+    const me = actor(req);
+
+    const refund = await RefundRequest.create({
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      customerId: String(order.userId),
+      customerName: ticket.customerName || order.customerName || 'Customer',
+      customerEmail: ticket.customerEmail || NO_EMAIL,
+      customerPhone: ticket.customerPhone || order.customerPhone || '',
+      reasonCode,
+      reasonText,
+      amount,
+      currency: 'INR',
+      status: 'pending',
+      channel: 'customer_support',
+      refundMethod,
       ticketId: ticket._id,
-      authorId: actor(req).id,
-      authorName: actor(req).name,
-      type: 'internal_note',
-      content: `Refund initiated${req.body.amount ? ' for ₹' + req.body.amount : ''}`,
-      isInternal: true,
+      timeline: [{ status: 'pending', actor: me.name, note: `Raised from ticket ${ticket.ticketNumber}` }],
     });
 
-    res.json({ success: true, data: ticket, message: 'Refund initiated' });
+    await SupportTicket.updateOne({ _id: ticket._id }, { $set: { linkedRefundId: refund._id } });
+    await logNote(req, ticket._id, 'internal_note', `Refund of ₹${amount} raised for order ${order.orderNumber} — pending approval in Returns & Refunds`);
+
+    res.status(201).json({ success: true, data: refund, message: 'Refund request created' });
   } catch (err) {
     next(err);
   }
@@ -236,18 +373,8 @@ export async function refundTicket(req: Request, res: Response, next: NextFuncti
 
 export async function redeliveryTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await SupportTicket.findById(req.params.id).lean();
-    if (!ticket) throw AppError.notFound('Ticket not found');
-
-    await SupportTicketNote.create({
-      ticketId: ticket._id,
-      authorId: actor(req).id,
-      authorName: actor(req).name,
-      type: 'internal_note',
-      content: 'Redelivery scheduled',
-      isInternal: true,
-    });
-
+    const ticket = await findTicketOr404(req.params.id);
+    await logNote(req, ticket._id, 'internal_note', 'Redelivery scheduled');
     res.json({ success: true, data: ticket, message: 'Redelivery scheduled' });
   } catch (err) {
     next(err);
@@ -363,7 +490,7 @@ export async function createFaq(req: Request, res: Response, next: NextFunction)
 export async function updateFaq(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const faq = await FaqItem.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true }).lean();
-    if (!faq) throw AppError.notFound('FAQ not found');
+    if (!faq) throw AppError.notFound('FAQ');
     res.json({ success: true, data: faq });
   } catch (err) {
     next(err);

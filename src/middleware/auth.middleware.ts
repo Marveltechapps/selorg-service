@@ -7,6 +7,7 @@ import { logger } from '../utils/logger';
 import { ResponseFormatter } from '../utils/response';
 import { CustomerUser } from '../modules/auth/auth.model';
 import { parseScopeClaim } from '../modules/admin/admin-scope.service';
+import { resolvePermissionsForRole } from '../modules/admin/rbac.service';
 import type { AdminAuthUser, AdminScope } from '../types/express';
 
 /** Throws on startup if JWT_SECRET is missing or too weak. Call once during bootstrap. */
@@ -64,11 +65,14 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
       decoded = jwt.verify(token, getAdminJwtSecret()) as jwt.JwtPayload;
     } catch (jwtError) {
       logger.warn('JWT verification failed', { error: (jwtError as Error).message, requestId: req.id, path: req.path });
-      const message =
-        (jwtError as Error).name === 'TokenExpiredError'
-          ? 'Token has expired. Please refresh your token.'
-          : 'Invalid or malformed token. Please provide a valid token.';
-      sendAuthError(res, req, 403, 'AUTH_TOKEN_INVALID', message);
+      const expired = (jwtError as Error).name === 'TokenExpiredError';
+      sendAuthError(
+        res,
+        req,
+        401,
+        expired ? 'AUTH_TOKEN_EXPIRED' : 'AUTH_TOKEN_INVALID',
+        expired ? 'Your session has expired. Please sign in again.' : 'Invalid or malformed token. Please sign in again.',
+      );
       return;
     }
 
@@ -79,7 +83,7 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
     }
 
     if (tokenBlocklist.has(token)) {
-      sendAuthError(res, req, 403, 'AUTH_TOKEN_REVOKED', 'Token has been revoked. Please log in again.');
+      sendAuthError(res, req, 401, 'AUTH_TOKEN_REVOKED', 'Token has been revoked. Please log in again.');
       return;
     }
 
@@ -126,10 +130,11 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
     const warehouseKey = scope.primary?.type === 'warehouse' ? scope.primary.key : undefined;
     const hubKey = scope.primary?.key;
 
-    let permissions: string[] = Array.isArray(decoded.permissions) ? [...decoded.permissions] : [];
-    if (permissions.length === 0) {
-      permissions = getDefaultPermissionsForRole(decoded.role || decoded.roleId);
+    let tokenPermissions: string[] = Array.isArray(decoded.permissions) ? [...decoded.permissions] : [];
+    if (tokenPermissions.length === 0) {
+      tokenPermissions = getDefaultPermissionsForRole(decoded.role || decoded.roleId);
     }
+    const permissions = resolvePermissionsForRole(decoded.role, tokenPermissions);
 
     const user: AdminAuthUser = {
       userId: decoded.userId || decoded.id || '',
@@ -152,11 +157,18 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
   }
 }
 
-/** Must run after authenticateAdmin. `requireRole('admin', 'super_admin')`. */
+/**
+ * Must run after authenticateAdmin. `requireRole('admin', 'super_admin')`. A request the central
+ * RBAC guard has already authorized passes: role lists here predate the permission registry.
+ */
 export function requireRole(...allowedRoles: string[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
     if (!req.user) {
       sendAuthError(res, req, 401, 'AUTH_REQUIRED', 'Authentication required');
+      return;
+    }
+    if (req.rbac?.authorized) {
+      next();
       return;
     }
     const userRole = req.user.role || req.user.roleId;
@@ -175,6 +187,10 @@ export function requirePermission(...requiredPermissions: string[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
     if (!req.user) {
       sendAuthError(res, req, 401, 'AUTH_REQUIRED', 'Authentication required');
+      return;
+    }
+    if (req.rbac?.authorized) {
+      next();
       return;
     }
     const hasPermission = userHasAllPermissions(req.user.permissions || [], requiredPermissions);

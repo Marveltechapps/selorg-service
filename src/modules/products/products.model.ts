@@ -59,6 +59,8 @@ export interface IProduct extends Document {
   stackable: boolean;
   hazardous: boolean;
   poisonous: boolean;
+  /** Customer-facing clean-food claims; a badge renders only when its flag is true. */
+  cleanFood: { pesticideFree: boolean; fertilizerFree: boolean; chemicalFree: boolean; nonGmo: boolean };
   skuRotation: string;
   rotateBy: string;
   thresholdAlertRequired: boolean;
@@ -181,6 +183,13 @@ const productSchema = new Schema<IProduct>(
     stackable: { type: Boolean, default: false },
     hazardous: { type: Boolean, default: false },
     poisonous: { type: Boolean, default: false },
+    cleanFood: {
+      type: new Schema(
+        { pesticideFree: { type: Boolean, default: false }, fertilizerFree: { type: Boolean, default: false }, chemicalFree: { type: Boolean, default: false }, nonGmo: { type: Boolean, default: false } },
+        { _id: false },
+      ),
+      default: () => ({ pesticideFree: false, fertilizerFree: false, chemicalFree: false, nonGmo: false }),
+    },
     skuRotation: { type: String, default: '' },
     rotateBy: { type: String, default: '' },
     thresholdAlertRequired: { type: Boolean, default: false },

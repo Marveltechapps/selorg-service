@@ -7,8 +7,11 @@ import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
 import {
   timeRangeDisplay, rupees, hubDateKey, hubDayStart, hubDayEnd, parseHubDate, haversineKm, hasCoords,
+  dateDisplay, formatHhMm, relativeDateTimeDisplay, HUB_TIMEZONE,
 } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
+import { emitToPicker } from '../../services/realtime.service';
+import { logger } from '../../utils/logger';
 
 /**
  * Shift booking and online presence (APIs 18–23).
@@ -21,8 +24,23 @@ import { getCashInHand } from './picker.cash.service';
 
 /** Minutes before a shift starts after which a booking can no longer be released. */
 const CANCELLATION_CUTOFF_MINUTES = parseInt(process.env.PICKER_SHIFT_CANCEL_CUTOFF_MINUTES || '60', 10);
+/** How early a booked picker may start before the scheduled start (0 = exactly at start). */
+const START_EARLY_MINUTES = parseInt(process.env.PICKER_SHIFT_START_EARLY_MINUTES || '0', 10);
+/** Days ahead (including today) returned when the app asks for upcoming slots. */
+const UPCOMING_DAYS = parseInt(process.env.PICKER_SHIFT_HORIZON_DAYS || '7', 10);
 
 export type ApiShiftStatus = 'open' | 'full' | 'closed' | 'started' | 'completed';
+export type ShiftBookingState = 'available' | 'full' | 'booked' | 'started' | 'completed' | 'expired' | 'closed';
+
+/**
+ * The caller's own booking, from server time:
+ * BOOKED (start not reached) → ACTIVE (start reached, awaiting check-in)
+ * → STARTED (checked in) → COMPLETED. EXPIRED = ended without a check-in.
+ */
+export type PickerShiftStatus = 'BOOKED' | 'ACTIVE' | 'STARTED' | 'COMPLETED' | 'EXPIRED';
+
+/** Socket event sent to `rider:{pickerId}` whenever a booking's status may have changed. */
+export const SHIFT_STATUS_EVENT = 'shift:status';
 
 export interface ShiftSlotDto {
   id: string;
@@ -44,6 +62,32 @@ export interface ShiftSlotDto {
   status: ApiShiftStatus;
   hubId: string | null;
   hubName: string | null;
+  dateDisplay: string;
+  endDisplay: string | null;
+  startAt: string | null;
+  endAt: string | null;
+  durationMinutes: number | null;
+  isOvernight: boolean;
+  breakMinutes: number;
+  workforceRole: 'picker' | 'rider' | null;
+  bookingState: ShiftBookingState;
+  /** Status of the caller's booking on this slot; null when not booked. */
+  shiftStatus: PickerShiftStatus | null;
+  myStatus: 'ASSIGNED' | 'STARTED' | 'COMPLETED' | null;
+  myStartedAt: string | null;
+  myStartedAtDisplay: string | null;
+  startOpensAt: string | null;
+  startOpensDisplay: string | null;
+  canBook: boolean;
+  canStart: boolean;
+  serverNow: string;
+  timezone: string;
+}
+
+/** The caller's own claim on a slot, as far as the slot card needs it. */
+interface MyAssignment {
+  status: 'ASSIGNED' | 'STARTED' | 'COMPLETED';
+  startedAt?: Date | null;
 }
 
 /** `"₹120/hr + incentives"` / `"₹120/hr + surge"` — the `SlotCard` pay line. */
@@ -79,17 +123,211 @@ function shiftStartAt(shift: { date?: Date | null; startTime?: string | null }):
   return new Date(base.getTime() + minutes * 60000);
 }
 
+/** Absolute start / end instants; an end at or before the start rolls into the next day. */
+function shiftWindow(shift: { date?: Date | null; startTime?: string | null; endTime?: string | null }) {
+  const startAt = shiftStartAt(shift);
+  const startMin = minutesOfDay(shift.startTime);
+  const endMin = minutesOfDay(shift.endTime);
+  if (!startAt || startMin == null || endMin == null) {
+    return { startAt, endAt: null as Date | null, durationMinutes: null as number | null, isOvernight: false };
+  }
+  const isOvernight = endMin <= startMin;
+  const durationMinutes = isOvernight ? endMin + 1440 - startMin : endMin - startMin;
+  return { startAt, endAt: new Date(startAt.getTime() + durationMinutes * 60000), durationMinutes, isOvernight };
+}
+
+type ShiftTimes = { date?: Date | null; startTime?: string | null; endTime?: string | null; name?: string };
+
+/**
+ * Plain fields of a slot. Populated / hydrated Mongoose documents keep their
+ * fields behind getters, so spreading one yields no `startTime` / `endTime` and
+ * the start window silently disappears.
+ */
+function plainShift<T>(shift: T): T {
+  const doc = shift as unknown as { toObject?: () => T };
+  return typeof doc?.toObject === 'function' ? doc.toObject() : shift;
+}
+
+/** When Start My Shift unlocks (start less the early allowance) and when the shift ends. */
+export function shiftStartWindow(input: ShiftTimes, now: Date = new Date()) {
+  const shift = plainShift(input);
+  const { startAt, endAt } = shiftWindow({ ...shift, date: shift.date ? new Date(shift.date) : hubDayStart(now) });
+  const opensAt = startAt ? new Date(startAt.getTime() - START_EARLY_MINUTES * 60000) : null;
+  return { startAt, endAt, opensAt };
+}
+
+/** Rejects starting a shift before its start time (less the early allowance) or after it has ended. */
+export function assertShiftStartWindow(input: ShiftTimes | null | undefined, now: Date = new Date()): void {
+  if (!input) return;
+  const shift = plainShift(input);
+  const { endAt, opensAt } = shiftStartWindow(shift, now);
+  if (!opensAt) {
+    throw AppError.conflict('This shift has no valid start time. Please contact your hub manager.', 'SHIFT_TIME_INVALID');
+  }
+  if (now < opensAt) {
+    throw new AppError(
+      `${shift.name || 'This shift'} starts at ${formatHhMm(shift.startTime)}. You can start it from ${relativeDateTimeDisplay(opensAt, now)}.`,
+      409,
+      'SHIFT_NOT_STARTED_YET',
+      { startOpensAt: opensAt.toISOString() },
+    );
+  }
+  if (endAt && now >= endAt) {
+    throw AppError.conflict('This shift has already ended.', 'SHIFT_ENDED');
+  }
+}
+
+function bookingStateOf(
+  shift: any,
+  mine: MyAssignment | null,
+  bookedCount: number,
+  capacity: number,
+  window: { startAt: Date | null; endAt: Date | null },
+  nowMs: number,
+): ShiftBookingState {
+  if (mine?.status === 'STARTED') return 'started';
+  if (mine?.status === 'COMPLETED') return 'completed';
+  if (mine?.status === 'ASSIGNED') return window.endAt && nowMs >= window.endAt.getTime() ? 'expired' : 'booked';
+  const status = String(shift.status).toUpperCase();
+  if (status === 'CANCELLED' || status === 'COMPLETED') return 'closed';
+  if (window.startAt && nowMs >= window.startAt.getTime()) return 'closed';
+  return bookedCount >= capacity ? 'full' : 'available';
+}
+
+/**
+ * Booking status from the stored assignment and the slot's absolute window.
+ * Without a computable start instant a booking can never be considered ACTIVE.
+ */
+export function bookingShiftStatus(
+  mine: { status?: string | null } | null | undefined,
+  window: { startAt: Date | null; endAt: Date | null },
+  nowMs: number,
+): PickerShiftStatus | null {
+  const status = String(mine?.status || '').toUpperCase();
+  if (status === 'STARTED') return 'STARTED';
+  if (status === 'COMPLETED') return 'COMPLETED';
+  if (status !== 'ASSIGNED') return null;
+  if (window.endAt && nowMs >= window.endAt.getTime()) return 'EXPIRED';
+  if (window.startAt && nowMs >= window.startAt.getTime()) return 'ACTIVE';
+  return 'BOOKED';
+}
+
+/** `bookingShiftStatus` for a populated assignment (`assignment.shiftId` is the slot). */
+export function shiftStatusFor(assignment: any, now: Date = new Date()): PickerShiftStatus | null {
+  const shift = assignment?.shiftId;
+  if (!assignment || !shift || typeof shift !== 'object') return null;
+  const { startAt, endAt } = shiftStartWindow(shift, now);
+  return bookingShiftStatus(assignment, { startAt, endAt }, now.getTime());
+}
+
+type SlotLifecycle = 'SCHEDULED' | 'ACTIVE' | 'COMPLETED';
+
+/**
+ * Where a dated slot should be at `now`. Undated (legacy recurring) slots and
+ * cancelled ones are not time-driven and return null.
+ */
+export function slotLifecycleStatus(input: any, now: Date = new Date()): { status: SlotLifecycle; startAt: Date; endAt: Date } | null {
+  const shift = plainShift(input);
+  if (!shift?.date || String(shift.status).toUpperCase() === 'CANCELLED') return null;
+  const { startAt, endAt } = shiftWindow({ ...shift, date: new Date(shift.date) });
+  if (!startAt || !endAt) return null;
+  const nowMs = now.getTime();
+  const status: SlotLifecycle = nowMs >= endAt.getTime() ? 'COMPLETED' : nowMs >= startAt.getTime() ? 'ACTIVE' : 'SCHEDULED';
+  return { status, startAt, endAt };
+}
+
+function sameInstant(a: unknown, b: Date): boolean {
+  return a instanceof Date || typeof a === 'string' ? new Date(a as any).getTime() === b.getTime() : false;
+}
+
+/**
+ * Moves each slot to the lifecycle status its window implies at `now` and keeps
+ * `startAt` / `endAt` in step with `date` + times. Every write is conditional on
+ * the status that was read, so concurrent sweeps / reads / admin cancels never
+ * clobber each other and a repeated call is a no-op. Mutates the given rows so
+ * the caller's response matches what was persisted.
+ */
+export async function reconcileShiftLifecycle(shifts: any[], now: Date = new Date()): Promise<number> {
+  const ops: any[] = [];
+  const changed: any[] = [];
+  for (const shift of shifts) {
+    const target = slotLifecycleStatus(shift, now);
+    if (!target) continue;
+    const current = String(shift.status).toUpperCase();
+    const timesStale = !sameInstant(shift.startAt, target.startAt) || !sameInstant(shift.endAt, target.endAt);
+    if (current === target.status && !timesStale) continue;
+    ops.push({
+      updateOne: {
+        filter: { _id: shift._id, status: shift.status },
+        update: { $set: { status: target.status, startAt: target.startAt, endAt: target.endAt } },
+      },
+    });
+    if (current !== target.status) changed.push(shift);
+    shift.status = target.status;
+    shift.startAt = target.startAt;
+    shift.endAt = target.endAt;
+  }
+  if (ops.length === 0) return 0;
+  await PickerShift.bulkWrite(ops, { ordered: false });
+  if (changed.length > 0) await notifyBookedPickers(changed);
+  return changed.length;
+}
+
+/** Tells every picker holding one of these slots to re-read their shift state. */
+async function notifyBookedPickers(shifts: any[]): Promise<void> {
+  const byId = new Map(shifts.map((s) => [String(s._id), s]));
+  const holders = (await PickerShiftAssignment.find({
+    shiftId: { $in: shifts.map((s) => s._id) },
+    status: { $in: ['ASSIGNED', 'STARTED'] },
+  }).select('userId shiftId').lean()) as Array<{ userId: mongoose.Types.ObjectId; shiftId: mongoose.Types.ObjectId }>;
+  for (const h of holders) {
+    const slot = byId.get(String(h.shiftId));
+    emitToPicker(String(h.userId), SHIFT_STATUS_EVENT, { shiftId: String(h.shiftId), slotStatus: slot?.status ?? null });
+  }
+}
+
+/**
+ * Periodic sweep: every dated slot that is due to change (running, ended, or
+ * an ACTIVE row whose times were edited back into the future).
+ */
+export async function syncShiftLifecycle(now: Date = new Date()): Promise<number> {
+  const yesterday = new Date(hubDayStart(now).getTime() - 86400000);
+  const candidates = (await PickerShift.find({
+    date: { $ne: null },
+    $or: [
+      { status: 'ACTIVE' },
+      { status: 'SCHEDULED', date: { $lte: hubDayEnd(now) } },
+      { status: 'SCHEDULED', startAt: null },
+      { status: 'COMPLETED', date: { $gte: yesterday } },
+    ],
+  })
+    .select('_id date startTime endTime status startAt endAt')
+    .lean()) as any[];
+  return reconcileShiftLifecycle(candidates, now);
+}
+
 function toShiftSlotDto(
   shift: any,
   bookedCount: number,
-  booked: boolean,
+  mine: MyAssignment | null,
   hubName: string | null,
+  now: Date = new Date(),
 ): ShiftSlotDto {
   const capacity = shift.capacity ?? 1;
+  const booked = Boolean(mine);
+  const day = shift.date ? new Date(shift.date) : hubDayStart(now);
+  const window = shiftWindow({ ...shift, date: day });
+  const nowMs = now.getTime();
+  const bookingState = bookingStateOf(shift, mine, bookedCount, capacity, window, nowMs);
+  const startOpensAt = window.startAt ? new Date(window.startAt.getTime() - START_EARLY_MINUTES * 60000) : null;
+  const canStart = bookingState === 'booked'
+    && Boolean(startOpensAt) && nowMs >= (startOpensAt as Date).getTime()
+    && (!window.endAt || nowMs < window.endAt.getTime());
+  const endLabel = formatHhMm(shift.endTime);
   return {
     id: String(shift._id),
     label: shift.name,
-    date: hubDateKey(shift.date ? new Date(shift.date) : new Date()),
+    date: hubDateKey(day),
     startTime: shift.startTime || '',
     endTime: shift.endTime || '',
     timeDisplay: timeRangeDisplay(shift.startTime, shift.endTime, shift.time),
@@ -105,6 +343,25 @@ function toShiftSlotDto(
     status: toApiShiftStatus(shift.status, bookedCount, capacity),
     hubId: shift.warehouseKey || null,
     hubName,
+    dateDisplay: dateDisplay(day),
+    endDisplay: endLabel ? (window.isOvernight ? `${endLabel} (next day)` : endLabel) : null,
+    startAt: window.startAt ? window.startAt.toISOString() : null,
+    endAt: window.endAt ? window.endAt.toISOString() : null,
+    durationMinutes: window.durationMinutes,
+    isOvernight: window.isOvernight,
+    breakMinutes: shift.breakDuration ?? 0,
+    workforceRole: shift.workforceRole === 'rider' ? 'rider' : 'picker',
+    bookingState,
+    shiftStatus: bookingShiftStatus(mine, window, nowMs),
+    myStatus: mine?.status ?? null,
+    myStartedAt: mine?.startedAt ? new Date(mine.startedAt).toISOString() : null,
+    myStartedAtDisplay: mine?.startedAt ? relativeDateTimeDisplay(new Date(mine.startedAt), now) : null,
+    startOpensAt: startOpensAt ? startOpensAt.toISOString() : null,
+    startOpensDisplay: startOpensAt ? relativeDateTimeDisplay(startOpensAt, now) : null,
+    canBook: bookingState === 'available',
+    canStart,
+    serverNow: now.toISOString(),
+    timezone: HUB_TIMEZONE,
   };
 }
 
@@ -136,9 +393,9 @@ async function buildSlot(shift: any, pickerId: string): Promise<ShiftSlotDto> {
       userId: new mongoose.Types.ObjectId(pickerId),
       shiftId: shift._id,
       status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED'] },
-    }).select('_id').lean(),
+    }).select('status startedAt').lean() as Promise<MyAssignment | null>,
   ]);
-  return toShiftSlotDto(shift, counts.get(String(shift._id)) || 0, Boolean(mine), names.get(shift.warehouseKey) || null);
+  return toShiftSlotDto(shift, counts.get(String(shift._id)) || 0, mine, names.get(shift.warehouseKey) || null);
 }
 
 // ─── List available shifts (API 18) ───────────────────────────────────────────
@@ -157,17 +414,31 @@ export async function listAvailableShifts(
   const user = (await PickerUser.findById(pickerId).select('currentLocationId').lean()) as any;
   const warehouseKey = params.warehouseKey || user?.currentLocationId;
 
-  const query: Record<string, unknown> = { status: { $in: ['SCHEDULED', 'ACTIVE'] } };
+  // COMPLETED rows stay in the query: a slot that ended is still the picker's own
+  // started / completed / expired card. Unbooked ended slots are filtered below.
+  const query: Record<string, unknown> = { status: { $in: ['SCHEDULED', 'ACTIVE', 'COMPLETED'] } };
   if (warehouseKey) query.warehouseKey = warehouseKey;
 
-  const from = parseHubDate(params.dateFrom) || parseHubDate(params.date) || hubDayStart();
+  // With no explicit day the app is asking for its upcoming list. Yesterday is
+  // included so an overnight shift that is still running stays visible.
+  const explicit = Boolean(params.date || params.dateFrom || params.dateTo);
+  const today = hubDayStart();
+  const from = parseHubDate(params.dateFrom) || parseHubDate(params.date)
+    || (explicit ? today : new Date(today.getTime() - 86400000));
   const to = params.dateTo
     ? hubDayEnd(parseHubDate(params.dateTo) as Date)
-    : hubDayEnd(parseHubDate(params.date) || from);
+    : explicit
+      ? hubDayEnd(parseHubDate(params.date) || from)
+      : hubDayEnd(new Date(today.getTime() + (UPCOMING_DAYS - 1) * 86400000));
   query.$or = [{ date: { $gte: from, $lte: to } }, { date: null }, { date: { $exists: false } }];
 
-  const shifts = (await PickerShift.find(query).sort({ startTime: 1 }).lean()) as any[];
+  const shifts = (await PickerShift.find(query).sort({ date: 1, startTime: 1 }).lean()) as any[];
   if (shifts.length === 0) return [];
+
+  const now = new Date();
+  await reconcileShiftLifecycle(shifts, now).catch((err) => {
+    logger.error('[pickerShiftLifecycle] reconcile on read failed', { error: (err as Error)?.message });
+  });
 
   const [counts, names, myAssignments] = await Promise.all([
     countBookings(shifts.map((s) => s._id)),
@@ -177,14 +448,17 @@ export async function listAvailableShifts(
       shiftId: { $in: shifts.map((s) => s._id) },
       status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED'] },
     })
-      .select('shiftId')
-      .lean() as Promise<Array<{ shiftId: mongoose.Types.ObjectId }>>,
+      .select('shiftId status startedAt')
+      .lean() as Promise<Array<MyAssignment & { shiftId: mongoose.Types.ObjectId }>>,
   ]);
 
-  const mine = new Set(myAssignments.map((a) => String(a.shiftId)));
-  return shifts.map((shift) =>
-    toShiftSlotDto(shift, counts.get(String(shift._id)) || 0, mine.has(String(shift._id)), names.get(shift.warehouseKey) || null),
-  );
+  const mine = new Map(myAssignments.map((a) => [String(a.shiftId), a]));
+  return shifts
+    .map((shift) =>
+      toShiftSlotDto(shift, counts.get(String(shift._id)) || 0, mine.get(String(shift._id)) || null, names.get(shift.warehouseKey) || null, now),
+    )
+    // Slots that have already ended only matter to the picker who worked them.
+    .filter((slot) => slot.booked || !slot.endAt || Date.parse(slot.endAt) > now.getTime());
 }
 
 export async function getMyShifts(pickerId: string) {
@@ -258,7 +532,9 @@ export async function selectShift(pickerId: string, shiftId: string): Promise<{ 
     throw AppError.conflict('This slot just filled up.', 'SHIFT_FULL');
   }
 
-  return { assignmentId: String(assignment._id), shift: await buildSlot(shift.toObject(), pickerId) };
+  const slot = await buildSlot(shift.toObject(), pickerId);
+  emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: slot.id, shiftStatus: slot.shiftStatus });
+  return { assignmentId: String(assignment._id), shift: slot };
 }
 
 /** Refuses a booking whose hours overlap one the rider already holds that day. */
@@ -321,9 +597,15 @@ export async function deselectShift(
     );
   }
 
-  assignment.status = 'CANCELLED';
-  assignment.cancelledAt = new Date();
-  await assignment.save();
+  const cancelled = await PickerShiftAssignment.findOneAndUpdate(
+    { _id: assignment._id, status: 'ASSIGNED' },
+    { $set: { status: 'CANCELLED', cancelledAt: new Date() } },
+    { new: true },
+  );
+  if (!cancelled) {
+    throw AppError.conflict('This shift has already started and cannot be released.', 'SHIFT_ALREADY_STARTED');
+  }
+  emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId, shiftStatus: null });
 
   if (reason) {
     // Kept on the action log rather than the assignment: the ops audit trail is
@@ -395,12 +677,31 @@ export async function startShift(
   }
 
   const shift = assignment.shiftId as any;
+  assertShiftStartWindow(shift);
   await assertWithinGeofence(shift?.warehouseKey || user.currentLocationId, location);
 
+  // ASSIGNED → STARTED only once: a concurrent request for the same booking
+  // finds nothing to update and resolves to the idempotent result below.
   const startedAt = new Date();
-  assignment.status = 'STARTED';
-  assignment.startedAt = startedAt;
-  await assignment.save();
+  const started = await PickerShiftAssignment.findOneAndUpdate(
+    { _id: assignment._id, status: 'ASSIGNED' },
+    { $set: { status: 'STARTED', startedAt } },
+    { new: true },
+  );
+  if (!started) {
+    const current = await PickerShiftAssignment.findById(assignment._id).select('status startedAt shiftId');
+    if (current?.status === 'STARTED') return buildStartResult(current, shift, true);
+    throw AppError.conflict('This booking can no longer be started.', 'SHIFT_NOT_STARTABLE');
+  }
+  // Two different bookings started at the same moment: keep the first, undo this one.
+  const running = await PickerShiftAssignment.find({ userId, status: 'STARTED' }).select('_id startedAt').sort({ startedAt: 1, _id: 1 }).lean();
+  if (running.length > 1 && String(running[0]._id) !== String(started._id)) {
+    await PickerShiftAssignment.updateOne(
+      { _id: started._id, status: 'STARTED' },
+      { $set: { status: 'ASSIGNED' }, $unset: { startedAt: 1 } },
+    );
+    throw AppError.conflict('Another shift is already active. End it before starting a new one.', 'ANOTHER_SHIFT_ACTIVE');
+  }
 
   await PickerUser.updateOne(
     { _id: userId },
@@ -416,7 +717,8 @@ export async function startShift(
     },
   );
 
-  return buildStartResult(assignment, shift, true);
+  emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: String(shift?._id || started.shiftId), shiftStatus: 'STARTED' });
+  return buildStartResult(started, shift, true);
 }
 
 function buildStartResult(assignment: any, shift: any, isOnline: boolean): StartShiftResultDto {
@@ -512,9 +814,12 @@ export async function endShift(
   }
 
   const completedAt = new Date();
-  assignment.status = 'COMPLETED';
-  assignment.completedAt = completedAt;
-  await assignment.save();
+  const completed = await PickerShiftAssignment.findOneAndUpdate(
+    { _id: assignment._id, status: 'STARTED' },
+    { $set: { status: 'COMPLETED', completedAt } },
+    { new: true },
+  );
+  if (!completed) throw new AppError('This shift has not been started.', 404, 'SHIFT_NOT_STARTED');
 
   await PickerUser.updateOne(
     { _id: userId },
@@ -539,6 +844,7 @@ export async function endShift(
     { $project: { _id: 0, count: 1, earnings: 1 } },
   ]);
 
+  emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: String(assignment.shiftId), shiftStatus: 'COMPLETED' });
   return {
     assignmentId: String(assignment._id),
     status: 'completed',

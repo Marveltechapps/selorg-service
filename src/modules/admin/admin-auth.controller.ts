@@ -6,7 +6,7 @@ import type { AdminLoginInput } from './admin.validation';
 import { locationsForKeys, toScopeKey } from '../locations/location-registry.service';
 import { AdminDirectoryUser } from './admin-directory.model';
 import { claimPublicId } from '../../utils/publicUserId';
-import { getAccessMatrixForRoleKey } from './roles.service';
+import { canonicalRoleKey, roleDefinition, visibleModules } from '../../config/rbac';
 
 function requesterIp(req: Request): string | undefined {
   return req.ip || req.socket?.remoteAddress || String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
@@ -117,7 +117,7 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
       }
     }
 
-    const accessMatrix = await getAccessMatrixForRoleKey(user.role);
+    const roleKey = canonicalRoleKey(user.role);
 
     res.json(
       ResponseFormatter.success({
@@ -126,11 +126,13 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
           email: user.email,
           name: user.name,
           role: user.role,
+          roleKey,
+          roleName: roleKey ? roleDefinition(roleKey).name : null,
           roleId: user.roleId,
           uniqueId,
         },
         permissions: user.permissions,
-        accessMatrix,
+        modules: visibleModules(user.permissions),
         scope,
         locations,
       }),
