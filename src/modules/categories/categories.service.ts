@@ -15,6 +15,7 @@ import {
   findSameNamedSubcategoryTwins,
   CanonicalCandidate,
 } from './categories.taxonomy';
+import { unlinkedIdsForSubcategories, unlinkedIdsForTopCategories } from './categories.unlinked';
 
 const DEFAULT_PRODUCT_LIMIT = 50;
 
@@ -22,107 +23,32 @@ function escapeRegex(s: string): string {
   return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// --- Hierarchy code resolution (ported from legacy categoriesService.js) ---------------------
-
-/** Hierarchy code strings for a level-2 subcategory: its own codes plus every level-3 leaf under it. */
-export async function collectHierarchyCodesForSubcategory(subCategoryId?: unknown): Promise<string[]> {
-  if (subCategoryId == null || subCategoryId === '') return [];
-  if (!mongoose.Types.ObjectId.isValid(String(subCategoryId))) return [];
-  const subOid = new mongoose.Types.ObjectId(String(subCategoryId));
-  const [subDoc, leaves] = await Promise.all([categoriesRepo.findCategoryById(String(subOid)), categoriesRepo.findLevel3LeavesByParent(subOid)]);
-  const set = new Set<string>();
-  for (const c of subDoc?.hierarchyCodes || []) {
-    const t = String(c || '').trim();
-    if (t) set.add(t);
-  }
-  for (const leaf of leaves) {
-    for (const c of leaf.hierarchyCodes || []) {
-      const t = String(c || '').trim();
-      if (t) set.add(t);
-    }
-  }
-  return [...set];
-}
-
-/** Batch hierarchy-code collection for many subcategories (2 queries total instead of 2N). */
-export async function collectHierarchyCodesForSubcategories(subCategoryIds: unknown[] = []): Promise<Map<string, string[]>> {
-  const map = new Map<string, string[]>();
-  const oids: mongoose.Types.ObjectId[] = [];
-  for (const id of subCategoryIds) {
-    if (id == null || id === '') continue;
-    if (!mongoose.Types.ObjectId.isValid(String(id))) continue;
-    oids.push(new mongoose.Types.ObjectId(String(id)));
-    map.set(String(id), []);
-  }
-  if (oids.length === 0) return map;
-
-  const [subs, leaves] = await Promise.all([categoriesRepo.findSubcategoriesByParentIds(oids), categoriesRepo.findLevel3LeavesByParents(oids)]);
-
-  for (const sub of subs) {
-    const set = new Set(map.get(String(sub._id)) || []);
-    for (const c of sub.hierarchyCodes || []) {
-      const t = String(c || '').trim();
-      if (t) set.add(t);
-    }
-    map.set(String(sub._id), [...set]);
-  }
-  for (const leaf of leaves as Array<{ parentId: unknown; hierarchyCodes?: string[] }>) {
-    const parentKey = String(leaf.parentId);
-    const set = new Set(map.get(parentKey) || []);
-    for (const c of leaf.hierarchyCodes || []) {
-      const t = String(c || '').trim();
-      if (t) set.add(t);
-    }
-    map.set(parentKey, [...set]);
-  }
-  return map;
-}
-
-/** Matches products whose stored taxonomy is missing (never set during import). */
-const MISSING_SUBCATEGORY = { $or: [{ subcategoryId: null }, { subcategoryId: { $exists: false } }] };
+// --- Product placement -----------------------------------------------------------------------
 
 /**
- * Strict subcategory filter: stored `subcategoryId` is authoritative. `hierarchyCode` is
- * only consulted for products with NO stored subcategory, so a product explicitly linked
- * elsewhere can never leak into this subcategory.
+ * Strict subcategory filter: stored `subcategoryId` is authoritative. Products with NO stored
+ * subcategory are matched by id from the single-owner placement in `categories.unlinked`.
  */
-export function productTaxonomyOrForSubcategory(subCategoryId: unknown, hierarchyCodes: string[]) {
-  const subOid = new mongoose.Types.ObjectId(String(subCategoryId));
-  const or: Record<string, unknown>[] = [{ subcategoryId: subOid }];
-  if (Array.isArray(hierarchyCodes) && hierarchyCodes.length > 0) {
-    or.push({ $and: [MISSING_SUBCATEGORY, { hierarchyCode: { $in: hierarchyCodes } }] });
-  }
+async function subcategoryTaxonomyOr(subIds: unknown[]): Promise<Record<string, unknown>[]> {
+  const unlinked = await unlinkedIdsForSubcategories(subIds);
+  const or: Record<string, unknown>[] = subIds.map((id) => ({ subcategoryId: new mongoose.Types.ObjectId(String(id)) }));
+  if (unlinked.length > 0) or.push({ _id: { $in: unlinked } });
   return or;
 }
 
-async function collectHierarchyCodesForMainCategory(mainCategoryId: unknown, subcategoryDocs: Array<{ _id: unknown }>): Promise<string[]> {
-  const set = new Set<string>();
-  if (mainCategoryId != null && mongoose.Types.ObjectId.isValid(String(mainCategoryId))) {
-    const main = await categoriesRepo.findCategoryById(String(mainCategoryId));
-    for (const c of main?.hierarchyCodes || []) {
-      const t = String(c || '').trim();
-      if (t) set.add(t);
-    }
-  }
-  for (const sub of subcategoryDocs || []) {
-    const codes = await collectHierarchyCodesForSubcategory(sub._id);
-    for (const c of codes) set.add(c);
-  }
-  return [...set];
-}
-
-/**
- * Strict main-category filter: stored `categoryId`/`subcategoryId` are authoritative.
- * `hierarchyCode` is only consulted for products with NO stored taxonomy at all.
- */
-function productTaxonomyOrForMainCategory(mainCategoryId: unknown, subcategoryDocs: Array<{ _id: unknown }>, hierarchyCodes: string[] = [], aliasCategoryIds: unknown[] = []) {
+/** Strict main-category filter: stored `categoryId`/`subcategoryId` first, then resolved unlinked products. */
+async function mainCategoryTaxonomyOr(mainCategoryId: unknown, subcategoryDocs: Array<{ _id: unknown }>, aliasCategoryIds: unknown[] = []) {
   const subIds = (subcategoryDocs || []).map((s) => s._id);
   const categoryIds = [mainCategoryId, ...(aliasCategoryIds || []).filter(Boolean)];
+  const [fromSubs, fromTop] = await Promise.all([unlinkedIdsForSubcategories(subIds), unlinkedIdsForTopCategories(categoryIds)]);
   const or: Record<string, unknown>[] = [{ categoryId: { $in: categoryIds } }, { subcategoryId: { $in: subIds } }];
-  if (Array.isArray(hierarchyCodes) && hierarchyCodes.length > 0) {
-    or.push({ $and: [{ $or: [{ categoryId: null }, { categoryId: { $exists: false } }] }, MISSING_SUBCATEGORY, { hierarchyCode: { $in: hierarchyCodes } }] });
-  }
+  const unlinked = [...fromSubs, ...fromTop];
+  if (unlinked.length > 0) or.push({ _id: { $in: unlinked } });
   return or;
+}
+
+async function countForSubcategories(subIds: unknown[]): Promise<number> {
+  return categoriesRepo.countStyleProducts({ $or: await subcategoryTaxonomyOr(subIds) });
 }
 
 /** Full category payload for the Category Detail screen: category, subcategories, banners, products. */
@@ -151,16 +77,11 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
     } else {
       const selected = subcategories.find((s) => String(s._id) === String(subCategoryId)) || (await categoriesRepo.findCategoryByIdBasic(subCategoryId));
       const twins = findSameNamedSubcategoryTwins(selected, subcategories);
-      const taxonomyOr: Record<string, unknown>[] = [];
-      for (const twin of twins.length ? twins : [{ _id: subCategoryId }]) {
-        const hierarchyCodes = await collectHierarchyCodesForSubcategory(twin._id);
-        taxonomyOr.push(...productTaxonomyOrForSubcategory(twin._id, hierarchyCodes));
-      }
-      productFilter = { ...productQueryBase, $or: taxonomyOr };
+      const twinIds = (twins.length ? twins : [{ _id: subCategoryId }]).map((t) => t._id);
+      productFilter = { ...productQueryBase, $or: await subcategoryTaxonomyOr(twinIds) };
     }
   } else {
-    const hierarchyCodes = await collectHierarchyCodesForMainCategory(catId, subcategories);
-    productFilter = { ...productQueryBase, $or: productTaxonomyOrForMainCategory(catId, subcategories, hierarchyCodes) };
+    productFilter = { ...productQueryBase, $or: await mainCategoryTaxonomyOr(catId, subcategories) };
   }
 
   // NOTE: no fallback to the whole category when a subcategory is empty — that used to leak
@@ -387,11 +308,7 @@ export async function getCategoryProductsBySlug(
       subcategoryId = nameMatches[0]._id;
     } else if (nameMatches.length > 1) {
       const scored: CanonicalCandidate[] = await Promise.all(
-        nameMatches.map(async (s) => {
-          const codes = await collectHierarchyCodesForSubcategory(s._id);
-          const n = await categoriesRepo.countStyleProducts({ $or: productTaxonomyOrForSubcategory(s._id, codes) });
-          return { ...s, productCount: n };
-        }),
+        nameMatches.map(async (s) => ({ ...s, productCount: await countForSubcategories([s._id]) })),
       );
       subcategoryId = pickCanonicalSubcategory(scored)?._id || nameMatches[0]._id;
     }
@@ -407,23 +324,9 @@ export async function getCategoryProductsBySlug(
   if (subcategoryId) {
     const subDoc = subcategories.find((s) => String(s._id) === String(subcategoryId)) || allSubsForTaxonomy.find((s) => String(s._id) === String(subcategoryId));
     const twinSubs = findSameNamedSubcategoryTwins(subDoc, allSubsForTaxonomy);
-    taxonomyOr = [];
-    const allCodes = new Set<string>();
-    for (const twin of twinSubs) {
-      const codes = await collectHierarchyCodesForSubcategory(twin._id);
-      for (const c of codes) allCodes.add(c);
-      taxonomyOr.push(...productTaxonomyOrForSubcategory(twin._id, codes));
-    }
-    if (taxonomyOr.length === 0) {
-      const codes = await collectHierarchyCodesForSubcategory(subcategoryId);
-      taxonomyOr = productTaxonomyOrForSubcategory(subcategoryId, codes);
-    }
-    if (allCodes.size > 0) {
-      taxonomyOr.push(...productTaxonomyOrForSubcategory(subcategoryId, [...allCodes]).filter((clause) => '$and' in clause));
-    }
+    taxonomyOr = await subcategoryTaxonomyOr(twinSubs.length ? twinSubs.map((t) => t._id) : [subcategoryId]);
   } else {
-    const codes = await collectHierarchyCodesForMainCategory(category._id, allSubsForTaxonomy);
-    taxonomyOr = productTaxonomyOrForMainCategory(category._id, allSubsForTaxonomy, codes, aliasCategoryIds);
+    taxonomyOr = await mainCategoryTaxonomyOr(category._id, allSubsForTaxonomy, aliasCategoryIds);
   }
 
   const storeId = String(options.storeId || '').trim();
@@ -450,11 +353,11 @@ export async function getCategoryProductsBySlug(
   const products = await enrichProductsWithVariants(rawProducts, { dedupeProductLines: false });
   const productsWithStock = await attachLiveSellableStock(products, { storeId: storeId || null });
 
-  const codesBySub = await collectHierarchyCodesForSubcategories(subcategories.map((s) => s._id));
+  // Chip counts use the same twin grouping as the listing so the badge always matches the grid.
   const productCountEntries = await Promise.all(
     subcategories.map(async (s) => {
-      const codes = codesBySub.get(String(s._id)) || [];
-      const count = await categoriesRepo.countStyleProducts({ $or: productTaxonomyOrForSubcategory(s._id, codes) });
+      const twins = findSameNamedSubcategoryTwins(s, allSubsForTaxonomy);
+      const count = await countForSubcategories(twins.length ? twins.map((t) => t._id) : [s._id]);
       return [String(s._id), count] as const;
     }),
   );
@@ -551,13 +454,8 @@ export async function getSubcategoriesByCategorySlug(slug: string) {
   if (!category) throw AppError.notFound('Category');
 
   const subcategories = await categoriesRepo.findSubcategories(category._id);
-  const codesBySub = await collectHierarchyCodesForSubcategories(subcategories.map((s) => s._id));
   const countEntries = await Promise.all(
-    subcategories.map(async (s) => {
-      const codes = codesBySub.get(String(s._id)) || [];
-      const count = await categoriesRepo.countStyleProducts({ $or: productTaxonomyOrForSubcategory(s._id, codes) });
-      return [String(s._id), count] as const;
-    }),
+    subcategories.map(async (s) => [String(s._id), await countForSubcategories([s._id])] as const),
   );
   const countMap = new Map(countEntries);
   const mappedSubs = mapSubcategoriesWithCounts(subcategories, countMap);

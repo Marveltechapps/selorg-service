@@ -43,18 +43,6 @@ export function findSubcategoriesByParentIds(parentIds: unknown[]) {
   return Category.find({ parentId: { $in: parentIds }, isActive: true }).select('_id name slug hierarchyCodes').lean();
 }
 
-export function findCategoryById(id: string) {
-  return Category.findById(id).select('hierarchyCodes').lean();
-}
-
-export function findLevel3LeavesByParent(parentId: unknown) {
-  return Category.find({ parentId, level: 3, isActive: true }).select('hierarchyCodes').lean();
-}
-
-export function findLevel3LeavesByParents(parentIds: unknown[]) {
-  return Category.find({ parentId: { $in: parentIds }, level: 3, isActive: true }).select('parentId hierarchyCodes').lean();
-}
-
 export function findCategoryByIdBasic(id: string) {
   return Category.findById(id).select('_id name slug').lean();
 }

@@ -1378,7 +1378,14 @@ async function processSubcategories(rows: Record<string, unknown>[], job?: Job):
     }
 
     const videoUrl = cell(row, ' video', 'video', 'Video');
-    const youtubeUrl = cell(row, ' youtube video link', 'youtube video link', 'Youtube Video Link');
+    const youtubeUrl = cell(
+      row,
+      'youtube video link',
+      'youtube link',
+      'youtube url',
+      'youtube video url',
+      'youtube',
+    );
     const sections: { key: string; value: string }[] = [];
     for (let s = 2; s <= 8; s++) {
       const v = cell(row, `Section ${s}`);
