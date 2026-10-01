@@ -21,6 +21,8 @@ import { ocrKycNumber } from './picker.ocr';
 import * as shiftService from './picker.shift.service';
 import * as supportService from './picker.support.service';
 import * as pickerService from './picker.service';
+import { bankGapReason, isUsableBankAccount, loadPickerBankAccounts } from './picker.eligibility';
+import { generateApplicationId } from './picker.profile.service';
 import {
   rupees, haversineKm, hasCoords, timeRangeDisplay, formatHhMm, dateDisplay,
   monthLabel, hoursMinutesDisplay, elapsedClock, relativeTimeAgo, formatPhoneDisplay,
@@ -198,9 +200,11 @@ export async function getAppProfile(pickerId: string) {
     if (app?.status === 'docs_required') effectiveStatus = 'docs_required';
   }
 
+  const employeeId = String(user.employment?.employeeId || '').trim() || null;
   return {
     id: user.uniqueId,
     uniqueId: user.uniqueId,
+    employeeId,
     name: user.name || null,
     phone: user.phoneIsPlaceholder ? null : formatPhoneDisplay(user.phone),
     email: user.email || null,
@@ -451,6 +455,9 @@ export async function autoApproveSubmittedPicker(pickerId: string): Promise<bool
   if (!submittedAt) return false;
   if (Date.now() - new Date(submittedAt).getTime() < delayMs) return false;
 
+  const { gaps } = await evaluatePickerSubmission(pickerId);
+  if (gaps.length > 0) return false;
+
   const now = new Date();
   user.status = 'ACTIVE';
   user.approvedAt = now;
@@ -481,11 +488,11 @@ export async function getAppOnboardingState(pickerId: string) {
     ? new Date(user.onboarding.submittedForReviewAt).toISOString()
     : null;
 
-  const [docs, bank, device] = await Promise.all([
+  const [docs, bankAccounts, device] = await Promise.all([
     PickerDocument.find({ userId: oid(pickerId), supersededBy: null })
       .select('type status url documentNumber')
       .lean() as Promise<any[]>,
-    PickerBankAccount.findOne({ userId: oid(pickerId) }).select('_id').lean(),
+    loadPickerBankAccounts(pickerId),
     PickerDevice.findOne({ assignedTo: oid(pickerId), status: 'assigned' }).select('_id deviceId').lean() as Promise<any>,
   ]);
 
@@ -502,7 +509,7 @@ export async function getAppOnboardingState(pickerId: string) {
     verificationItem('approval', 'Manager approval', approvalTone(state, submitted)),
   ];
 
-  const bankDetailsComplete = Boolean(bank);
+  const bankDetailsComplete = bankAccounts.some(isUsableBankAccount);
   const deviceCollected = Boolean(device || user.activeDeviceId);
   // The HHD is collected from inside the app (Home device card), so it never gates entry.
   let nextAction: 'bank_details' | 'enter_app' | null = null;
@@ -768,6 +775,146 @@ export async function submitFaceVerification(pickerId: string, imageUrl?: string
     submittedForReviewAt: now.toISOString(),
     state: mapAccountStatus(user.status),
   };
+}
+
+// ─── Picker application submit ────────────────────────────────────────────────
+
+/** Picker app wizard sections (Profile → Work → KYC → Face → Bank), all required before review. */
+export type PickerSubmitStep = 'profile' | 'work' | 'kyc' | 'face' | 'bank';
+
+/** Wizard step number the app opens to fix each section. */
+const PICKER_SUBMIT_WIZARD_STEP: Record<PickerSubmitStep, number> = { profile: 1, work: 3, kyc: 6, face: 7, bank: 8 };
+
+export interface PickerSubmitGap {
+  step: PickerSubmitStep;
+  wizardStep: number;
+  reason: string;
+}
+
+const REJECTED_FACE = new Set(['rejected', 'overridden_rejected']);
+
+function identityDocGap(doc: any, label: string): string | null {
+  if (!doc) return `Upload your ${label} card.`;
+  if (String(doc.status || '').toLowerCase() === 'rejected') {
+    return doc.rejectionReason ? `${label} was rejected: ${doc.rejectionReason}` : `${label} was rejected. Upload it again.`;
+  }
+  if (!doc.url) return `Upload your ${label} card image.`;
+  if (!doc.documentNumber) return `Enter your ${label} number.`;
+  return null;
+}
+
+/** Picker submission requirements, evaluated from stored data only. */
+export async function evaluatePickerSubmission(pickerId: string): Promise<{ user: any; gaps: PickerSubmitGap[] }> {
+  const [user, docs, bankAccounts] = await Promise.all([
+    PickerUser.findById(pickerId).lean() as Promise<any>,
+    PickerDocument.find({ userId: oid(pickerId), supersededBy: null })
+      .select('type status url documentNumber rejectionReason')
+      .lean() as Promise<any[]>,
+    loadPickerBankAccounts(pickerId),
+  ]);
+  if (!user) throw AppError.notFound('Picker');
+
+  const gaps: PickerSubmitGap[] = [];
+  const add = (step: PickerSubmitStep, reason: string) => gaps.push({ step, wizardStep: PICKER_SUBMIT_WIZARD_STEP[step], reason });
+
+  if (!String(user.name || '').trim() || !user.dob) add('profile', 'Complete your profile details.');
+  if (!user.currentLocationId) add('work', 'Select your work location.');
+
+  const kycReason = identityDocGap(findIdentityDoc(docs, ['aadhar', 'aadhaar']), 'Aadhaar')
+    || identityDocGap(findIdentityDoc(docs, ['pan']), 'PAN');
+  if (kycReason) add('kyc', kycReason);
+
+  if (!user.faceImageUrl) add('face', 'Complete face verification.');
+  else if (REJECTED_FACE.has(String(user.faceVerificationStatus || '').toLowerCase())) {
+    add('face', 'Face verification failed. Please capture your face again.');
+  }
+
+  const bankReason = bankGapReason(bankAccounts);
+  if (bankReason) add('bank', bankReason);
+
+  return { user, gaps };
+}
+
+/**
+ * Admin-side guard: a picker can only be activated when every submission
+ * requirement (including bank details) is met. Rider accounts keep their own
+ * checklist and are not evaluated here.
+ */
+export async function assertPickerApprovable(pickerId: string): Promise<void> {
+  if (!mongoose.isValidObjectId(pickerId)) return;
+  const role = await PickerUser.findById(pickerId).select('workforceRole').lean() as any;
+  if (!role || String(role.workforceRole || '').toLowerCase() === 'rider') return;
+  const { gaps } = await evaluatePickerSubmission(pickerId);
+  if (gaps.length > 0) {
+    throw new AppError(
+      `Picker onboarding is incomplete: ${gaps.map((g) => g.reason).join(' ')}`,
+      409,
+      'ONBOARDING_INCOMPLETE',
+      gaps,
+    );
+  }
+}
+
+/**
+ * Formal Picker application submit (`POST /onboarding/submit` from the Picker
+ * app). Validates the Picker wizard's own requirements, opens the review
+ * application and returns the Picker onboarding state.
+ */
+export async function submitPickerOnboarding(
+  pickerId: string,
+  input: { acceptedTermsVersion?: string; acceptedPrivacyVersion?: string } = {},
+) {
+  const { user, gaps } = await evaluatePickerSubmission(pickerId);
+  if (String(user.status || '').toUpperCase() === 'ACTIVE') {
+    throw AppError.conflict('Your account is already approved.', 'ALREADY_APPROVED');
+  }
+
+  const existing = await PickerOnboardingApplication.findOne({ pickerId: oid(pickerId) });
+  if (existing && existing.status === 'under_review') {
+    throw AppError.conflict('Your application is already under review.', 'ALREADY_SUBMITTED');
+  }
+
+  if (gaps.length > 0) {
+    throw new AppError(gaps[0].reason, 400, 'ONBOARDING_INCOMPLETE', gaps);
+  }
+
+  const now = new Date();
+  const stepsAtSubmission = { profile: true, work: true, kyc: true, face: true, bank: true };
+  if (existing) {
+    existing.status = 'under_review';
+    existing.submittedAt = now;
+    existing.hubKey = user.currentLocationId;
+    existing.stepsAtSubmission = stepsAtSubmission;
+    existing.reviewedAt = undefined;
+    existing.rejectionReason = undefined;
+    if (input.acceptedTermsVersion) existing.acceptedTermsVersion = input.acceptedTermsVersion;
+    if (input.acceptedPrivacyVersion) existing.acceptedPrivacyVersion = input.acceptedPrivacyVersion;
+    await existing.save();
+  } else {
+    await PickerOnboardingApplication.create({
+      applicationId: await generateApplicationId(),
+      pickerId: oid(pickerId),
+      status: 'under_review',
+      hubKey: user.currentLocationId,
+      submittedAt: now,
+      stepsAtSubmission,
+      acceptedTermsVersion: input.acceptedTermsVersion,
+      acceptedPrivacyVersion: input.acceptedPrivacyVersion,
+    });
+  }
+
+  const completedSteps = Array.from(new Set([...(user.onboarding?.completedSteps || []), 7])).sort((a, b) => a - b);
+  await PickerUser.updateOne({ _id: oid(pickerId) }, {
+    $set: {
+      'onboarding.completedSteps': completedSteps,
+      'onboarding.currentStep': Math.max(7, user.onboarding?.currentStep || 1),
+      'onboarding.submittedForReviewAt': now,
+      ...(input.acceptedTermsVersion ? { acceptedTermsVersion: input.acceptedTermsVersion } : {}),
+      ...(input.acceptedPrivacyVersion ? { acceptedPrivacyVersion: input.acceptedPrivacyVersion } : {}),
+    },
+  });
+
+  return getAppOnboardingState(pickerId);
 }
 
 // ─── Manager OTP / devices ────────────────────────────────────────────────────

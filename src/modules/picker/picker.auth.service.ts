@@ -12,6 +12,7 @@ import {
 import { pickerConfig, toApiAccountStatus } from './picker.config';
 import { logger } from '../../utils/logger';
 import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
+import { hasUsableBankAccount } from './picker.eligibility';
 
 /**
  * Picker (rider) authentication: OTP issue/verify over SMS, WhatsApp and email,
@@ -39,14 +40,26 @@ const JWT_SECRET = resolvePickerJwtSecret();
 const OTP_EXPIRE_MINUTES = parseInt(process.env.OTP_EXPIRE_MINUTES || '5', 10);
 const IS_NON_PRODUCTION = process.env.NODE_ENV !== 'production';
 const RIDER_APP_NAME = process.env.RIDER_APP_NAME || 'Selorg Rider';
+const PICKER_APP_NAME = process.env.PICKER_APP_NAME || 'Selorg Picker';
 
-function riderEmailFrom(): string | undefined {
-  return (
-    process.env.RIDER_EMAIL_FROM ||
-    process.env.PICKER_EMAIL_FROM ||
-    process.env.EMAIL_FROM ||
-    undefined
-  );
+/**
+ * Email branding for the workforce app that requested the OTP. Picker and Rider
+ * share these auth routes; `X-Selorg-Client` decides the brand. Callers that do
+ * not identify as the Picker app keep the Rider branding.
+ */
+function workforceEmailBranding(role?: WorkforceRole | null) {
+  if (role === 'picker') {
+    return {
+      appName: PICKER_APP_NAME,
+      from: process.env.PICKER_EMAIL_FROM || process.env.EMAIL_FROM || undefined,
+      template: 'picker' as const,
+    };
+  }
+  return {
+    appName: RIDER_APP_NAME,
+    from: process.env.RIDER_EMAIL_FROM || process.env.EMAIL_FROM || undefined,
+    template: 'rider' as const,
+  };
 }
 
 export const PICKER_TOKEN_AUDIENCE = 'picker';
@@ -252,6 +265,11 @@ function resolveNextScreen(status: string, submitted: boolean): PickerNextScreen
 export async function buildAuthUserDto(user: any): Promise<{ user: PickerAuthUserDto; nextScreen: PickerNextScreen }> {
   const { onboardingCompleted, submitted } = await resolveOnboarding(user);
   const status = toApiAccountStatus(user.status);
+  let nextScreen = resolveNextScreen(user.status, submitted);
+  // Pickers need payout bank details before Main; riders keep their own checklist.
+  if (nextScreen === 'main' && parseWorkforceRole(user.workforceRole) !== 'rider' && !(await hasUsableBankAccount(user._id))) {
+    nextScreen = 'onboarding';
+  }
   return {
     user: {
       id: String(user._id),
@@ -265,15 +283,15 @@ export async function buildAuthUserDto(user: any): Promise<{ user: PickerAuthUse
       role: pickerDisplayRole(user),
       workforceRole: parseWorkforceRole(user.workforceRole) || null,
     },
-    nextScreen: resolveNextScreen(user.status, submitted),
+    nextScreen,
   };
 }
 
 // ─── SMS / WhatsApp OTP ───────────────────────────────────────────────────────
 
-function logDevOtp(target: string, channel: string, otp: string): void {
+function logDevOtp(target: string, channel: string, otp: string, appName = RIDER_APP_NAME): void {
   if (IS_NON_PRODUCTION) {
-    logger.info(`[DEV] ${RIDER_APP_NAME} OTP for ${target} (${channel}): ${otp}`);
+    logger.info(`[DEV] ${appName} OTP for ${target} (${channel}): ${otp}`);
   }
 }
 
@@ -414,7 +432,10 @@ function syntheticPhone(email: string): string {
   return `1${digits.padEnd(9, '0')}`;
 }
 
-export async function sendOtpEmail(email: unknown): Promise<PickerAuthResult> {
+export async function sendOtpEmail(
+  email: unknown,
+  options: { workforceRole?: WorkforceRole | null } = {},
+): Promise<PickerAuthResult> {
   const normalizedEmail = normalizeEmail(email);
   if (!normalizedEmail) {
     return { success: false, message: 'Please enter a valid email address.', errorCode: 'INVALID_EMAIL', statusCode: 400 };
@@ -433,16 +454,17 @@ export async function sendOtpEmail(email: unknown): Promise<PickerAuthResult> {
   }
 
   const otp = generateOtp(4);
-  logDevOtp(normalizedEmail, 'email', otp);
+  const branding = workforceEmailBranding(options.workforceRole);
+  logDevOtp(normalizedEmail, 'email', otp, branding.appName);
 
   const delivery = await awaitOtpDelivery('Email OTP', normalizedEmail, () =>
     deliverOtpToEmail({
       email: normalizedEmail,
       otp,
       expiresInMinutes: OTP_EXPIRE_MINUTES,
-      appName: RIDER_APP_NAME,
-      from: riderEmailFrom(),
-      template: 'rider',
+      appName: branding.appName,
+      from: branding.from,
+      template: branding.template,
     }),
   );
 
@@ -472,8 +494,11 @@ export async function sendOtpEmail(email: unknown): Promise<PickerAuthResult> {
   };
 }
 
-export async function resendOtpEmail(email: unknown): Promise<PickerAuthResult> {
-  return sendOtpEmail(email);
+export async function resendOtpEmail(
+  email: unknown,
+  options: { workforceRole?: WorkforceRole | null } = {},
+): Promise<PickerAuthResult> {
+  return sendOtpEmail(email, options);
 }
 
 export async function verifyOtpEmail(

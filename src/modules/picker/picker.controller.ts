@@ -15,6 +15,7 @@ import { parseWorkforceRole } from './picker.models';
 import { hubDateKey, hubDayEnd, hubDayStart, parseHubDate } from './picker.format';
 import { readIdempotencyKey, withIdempotency } from './picker.idempotency';
 import * as worldlineService from '../payments/worldline.service';
+import { AppError } from '../../utils/AppError';
 
 function requirePickerId(req: Request): string {
   const id = req.pickerId;
@@ -68,13 +69,13 @@ export async function verifyOtp(req: Request, res: Response, next: NextFunction)
 
 export async function sendOtpEmail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    sendAuthResult(res, await authService.sendOtpEmail(req.body.email));
+    sendAuthResult(res, await authService.sendOtpEmail(req.body.email, { workforceRole: clientWorkforceRole(req) }));
   } catch (err) { next(err); }
 }
 
 export async function resendOtpEmail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    sendAuthResult(res, await authService.resendOtpEmail(req.body.email));
+    sendAuthResult(res, await authService.resendOtpEmail(req.body.email, { workforceRole: clientWorkforceRole(req) }));
   } catch (err) { next(err); }
 }
 
@@ -415,6 +416,7 @@ export async function adminListPickers(req: Request, res: Response, next: NextFu
 export async function adminApprovePicker(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const approvedBy = req.user?.userId || 'system';
+    await appService.assertPickerApprovable(req.params.pickerId);
     const picker = await pickerService.approvePicker(req.params.pickerId, approvedBy);
     if (!picker) { res.status(404).json(ResponseFormatter.error('Picker not found', 404)); return; }
     res.json(ResponseFormatter.success(picker));
@@ -538,11 +540,17 @@ export async function updateUserContract(req: Request, res: Response, next: Next
 }
 
 export async function getEmployment(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { const userId = requirePickerId(req); res.json(ResponseFormatter.success({ userId, employment: {} })); } catch (err) { next(err); }
+  try {
+    const userId = requirePickerId(req);
+    res.json(ResponseFormatter.success({ userId, employment: (await pickerService.getEmployment(userId)) ?? {} }));
+  } catch (err) { next(err); }
 }
 
 export async function updateEmployment(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success({ updated: true, ...req.body })); } catch (err) { next(err); }
+  try {
+    requirePickerId(req);
+    throw new AppError('Employment details are managed by your supervisor.', 403, 'EMPLOYMENT_READ_ONLY');
+  } catch (err) { next(err); }
 }
 
 export async function getProfileOverview(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -597,7 +605,11 @@ export async function getOnboardingState(req: Request, res: Response, next: Next
 
 export async function submitOnboarding(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await profileService.submitOnboarding(requirePickerId(req), req.body);
+    const pickerId = requirePickerId(req);
+    const role = req.picker?.workforceRole || clientWorkforceRole(req);
+    const result = role === 'picker'
+      ? await appService.submitPickerOnboarding(pickerId, req.body)
+      : await profileService.submitOnboarding(pickerId, req.body);
     res.status(201).json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -1463,6 +1475,10 @@ export async function adminGetPickerById(req: Request, res: Response, next: Next
 
 export async function adminUpdatePickerStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    if (String(req.body.status || '').toUpperCase() === 'ACTIVE') {
+      const current = await pickerService.getPickerById(req.params.id) as any;
+      if (current && !current.approvedAt) await appService.assertPickerApprovable(req.params.id);
+    }
     const picker = await pickerService.updatePickerStatus(req.params.id, req.body.status, req.user?.userId || 'system');
     if (!picker) { res.status(404).json(ResponseFormatter.error('Picker not found', 404)); return; }
     res.json(ResponseFormatter.success(picker));
@@ -1674,6 +1690,8 @@ export async function adminListPickerShifts(req: Request, res: Response, next: N
       warehouseKey: s.warehouseKey,
       capacity: s.capacity,
       bookedCount: countMap.get(String(s._id)) || 0,
+      workforceRole: s.workforceRole || null,
+      breakDuration: s.breakDuration || 0,
       basePay: s.basePay,
       hasIncentive: s.hasIncentive,
       isSurge: s.isSurge,
@@ -1685,11 +1703,12 @@ export async function adminListPickerShifts(req: Request, res: Response, next: N
 
 export async function adminCreatePickerShift(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { name, date, startTime, endTime, warehouseKey, capacity, basePay, hasIncentive, isSurge } = req.body;
+    const { name, date, startTime, endTime, warehouseKey, capacity, basePay, hasIncentive, isSurge, breakDuration } = req.body;
     if (!name || !startTime || !endTime) {
       res.status(400).json(ResponseFormatter.error('name, startTime, endTime are required', 400));
       return;
     }
+    const workforceRole = parseWorkforceRole(req.body.workforceRole ?? req.body.appliesTo);
     const { PickerShift } = await import('./picker.models');
     const shift = await PickerShift.create({
       name,
@@ -1702,7 +1721,8 @@ export async function adminCreatePickerShift(req: Request, res: Response, next: 
       hasIncentive: hasIncentive ?? true,
       isSurge: isSurge ?? false,
       status: 'SCHEDULED',
-      breakDuration: 0,
+      breakDuration: Number(breakDuration) || 0,
+      ...(workforceRole ? { workforceRole } : {}),
     });
     res.status(201).json(ResponseFormatter.success({
       id: String(shift._id),

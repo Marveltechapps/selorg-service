@@ -342,7 +342,8 @@ export interface IPickerShift extends Document {
   locationType?: string;
   /** Admin shift template this slot was generated from. */
   templateId?: mongoose.Types.ObjectId;
-  workforceRole?: string;
+  /** Which workforce may book this slot. Unset on legacy rows, which stay visible to both roles. */
+  workforceRole?: WorkforceRole;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -371,7 +372,7 @@ const PickerShiftSchema = new Schema<IPickerShift>(
     color: { type: String },
     locationType: { type: String },
     templateId: { type: Schema.Types.ObjectId, index: true },
-    workforceRole: { type: String },
+    workforceRole: { type: String, enum: ['picker', 'rider'], index: true },
   },
   { timestamps: true, collection: 'picker_shifts' },
 );

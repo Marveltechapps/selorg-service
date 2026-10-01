@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import * as pickerService from '../picker/picker.service';
+import { assertPickerApprovable } from '../picker/picker.app.service';
 import mongoose from 'mongoose';
 import {
   PickerUser,
@@ -387,6 +388,11 @@ export async function updatePickerStatus(req: Request, res: Response, next: Next
     const { note } = req.body;
     const update: Record<string, unknown> = { status };
     if (status === 'SUSPENDED' && note) update.rejectedReason = note;
+    if (status === 'ACTIVE') {
+      // Reactivating a previously approved picker is allowed; first-time activation must pass onboarding.
+      const current = await PickerUser.findById(req.params.id).select('approvedAt').lean() as any;
+      if (current && !current.approvedAt) await assertPickerApprovable(req.params.id);
+    }
     const picker = await PickerUser.findByIdAndUpdate(req.params.id, { $set: update }, { new: true }).lean();
     if (!picker) {
       res.status(404).json({ success: false, message: 'Picker not found' });
@@ -403,6 +409,7 @@ export async function approvePickerApplication(req: Request, res: Response, next
   try {
     const { note } = req.body;
     const adminId = (req as any).admin?._id || (req as any).user?._id;
+    await assertPickerApprovable(req.params.id);
     const update: Record<string, unknown> = {
       status: 'ACTIVE',
       approvedAt: new Date(),

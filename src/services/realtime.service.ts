@@ -283,6 +283,14 @@ export function emitToPicker(pickerId: string, event: string, payload: object = 
   io.to(`rider:${pickerId}`).emit(event, { ...payload, ts: Date.now() });
 }
 
+/** Shift / attendance state changed for a workforce user (start, checkout, auto-checkout). */
+export function emitWorkforceShiftUpdate(userId: string, payload: Record<string, unknown>): void {
+  if (!io) return;
+  const body = { userId, ...payload, ts: Date.now() };
+  io.to(`rider:${userId}`).emit('shift:updated', body);
+  io.to('admin').emit('shift:updated', body);
+}
+
 export function emitRiderLocation(riderId: string, lat: number, lng: number): void {
   if (!io) return;
   io.to('admin').emit('rider:location', { riderId, lat, lng, ts: Date.now() });

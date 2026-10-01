@@ -5,6 +5,7 @@ import { PickerUser, PickerDocument, PickerActionLog, PickerNotification, Picker
 import { PickerOnboardingApplication, PickerPushToken, PickerLocationPing } from '../picker/picker.rider.models';
 import { Order } from '../orders/order.model';
 import { AppError } from '../../utils/AppError';
+import { assertPickerApprovable } from '../picker/picker.app.service';
 import { ResponseFormatter } from '../../utils/response';
 import { sendToTokens } from '../../services/fcm.service';
 import { getIO } from '../../services/realtime.service';
@@ -425,6 +426,10 @@ export async function updateRiderStatus(req: Request, res: Response, next: NextF
 
     if (!updated) {
       // Picker-flow rider
+      if (status === 'approved') {
+        const target = await PickerOnboardingApplication.findById(id).select('pickerId').lean() as any;
+        if (target?.pickerId) await assertPickerApprovable(String(target.pickerId));
+      }
       const appUpdate: Record<string, unknown> = { status };
       if (status === 'approved') appUpdate['approvedAt'] = new Date();
       if (status === 'rejected') { appUpdate['rejectedAt'] = new Date(); if (body.note) appUpdate['rejectedReason'] = body.note; }

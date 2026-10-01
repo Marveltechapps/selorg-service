@@ -39,7 +39,7 @@ export function hoursDisplay(hours: number): string {
 }
 
 /** Shifts the instant so that its UTC getters read as hub-local values. */
-function toHubTime(date: Date): Date {
+export function toHubTime(date: Date): Date {
   return new Date(date.getTime() + HUB_OFFSET_MINUTES * 60000);
 }
 

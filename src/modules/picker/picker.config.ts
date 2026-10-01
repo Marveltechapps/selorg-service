@@ -62,8 +62,8 @@ export const pickerConfig = {
   get bulkBatchBasePayout() { return num('RIDER_BULK_BATCH_BASE_INR', 120); },
 
   get estimatedReviewHours() { return num('PICKER_ONBOARDING_REVIEW_HOURS', 4); },
-  /** Delay before a submitted PENDING picker is auto-approved. Matches the app's under-review → successful animation. */
-  get autoApproveAfterMs() { return num('PICKER_AUTO_APPROVE_AFTER_MS', 5000); },
+  /** Opt-in delay before a complete, submitted PENDING picker is auto-approved. Negative (default) = admin approval only. */
+  get autoApproveAfterMs() { return num('PICKER_AUTO_APPROVE_AFTER_MS', -1); },
   get minRatedTripsForRating() { return num('PICKER_MIN_RATED_TRIPS', 5); },
 
   /** Weekly payout run, 0 = Sunday. Default Monday, matching "Every Monday · UPI". */
@@ -74,6 +74,8 @@ export const pickerConfig = {
 
   /** Workforce-app geofence; frontend `config.geofenceMeters` is 150. */
   get geofenceMeters() { return num('PICKER_GEOFENCE_METERS', 150); },
+  /** Worst GPS accuracy (metres) accepted for the Start My Shift proximity check. */
+  get maxGpsAccuracyMeters() { return num('PICKER_MAX_GPS_ACCURACY_METERS', 100); },
   get minWithdrawal() { return num('PICKER_MIN_WITHDRAWAL', 100); },
   /** Overtime multiplier applied to the shift hourly rate. */
   get overtimeMultiplier() { return num('PICKER_OT_MULTIPLIER', 1.5); },
