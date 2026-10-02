@@ -425,18 +425,28 @@ export interface IPickerAttendance extends Document {
   userId: mongoose.Types.ObjectId;
   punchIn: Date;
   punchOut?: Date;
+  /** `punchIn` + scheduled shift duration, fixed at punch-in; the auto-checkout instant. */
+  expectedPunchOut?: Date | null;
   locationIn?: Record<string, unknown>;
   locationOut?: Record<string, unknown>;
   shiftId?: string;
   status: 'present' | 'half-day' | 'absent' | 'ON_DUTY' | 'COMPLETED' | 'ON_BREAK';
   breaks: Array<{ startTime: Date; endTime?: Date }>;
+  /** Break time that counts as shift time; set when the session starts. */
+  breakAllowanceMinutes?: number | null;
+  /** Break time past the allowance, excluded from `totalWorkedMinutes`. Set at checkout. */
+  breakOverrunMinutes?: number;
   lateByMinutes: number;
   overtimeMinutes: number;
   totalWorkedMinutes: number;
+  /** Day's worked minutes ÷ scheduled minutes × 100 (unrounded), set at checkout; drives `status`. */
+  workedPercentage?: number | null;
   ordersCompleted?: number;
   regularHours?: number;
   overtimeHours?: number;
   checkoutType?: 'manual' | 'auto_shift_end' | null;
+  /** Hub-local `YYYY-MM-DD` the session's hours count toward (the booked shift's date); set at punch-in. */
+  businessDate?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -447,23 +457,31 @@ const PickerAttendanceSchema = new Schema<IPickerAttendance>(
     userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true },
     punchIn: { type: Date, required: true },
     punchOut: { type: Date },
+    expectedPunchOut: { type: Date, default: null },
     locationIn: { type: Schema.Types.Mixed },
     locationOut: { type: Schema.Types.Mixed },
     shiftId: { type: String },
     status: { type: String, enum: ['present', 'half-day', 'absent', 'ON_DUTY', 'COMPLETED', 'ON_BREAK'], default: 'present' },
     breaks: [{ startTime: { type: Date, required: true }, endTime: Date, _id: false }],
+    breakAllowanceMinutes: { type: Number, default: null },
+    breakOverrunMinutes: { type: Number, default: 0 },
     lateByMinutes: { type: Number, default: 0 },
     overtimeMinutes: { type: Number, default: 0 },
     totalWorkedMinutes: { type: Number, default: 0 },
+    workedPercentage: { type: Number, default: null },
     ordersCompleted: { type: Number },
     regularHours: { type: Number },
     overtimeHours: { type: Number },
     checkoutType: { type: String, enum: ['manual', 'auto_shift_end', null], default: null },
+    businessDate: { type: String, default: null },
   },
   { timestamps: true, collection: 'picker_attendance' },
 );
 PickerAttendanceSchema.index({ userId: 1, punchIn: -1 });
+PickerAttendanceSchema.index({ userId: 1, businessDate: 1 });
 PickerAttendanceSchema.index({ punchOut: 1, punchIn: 1 });
+// Auto-checkout sweep: open sessions whose expected punch-out has passed.
+PickerAttendanceSchema.index({ punchOut: 1, expectedPunchOut: 1 });
 PickerAttendanceSchema.index({ warehouseKey: 1, punchIn: -1 });
 
 export const PickerAttendance = mongoose.models.PickerAttendance || mongoose.model<IPickerAttendance>('PickerAttendance', PickerAttendanceSchema);

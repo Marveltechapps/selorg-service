@@ -45,6 +45,8 @@ export interface IShiftTemplate extends Document {
   appliesTo: 'Picker' | 'Rider';
   hours: string;
   days: string;
+  /** Specific `YYYY-MM-DD` hub dates the shift runs on; empty = repeats weekly on `days`. */
+  dates: string[];
   breakTime: string;
   headcountTarget: string;
   scope: string;
@@ -60,6 +62,7 @@ const ShiftTemplateSchema = new Schema<IShiftTemplate>(
     appliesTo: { type: String, enum: ['Picker', 'Rider'], required: true, index: true },
     hours: { type: String, required: true },
     days: { type: String, required: true },
+    dates: { type: [String], default: [] },
     breakTime: { type: String, default: '30 min' },
     headcountTarget: { type: String, required: true },
     scope: { type: String, default: 'All dark stores' },

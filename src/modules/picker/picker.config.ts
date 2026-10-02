@@ -86,8 +86,13 @@ export const pickerConfig = {
   /** Fallbacks when a hub has no `PickerSlaConfig` row. */
   get lateToleranceMinutes() { return num('PICKER_LATE_TOLERANCE_MINUTES', 5); },
   get overtimeGraceMinutes() { return num('PICKER_OT_GRACE_MINUTES', 10); },
-  /** A session still open this long after its shift end is checked out at the shift end. */
-  get autoCheckoutAfterMinutes() { return num('PICKER_AUTO_CHECKOUT_AFTER_MINUTES', 120); },
+  /**
+   * Delay before the sweep closes a session past its expected punch-out (punch-in +
+   * scheduled duration). The stored punch-out is always the expected instant.
+   */
+  get autoCheckoutAfterMinutes() { return num('PICKER_AUTO_CHECKOUT_AFTER_MINUTES', 0); },
+  /** Break allowance per shift session when the shift has no `breakDuration`. */
+  get defaultBreakMinutes() { return num('PICKER_DEFAULT_BREAK_MINUTES', 30); },
 };
 
 export const PICKER_LANGUAGE_CATALOG = [

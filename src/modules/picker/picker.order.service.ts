@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import { Order, type IOrder, type RiderCancelReason } from '../orders/order.model';
-import { PickerUser, PickerWorkLocation } from './picker.models';
+import { PickerUser, PickerWorkLocation, PickerActionLog } from './picker.models';
 import { PickerPodPhoto, PickerLocationPing } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
@@ -837,6 +837,14 @@ async function cancelOrder(
   );
 
   await PickerUser.updateOne({ _id: new mongoose.Types.ObjectId(pickerId) }, { $set: { activeOrderId: null } });
+  // The order no longer references this rider, so this log is the only record of the cancellation.
+  PickerActionLog.create({
+    userId: new mongoose.Types.ObjectId(pickerId),
+    action: 'ORDER_CANCELLED',
+    entityType: 'order',
+    entityId: String(order._id),
+    details: { orderNumber: order.orderNumber, stage, reason, note: input.note || '' },
+  }).catch(() => { /* non-blocking */ });
 
   const updated = await Order.findById(orderId).select('status updatedAt').lean();
   return {

@@ -17,6 +17,8 @@ import { ensurePublicIds, workforcePublicPrefix } from '../../utils/publicUserId
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 import { PickerOnboardingApplication } from '../picker/picker.rider.models';
 import { isRiderOnboarding } from './rider-master-data.controller';
+import { getAdminPickerActivity } from '../picker/picker.app.service';
+import { allowanceSecondsOf } from '../picker/picker.break.service';
 
 function logAdminAction(pickerId: string, action: string, details: Record<string, unknown>, req: Request) {
   const adminId = (req as any).admin?._id || (req as any).user?._id;
@@ -123,7 +125,7 @@ async function shapePickers(pickers: any[]) {
 
   const openAttendance = userIds.length
     ? await PickerAttendance.find({ userId: { $in: userIds }, punchOut: null })
-        .select('userId punchIn shiftId')
+        .select('userId punchIn shiftId status breaks breakAllowanceMinutes')
         .lean()
     : [];
 
@@ -167,12 +169,23 @@ async function shapePickers(pickers: any[]) {
       }
     }
 
+    const breaks = (attendance?.breaks || []) as Array<{ startTime: Date; endTime?: Date }>;
+    const openBreak = breaks.find((b) => !b.endTime) || null;
+    const closedBreakSeconds = breaks.reduce((s, b) => (
+      b.endTime ? s + Math.max(0, Math.floor((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 1000)) : s
+    ), 0);
+    const breakAllowanceSeconds = attendance ? allowanceSecondsOf(attendance) : 0;
+
     return {
       ...row,
       isOnline,
       onlineSince: isOnline && onlineSinceDate && !Number.isNaN(onlineSinceDate.getTime())
         ? onlineSinceDate.toISOString()
         : null,
+      onBreak: Boolean(attendance && openBreak),
+      breakStartedAt: openBreak ? new Date(openBreak.startTime).toISOString() : null,
+      breakSecondsClosed: closedBreakSeconds,
+      breakAllowanceSeconds,
       shiftName,
       shiftTime,
     };
@@ -341,6 +354,27 @@ export async function getPickerById(req: Request, res: Response, next: NextFunct
         documents,
       },
     });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function getPickerActivity(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const id = String(req.params.id);
+    if (!mongoose.isValidObjectId(id)) {
+      res.status(400).json({ success: false, message: 'Invalid picker id' });
+      return;
+    }
+    const picker = await PickerUser.findById(id).select('workforceRole currentLocationId').lean() as any;
+    if (!picker || picker.workforceRole === 'rider') {
+      res.status(404).json({ success: false, message: 'Picker not found' });
+      return;
+    }
+    await assertDarkStoreAccess(req, picker.currentLocationId);
+    const month = typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month) ? req.query.month : undefined;
+    const data = await getAdminPickerActivity(id, month);
+    res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);
   }

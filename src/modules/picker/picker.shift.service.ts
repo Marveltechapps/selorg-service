@@ -287,6 +287,47 @@ async function notifyBookedPickers(shifts: any[]): Promise<void> {
 }
 
 /**
+ * Removes slots an admin deleted from every picker's view: the slots are
+ * cancelled, bookings not yet started are released and their holders told to
+ * re-read. Slots a picker is working (or has worked) are left to run out and
+ * reported as `inProgress`. Already-cancelled slots in the filter only have
+ * their leftover bookings released.
+ */
+export async function withdrawShiftSlots(
+  filter: Record<string, unknown>,
+): Promise<{ withdrawn: string[]; inProgress: string[] }> {
+  const rows = (await PickerShift.find({ status: { $in: ['SCHEDULED', 'ACTIVE', 'CANCELLED'] }, ...filter })
+    .select('_id')
+    .lean()) as Array<{ _id: mongoose.Types.ObjectId }>;
+  if (rows.length === 0) return { withdrawn: [], inProgress: [] };
+
+  const ids = rows.map((r) => r._id);
+  const working = new Set(
+    (await PickerShiftAssignment.distinct('shiftId', { shiftId: { $in: ids }, status: { $in: ['STARTED', 'COMPLETED'] } })).map(String),
+  );
+  const free = ids.filter((id) => !working.has(String(id)));
+  if (free.length > 0) {
+    const holders = (await PickerShiftAssignment.find({ shiftId: { $in: free }, status: 'ASSIGNED' })
+      .select('userId shiftId')
+      .lean()) as Array<{ userId: mongoose.Types.ObjectId; shiftId: mongoose.Types.ObjectId }>;
+    await PickerShift.updateMany(
+      { _id: { $in: free }, status: { $in: ['SCHEDULED', 'ACTIVE'] } },
+      { $set: { status: 'CANCELLED' } },
+    );
+    if (holders.length > 0) {
+      await PickerShiftAssignment.updateMany(
+        { shiftId: { $in: free }, status: 'ASSIGNED' },
+        { $set: { status: 'CANCELLED', cancelledAt: new Date() } },
+      );
+      for (const h of holders) {
+        emitToPicker(String(h.userId), SHIFT_STATUS_EVENT, { shiftId: String(h.shiftId), shiftStatus: null, slotStatus: 'CANCELLED' });
+      }
+    }
+  }
+  return { withdrawn: free.map(String), inProgress: [...working] };
+}
+
+/**
  * Periodic sweep: every dated slot that is due to change (running, ended, or
  * an ACTIVE row whose times were edited back into the future).
  */
@@ -935,6 +976,8 @@ export async function goOnline(
       },
     },
   );
+  PickerActionLog.create({ userId, action: 'WENT_ONLINE', entityType: 'presence', details: { location: location ?? null } })
+    .catch(() => { /* non-blocking */ });
 
   const active = await getActiveAssignment(pickerId);
   return {
@@ -1015,6 +1058,8 @@ export async function goOffline(
       },
     },
   );
+  PickerActionLog.create({ userId, action: 'WENT_OFFLINE', entityType: 'presence', details: { location: location ?? null, cashInHand } })
+    .catch(() => { /* non-blocking */ });
 
   return {
     isOnline: false,
