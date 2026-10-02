@@ -10,6 +10,7 @@ import * as rolesController from './roles.controller';
 import * as permissionsController from './permissions.controller';
 import * as masterDataController from './master-data.controller';
 import * as riderCtrl from './rider-master-data.controller';
+import * as riderDetailCtrl from './rider-detail.controller';
 import * as supportCtrl from './admin-support.controller';
 import * as customersCtrl from './admin-customers.controller';
 import * as pickerOpsCtrl from './admin-picker-ops.controller';
@@ -158,8 +159,11 @@ protectedRouter.use('/container-stalls', containerStallAdminRouter);
 const riderMasterDataRouter = Router();
 riderMasterDataRouter.get('/',           riderCtrl.listRiders);
 riderMasterDataRouter.get('/:id',        riderCtrl.getRiderById);
+riderMasterDataRouter.get('/:id/history', riderDetailCtrl.getRiderHistory);
 riderMasterDataRouter.patch('/:id',      riderCtrl.updateRider);
-riderMasterDataRouter.patch('/:id/status', riderCtrl.updateRiderStatus);
+riderMasterDataRouter.patch('/:id/status', riderDetailCtrl.updateRiderAccountStatus);
+riderMasterDataRouter.patch('/:id/documents/:docId/review', riderDetailCtrl.reviewRiderAccountDocument);
+riderMasterDataRouter.post('/:id/notes', riderDetailCtrl.addRiderNote);
 protectedRouter.use('/riders', riderMasterDataRouter);
 
 // ─── Rider Applications (onboarding / approval) ───────────────────────────────
@@ -239,6 +243,7 @@ pickerOpsRouter.get('/pickers/:id/action-logs', pickerOpsCtrl.getPickerActionLog
 pickerOpsRouter.get('/pickers/:id/training-progress', pickerOpsCtrl.getPickerTrainingProgress);
 pickerOpsRouter.get('/pickers/:id/face-verification', pickerOpsCtrl.getPickerFaceVerification);
 pickerOpsRouter.get('/pickers/:id/documents', pickerOpsCtrl.getPickerDocuments);
+pickerOpsRouter.get('/pickers/:id/activity', pickerOpsCtrl.getPickerActivity);
 pickerOpsRouter.get('/pickers/:id/available-reviewers', pickerOpsCtrl.getPickerAvailableReviewers);
 pickerOpsRouter.post('/pickers/:id/request-info', pickerOpsCtrl.requestPickerInformation);
 pickerOpsRouter.post('/pickers/:id/resubmit', pickerOpsCtrl.resubmitForReview);

@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { randomUUID } from 'crypto';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { ResponseFormatter } from '../../utils/response';
@@ -320,7 +321,8 @@ export async function verifyOTPHandler(
 
     user.lastLogin = new Date();
     if (deviceId) user.deviceId = deviceId;
-    await user.save().catch(() => {});
+    user.sessionToken = randomUUID();
+    await user.save();
 
     const tokens = await issueTokens(user, deviceId);
 
@@ -384,6 +386,9 @@ export async function logout(req: Request, res: Response, next: NextFunction): P
         { $set: { revokedAt: new Date() } },
       );
     }
+    if (req.hhdUser?.id) {
+      await HHDUser.updateOne({ _id: req.hhdUser.id }, { $set: { sessionToken: null } });
+    }
     logger.info('[HHD Auth] User logged out', { userId: req.hhdUser?.id });
     res.status(200).json(ResponseFormatter.success(null, 'Logged out successfully'));
   } catch (error) {
@@ -433,6 +438,9 @@ export async function refreshSession(
     }
     if (user.isActive === false) {
       return next(new AppError('User account is inactive', 403, 'USER_INACTIVE'));
+    }
+    if (!user.sessionToken) {
+      return next(new AppError('Session expired. Please sign in again.', 401, 'AUTH_SESSION_EXPIRED'));
     }
 
     // Rotate

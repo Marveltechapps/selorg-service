@@ -1,7 +1,8 @@
 import mongoose from 'mongoose';
 import { ShiftTemplate } from '../admin/admin-workforce.models';
 import { PickerShift, PickerShiftAssignment, PickerWorkLocation } from './picker.models';
-import { hubDateKey, hubDayStart } from './picker.format';
+import { hubDateKey, hubDayStart, parseHubDate } from './picker.format';
+import { withdrawShiftSlots } from './picker.shift.service';
 import { logger } from '../../utils/logger';
 
 /**
@@ -22,6 +23,7 @@ interface TemplateLike {
   name: string;
   hours: string;
   days: string;
+  dates?: string[];
   breakTime?: string;
   headcountTarget?: string;
   scope?: string;
@@ -64,6 +66,28 @@ export function parseTemplateDays(days: string): Set<number> {
   return result.size > 0 ? result : all;
 }
 
+/**
+ * Hub days (from `today`) a template has slots on: its picked `dates` when it
+ * has any — all of them, so far-off dates are published up front — otherwise
+ * the matching weekdays over the rolling horizon.
+ */
+function templateDays(template: Pick<TemplateLike, 'days' | 'dates'>, today: Date): Date[] {
+  if (template.dates && template.dates.length > 0) {
+    return template.dates
+      .map((d) => parseHubDate(d))
+      .filter((d): d is Date => d !== null && d.getTime() >= today.getTime())
+      .sort((a, b) => a.getTime() - b.getTime());
+  }
+  const weekdays = parseTemplateDays(template.days);
+  const days: Date[] = [];
+  for (let i = 0; i < HORIZON_DAYS; i += 1) {
+    const day = new Date(today.getTime() + i * 86400000);
+    const weekday = new Date(`${hubDateKey(day)}T00:00:00Z`).getUTCDay();
+    if (weekdays.has(weekday)) days.push(day);
+  }
+  return days;
+}
+
 function firstInt(value: string | undefined, fallback: number): number {
   const m = String(value || '').match(/\d+/);
   return m ? parseInt(m[0], 10) : fallback;
@@ -102,9 +126,15 @@ async function cancelUnbooked(filter: Record<string, unknown>): Promise<number> 
   return res.modifiedCount ?? 0;
 }
 
-/** Withdraws every unbooked upcoming slot of a template (deactivated or deleted). */
+/** Withdraws every unbooked upcoming slot of a deactivated template; booked slots still run. */
 export async function retireTemplateSlots(templateId: string | mongoose.Types.ObjectId): Promise<number> {
   return cancelUnbooked({ templateId: new mongoose.Types.ObjectId(String(templateId)) });
+}
+
+/** Withdraws a deleted template's slots from the picker app, releasing bookings that have not started. */
+export async function deleteTemplateSlots(templateId: string | mongoose.Types.ObjectId): Promise<number> {
+  const { withdrawn } = await withdrawShiftSlots({ templateId: new mongoose.Types.ObjectId(String(templateId)) });
+  return withdrawn.length;
 }
 
 /**
@@ -124,17 +154,11 @@ export async function syncTemplateSlots(template: TemplateLike): Promise<{ creat
     return result;
   }
 
-  const weekdays = parseTemplateDays(template.days);
   const hubs = await hubsForScope(template.scope);
   const capacity = firstInt(template.headcountTarget, 10);
   const breakDuration = firstInt(template.breakTime, 0);
   const today = hubDayStart();
-  const days: Date[] = [];
-  for (let i = 0; i < HORIZON_DAYS; i += 1) {
-    const day = new Date(today.getTime() + i * 86400000);
-    const weekday = new Date(`${hubDateKey(day)}T00:00:00Z`).getUTCDay();
-    if (weekdays.has(weekday)) days.push(day);
-  }
+  const days = templateDays(template, today);
 
   const existing = (await PickerShift.find({ templateId: template._id, date: { $gte: today } }).lean()) as any[];  const byKey = new Map(existing.map((s) => [`${s.warehouseKey}|${new Date(s.date).getTime()}`, s]));
   const booked = await bookedShiftIds(existing.map((s) => s._id));
@@ -196,7 +220,7 @@ export async function syncTemplateSlots(template: TemplateLike): Promise<{ creat
 export async function syncTemplateSlotsById(templateId: string): Promise<void> {
   const template = (await ShiftTemplate.findById(templateId).lean()) as TemplateLike | null;
   if (!template) {
-    await retireTemplateSlots(templateId);
+    await deleteTemplateSlots(templateId);
     return;
   }
   const res = await syncTemplateSlots(template);
@@ -209,13 +233,16 @@ export async function syncTemplateSlotsById(templateId: string): Promise<void> {
  * deactivated. Seeded templates that were never published are left alone.
  */
 export async function syncPublishedTemplates(): Promise<void> {
+  const yesterday = new Date(hubDayStart().getTime() - 86400000);
+  await withdrawShiftSlots({ status: 'CANCELLED', date: { $gte: yesterday } });
+
   const publishedIds = (await PickerShift.distinct('templateId', { templateId: { $ne: null } })) as mongoose.Types.ObjectId[];
   if (publishedIds.length === 0) return;
   const templates = (await ShiftTemplate.find({ _id: { $in: publishedIds } }).lean()) as TemplateLike[];
   const known = new Set(templates.map((t) => String(t._id)));
 
   for (const id of publishedIds) {
-    if (!known.has(String(id))) await retireTemplateSlots(id);
+    if (!known.has(String(id))) await deleteTemplateSlots(id);
   }
   for (const t of templates) await syncTemplateSlots(t);
 }

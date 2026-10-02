@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { EarningRule, ShiftTemplate } from './admin-workforce.models';
 import { ensurePickerPayRules } from '../picker/picker.pay';
-import { syncTemplateSlotsById, retireTemplateSlots } from '../picker/picker.shift-template.sync';
+import { syncTemplateSlotsById, deleteTemplateSlots } from '../picker/picker.shift-template.sync';
 
 const DEFAULT_EARNING_RULES = [
   { name: 'Base delivery', appliesTo: 'Rider', component: 'Base order earning', condition: 'Every completed delivery', amount: '₹32', scope: 'Global', version: 'v4', statusLabel: 'Active', statusTone: 'green' },
@@ -35,6 +35,18 @@ function toRuleShape(r: any) {
   };
 }
 
+const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_TEMPLATE_DATES = 90;
+
+/** Distinct, sorted `YYYY-MM-DD` keys; null when the input is not a list of valid dates. */
+function normalizeDates(value: unknown): string[] | null {
+  if (value == null) return [];
+  if (!Array.isArray(value)) return null;
+  const keys = [...new Set(value.map((v) => String(v).trim()))];
+  if (keys.some((k) => !DATE_KEY.test(k) || Number.isNaN(Date.parse(`${k}T00:00:00Z`)))) return null;
+  return keys.sort();
+}
+
 function toShiftShape(t: any) {
   return {
     id: String(t._id),
@@ -42,6 +54,7 @@ function toShiftShape(t: any) {
     appliesTo: t.appliesTo,
     hours: t.hours,
     days: t.days,
+    dates: Array.isArray(t.dates) ? t.dates : [],
     breakTime: t.breakTime,
     headcountTarget: t.headcountTarget,
     scope: t.scope,
@@ -142,8 +155,14 @@ export async function createShiftTemplate(req: Request, res: Response, next: Nex
       res.status(400).json({ success: false, message: 'Riders do not use shift templates. They work while the store is open.' });
       return;
     }
+    const dates = normalizeDates(req.body.dates);
+    if (!dates || dates.length > MAX_TEMPLATE_DATES) {
+      res.status(400).json({ success: false, message: `Dates must be up to ${MAX_TEMPLATE_DATES} days in YYYY-MM-DD format.` });
+      return;
+    }
     const template = await ShiftTemplate.create({
-      name, appliesTo: 'Picker', hours, days,
+      name, appliesTo: 'Picker', hours, dates,
+      days: dates.length > 0 ? 'Selected dates' : days,
       breakTime: breakTime ?? '30 min',
       headcountTarget,
       scope: scope ?? 'All dark stores',
@@ -163,6 +182,15 @@ export async function updateShiftTemplate(req: Request, res: Response, next: Nex
       fields.statusLabel = s.label;
       fields.statusTone = s.tone;
       delete fields.status;
+    }
+    if ('dates' in fields) {
+      const dates = normalizeDates(fields.dates);
+      if (!dates || dates.length > MAX_TEMPLATE_DATES) {
+        res.status(400).json({ success: false, message: `Dates must be up to ${MAX_TEMPLATE_DATES} days in YYYY-MM-DD format.` });
+        return;
+      }
+      fields.dates = dates;
+      if (dates.length > 0) fields.days = 'Selected dates';
     }
     const updated = await ShiftTemplate.findByIdAndUpdate(
       req.params.id,
@@ -206,7 +234,7 @@ export async function duplicateShiftTemplate(req: Request, res: Response, next: 
 export async function deleteShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
     await ShiftTemplate.findByIdAndDelete(req.params.id);
-    await retireTemplateSlots(req.params.id);
+    await deleteTemplateSlots(req.params.id);
     res.json({ success: true });
   } catch (err) { next(err); }
 }

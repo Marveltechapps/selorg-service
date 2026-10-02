@@ -197,9 +197,17 @@ export async function postHeartbeat(
     hhdUser.lastLogin = now;
     await hhdUser.save();
 
-    const pickerUser = await PickerUser.findOne({
+    let pickerUser = await PickerUser.findOne({
       hhdUserId: new mongoose.Types.ObjectId(hhdUserId),
     });
+    const mobile = String(hhdUser.mobile || '').replace(/\D/g, '').slice(-10);
+    if (!pickerUser && /^\d{10}$/.test(mobile)) {
+      pickerUser = await PickerUser.findOne({
+        phone: { $regex: `${mobile}$` },
+        $or: [{ hhdUserId: null }, { hhdUserId: { $exists: false } }],
+      });
+      if (pickerUser) pickerUser.hhdUserId = hhdUser._id as mongoose.Types.ObjectId;
+    }
 
     if (!pickerUser) {
       res.status(200).json(
@@ -227,7 +235,7 @@ export async function postHeartbeat(
         lastSeenAt: now,
         linked: true,
         deviceId: bodyDeviceId ?? hhdUser.deviceId ?? null,
-        hsdDeviceOnline: false,
+        hsdDeviceOnline: true,
       }),
     );
   } catch (error) {

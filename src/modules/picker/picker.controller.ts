@@ -10,6 +10,7 @@ import * as bulkService from './picker.bulk.service';
 import * as dashboardService from './picker.dashboard.service';
 import * as supportService from './picker.support.service';
 import * as appService from './picker.app.service';
+import * as breakService from './picker.break.service';
 import * as deliveryChatService from '../delivery-chat/delivery-chat.service';
 import { parseWorkforceRole } from './picker.models';
 import { hubDateKey, hubDayEnd, hubDayStart, parseHubDate } from './picker.format';
@@ -217,7 +218,7 @@ export async function goOffline(req: Request, res: Response, next: NextFunction)
 export async function startBreak(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requirePickerId(req);
-    const result = await pickerService.startBreak(userId);
+    const result = await breakService.startBreak(userId);
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -225,7 +226,14 @@ export async function startBreak(req: Request, res: Response, next: NextFunction
 export async function endBreak(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requirePickerId(req);
-    const result = await pickerService.endBreak(userId);
+    const result = await breakService.endBreak(userId);
+    res.json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+export async function getBreakStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const result = await breakService.getBreakStatus(requirePickerId(req));
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -396,9 +404,7 @@ export async function listWorkLocations(req: Request, res: Response, next: NextF
 
 export async function getPerformance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    // Serve the picker view-model (cards / weekBars). Raw domain metrics remain
-    // available via date-range query for admin tooling if needed later.
-    res.json(ResponseFormatter.success(await appService.getPerformanceView(requirePickerId(req))));
+    res.json(ResponseFormatter.success(await appService.getPerformanceView(requirePickerId(req), req.query)));
   } catch (err) { next(err); }
 }
 
@@ -895,7 +901,7 @@ export async function saveDarkstoreGps(req: Request, res: Response, next: NextFu
 
 export async function getPerformanceSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json(ResponseFormatter.success(await appService.getPerformanceView(requirePickerId(req))));
+    res.json(ResponseFormatter.success(await appService.getPerformanceView(requirePickerId(req), req.query)));
   } catch (err) { next(err); }
 }
 
@@ -1749,12 +1755,13 @@ export async function adminUpdatePickerShift(req: Request, res: Response, next: 
 export async function adminDeletePickerShift(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { PickerShift } = await import('./picker.models');
-    const shift = await PickerShift.findByIdAndUpdate(
-      req.params.shiftId,
-      { $set: { status: 'CANCELLED' } },
-      { new: true },
-    );
+    const shift = await PickerShift.findById(req.params.shiftId).select('_id');
     if (!shift) { res.status(404).json(ResponseFormatter.error('Shift not found', 404)); return; }
+    const { inProgress } = await shiftService.withdrawShiftSlots({ _id: shift._id });
+    if (inProgress.length > 0) {
+      res.status(409).json(ResponseFormatter.error('A picker is working this shift. It can be deleted once it ends.', 409));
+      return;
+    }
     res.json(ResponseFormatter.success({ cancelled: true, id: String(shift._id) }));
   } catch (err) { next(err); }
 }

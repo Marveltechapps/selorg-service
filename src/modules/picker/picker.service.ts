@@ -8,6 +8,9 @@ import {
 import { Order } from '../orders/order.model';
 import { storeRiderPosition, emitRiderLocation, emitOrderStatus } from '../../services/realtime.service';
 import { bankLabel, maskAccountNumber } from './picker.format';
+import {
+  attendanceBusinessDate, attendanceClassOf, classifyAttendance, expectedPunchOutAt, sessionScheduledMinutes, shiftDurationMinutes,
+} from './picker.attendance.rules';
 
 // ─── User Profile ─────────────────────────────────────────────────────────────
 
@@ -91,27 +94,6 @@ export async function endShift(userId: string, shiftId: string) {
   return assignment;
 }
 
-export async function startBreak(userId: string) {
-  const attendance = await PickerAttendance.findOne({ userId: new mongoose.Types.ObjectId(userId), punchOut: null, status: 'ON_DUTY' });
-  if (!attendance) throw Object.assign(new Error('No active shift found'), { statusCode: 404 });
-  attendance.breaks.push({ startTime: new Date() });
-  attendance.status = 'ON_BREAK';
-  await attendance.save();
-  await PickerUser.findByIdAndUpdate(userId, { onBreak: true });
-  return attendance;
-}
-
-export async function endBreak(userId: string) {
-  const attendance = await PickerAttendance.findOne({ userId: new mongoose.Types.ObjectId(userId), punchOut: null, status: 'ON_BREAK' });
-  if (!attendance) throw Object.assign(new Error('No active break found'), { statusCode: 404 });
-  const lastBreak = attendance.breaks[attendance.breaks.length - 1];
-  if (lastBreak && !lastBreak.endTime) lastBreak.endTime = new Date();
-  attendance.status = 'ON_DUTY';
-  await attendance.save();
-  await PickerUser.findByIdAndUpdate(userId, { onBreak: false });
-  return attendance;
-}
-
 // ─── Attendance ───────────────────────────────────────────────────────────────
 
 export async function punchIn(userId: string, location?: Record<string, unknown>, shiftId?: string) {
@@ -119,8 +101,10 @@ export async function punchIn(userId: string, location?: Record<string, unknown>
   if (existing) throw Object.assign(new Error('Already punched in'), { statusCode: 400 });
   let lateByMinutes = 0;
   let warehouseKey: string | undefined;
+  type ShiftTimes = { startTime?: string; endTime?: string; warehouseKey?: string; date?: Date | null };
+  let shift: ShiftTimes | null = null;
   if (shiftId && mongoose.isValidObjectId(shiftId)) {
-    const shift = await PickerShift.findById(shiftId).select('startTime warehouseKey').lean() as { startTime?: string; warehouseKey?: string } | null;
+    shift = await PickerShift.findById(shiftId).select('startTime endTime warehouseKey date').lean() as ShiftTimes | null;
     warehouseKey = shift?.warehouseKey;
     if (shift?.startTime) {
       const match = /^(\d{1,2}):(\d{2})/.exec(shift.startTime);
@@ -132,9 +116,12 @@ export async function punchIn(userId: string, location?: Record<string, unknown>
       }
     }
   }
+  const punchInAt = new Date();
   const attendance = new PickerAttendance({
     userId: new mongoose.Types.ObjectId(userId),
-    punchIn: new Date(),
+    punchIn: punchInAt,
+    expectedPunchOut: expectedPunchOutAt(punchInAt, shiftDurationMinutes(shift)),
+    businessDate: attendanceBusinessDate({ punchIn: punchInAt }, shift),
     locationIn: location,
     shiftId,
     warehouseKey,
@@ -153,21 +140,16 @@ export async function punchOut(userId: string, location?: Record<string, unknown
   const worked = Math.floor((attendance.punchOut.getTime() - attendance.punchIn.getTime()) / 60000);
   const breakTime = attendance.breaks.reduce((s: number, b: any) => s + (b.endTime ? Math.floor((b.endTime.getTime() - b.startTime.getTime()) / 60000) : 0), 0);
   attendance.totalWorkedMinutes = Math.max(0, worked - breakTime);
-  let scheduled = 9 * 60;
-  if (attendance.shiftId && mongoose.isValidObjectId(String(attendance.shiftId))) {
-    const shift = await PickerShift.findById(attendance.shiftId).select('startTime endTime').lean() as { startTime?: string; endTime?: string } | null;
-    const parse = (v?: string) => {
-      const m = v ? /^(\d{1,2}):(\d{2})/.exec(v) : null;
-      return m ? Number(m[1]) * 60 + Number(m[2]) : null;
-    };
-    const start = parse(shift?.startTime);
-    const end = parse(shift?.endTime);
-    if (start != null && end != null) scheduled = end > start ? end - start : end + 24 * 60 - start;
-  }
+  const shift = attendance.shiftId && mongoose.isValidObjectId(String(attendance.shiftId))
+    ? await PickerShift.findById(attendance.shiftId).select('startTime endTime').lean() as { startTime?: string; endTime?: string } | null
+    : null;
+  const scheduled = sessionScheduledMinutes(attendance, shift);
   attendance.overtimeMinutes = Math.max(0, attendance.totalWorkedMinutes - scheduled);
   attendance.overtimeHours = Math.round((attendance.overtimeMinutes / 60) * 10) / 10;
   attendance.regularHours = Math.round(((attendance.totalWorkedMinutes - attendance.overtimeMinutes) / 60) * 10) / 10;
-  attendance.status = attendance.totalWorkedMinutes < scheduled * 0.5 ? 'half-day' : 'present';
+  const cls = classifyAttendance(attendance.totalWorkedMinutes, scheduled);
+  attendance.status = cls.status;
+  attendance.workedPercentage = cls.workedPercentage;
   await attendance.save();
   return attendance;
 }
@@ -178,7 +160,12 @@ export async function getAttendance(userId: string, page = 1, limit = 20) {
     PickerAttendance.find({ userId: new mongoose.Types.ObjectId(userId) }).sort({ punchIn: -1 }).skip(skip).limit(limit).lean(),
     PickerAttendance.countDocuments({ userId: new mongoose.Types.ObjectId(userId) }),
   ]);
-  return { records, total, page, limit, totalPages: Math.ceil(total / limit) };
+  const rows = (records as any[]).map((r) => ({
+    ...r,
+    attendanceStatus: r.punchOut ? attendanceClassOf(r.status) : null,
+    autoCheckedOut: r.checkoutType === 'auto_shift_end',
+  }));
+  return { records: rows, total, page, limit, totalPages: Math.ceil(total / limit) };
 }
 
 // ─── Wallet ───────────────────────────────────────────────────────────────────

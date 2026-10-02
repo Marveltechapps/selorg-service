@@ -54,14 +54,15 @@ router.get('/shifts/readiness', ...authed, ctrl.getShiftReadiness);
 router.get('/shifts/my', ...authed, ctrl.getMyShifts);
 router.post('/shifts/select', ...authed, validate(v.selectShiftSchema), ctrl.selectShift);
 router.post('/shifts/deselect', ...authed, validate(v.deselectShiftSchema), ctrl.deselectShift);
+router.get('/shifts/break', ...active, ctrl.getBreakStatus);
+router.post('/shifts/break/start', ...active, ctrl.startBreak);
+router.post('/shifts/break/end', ...active, ctrl.endBreak);
 router.post('/shifts/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
 router.post('/shifts/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
 router.post('/shifts/go-online', ...authed, validate(v.goOnlineSchema), ctrl.goOnline);
 router.post('/shifts/go-offline', ...authed, validate(v.goOfflineSchema), ctrl.goOffline);
 router.post('/shifts/:shiftId/start', ...active, validate(v.startShiftSchema), ctrl.startShift);
 router.post('/shifts/:shiftId/end', ...active, validate(v.endShiftSchema), ctrl.endShift);
-router.post('/shifts/break/start', ...active, ctrl.startBreak);
-router.post('/shifts/break/end', ...active, ctrl.endBreak);
 
 // ─── Attendance ───────────────────────────────────────────────────────────────
 router.get('/attendance/summary', ...authed, validate(v.attendanceQuerySchema, 'query'), ctrl.getAttendanceSummary);
