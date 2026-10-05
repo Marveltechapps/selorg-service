@@ -16,7 +16,11 @@ import {
   sendAdminPasswordResetEmail,
 } from './admin-user-emails';
 import { getDefaultPermissionsForRole } from '../../config/permissions';
-import { roleDefinitionFor } from '../../config/rbac';
+import { canonicalRoleKey, roleDefinitionFor } from '../../config/rbac';
+import { DashboardLoginUser } from './admin-login.model';
+import { invalidateLiveAccounts } from './rbac.service';
+import { sameLocationKey } from './admin-scope.service';
+import type { AdminScope } from '../../types/express';
 
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
@@ -63,7 +67,78 @@ function accessLevelFor(accessScope?: string): string {
 }
 
 async function invalidateUsersCache(): Promise<void> {
+  invalidateLiveAccounts();
   await cacheService.delPattern('cache:/api/v1/admin/users*').catch(() => undefined);
+}
+
+/** Who is making a user-management change; used for authorization rules and the audit trail. */
+export interface UserActor {
+  userId?: string;
+  email?: string;
+  permissions?: string[];
+  ipAddress?: string;
+  userAgent?: string;
+}
+
+function auditActor(actor?: UserActor) {
+  return { userId: actor?.userId, ipAddress: actor?.ipAddress, userAgent: actor?.userAgent };
+}
+
+function isSuperAdminRole(roleName?: string | null): boolean {
+  return canonicalRoleKey(roleName) === 'super_admin';
+}
+
+/** Super Admin accounts can only be granted, changed or removed by a Super Admin. */
+function assertMayTouchSuperAdmin(actor: UserActor | undefined, ...roleNames: (string | null | undefined)[]): void {
+  if (!actor) return;
+  if (roleNames.some(isSuperAdminRole) && !actor.permissions?.includes('*')) {
+    throw AppError.forbidden('Only a Super Admin can assign, change or remove a Super Admin account.', 'SUPER_ADMIN_PROTECTED');
+  }
+}
+
+/** Refuses a change that would leave the dashboard without an active Super Admin. */
+async function assertNotLastSuperAdmin(email: string): Promise<void> {
+  const others = await DashboardLoginUser.find({ email: { $ne: email.toLowerCase() }, role: { $regex: /^super[ _-]?admin$/i } })
+    .select('email')
+    .lean();
+  if (others.length === 0) throw lastSuperAdminError();
+  const inactive = await AdminDirectoryUser.countDocuments({
+    email: { $in: others.map((o) => String(o.email).toLowerCase()) },
+    status: { $ne: 'active' },
+  });
+  if (others.length - inactive <= 0) throw lastSuperAdminError();
+}
+
+function lastSuperAdminError(): AppError {
+  return AppError.conflict('At least one active Super Admin must remain.', 'LAST_SUPER_ADMIN');
+}
+
+/**
+ * Copies the directory user's role and location onto their dashboard login. A role change must
+ * reach the login row — that is what the JWT and every request's permission check read.
+ */
+async function syncDashboardLogin(user: { email: string; name?: string; role?: string; assignedStores?: string[]; primaryStoreId?: string }): Promise<void> {
+  const dashboardRole = getDashboardRole(user.role);
+  if (!dashboardRole) return;
+  await repo.upsertDashboardLogin(
+    user.email,
+    {
+      name: user.name,
+      role: dashboardRole,
+      assignedStores: user.assignedStores || [],
+      primaryStoreId: user.primaryStoreId || '',
+      hubKey: user.primaryStoreId || user.assignedStores?.[0] || '',
+    },
+    { upsert: false },
+  );
+}
+
+/** A user with a dashboard login cannot be moved to a role that has no dashboard access. */
+async function assertRoleKeepsDashboardAccess(email: string, roleName?: string | null): Promise<void> {
+  if (getDashboardRole(roleName)) return;
+  if (await repo.findDashboardLoginByEmail(email.toLowerCase())) {
+    throw AppError.badRequest(`The role "${roleName || 'none'}" has no dashboard access. Choose a dashboard role or delete the user instead.`);
+  }
 }
 
 function generateTempPassword(): string {
@@ -109,6 +184,23 @@ function formatDirectoryUser(user: Record<string, any>, role?: Record<string, an
     accessLevel: accessLevelFor(role?.accessScope),
     avatar: deriveAvatar(user.name),
   };
+}
+
+/**
+ * The lookup Warehouse Users needs to link a staff record to a login: active warehouse accounts
+ * inside the caller's warehouse scope, identity fields only. Callers without `users.view` get
+ * this instead of the full directory.
+ */
+export async function getLinkableWarehouseUsers(scope: AdminScope | undefined, search?: string) {
+  const users = await repo.findDirectoryUsers({ status: 'active', search });
+  return users
+    .filter((u) => canonicalRoleKey(u.role || (u.roleId as { name?: string } | null)?.name) === 'warehouse_manager')
+    .filter((u) => {
+      if (!scope || scope.mode === 'global') return true;
+      const refs = [u.primaryStoreId, ...(u.assignedStores ?? [])].filter(Boolean).map(String);
+      return refs.some((ref) => scope.warehouseKeys.some((key) => sameLocationKey(key, ref)));
+    })
+    .map((u) => ({ id: String(u._id), name: u.name, email: u.email, role: u.role }));
 }
 
 export async function getUsers(filter: repo.AdminDirectoryFilter) {
@@ -209,7 +301,7 @@ async function resolveAssignedRole(roleId?: string): Promise<{
   };
 }
 
-export async function createUser(input: CreateUserInput, createdByEmail?: string) {
+export async function createUser(input: CreateUserInput, createdByEmail?: string, actor?: UserActor) {
   const email = input.email.toLowerCase();
   const existing = await repo.findDirectoryUserByEmail(email);
   if (existing) throw AppError.conflict('User with this email already exists', 'USER_EXISTS');
@@ -219,6 +311,7 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
   }
 
   const assigned = await resolveAssignedRole(input.roleId);
+  assertMayTouchSuperAdmin(actor, assigned.dashboardRole, assigned.role?.name);
   const locationRoles = new Set(['darkstore', 'stall_manager', 'warehouse']);
   const locationKey = (input.primaryStoreId || input.assignedStores?.[0] || '').trim();
   if (assigned.dashboardRole && locationRoles.has(assigned.dashboardRole) && !locationKey) {
@@ -314,7 +407,14 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
     }
   }
 
-  await recordAuditLog({ module: 'admin', action: 'user_create', entityType: 'User', entityId: created._id.toString(), details: { email } });
+  await recordAuditLog({
+    module: 'admin',
+    action: 'user_create',
+    entityType: 'User',
+    entityId: created._id.toString(),
+    ...auditActor(actor),
+    details: { email, role: assigned.displayName },
+  });
   await invalidateUsersCache();
 
   const roleName = assigned.displayName;
@@ -440,19 +540,28 @@ export interface UpdateUserInput {
   primaryStoreId?: string;
 }
 
-export async function updateUser(id: string, input: UpdateUserInput) {
+export async function updateUser(id: string, input: UpdateUserInput, actor?: UserActor) {
   const user = await repo.findDirectoryUserByIdRaw(id);
   if (!user) throw AppError.notFound('User', id);
 
   let role: Record<string, any> | null = null;
-  if (input.roleId && input.roleId !== user.roleId?.toString()) {
-    role = await repo.findRoleByIdRaw(input.roleId);
+  const roleChanging = !!input.roleId && input.roleId !== user.roleId?.toString();
+  if (roleChanging) {
+    role = await repo.findRoleByIdRaw(input.roleId!);
     if (!role) throw AppError.notFound('Role', input.roleId);
   }
+  const previousRole = user.role;
+  const deactivating = !!input.status && input.status !== 'active' && user.status === 'active';
+
+  assertMayTouchSuperAdmin(actor, previousRole, role?.name);
+  if (isSuperAdminRole(previousRole) && ((roleChanging && !isSuperAdminRole(role?.name)) || deactivating)) {
+    await assertNotLastSuperAdmin(user.email);
+  }
+  if (roleChanging) await assertRoleKeepsDashboardAccess(user.email, role?.name);
 
   if (input.name) user.name = input.name;
   if (input.department !== undefined) user.department = input.department;
-  if (input.roleId) {
+  if (roleChanging) {
     user.roleId = input.roleId as any;
     user.role = role?.name;
     user.permissions = role?.permissions || [];
@@ -465,74 +574,100 @@ export async function updateUser(id: string, input: UpdateUserInput) {
   if (input.primaryStoreId !== undefined) user.primaryStoreId = input.primaryStoreId;
 
   await user.save();
-
-  const dashboardRole = getDashboardRole(user.role);
-  if (dashboardRole) {
-    try {
-      await repo.upsertDashboardLogin(
-        user.email,
-        {
-          name: user.name,
-          role: dashboardRole,
-          assignedStores: user.assignedStores || [],
-          primaryStoreId: user.primaryStoreId || '',
-          hubKey: user.primaryStoreId || user.assignedStores?.[0] || '',
-        },
-        { upsert: false },
-      );
-    } catch (err) {
-      logger.warn('Failed to sync user update to dashboard login', { email: user.email, error: (err as Error).message });
-    }
-  }
+  await syncDashboardLogin(user);
 
   const updatedRole = user.roleId ? await repo.findRoleByIdRaw(user.roleId.toString()) : null;
-  await recordAuditLog({ module: 'admin', action: 'user_update', entityType: 'User', entityId: id, details: { email: user.email } });
+  await recordAuditLog({
+    module: 'admin',
+    action: roleChanging ? 'role_assign' : 'user_update',
+    entityType: 'User',
+    entityId: id,
+    ...auditActor(actor),
+    severity: roleChanging || deactivating ? 'warning' : undefined,
+    details: {
+      email: user.email,
+      ...(roleChanging ? { previousRole, newRole: user.role } : {}),
+      ...(input.status ? { status: input.status } : {}),
+    },
+  });
   await invalidateUsersCache();
 
   return formatDirectoryUser(user.toObject() as Record<string, any>, updatedRole);
 }
 
-export async function deleteUser(id: string, actorEmail?: string) {
+export async function deleteUser(id: string, actorEmail?: string, actor?: UserActor) {
   const user = await repo.findDirectoryUserByIdRaw(id);
   if (!user) throw AppError.notFound('User', id);
   if (actorEmail && user.email.toLowerCase() === actorEmail.toLowerCase()) {
     throw AppError.badRequest('You cannot delete your own account.');
   }
+  assertMayTouchSuperAdmin(actor, user.role);
+  if (isSuperAdminRole(user.role)) await assertNotLastSuperAdmin(user.email);
   const meta = user.metadata as { stallId?: string } | undefined;
   if (meta?.stallId && mongoose.Types.ObjectId.isValid(meta.stallId)) {
     await ContainerStall.updateOne({ _id: meta.stallId, managerUserId: user._id }, { $unset: { managerUserId: 1 } });
   }
   await repo.deleteDashboardLoginByEmail(user.email);
   await repo.deleteDirectoryUser(id);
-  await recordAuditLog({ module: 'admin', action: 'user_delete', entityType: 'User', entityId: id, severity: 'critical', details: { email: user.email } });
+  await recordAuditLog({
+    module: 'admin',
+    action: 'user_delete',
+    entityType: 'User',
+    entityId: id,
+    severity: 'critical',
+    ...auditActor(actor),
+    details: { email: user.email, role: user.role },
+  });
   await invalidateUsersCache();
 }
 
-export async function assignRole(id: string, roleId: string) {
+export async function assignRole(id: string, roleId: string, actor?: UserActor) {
   const user = await repo.findDirectoryUserByIdRaw(id);
   if (!user) throw AppError.notFound('User', id);
   const role = await repo.findRoleByIdRaw(roleId);
   if (!role) throw AppError.notFound('Role', roleId);
 
+  const previousRole = user.role;
+  assertMayTouchSuperAdmin(actor, previousRole, role.name);
+  if (isSuperAdminRole(previousRole) && !isSuperAdminRole(role.name)) await assertNotLastSuperAdmin(user.email);
+  await assertRoleKeepsDashboardAccess(user.email, role.name);
+
   user.roleId = roleId as any;
   user.role = role.name;
   user.permissions = role.permissions;
   await user.save();
+  await syncDashboardLogin(user);
 
-  await recordAuditLog({ module: 'admin', action: 'role_assign', entityType: 'User', entityId: id, details: { roleId: String(roleId), roleName: role.name } });
+  await recordAuditLog({
+    module: 'admin',
+    action: 'role_assign',
+    entityType: 'User',
+    entityId: id,
+    severity: 'warning',
+    ...auditActor(actor),
+    details: { email: user.email, roleId: String(roleId), previousRole, newRole: role.name },
+  });
   await invalidateUsersCache();
 
   return formatDirectoryUser(user.toObject() as Record<string, any>, role);
 }
 
-export async function resetPassword(id: string, sendEmail: boolean) {
+export async function resetPassword(id: string, sendEmail: boolean, actor?: UserActor) {
   const user = await repo.findDirectoryUserByIdRaw(id);
   if (!user) throw AppError.notFound('User', id);
+  assertMayTouchSuperAdmin(actor, user.role);
 
   const plainPassword = generateTempPassword();
   await applyPasswordReset(user, plainPassword, sendEmail);
 
-  await recordAuditLog({ module: 'admin', action: 'user_password_reset', entityType: 'User', entityId: id, details: { email: user.email, emailSent: sendEmail } });
+  await recordAuditLog({
+    module: 'admin',
+    action: 'user_password_reset',
+    entityType: 'User',
+    entityId: id,
+    ...auditActor(actor),
+    details: { email: user.email, emailSent: sendEmail },
+  });
   await invalidateUsersCache();
 
   return { newPassword: plainPassword, message: 'Password has been reset', emailSent: sendEmail };
@@ -546,7 +681,7 @@ export interface BulkUserActionInput {
   sendEmail?: boolean;
 }
 
-export async function bulkUserAction(input: BulkUserActionInput) {
+export async function bulkUserAction(input: BulkUserActionInput, actor?: UserActor) {
   let role: Record<string, any> | null = null;
   if (input.action === 'assign_role') {
     if (!input.roleId) throw AppError.badRequest('roleId is required for assign_role action');
@@ -573,6 +708,14 @@ export async function bulkUserAction(input: BulkUserActionInput) {
         continue;
       }
 
+      const previousRole = user.role;
+      const deactivating =
+        input.action === 'deactivate' || (input.action === 'update' && !!input.updates?.status && input.updates.status !== 'active');
+      const demoting = input.action === 'assign_role' && !!role && !isSuperAdminRole(role.name);
+      assertMayTouchSuperAdmin(actor, previousRole, role?.name);
+      if (isSuperAdminRole(previousRole) && (deactivating || demoting)) await assertNotLastSuperAdmin(user.email);
+      if (input.action === 'assign_role' && role) await assertRoleKeepsDashboardAccess(user.email, role.name);
+
       if (input.action === 'activate') {
         user.status = 'active';
       } else if (input.action === 'deactivate') {
@@ -592,6 +735,7 @@ export async function bulkUserAction(input: BulkUserActionInput) {
       }
 
       if (input.action !== 'reset_password') await user.save();
+      if (input.action === 'assign_role') await syncDashboardLogin(user);
       results.updated++;
 
       const auditAction = input.action === 'assign_role' ? 'role_assign' : input.action === 'reset_password' ? 'user_password_reset' : 'user_update';
@@ -600,7 +744,14 @@ export async function bulkUserAction(input: BulkUserActionInput) {
         action: auditAction,
         entityType: 'User',
         entityId: id,
-        details: { action: input.action, email: user.email, roleId: input.action === 'assign_role' ? input.roleId : undefined, updates: input.action === 'update' ? input.updates : undefined },
+        ...auditActor(actor),
+        severity: input.action === 'assign_role' || deactivating ? 'warning' : undefined,
+        details: {
+          action: input.action,
+          email: user.email,
+          ...(input.action === 'assign_role' ? { roleId: input.roleId, previousRole, newRole: user.role } : {}),
+          updates: input.action === 'update' ? input.updates : undefined,
+        },
       });
     } catch (err) {
       results.failed++;

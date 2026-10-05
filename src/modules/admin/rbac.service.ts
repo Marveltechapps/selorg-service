@@ -1,5 +1,7 @@
+import mongoose from 'mongoose';
 import { Role } from './role.model';
 import { DashboardLoginUser } from './admin-login.model';
+import { AdminDirectoryUser } from './admin-directory.model';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { recordAuditLog } from '../../services/audit.service';
@@ -25,6 +27,11 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** Stored grants a role may actually use: valid `<module>.<action>` strings, and `*` for Super Admin only. */
+function usableGrants(key: RoleKey, permissions: string[] | undefined): string[] {
+  return (permissions || []).filter((p) => isRbacPermission(p) && (p !== '*' || key === 'super_admin'));
+}
+
 /** Reloads every system role's grants from the database. */
 export async function refreshRolePermissions(): Promise<void> {
   const docs = await Role.find({ systemKey: { $in: ROLE_KEYS as readonly string[] } })
@@ -34,7 +41,7 @@ export async function refreshRolePermissions(): Promise<void> {
   for (const doc of docs) {
     const key = canonicalRoleKey(doc.systemKey);
     if (!key) continue;
-    cache.set(key, (doc.permissions || []).filter(isRbacPermission));
+    cache.set(key, usableGrants(key, doc.permissions));
   }
   loadedAt = Date.now();
 }
@@ -67,7 +74,45 @@ export function getRolePermissions(key: RoleKey): string[] {
 export function resolvePermissionsForRole(rawRole: string | null | undefined, tokenPermissions: string[]): string[] {
   const key = canonicalRoleKey(rawRole);
   if (key) return getRolePermissions(key);
-  return tokenPermissions;
+  return (tokenPermissions || []).filter((p) => p !== '*' && isRbacPermission(p));
+}
+
+export interface LiveAccount {
+  role: string;
+  active: boolean;
+}
+
+const ACCOUNT_TTL_MS = 10_000;
+const accountCache = new Map<string, { at: number; value: LiveAccount | null }>();
+
+/**
+ * Current role and status of a dashboard login, read from the database (cached for 10s and
+ * cleared on every user/role write in this process). `null` means the login no longer exists;
+ * `undefined` means it could not be checked (no DB connection, non-ObjectId test identities).
+ */
+export async function getLiveAccount(userId: string | undefined): Promise<LiveAccount | null | undefined> {
+  if (!userId || !mongoose.isValidObjectId(userId) || mongoose.connection.readyState !== 1) return undefined;
+  const hit = accountCache.get(userId);
+  if (hit && Date.now() - hit.at < ACCOUNT_TTL_MS) return hit.value;
+
+  const login = await DashboardLoginUser.findById(userId).select('email role').lean();
+  let value: LiveAccount | null = null;
+  if (login) {
+    const directory = await AdminDirectoryUser.findOne({ email: String(login.email).toLowerCase() }).select('status').lean();
+    value = { role: String(login.role || ''), active: !directory || directory.status === 'active' };
+  }
+  accountCache.set(userId, { at: Date.now(), value });
+  return value;
+}
+
+export function invalidateLiveAccounts(): void {
+  accountCache.clear();
+}
+
+/** Same role for authorization purposes (aliases such as `admin`/`operations_admin` match). */
+export function sameRole(a: string | null | undefined, b: string | null | undefined): boolean {
+  const norm = (r: string | null | undefined) => canonicalRoleKey(r) ?? String(r ?? '').toLowerCase().trim();
+  return norm(a) === norm(b);
 }
 
 /**
@@ -92,12 +137,24 @@ export async function ensureSystemRoles(): Promise<void> {
       });
       continue;
     }
-    const saved = (doc.permissions || []).filter(isRbacPermission);
+    const stored = doc.permissions || [];
+    const saved = usableGrants(def.key, stored);
     doc.systemKey = def.key;
     doc.roleType = 'system';
     if (!doc.description) doc.description = def.description;
     if (def.key === 'super_admin') doc.permissions = ['*'];
-    else if (saved.length === 0) doc.permissions = defaults;
+    else if (stored.includes('*')) {
+      logger.warn('RBAC: removed full-access grant from a non-Super-Admin system role', { role: def.key });
+      doc.permissions = defaults;
+      await recordAuditLog({
+        module: 'admin',
+        action: 'role_permissions_repair',
+        entityType: 'Role',
+        entityId: def.key,
+        severity: 'critical',
+        details: { reason: 'full-access grant on a non-Super-Admin role', previousCount: stored.length, newCount: defaults.length },
+      }).catch(() => undefined);
+    } else if (saved.length === 0) doc.permissions = defaults;
     await doc.save();
   }
   await refreshRolePermissions();
@@ -143,7 +200,13 @@ export async function listRbacRoles() {
   }));
 }
 
-export async function updateRolePermissions(rawKey: string, permissions: unknown, actorId?: string) {
+export interface RoleEditActor {
+  userId?: string;
+  ipAddress?: string;
+  userAgent?: string;
+}
+
+export async function updateRolePermissions(rawKey: string, permissions: unknown, actor: RoleEditActor = {}) {
   const key = canonicalRoleKey(rawKey);
   if (!key) throw AppError.notFound('Role');
   if (key === 'super_admin') throw AppError.forbidden('Super Admin always has full access and cannot be edited', 'SYSTEM_ROLE_PROTECTED');
@@ -177,17 +240,22 @@ export async function updateRolePermissions(rawKey: string, permissions: unknown
     action: 'role_permissions_update',
     entityType: 'Role',
     entityId: key,
-    userId: actorId,
+    userId: actor.userId,
+    ipAddress: actor.ipAddress,
+    userAgent: actor.userAgent,
+    severity: 'warning',
     details: {
       added: next.filter((p) => !before.includes(p)),
       removed: before.filter((p) => !next.includes(p)),
+      previous: before,
+      next,
     },
   }).catch(() => undefined);
   return (await listRbacRoles()).find((r) => r.key === key)!;
 }
 
-export async function resetRolePermissions(rawKey: string, actorId?: string) {
+export async function resetRolePermissions(rawKey: string, actor: RoleEditActor = {}) {
   const key = canonicalRoleKey(rawKey);
   if (!key) throw AppError.notFound('Role');
-  return updateRolePermissions(key, defaultPermissionsFor(key), actorId);
+  return updateRolePermissions(key, defaultPermissionsFor(key), actor);
 }

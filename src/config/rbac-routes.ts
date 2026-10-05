@@ -69,6 +69,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/platform-config\/workspace\.([a-z0-9-]+)$/, modules: (m) => [m[1]!] },
 
   // System
+  { pattern: /^\/admin\/users\/me$/, anyAuthenticated: true },
   { pattern: /^\/admin\/users\/managers$/, modules: ['users'], read: ['wh-users', 'ds-users', 'stall-managers'] },
   { pattern: /^\/admin\/users$/, modules: ['users'], read: ['wh-users'] },
   { pattern: /^\/admin\/users(\/|$)/, modules: ['users'] },
@@ -94,6 +95,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
 
   // Orders
   { pattern: /^\/admin\/orders\/[^/]+\/(notes|update-status)$/, modules: ['orders', 'ds-orders'], action: 'edit' },
+  { pattern: /^\/customer\/orders\/[^/]+\/update-status$/, modules: ['orders', 'ds-orders'], action: 'edit' },
   { pattern: /^\/admin\/orders(\/|$)/, modules: ['orders', 'ds-orders'], read: ORDER_READERS },
 
   // Finance
@@ -166,7 +168,10 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/mastersheet(\/|$)/, modules: ['mastersheet'] },
   { pattern: /^\/admin\/vendor(\/|$)/, modules: ['vendors'], read: ['wh', 'inbound', 'inbound-asn'] },
 
-  // Warehouse ops API
+  // Warehouse ops API. Fulfilling a store's goods request: accept = approve; pack and dispatch
+  // allocate stock and a vehicle to it = assign.
+  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/accept$/, modules: ['wh-approvals'], action: 'approve' },
+  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/(pack|dispatch)$/, modules: ['wh-approvals'], action: 'assign' },
   { pattern: /^\/warehouse\/darkstore-requests(\/|$)/, modules: ['wh-approvals'], read: ['ds-request'] },
   { pattern: /^\/warehouse\/(inbound|qc)(\/|$)/, modules: ['inbound', 'inbound-asn'] },
   { pattern: /^\/warehouse\/transfers(\/|$)/, modules: ['transfers', 'wh-transfer', 'wh-transfer-approve'] },
@@ -204,6 +209,16 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/customer\/admin\/notifications(\/|$)/, modules: ['notifications'] },
   { pattern: /^\/customer\/admin(\/|$)/, modules: ['settings'] },
 
+  // Legacy dashboard APIs no current client calls. They used to accept any dashboard token (or a
+  // plain `admin` role string), so they are pinned to the modules that own the data.
+  { pattern: /^\/merch(\/|$)/, modules: ['catalog', 'promotions'] },
+  { pattern: /^\/production\/health(-status)?$/, skip: true },
+  { pattern: /^\/production(\/|$)/, modules: ['wh', 'wh-inv'] },
+  { pattern: /^\/logistics\/(webhooks\/porter|health)$/, skip: true },
+  { pattern: /^\/logistics\/admin(\/|$)/, modules: ['integrations'] },
+  { pattern: /^\/logistics(\/|$)/, modules: ['deliveries'] },
+  { pattern: /^\/(shared|diag)(\/|$)/, modules: ['settings'] },
+
   // Anything else under /admin is Super Admin territory until it is mapped above.
   { pattern: /^\/admin(\/|$)/, modules: ['settings'] },
 ];
@@ -212,7 +227,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
 const VERB_ACTIONS: [RegExp, RbacAction][] = [
   [/\/(approve|bulk-approve|decision)$/, 'approve'],
   [/\/reject$/, 'reject'],
-  [/\/(assign|assign-picker|assign-rider|reassign|unassign|roster\/assign|roster\/remove)$/, 'assign'],
+  [/\/((auto-|re|un)?assign(-picker|-rider)?|roster\/assign|roster\/remove)$/, 'assign'],
   [/\/cancel$/, 'cancel'],
   [/\/refund$/, 'refund'],
   [/\/(export|attendance\/export)$/, 'export'],

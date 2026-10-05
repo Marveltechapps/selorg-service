@@ -302,7 +302,7 @@ export async function createSupportTicket(
   pickerId: string,
   input: { subject: string; message: string; category?: string; orderId?: string; batchId?: string },
 ) {
-  const user = (await PickerUser.findById(pickerId).select('name email phone phoneIsPlaceholder').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('name email phone phoneIsPlaceholder workforceRole').lean()) as any;
   if (!user) throw AppError.notFound('Picker');
 
   if (input.orderId) {
@@ -334,6 +334,7 @@ export async function createSupportTicket(
       customerPhone: user.phoneIsPlaceholder ? '' : user.phone || '',
       orderNumber: input.orderId,
       tags: input.batchId ? [`batch:${input.batchId}`] : [],
+      workforceRole: workforceRoleOf(user),
     },
     undefined,
     undefined,
@@ -349,13 +350,18 @@ export async function createSupportTicket(
   };
 }
 
+/** Same rule as the rest of the workforce stack: only an explicit `rider` tag is a rider. */
+function workforceRoleOf(user: { workforceRole?: string | null } | null): 'picker' | 'rider' {
+  return user?.workforceRole === 'rider' ? 'rider' : 'picker';
+}
+
 // ─── APIs 57–58 ───────────────────────────────────────────────────────────────
 
 export async function getChatMessages(
   pickerId: string,
   params: { since?: Date; limit: number },
 ) {
-  const user = (await PickerUser.findById(pickerId).select('name phone phoneIsPlaceholder').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('name phone phoneIsPlaceholder workforceRole').lean()) as any;
   const conversation = await getOrCreatePickerConversation(pickerId, user);
   const messages = await chatService.listMessages(conversation.conversationId as string, { limit: params.limit });
   const filtered = params.since
@@ -382,7 +388,7 @@ export async function sendChatMessage(
   pickerId: string,
   input: { text: string; orderId?: string; batchId?: string; clientMessageId?: string },
 ) {
-  const user = (await PickerUser.findById(pickerId).select('name phone phoneIsPlaceholder').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('name phone phoneIsPlaceholder workforceRole').lean()) as any;
   const conversation = await getOrCreatePickerConversation(pickerId, user);
   if (conversation.status === 'resolved') {
     throw new AppError('This conversation is closed. Please raise a ticket.', 409, 'CONVERSATION_CLOSED');
@@ -407,19 +413,27 @@ export async function sendChatMessage(
   };
 }
 
-async function getOrCreatePickerConversation(pickerId: string, user: { name?: string; phone?: string; phoneIsPlaceholder?: boolean } | null) {
-  const existing = await (await import('../support-chat/support-conversation.model')).SupportConversation
-    .findOne({ riderId: pickerId })
-    .lean();
-  if (existing) return existing as Record<string, unknown>;
-
+async function getOrCreatePickerConversation(
+  pickerId: string,
+  user: { name?: string; phone?: string; phoneIsPlaceholder?: boolean; workforceRole?: string | null } | null,
+) {
   const { SupportConversation } = await import('../support-chat/support-conversation.model');
+  const workforceRole = workforceRoleOf(user);
+  const existing = await SupportConversation.findOne({ riderId: pickerId }).lean();
+  if (existing) {
+    if (existing.workforceRole !== workforceRole) {
+      await SupportConversation.updateOne({ _id: existing._id }, { $set: { workforceRole } });
+    }
+    return { ...existing, workforceRole } as unknown as Record<string, unknown>;
+  }
+
   const { randomUUID } = await import('crypto');
   const created = await SupportConversation.create({
     conversationId: `sc-${randomUUID()}`,
     riderId: pickerId,
-    riderName: user?.name || 'Rider',
+    riderName: user?.name || (workforceRole === 'rider' ? 'Rider' : 'Picker'),
     riderPhone: user?.phoneIsPlaceholder ? '' : user?.phone || '',
+    workforceRole,
     status: 'open',
   });
   return created.toObject() as unknown as Record<string, unknown>;

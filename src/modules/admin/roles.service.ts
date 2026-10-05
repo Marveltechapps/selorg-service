@@ -3,8 +3,29 @@ import { AppError } from '../../utils/AppError';
 import { cacheService } from '../../utils/cache';
 import { recordAuditLog } from '../../services/audit.service';
 import { normalizeRoleKey } from '../../config/permissions';
+import { canonicalRoleKey } from '../../config/rbac';
 
 const ROLE_IMPORT_SCHEMA_VERSION = '1.0.0';
+
+/**
+ * The nine dashboard roles are owned by the RBAC registry: their grants are edited (validated
+ * and audit-logged) only through `/admin/rbac/roles`. This legacy API manages custom roles.
+ */
+function assertNotRegistryRole(role: { roleType?: string; systemKey?: string | null; name?: string }): void {
+  if (role.roleType === 'system' || role.systemKey || canonicalRoleKey(role.name)) {
+    throw AppError.forbidden(
+      'Built-in dashboard roles are edited under System → Roles & Permissions.',
+      'SYSTEM_ROLE_PROTECTED',
+    );
+  }
+}
+
+/** A custom role may not take a name that resolves to a built-in role (e.g. "superadmin"). */
+function assertCustomRoleName(name: string): void {
+  if (canonicalRoleKey(name)) {
+    throw AppError.conflict(`"${name}" is reserved for a built-in dashboard role.`, 'ROLE_EXISTS');
+  }
+}
 
 function normalizePermissionNames(values: string[] = []): string[] {
   return Array.from(new Set(values.filter(Boolean).map((v) => String(v).trim().toLowerCase()).filter(Boolean)));
@@ -82,13 +103,14 @@ export interface CreateRoleInput {
 
 export async function createRole(input: CreateRoleInput) {
   if (!input.permissions?.length) throw AppError.badRequest('Name and at least one permission are required');
+  assertCustomRoleName(input.name);
   const existing = await repo.findRoleByName(input.name);
   if (existing) throw AppError.conflict('Role with this name already exists', 'ROLE_EXISTS');
 
   const role = await repo.createRole({
     name: input.name,
     description: input.description || '',
-    roleType: (input.roleType as any) || 'custom',
+    roleType: 'custom',
     permissions: input.permissions,
     accessScope: (input.accessScope as any) || 'global',
     accessMatrix: input.accessMatrix,
@@ -114,17 +136,18 @@ export async function updateRole(id: string, input: UpdateRoleInput) {
   const role = await repo.findRoleByIdRaw(id);
   if (!role) throw AppError.notFound('Role', id);
 
-  if (role.roleType === 'system' && (input.roleType || input.name)) {
-    throw AppError.forbidden('System roles cannot be modified', 'SYSTEM_ROLE_PROTECTED');
+  if (input.roleType || input.name || input.permissions || input.accessMatrix || input.accessScope || input.isActive !== undefined) {
+    assertNotRegistryRole(role);
   }
   if (input.name && input.name !== role.name) {
+    assertCustomRoleName(input.name);
     const existing = await repo.findRoleByName(input.name);
     if (existing) throw AppError.conflict('Role with this name already exists', 'ROLE_EXISTS');
   }
 
   if (input.name) role.name = input.name;
   if (input.description !== undefined) role.description = input.description;
-  if (input.roleType && role.roleType !== 'system') role.roleType = input.roleType as any;
+  if (input.roleType === 'custom') role.roleType = 'custom' as any;
   if (input.permissions) role.permissions = input.permissions;
   if (input.accessScope) role.accessScope = input.accessScope as any;
   if (input.isActive !== undefined) role.isActive = input.isActive;
@@ -143,7 +166,7 @@ export async function updateRole(id: string, input: UpdateRoleInput) {
 export async function deleteRole(id: string) {
   const role = await repo.findRoleByIdRaw(id);
   if (!role) throw AppError.notFound('Role', id);
-  if (role.roleType === 'system') throw AppError.forbidden('System roles cannot be deleted', 'SYSTEM_ROLE_PROTECTED');
+  assertNotRegistryRole(role);
 
   const userCount = await repo.countAllUsersForRole(id);
   if (userCount > 0) {
@@ -169,6 +192,7 @@ export interface CreateRoleFromTemplateInput {
 
 export async function createRoleFromTemplate(input: CreateRoleFromTemplateInput) {
   if (!input.templateId && !input.templateKey) throw AppError.badRequest('Name and templateId/templateKey are required');
+  assertCustomRoleName(input.name.trim());
 
   const existing = await repo.findRoleByName(input.name.trim());
   if (existing) throw AppError.conflict('Role with this name already exists', 'ROLE_EXISTS');
@@ -211,6 +235,7 @@ export interface UpdateRoleMatrixInput {
 export async function updateRoleMatrix(id: string, input: UpdateRoleMatrixInput) {
   const role = await repo.findRoleByIdRaw(id);
   if (!role) throw AppError.notFound('Role', id);
+  assertNotRegistryRole(role);
 
   const normalizedPermissions = normalizePermissionNames(input.permissions);
   if (!normalizedPermissions.length) throw AppError.badRequest('At least one permission is required');
@@ -286,6 +311,8 @@ export async function importRoleConfig(input: ImportRoleConfigInput) {
   if (unknown.length) throw AppError.badRequest(`Unknown permission(s): ${unknown.join(', ')}`, undefined);
 
   let role = await repo.findRoleByName(roleName);
+  if (role) assertNotRegistryRole(role);
+  else assertCustomRoleName(roleName);
   if (role && !input.overwrite) {
     throw AppError.conflict('Role exists already. Set overwrite=true to replace it.', 'ROLE_EXISTS');
   }

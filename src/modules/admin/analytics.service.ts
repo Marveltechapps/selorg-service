@@ -8,6 +8,7 @@ import { Alert } from '../shared/shared.models';
 import { DarkstoreDevice, HSDDeviceIssue } from '../darkstore/darkstore.models';
 import { ProductionHSDDevice } from '../production/production.models';
 import { HHDAssignOrder, HHDScannedItem } from '../hhd/hhd.models';
+import { WDTransferRequest } from '../warehouse/warehouse.models';
 import { emitOpsUpdate } from '../../services/realtime.service';
 
 export type Range = '24h' | '7d' | '30d' | '90d';
@@ -564,6 +565,58 @@ export async function getInventoryHealth() {
     stockLevel: p.stockQuantity || 0,
     lowStockThreshold: p.lowStockThreshold || 10,
     status: (p.stockQuantity || 0) <= (p.lowStockThreshold || 10) ? 'low' : 'ok',
+  }));
+}
+
+export async function getTransferSummary(range?: Range) {
+  const { start, end } = getDateRange(range || '30d');
+  const rows = await WDTransferRequest.aggregate<{
+    _id: string;
+    transfers: number;
+    completed: number;
+    requestedUnits: number;
+    receivedUnits: number;
+    dispatchedUnits: number;
+    leadMs: number;
+  }>([
+    { $match: { createdAt: { $gte: start, $lte: end } } },
+    {
+      $project: {
+        dark_store_id: 1,
+        status: 1,
+        requested: { $sum: '$items.requested_qty' },
+        packed: { $sum: '$items.packed_qty' },
+        received: { $sum: '$items.received_qty' },
+        leadMs: {
+          $cond: [{ $eq: ['$status', 'completed'] }, { $subtract: ['$updatedAt', '$createdAt'] }, null],
+        },
+      },
+    },
+    {
+      $group: {
+        _id: '$dark_store_id',
+        transfers: { $sum: 1 },
+        completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
+        requestedUnits: { $sum: '$requested' },
+        dispatchedUnits: { $sum: { $cond: [{ $in: ['$status', ['dispatched', 'completed']] }, '$packed', 0] } },
+        receivedUnits: { $sum: '$received' },
+        leadMs: { $avg: '$leadMs' },
+      },
+    },
+    { $sort: { transfers: -1 } },
+  ]);
+
+  return rows.map((r) => ({
+    darkStore: r._id,
+    transfers: r.transfers,
+    completed: r.completed,
+    requestedUnits: r.requestedUnits,
+    receivedUnits: r.receivedUnits,
+    discrepancyRate:
+      r.dispatchedUnits > 0
+        ? Math.round((Math.abs(r.dispatchedUnits - r.receivedUnits) / r.dispatchedUnits) * 1000) / 10
+        : 0,
+    avgLeadHours: r.leadMs ? Math.round((r.leadMs / 3_600_000) * 10) / 10 : null,
   }));
 }
 

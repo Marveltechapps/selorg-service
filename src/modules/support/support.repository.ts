@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { SupportTicket, SupportTicketDocument, SupportTicketNote, SupportTicketNoteDocument, TicketChannel, TicketNoteType } from './support-ticket.model';
+import { SupportTicket, SupportTicketDocument, SupportTicketNote, SupportTicketNoteDocument, TicketChannel, TicketNoteType, type WorkforceTicketRole } from './support-ticket.model';
 import { SupportAttachment } from './support-attachment.schema';
 import { AppError } from '../../utils/AppError';
 
@@ -34,6 +34,7 @@ export interface CreateTicketData {
   tags?: string[];
   attachments?: SupportAttachment[];
   welcomeMessage?: string;
+  workforceRole?: WorkforceTicketRole;
 }
 
 export async function createTicket(
@@ -60,6 +61,7 @@ export async function createTicket(
     orderNumber: data.orderNumber,
     tags: data.tags || [],
     attachments: Array.isArray(data.attachments) ? data.attachments : [],
+    ...(data.workforceRole ? { workforceRole: data.workforceRole } : {}),
   });
 
   let notes: SupportTicketNoteDocument[];

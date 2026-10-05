@@ -98,10 +98,10 @@ export const RBAC_MODULES: readonly RbacModule[] = Object.freeze([
   mod('stall-earnings', 'Employee Earnings', 'Container Stalls', ['view', 'edit', 'approve', 'export']),
 
   mod('stall-managers', 'Stall Managers', 'Stall Managers', CRUD),
-  mod('stall-records', 'Stall Records', 'Stall Managers', ['view', 'approve', 'reject', 'export']),
+  mod('stall-records', 'Stall Records', 'Stall Managers', ['view', 'delete', 'approve', 'reject', 'export']),
 
   mod('stall-home', 'My Dashboard', 'My Stall', ['view']),
-  mod('stall-my-records', 'My Records', 'My Stall', ['view', 'create', 'edit']),
+  mod('stall-my-records', 'My Records', 'My Stall', ['view', 'create', 'edit', 'delete']),
 
   mod('riders', 'Riders & Live', 'Delivery', ['view', 'assign']),
   mod('deliveries', 'Live Deliveries', 'Delivery', ['view', 'edit', 'assign', 'cancel']),

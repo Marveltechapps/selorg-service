@@ -12,7 +12,11 @@ export type ExportReportId =
   | 'people'
   | 'overview'
   | 'financial-summary'
-  | 'orders-by-hour';
+  | 'orders-by-hour'
+  | 'supply-chain'
+  | 'inventory'
+  | 'riders'
+  | 'payments';
 
 type ColumnKind = 'text' | 'number' | 'currency' | 'percent' | 'date';
 
@@ -54,6 +58,10 @@ const REPORT_TITLE: Record<ExportReportId, string> = {
   overview: 'Orders overview',
   'financial-summary': 'Collected revenue',
   'orders-by-hour': 'Orders by hour',
+  'supply-chain': 'Warehouse to dark store transfers',
+  inventory: 'Inventory health',
+  riders: 'Rider performance',
+  payments: 'Payment method mix',
 };
 
 function col(key: string, header: string, kind: ColumnKind = 'text'): ExportColumn {
@@ -84,7 +92,7 @@ function rangeOf(range?: string): Range {
 export async function buildAnalyticsExport(report: ExportReportId, rangeInput?: string): Promise<ExportBundle> {
   const range = rangeOf(rangeInput);
   const filters = [
-    { label: 'Date range', value: RANGE_LABEL[range] },
+    { label: 'Date range', value: report === 'inventory' ? 'Current snapshot' : RANGE_LABEL[range] },
     { label: 'Location', value: 'All locations' },
   ];
   if (report === 'operations' || report === 'people') {
@@ -264,6 +272,56 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
         col('revenue', 'Revenue', 'currency'),
       ], hours),
     ];
+  }
+
+  if (report === 'supply-chain') {
+    const transfers = await analytics.getTransferSummary(range);
+    return [sheet('Transfers by dark store', [
+      col('darkStore', 'Dark store'),
+      col('transfers', 'Transfers', 'number'),
+      col('completed', 'Completed', 'number'),
+      col('requestedUnits', 'Units requested', 'number'),
+      col('receivedUnits', 'Units received', 'number'),
+      col('discrepancyRate', 'Discrepancy %', 'percent'),
+      col('avgLeadHours', 'Avg lead time (h)', 'number'),
+    ], transfers)];
+  }
+
+  if (report === 'inventory') {
+    const stock = await analytics.getInventoryHealth();
+    stock.sort((a, b) => (a.status === b.status ? a.stockLevel - b.stockLevel : a.status === 'low' ? -1 : 1));
+    return [sheet('Stock levels', [
+      col('sku', 'SKU'),
+      col('name', 'Product'),
+      col('stockLevel', 'Stock', 'number'),
+      col('lowStockThreshold', 'Low-stock threshold', 'number'),
+      col('status', 'Status'),
+    ], stock)];
+  }
+
+  if (report === 'riders') {
+    const riders = await analytics.getRiderPerformance(range);
+    return [sheet('Riders', [
+      col('name', 'Rider'),
+      col('code', 'Code'),
+      col('store', 'Store'),
+      col('shifts', 'Shifts', 'number'),
+      col('hours', 'Hours', 'number'),
+      col('orders', 'Deliveries', 'number'),
+      col('onTimeRate', 'On-time %', 'percent'),
+      col('avgMinutes', 'Avg minutes', 'number'),
+      col('status', 'Status'),
+    ], riders)];
+  }
+
+  if (report === 'payments') {
+    const payments = await analytics.getPaymentMethods(range);
+    return [sheet('Payment methods', [
+      col('method', 'Method'),
+      col('transactions', 'Transactions', 'number'),
+      col('revenue', 'Collected revenue', 'currency'),
+      col('percentage', 'Share %', 'percent'),
+    ], payments)];
   }
 
   if (report === 'financial-summary') {

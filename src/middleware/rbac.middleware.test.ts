@@ -4,14 +4,20 @@ import request from 'supertest';
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret-that-is-at-least-32-characters-long';
 
+/** What the database says about a login, keyed by token userId. Unset = not checkable (as in tests without a DB). */
+const mockLiveAccounts = new Map<string, { role: string; active: boolean } | null>();
+
 jest.mock('../modules/admin/rbac.service', () => {
   const rbac = jest.requireActual('../config/rbac');
+  const norm = (r: string | null | undefined) => rbac.canonicalRoleKey(r) ?? String(r ?? '').toLowerCase().trim();
   return {
     resolvePermissionsForRole: (role: string, tokenPermissions: string[]) => {
       const key = rbac.canonicalRoleKey(role);
       if (!key) return tokenPermissions;
       return rbac.defaultPermissionsFor(key);
     },
+    getLiveAccount: async (userId: string) => (mockLiveAccounts.has(userId) ? mockLiveAccounts.get(userId) : undefined),
+    sameRole: (a: string, b: string) => norm(a) === norm(b),
   };
 });
 
@@ -69,6 +75,99 @@ describe('rbacGuard — authentication', () => {
   });
 });
 
+describe('rbacGuard — live account state', () => {
+  afterEach(() => mockLiveAccounts.clear());
+
+  it('ends the session when the account was given another role after sign-in', async () => {
+    mockLiveAccounts.set('u-admin', { role: 'finance', active: true });
+    const res = await request(app).get('/api/v1/admin/orders').set('Authorization', `Bearer ${token('admin', GLOBAL_SCOPE)}`);
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('AUTH_ROLE_CHANGED');
+  });
+
+  it('treats role aliases as the same role', async () => {
+    mockLiveAccounts.set('u-admin', { role: 'Operations Admin', active: true });
+    const res = await request(app).get('/api/v1/admin/orders').set('Authorization', `Bearer ${token('admin', GLOBAL_SCOPE)}`);
+    expect(res.status).toBe(200);
+  });
+
+  it('rejects a deleted or deactivated account', async () => {
+    mockLiveAccounts.set('u-finance', null);
+    const removed = await request(app).get('/api/v1/admin/finance/customer-payments').set('Authorization', `Bearer ${token('finance')}`);
+    expect(removed.status).toBe(401);
+    expect(removed.body.error.code).toBe('AUTH_ACCOUNT_REMOVED');
+
+    mockLiveAccounts.set('u-finance', { role: 'finance', active: false });
+    const inactive = await request(app).get('/api/v1/admin/finance/customer-payments').set('Authorization', `Bearer ${token('finance')}`);
+    expect(inactive.status).toBe(401);
+    expect(inactive.body.error.code).toBe('AUTH_ACCOUNT_INACTIVE');
+  });
+
+  it('a demoted Super Admin token loses access on the next request', async () => {
+    mockLiveAccounts.set('u-super_admin', { role: 'admin', active: true });
+    const res = await request(app).get('/api/v1/admin/rbac/roles').set('Authorization', `Bearer ${token('super_admin', GLOBAL_SCOPE)}`);
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('AUTH_ROLE_CHANGED');
+  });
+});
+
+describe('rbacGuard — legacy routers outside /admin', () => {
+  it('the shared bulk/approval API and diagnostics are Super Admin only', async () => {
+    await expectCases('super_admin', GLOBAL_SCOPE, [
+      ['delete', '/api/v1/shared/bulk-ops/products', 200],
+      ['get', '/api/v1/diag/hubs', 200],
+    ]);
+    for (const role of ['admin', 'warehouse', 'darkstore', 'rider', 'customer_support', 'finance', 'merch', 'stall_manager']) {
+      await expectCases(role, GLOBAL_SCOPE, [
+        ['delete', '/api/v1/shared/bulk-ops/products', 403],
+        ['post', '/api/v1/shared/approvals/batch-approve', 403],
+        ['post', '/api/v1/shared/bulk-ops/import/products', 403],
+        ['post', '/api/v1/diag/normalize-rider-hub', 403],
+      ]);
+    }
+  });
+
+  it('requires a token on the shared and diagnostics APIs', async () => {
+    expect((await request(app).get('/api/v1/shared/search')).status).toBe(401);
+    expect((await request(app).get('/api/v1/diag/hubs')).status).toBe(401);
+  });
+
+  it('merch, production and logistics follow module grants instead of the `admin` role string', async () => {
+    await expectCases('admin', GLOBAL_SCOPE, [
+      ['get', '/api/v1/merch/catalog', 403],
+      ['get', '/api/v1/production/inventory', 200],
+      ['post', '/api/v1/logistics/orders', 200],
+      ['get', '/api/v1/logistics/admin/providers', 403],
+    ]);
+    await expectCases('merch', NO_LOCATION, [
+      ['get', '/api/v1/merch/catalog', 200],
+      ['get', '/api/v1/production/inventory', 403],
+      ['post', '/api/v1/logistics/orders', 403],
+    ]);
+    await expectCases('customer_support', NO_LOCATION, [['post', '/api/v1/logistics/orders/o1/cancel', 403]]);
+    await expectCases('warehouse', WAREHOUSE_SCOPE, [['get', '/api/v1/production/inventory', 200]]);
+  });
+
+  it('leaves the logistics webhook and health checks to authenticate themselves', async () => {
+    expect((await request(app).post('/api/v1/logistics/webhooks/porter').send({})).status).toBe(200);
+    expect((await request(app).get('/api/v1/logistics/health')).status).toBe(200);
+  });
+
+  it('the admin status endpoint on the customer orders router is gated like /admin/orders', async () => {
+    expect((await request(app).put('/api/v1/customer/orders/o1/update-status').send({})).status).toBe(401);
+    await expectCases('admin', GLOBAL_SCOPE, [['put', '/api/v1/customer/orders/o1/update-status', 200]]);
+    await expectCases('darkstore', STORE_SCOPE, [['put', '/api/v1/customer/orders/o1/update-status', 200]]);
+    for (const role of ['rider', 'customer_support', 'finance', 'merch', 'stall_manager']) {
+      await expectCases(role, STORE_SCOPE, [['put', '/api/v1/customer/orders/o1/update-status', 403]]);
+    }
+  });
+
+  it('every signed-in user can read their own directory profile', async () => {
+    await expectCases('finance', NO_LOCATION, [['get', '/api/v1/admin/users/me', 200]]);
+    await expectCases('stall_manager', STORE_SCOPE, [['get', '/api/v1/admin/users/me', 200]]);
+  });
+});
+
 describe('rbacGuard — per role', () => {
   it('Super Admin reaches everything, including unmapped admin paths', async () => {
     await expectCases('super_admin', GLOBAL_SCOPE, [
@@ -104,7 +203,11 @@ describe('rbacGuard — per role', () => {
   it('Warehouse Manager is confined to warehouse APIs', async () => {
     await expectCases('warehouse', WAREHOUSE_SCOPE, [
       ['get', '/api/v1/warehouse/transfers', 200],
-      ['post', '/api/v1/warehouse/darkstore-requests/r1/approve', 200],
+      ['post', '/api/v1/warehouse/darkstore-requests/r1/accept', 200],
+      ['post', '/api/v1/warehouse/darkstore-requests/r1/reject', 200],
+      ['post', '/api/v1/warehouse/darkstore-requests/r1/pack', 200],
+      ['post', '/api/v1/warehouse/darkstore-requests/r1/dispatch', 200],
+      ['post', '/api/v1/warehouse/inbound/grns/g1/start', 200],
       ['get', '/api/v1/admin/store-warehouse/warehouse-inventory', 200],
       ['get', '/api/v1/admin/orders', 403],
       ['get', '/api/v1/darkstore/inventory/stock-levels', 403],
@@ -118,6 +221,11 @@ describe('rbacGuard — per role', () => {
       ['get', '/api/v1/admin/orders', 200],
       ['put', '/api/v1/admin/orders/ORD1/update-status', 200],
       ['put', '/api/v1/admin/picker/pickers/p1/approve', 200],
+      ['post', '/api/v1/admin/darkstores/DS1/orders/o1/assign', 200],
+      ['post', '/api/v1/admin/darkstores/DS1/orders/o1/auto-assign', 200],
+      ['post', '/api/v1/admin/orders/o1/reassign-picker', 200],
+      ['post', '/api/v1/darkstore/transfer-requests', 200],
+      ['post', '/api/v1/darkstore/transfer-requests/t1/receive', 200],
       ['get', '/api/v1/admin/staging-racks', 200],
       ['get', '/api/v1/warehouse/transfers', 403],
       ['get', '/api/v1/admin/finance/customer-payments', 403],
@@ -145,6 +253,7 @@ describe('rbacGuard — per role', () => {
       ['post', '/api/v1/admin/support/tickets/t1/notes', 200],
       ['get', '/api/v1/admin/finance/refunds/queue', 200],
       ['put', '/api/v1/admin/orders/ORD1/update-status', 403],
+      ['post', '/api/v1/admin/orders/ORD1/reassign-picker', 403],
       ['post', '/api/v1/admin/finance/refunds/r1/approve', 403],
       ['get', '/api/v1/admin/finance/customer-payments', 403],
     ]);

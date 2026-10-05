@@ -6,6 +6,8 @@ export interface ISupportConversation extends Document {
   riderId: string;
   riderName: string;
   riderPhone: string;
+  /** Set for conversations started from the rider or picker app (both live in `PickerUser`). */
+  workforceRole?: 'picker' | 'rider';
   status: 'open' | 'resolved';
   lastMessage: string;
   lastMessageAt: Date | null;
@@ -29,6 +31,7 @@ const SupportConversationSchema = new Schema<ISupportConversation>(
     riderId: { type: String, required: true, unique: true, index: true },
     riderName: { type: String, default: 'Rider' },
     riderPhone: { type: String, default: '' },
+    workforceRole: { type: String, enum: ['picker', 'rider'], index: true },
     status: { type: String, enum: ['open', 'resolved'], default: 'open', index: true },
     lastMessage: { type: String, default: '' },
     lastMessageAt: { type: Date, default: null, index: true },

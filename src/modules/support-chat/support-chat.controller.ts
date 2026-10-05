@@ -105,7 +105,9 @@ export async function riderMarkRead(req: Request, res: Response, next: NextFunct
 
 export async function adminListConversations(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const role = String(req.query.role || '');
     const conversations = await service.listConversationsForAdmin({
+      workforceRole: role === 'rider' || role === 'picker' ? role : undefined,
       search: req.query.search ? String(req.query.search) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       unreadOnly: req.query.unreadOnly === 'true',

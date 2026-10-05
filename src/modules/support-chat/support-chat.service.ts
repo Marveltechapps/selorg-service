@@ -1,5 +1,7 @@
 import { randomUUID } from 'crypto';
+import mongoose from 'mongoose';
 import { SupportConversation } from './support-conversation.model';
+import { PickerUser } from '../picker/picker.models';
 import { SupportMessage } from './support-message.model';
 import { Rider } from '../rider/rider.models';
 import { Order } from '../orders/order.model';
@@ -12,6 +14,7 @@ export interface ConversationDto {
   riderId: string;
   riderName: string;
   riderPhone: string;
+  workforceRole: 'picker' | 'rider' | null;
   status: 'open' | 'resolved';
   lastMessage: string;
   lastMessageAt: Date | null;
@@ -70,6 +73,7 @@ export interface ListConversationsOptions {
   search?: string;
   status?: string;
   unreadOnly?: boolean;
+  workforceRole?: 'picker' | 'rider';
 }
 
 export interface ListMessagesOptions {
@@ -86,6 +90,7 @@ export function toConversationDto(doc: Record<string, unknown> | null): Conversa
     riderId: doc.riderId as string,
     riderName: doc.riderName as string,
     riderPhone: doc.riderPhone as string,
+    workforceRole: (doc.workforceRole as 'picker' | 'rider' | undefined) ?? null,
     status: doc.status as 'open' | 'resolved',
     lastMessage: (doc.lastMessage as string) || '',
     lastMessageAt: (doc.lastMessageAt as Date | null) ?? null,
@@ -200,10 +205,32 @@ export async function getOrCreateConversationForRider(riderId: string): Promise<
   return created.toObject() as unknown as Record<string, unknown>;
 }
 
+/** Tags untagged conversations whose owner is a workforce (`PickerUser`) account. */
+async function backfillConversationWorkforceRoles(): Promise<void> {
+  const untagged = await SupportConversation.find({ workforceRole: { $exists: false } })
+    .select('_id riderId')
+    .limit(500)
+    .lean();
+  if (untagged.length === 0) return;
+
+  const ids = [...new Set(untagged.map((c) => c.riderId).filter((id) => mongoose.isValidObjectId(id)))];
+  const users = await PickerUser.find({ _id: { $in: ids } }).select('_id workforceRole').lean();
+  const roleById = new Map(users.map((u) => [String(u._id), u.workforceRole === 'rider' ? 'rider' : 'picker']));
+
+  const ops = untagged
+    .filter((c) => roleById.has(c.riderId))
+    .map((c) => ({ updateOne: { filter: { _id: c._id }, update: { $set: { workforceRole: roleById.get(c.riderId) } } } }));
+  if (ops.length) await SupportConversation.bulkWrite(ops);
+}
+
 export async function listConversationsForAdmin(options: ListConversationsOptions = {}): Promise<(ConversationDto | null)[]> {
-  const { search, status, unreadOnly } = options;
+  const { search, status, unreadOnly, workforceRole } = options;
   const query: Record<string, unknown> = {};
 
+  if (workforceRole) {
+    await backfillConversationWorkforceRoles();
+    query.workforceRole = workforceRole;
+  }
   if (status) query.status = status;
   if (unreadOnly) query.adminUnreadCount = { $gt: 0 };
 

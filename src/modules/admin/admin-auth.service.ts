@@ -47,17 +47,18 @@ export async function login(email: string, password: string, requestedRole = '')
   if (!ok) return null;
 
   const roleNormalizedEarly = user.role ? user.role.toLowerCase().trim() : '';
-  if (roleNormalizedEarly === 'stall_manager') {
-    const directory = await repo.findDirectoryUserByEmail(normalizedEmail);
-    if (!directory || directory.status !== 'active') {
-      throw AppError.forbidden('This stall manager account is inactive. Ask a Super Admin to reactivate it.');
-    }
+  const directoryUser = await repo.findDirectoryUserByEmail(normalizedEmail);
+  if (roleNormalizedEarly === 'stall_manager' && !directoryUser) {
+    throw AppError.forbidden('This stall manager account is inactive. Ask a Super Admin to reactivate it.');
+  }
+  // Same rule authenticateAdmin applies on every request (rbac.service getLiveAccount).
+  if (directoryUser && directoryUser.status !== 'active') {
+    throw AppError.forbidden('This account is inactive. Ask a Super Admin to reactivate it.', 'ACCOUNT_INACTIVE');
   }
 
   // The nine dashboard roles resolve their grants from the role registry (Role documents keyed
   // by systemKey). Only a role outside that registry falls back to its own stored list.
   let legacyPermissions: string[] = [];
-  const directoryUser = await repo.findDirectoryUserByEmail(normalizedEmail);
   if (directoryUser?.roleId) {
     const roleDoc = await repo.findRoleByIdRaw(String(directoryUser.roleId));
     if (roleDoc?.permissions?.length) legacyPermissions = roleDoc.permissions;

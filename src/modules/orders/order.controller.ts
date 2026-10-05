@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
+import { hasGrant } from '../../config/rbac';
 import { ResponseFormatter } from '../../utils/response';
 import * as ordersService from './orders.service';
 import { statusCodeOf } from './order-pricing-guard';
@@ -209,6 +210,13 @@ export async function updateStatus(req: Request, res: Response, next: NextFuncti
     if (!newStatus) {
       res.status(400).json(ResponseFormatter.error('status is required', 400));
       return;
+    }
+    if (
+      String(newStatus).toLowerCase() === 'cancelled' &&
+      !hasGrant(req.user?.permissions, 'orders', 'cancel') &&
+      !hasGrant(req.user?.permissions, 'ds-orders', 'cancel')
+    ) {
+      throw AppError.forbidden('You do not have permission to cancel orders', 'FORBIDDEN');
     }
     await assertOrderInScope(req, req.params.id!);
     const result = await ordersService.updateCustomerOrderStatus(req.params.id, newStatus, { actor, note, riderId });

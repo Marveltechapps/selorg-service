@@ -6,3 +6,5 @@ logs/
 *.log
 .DS_Store
 coverage/
+rbac-endpoint-map.json
+rbac-live-results*.json

@@ -8,7 +8,7 @@ export type RangeQuery = z.infer<typeof rangeQuerySchema>;
 export const exportQuerySchema = z.object({
   format: z.enum(['xlsx', 'csv', 'pdf', 'json']).optional(),
   range: z.enum(['24h', '7d', '30d', '90d']).optional(),
-  report: z.enum(['overall', 'sales', 'operations', 'customers', 'people', 'overview', 'financial-summary', 'orders-by-hour']).optional(),
+  report: z.enum(['overall', 'sales', 'operations', 'customers', 'people', 'overview', 'financial-summary', 'orders-by-hour', 'supply-chain', 'inventory', 'riders', 'payments']).optional(),
 });
 export type ExportQuery = z.infer<typeof exportQuerySchema>;
 

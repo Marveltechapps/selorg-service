@@ -11,6 +11,7 @@ import { Order } from '../orders/order.model';
 import { RefundRequest } from '../orders/refund-request.model';
 import { CustomerUser } from '../auth/auth.model';
 import { FaqItem } from '../faq/faq.model';
+import { PickerUser } from '../picker/picker.models';
 import { AppError } from '../../utils/AppError';
 
 const TICKET_STATUSES: TicketStatus[] = ['open', 'in_progress', 'waiting_for_customer', 'resolved', 'closed'];
@@ -62,6 +63,42 @@ async function findTicketOrder(ticket: Pick<SupportTicketDocument, 'orderId' | '
   return null;
 }
 
+const WORKER_CHANNEL = 'rider_app';
+
+/** Tags untagged `rider_app` tickets with the raising worker's role so they can be split by queue. */
+async function backfillTicketWorkforceRoles(): Promise<void> {
+  const untagged = await SupportTicket.find({ channel: WORKER_CHANNEL, workforceRole: { $exists: false } })
+    .select('_id customerId')
+    .limit(500)
+    .lean();
+  if (untagged.length === 0) return;
+
+  const ids = [...new Set(untagged.map((t) => t.customerId).filter((id): id is string => !!id && mongoose.isValidObjectId(id)))];
+  const users = await PickerUser.find({ _id: { $in: ids } }).select('_id workforceRole').lean();
+  const riderIds = new Set(users.filter((u) => u.workforceRole === 'rider').map((u) => String(u._id)));
+  const known = new Set(users.map((u) => String(u._id)));
+
+  const ops = untagged
+    .filter((t) => t.customerId && known.has(t.customerId))
+    .map((t) => ({
+      updateOne: {
+        filter: { _id: t._id },
+        update: { $set: { workforceRole: riderIds.has(t.customerId as string) ? 'rider' : 'picker' } },
+      },
+    }));
+  if (ops.length) await SupportTicket.bulkWrite(ops);
+}
+
+/** `audience` splits the shared collection: customer tickets vs the rider and picker app queues. */
+async function audienceFilter(audience: string): Promise<Record<string, unknown>> {
+  if (audience === 'customer') return { channel: { $ne: WORKER_CHANNEL } };
+  if (audience === 'rider' || audience === 'picker') {
+    await backfillTicketWorkforceRoles();
+    return { channel: WORKER_CHANNEL, workforceRole: audience };
+  }
+  return {};
+}
+
 // ─── Tickets ──────────────────────────────────────────────────────────────────
 
 export async function listTickets(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -70,7 +107,8 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
     const limit = Math.min(200, parseInt(req.query.limit as string) || 20);
     const skip = (page - 1) * limit;
 
-    const filter: Record<string, unknown> = {};
+    const scope = await audienceFilter(String(req.query.audience || ''));
+    const filter: Record<string, unknown> = { ...scope };
     const status = String(req.query.status || '');
     if (status === 'escalated') {
       filter.escalatedTo = { $nin: ['', null] };
@@ -85,7 +123,7 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
     if (req.query.category) filter.category = req.query.category;
     if (req.query.priority) filter.priority = req.query.priority;
     if (req.query.assignedTo) filter.assignedTo = req.query.assignedTo;
-    if (req.query.channel) filter.channel = req.query.channel;
+    if (req.query.channel && !scope.channel) filter.channel = req.query.channel;
     if (req.query.q) {
       const re = new RegExp(String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       filter.$or = [{ subject: re }, { ticketNumber: re }, { customerName: re }, { customerEmail: re }, { customerPhone: re }, { orderNumber: re }];
@@ -94,8 +132,8 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
     const [data, total, statusCounts, escalated] = await Promise.all([
       SupportTicket.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       SupportTicket.countDocuments(filter),
-      SupportTicket.aggregate<{ _id: string; n: number }>([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
-      SupportTicket.countDocuments({ escalatedTo: { $nin: ['', null] }, status: { $nin: ['resolved', 'closed'] } }),
+      SupportTicket.aggregate<{ _id: string; n: number }>([{ $match: scope }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
+      SupportTicket.countDocuments({ ...scope, escalatedTo: { $nin: ['', null] }, status: { $nin: ['resolved', 'closed'] } }),
     ]);
 
     const counts: Record<string, number> = { total: 0, escalated };

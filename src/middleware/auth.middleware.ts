@@ -7,7 +7,7 @@ import { logger } from '../utils/logger';
 import { ResponseFormatter } from '../utils/response';
 import { CustomerUser } from '../modules/auth/auth.model';
 import { parseScopeClaim } from '../modules/admin/admin-scope.service';
-import { resolvePermissionsForRole } from '../modules/admin/rbac.service';
+import { getLiveAccount, resolvePermissionsForRole, sameRole } from '../modules/admin/rbac.service';
 import type { AdminAuthUser, AdminScope } from '../types/express';
 
 /** Throws on startup if JWT_SECRET is missing or too weak. Call once during bootstrap. */
@@ -46,10 +46,10 @@ function sendAuthError(res: Response, req: Request, status: number, code: string
 }
 
 /**
- * Dashboard/admin JWT auth. Verifies the Bearer token, checks the revocation
- * list, and attaches `req.user` (roles + RBAC permissions).
+ * Dashboard/admin JWT auth. Verifies the Bearer token, checks the revocation list and the
+ * account's current role/status, and attaches `req.user` (roles + RBAC permissions).
  */
-export function authenticateAdmin(req: Request, res: Response, next: NextFunction): void {
+export async function authenticateAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const cookieToken = (req.cookies as Record<string, string | undefined>)?.selorg_admin_token;
     const authHeader = req.headers.authorization;
@@ -103,6 +103,23 @@ export function authenticateAdmin(req: Request, res: Response, next: NextFunctio
     if (isCustomerShaped || typ === 'customer' || claimRole === 'customer') {
       logger.warn('Rejected customer token at admin auth', { requestId: req.id, path: req.path });
       sendAuthError(res, req, 403, 'AUTH_WRONG_AUDIENCE', 'Customer tokens cannot access admin APIs.');
+      return;
+    }
+
+    // The token's role and scope were fixed at sign-in. If the account was removed, deactivated
+    // or given another role since, the session ends so the next sign-in picks up the new role
+    // *and* its location scope — a stale token must never keep the old grants.
+    const account = await getLiveAccount(String(decoded.userId || decoded.id || ''));
+    if (account === null) {
+      sendAuthError(res, req, 401, 'AUTH_ACCOUNT_REMOVED', 'This account no longer exists. Please contact an administrator.');
+      return;
+    }
+    if (account && !account.active) {
+      sendAuthError(res, req, 401, 'AUTH_ACCOUNT_INACTIVE', 'This account is inactive. Please contact an administrator.');
+      return;
+    }
+    if (account && !sameRole(account.role, decoded.role)) {
+      sendAuthError(res, req, 401, 'AUTH_ROLE_CHANGED', 'Your role was changed. Please sign in again.');
       return;
     }
 

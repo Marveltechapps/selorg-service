@@ -15,6 +15,8 @@ export type TicketPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TicketStatus = 'open' | 'in_progress' | 'waiting_for_customer' | 'resolved' | 'closed';
 export type TicketChannel = 'email' | 'chat' | 'phone' | 'in_app' | 'customer_app' | 'rider_app';
 export type TicketNoteType = 'customer_reply' | 'agent_reply' | 'internal_note' | 'status_change' | 'assignment';
+/** Which workforce app raised a `rider_app` ticket — both the rider and picker apps share that channel. */
+export type WorkforceTicketRole = 'picker' | 'rider';
 
 export interface SupportTicketDocument extends Document {
   ticketNumber: string;
@@ -24,6 +26,7 @@ export interface SupportTicketDocument extends Document {
   priority: TicketPriority;
   status: TicketStatus;
   channel: TicketChannel;
+  workforceRole?: WorkforceTicketRole;
   customerId?: string;
   customerName: string;
   customerEmail: string;
@@ -73,6 +76,7 @@ const supportTicketSchema = new Schema<SupportTicketDocument>(
       enum: ['email', 'chat', 'phone', 'in_app', 'customer_app', 'rider_app'],
       default: 'in_app',
     },
+    workforceRole: { type: String, enum: ['picker', 'rider'] },
     customerId: { type: String },
     customerName: { type: String, required: true },
     customerEmail: { type: String, required: true },
@@ -102,6 +106,7 @@ const supportTicketSchema = new Schema<SupportTicketDocument>(
 
 supportTicketSchema.index({ status: 1, priority: 1 });
 supportTicketSchema.index({ category: 1 });
+supportTicketSchema.index({ channel: 1, workforceRole: 1, createdAt: -1 });
 supportTicketSchema.index({ assignedTo: 1 });
 supportTicketSchema.index({ createdAt: -1 });
 
