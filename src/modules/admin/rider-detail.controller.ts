@@ -17,7 +17,7 @@ import { SupportTicket } from '../support/support-ticket.model';
 import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { ensurePublicIds } from '../../utils/publicUserId';
-import { assertDarkStoreAccess } from './staff-scope';
+import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 import { updateRiderStatus } from './rider-master-data.controller';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -535,6 +535,124 @@ export async function getRiderHistory(req: Request, res: Response, next: NextFun
         details: l.details || {}, createdAt: iso(l.createdAt),
       })),
     }));
+  } catch (error) {
+    next(error);
+  }
+}
+
+function inr(n: number): string {
+  return `₹${Math.round(n).toLocaleString('en-IN')}`;
+}
+
+/** Hub-local Monday 00:00 of the current week, as a UTC instant. */
+function hubWeekStart(): Date {
+  const local = new Date(Date.now() + HUB_OFFSET_MS);
+  const daysSinceMonday = (local.getUTCDay() + 6) % 7;
+  return new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() - daysSinceMonday) - HUB_OFFSET_MS);
+}
+
+/**
+ * GET /api/v1/admin/riders/earnings — one "This week" line per rider (delivered order payouts plus
+ * completed bulk batches since Monday) and one line per withdrawal request.
+ */
+export async function listRiderEarnings(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const scope = await darkStoreStaffFilter(req, ['currentLocationId']);
+    const riders = await PickerUser.find({ workforceRole: 'rider', status: { $in: ['ACTIVE', 'SUSPENDED'] }, ...(scope ?? {}) })
+      .select('_id name phone phoneIsPlaceholder currentLocationId status')
+      .lean() as any[];
+    if (riders.length === 0) {
+      res.status(200).json({ success: true, data: [], total: 0 });
+      return;
+    }
+
+    const riderIds = riders.map((r) => r._id);
+    const riderIdStrings = riderIds.map(String);
+    const since = hubWeekStart();
+    const [orders, batches, withdrawals] = await Promise.all([
+      Order.find({
+        $or: [{ pickerId: { $in: riderIds } }, { riderId: { $in: riderIdStrings } }],
+        riderStage: 'delivered',
+        deliveredAt: { $gte: since },
+        deliveryType: { $ne: 'bulk' },
+      }).select('pickerId riderId riderPayout riderEarningBreakdown').lean() as any,
+      PickerBulkBatch.find({ pickerId: { $in: riderIds }, status: 'completed', completedAt: { $gte: since } })
+        .select('pickerId earnings').lean() as any,
+      PickerWithdrawalRequest.find({ userId: { $in: riderIds }, status: { $ne: 'REJECTED' } })
+        .sort({ createdAt: -1 }).lean() as any,
+    ]);
+
+    const week = new Map<string, { deliveries: number; base: number; incentive: number; net: number }>();
+    const bucket = (uid: string) => {
+      if (!week.has(uid)) week.set(uid, { deliveries: 0, base: 0, incentive: 0, net: 0 });
+      return week.get(uid)!;
+    };
+    for (const o of orders) {
+      const b = bucket(String(o.pickerId || o.riderId));
+      const payout = Number(o.riderPayout) || 0;
+      const incentive = Number(o.riderEarningBreakdown?.incentive) || 0;
+      b.deliveries += 1;
+      b.incentive += incentive;
+      b.base += payout - incentive;
+      b.net += payout;
+    }
+    for (const batch of batches) {
+      const b = bucket(String(batch.pickerId));
+      const total = Number(batch.earnings?.total) || 0;
+      b.base += total;
+      b.net += total;
+    }
+
+    const data: any[] = [];
+    for (const r of riders) {
+      const uid = String(r._id);
+      const name = String(r.name || '').trim();
+      const phone = !r.phoneIsPlaceholder && r.phone ? String(r.phone) : null;
+      const person = name || phone || `Rider ···${uid.slice(-4).toUpperCase()}`;
+      const personLine = name && phone ? phone : null;
+      const store = r.currentLocationId ? String(r.currentLocationId) : '—';
+      const w = week.get(uid) ?? { deliveries: 0, base: 0, incentive: 0, net: 0 };
+      const onHold = r.status === 'SUSPENDED';
+
+      data.push({
+        id: `${uid}-week`,
+        kind: 'rider',
+        ref: `ERN-R-${uid.slice(-6).toUpperCase()}`,
+        person,
+        personLine,
+        metrics: [
+          { label: 'Deliveries', value: String(w.deliveries) },
+          { label: 'Base', value: inr(w.base) },
+          { label: 'Incentive', value: inr(w.incentive) },
+          { label: 'Deduction', value: inr(0) },
+          { label: 'Store', value: store },
+        ],
+        net: inr(w.net),
+        status: onHold ? { label: 'On hold', tone: 'red' } : { label: 'Accruing', tone: 'blue' },
+        tab: onHold ? 'On hold' : 'This week',
+      });
+
+      for (const wr of withdrawals.filter((x: any) => String(x.userId) === uid)) {
+        const status = String(wr.status || 'PENDING');
+        data.push({
+          id: String(wr._id),
+          kind: 'rider',
+          ref: `WD-${String(wr._id).slice(-6).toUpperCase()}`,
+          person,
+          personLine,
+          metrics: [
+            { label: 'Amount', value: inr(wr.amount || 0) },
+            { label: 'Store', value: store },
+            { label: 'Requested', value: new Date(wr.createdAt).toLocaleDateString('en-IN') },
+          ],
+          net: inr(wr.amount || 0),
+          status: { label: status, tone: status === 'PAID' ? 'green' : status === 'APPROVED' ? 'blue' : 'amber' },
+          tab: status === 'PAID' ? 'Paid' : status === 'APPROVED' ? 'Payout run' : 'Pending approval',
+        });
+      }
+    }
+
+    res.status(200).json({ success: true, data, total: data.length });
   } catch (error) {
     next(error);
   }

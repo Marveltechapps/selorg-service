@@ -1554,10 +1554,15 @@ export interface IWDTransferRequest extends Document {
   transfer_id: string;
   warehouse_id: mongoose.Types.ObjectId;
   dark_store_id: string;
-  status: 'pending' | 'accepted' | 'rejected' | 'packed' | 'dispatched' | 'completed';
+  status: 'pending' | 'accepted' | 'rejected' | 'packed' | 'dispatched' | 'completed' | 'cancelled';
   items: IWDTransferItem[];
   requested_by: string;
+  cancelled_by?: string;
+  cancel_reason?: string;
   accepted_by?: string;
+  rejected_by?: string;
+  reject_reason?: string;
+  stock_deducted?: boolean;
   dispatch_date?: Date;
   driver_name?: string;
   driver_phone?: string;
@@ -1587,13 +1592,18 @@ const wdTransferRequestSchema = new Schema<IWDTransferRequest>(
     dark_store_id: { type: String, required: true, index: true },
     status: {
       type: String,
-      enum: ['pending', 'accepted', 'rejected', 'packed', 'dispatched', 'completed'],
+      enum: ['pending', 'accepted', 'rejected', 'packed', 'dispatched', 'completed', 'cancelled'],
       default: 'pending',
       index: true,
     },
     items: { type: [wdTransferItemSchema], default: [] },
     requested_by: { type: String, default: '' },
+    cancelled_by: { type: String },
+    cancel_reason: { type: String },
     accepted_by: { type: String },
+    rejected_by: { type: String },
+    reject_reason: { type: String },
+    stock_deducted: { type: Boolean, default: false },
     dispatch_date: { type: Date },
     driver_name: { type: String },
     driver_phone: { type: String },
@@ -1614,7 +1624,7 @@ export const WDTransferRequest =
 
 export interface IWDTransferLog extends Document {
   transfer_id: string;
-  action: 'created' | 'accepted' | 'rejected' | 'packed' | 'dispatched' | 'received' | 'completed';
+  action: 'created' | 'updated' | 'cancelled' | 'accepted' | 'rejected' | 'packed' | 'dispatched' | 'received' | 'completed';
   performed_by: string;
   note?: string;
   snapshot?: Record<string, unknown>;
@@ -1626,7 +1636,7 @@ const wdTransferLogSchema = new Schema<IWDTransferLog>(
     transfer_id: { type: String, required: true, index: true },
     action: {
       type: String,
-      enum: ['created', 'accepted', 'rejected', 'packed', 'dispatched', 'received', 'completed'],
+      enum: ['created', 'updated', 'cancelled', 'accepted', 'rejected', 'packed', 'dispatched', 'received', 'completed'],
       required: true,
     },
     performed_by: { type: String, default: 'system' },

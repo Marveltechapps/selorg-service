@@ -12,6 +12,9 @@ const vendorSchema = new Schema(
   {
     vendorCode: { type: String, trim: true },
     vendorName: { type: String, trim: true, maxlength: 100 },
+    category: { type: String, trim: true },
+    leadTimeDays: { type: Number, default: 2 },
+    statusReason: { type: String, trim: true },
     taxInfo: { type: taxInfoSchema, default: () => ({}) },
     paymentTerms: { type: String, default: '30 days' },
     address: { type: addressSchema, default: () => ({}) },
@@ -33,6 +36,7 @@ const vendorSchema = new Schema(
 vendorSchema.index({ vendorCode: 1 }, { unique: true, sparse: true });
 vendorSchema.index({ code: 1 }, { unique: true, sparse: true });
 vendorSchema.index({ 'contact.email': 1 }, { unique: true, sparse: true });
+vendorSchema.index({ 'taxInfo.gstin': 1 }, { unique: true, partialFilterExpression: { 'taxInfo.gstin': { $gt: '' } } });
 
 export const Vendor = mongoose.models.Vendor || mongoose.model('Vendor', vendorSchema);
 

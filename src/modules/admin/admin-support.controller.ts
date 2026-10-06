@@ -11,10 +11,20 @@ import { Order } from '../orders/order.model';
 import { RefundRequest } from '../orders/refund-request.model';
 import { CustomerUser } from '../auth/auth.model';
 import { FaqItem } from '../faq/faq.model';
-import { PickerUser } from '../picker/picker.models';
+import { PickerNotification, PickerUser } from '../picker/picker.models';
+import { DashboardLoginUser } from './admin-login.model';
+import { AdminDirectoryUser } from './admin-directory.model';
+import { resolvePermissionsForRole } from './rbac.service';
+import { hasGrant } from '../../config/rbac';
+import { Notification } from '../notifications/notifications.model';
+import { CATEGORIES } from '../notifications/notifications.constants';
+import { orderRealtime } from '../../realtime/orderRealtime';
+import { sendTransactionalEmail } from '../../services/email.service';
+import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
 
 const TICKET_STATUSES: TicketStatus[] = ['open', 'in_progress', 'waiting_for_customer', 'resolved', 'closed'];
+const TICKET_PRIORITIES = ['low', 'medium', 'high', 'urgent'];
 const ESCALATION_TARGETS = ['darkstore', 'rider_ops', 'finance', 'admin'] as const;
 const ADMIN_NOTE_TYPES = new Set(['agent_reply', 'internal_note']);
 const REFUND_REASON_CODES = new Set([
@@ -34,9 +44,19 @@ function ticketFilter(idOrNumber: string): Record<string, unknown> {
     : { ticketNumber: idOrNumber };
 }
 
-async function findTicketOr404(idOrNumber: string) {
-  const ticket = await SupportTicket.findOne(ticketFilter(idOrNumber)).lean();
+type QueueAction = 'view' | 'create' | 'edit' | 'assign' | 'refund';
+
+/** The route admits any support queue; this pins the caller to the queue the ticket belongs to. */
+function assertQueueAccess(req: Request, moduleId: AgentModule, action: QueueAction): void {
+  if (!hasGrant(req.user?.permissions, moduleId, action)) {
+    throw new AppError(`You don't have ${action} access to the ${moduleId} queue`, 403, 'FORBIDDEN');
+  }
+}
+
+async function findTicketOr404(req: Request, action: QueueAction) {
+  const ticket = await SupportTicket.findOne(ticketFilter(req.params.id)).lean();
   if (!ticket) throw AppError.notFound('Ticket');
+  assertQueueAccess(req, agentModuleFor(ticket), action);
   return ticket;
 }
 
@@ -55,6 +75,83 @@ async function logNote(req: Request, ticketId: unknown, type: 'status_change' | 
     content,
     isInternal: true,
   });
+}
+
+const AGENT_MODULES = ['support', 'rider-support', 'picker-support'] as const;
+type AgentModule = (typeof AGENT_MODULES)[number];
+
+function agentModuleFor(ticket: { channel?: string; workforceRole?: string }): AgentModule {
+  if (ticket.channel !== WORKER_CHANNEL) return 'support';
+  return ticket.workforceRole === 'rider' ? 'rider-support' : 'picker-support';
+}
+
+/** Active dashboard users whose role can work tickets in `moduleId` (`<module>.edit`). */
+async function supportAgents(moduleId: AgentModule = 'support'): Promise<Array<{ id: string; name: string; email: string }>> {
+  const users = await DashboardLoginUser.find().select('name email role').lean();
+  const inactive = new Set(
+    (await AdminDirectoryUser.find({ status: { $ne: 'active' } }).select('email').lean()).map((u) => String(u.email).toLowerCase()),
+  );
+  return users
+    .filter((u) => !inactive.has(String(u.email).toLowerCase()))
+    .filter((u) => hasGrant(resolvePermissionsForRole(u.role, []), moduleId, 'edit'))
+    .map((u) => ({ id: String(u._id), name: String(u.name || u.email), email: String(u.email) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function fireAndForget(label: string, task: () => Promise<unknown>): void {
+  task().catch((err) => logger.warn(`[support] ${label} failed`, { error: (err as Error)?.message }));
+}
+
+async function notifyCustomerOfReply(
+  ticket: Pick<SupportTicketDocument, '_id' | 'ticketNumber' | 'subject' | 'customerId' | 'customerEmail' | 'customerName' | 'channel'>,
+  noteId: unknown,
+  content: string,
+): Promise<void> {
+  const title = `Update on your support ticket ${ticket.ticketNumber}`;
+  const body = content.length > 160 ? `${content.slice(0, 157)}…` : content;
+  if (ticket.channel === WORKER_CHANNEL) {
+    if (ticket.customerId && mongoose.isValidObjectId(ticket.customerId)) {
+      await PickerNotification.create({
+        userId: ticket.customerId,
+        type: 'support_reply',
+        title,
+        body,
+        data: { ticketId: String(ticket._id), ticketNumber: ticket.ticketNumber },
+      });
+    }
+    return;
+  }
+  if (ticket.customerId && mongoose.isValidObjectId(ticket.customerId) && (await CustomerUser.exists({ _id: ticket.customerId }))) {
+    const created = await Notification.create({
+      userId: new mongoose.Types.ObjectId(ticket.customerId),
+      title,
+      body,
+      read: false,
+      category: CATEGORIES.SYSTEM,
+      data: { ticketId: String(ticket._id), ticketNumber: ticket.ticketNumber, type: 'support_reply' },
+      dedupeKey: `ticket:${String(ticket._id)}:note:${String(noteId)}`,
+      deliveryStatus: 'pending',
+    });
+    orderRealtime.publishInboxNotification(ticket.customerId, created);
+  }
+  if (ticket.customerEmail && ticket.customerEmail !== NO_EMAIL) {
+    await sendTransactionalEmail({
+      to: ticket.customerEmail,
+      subject: `${title}: ${ticket.subject}`,
+      text: `Hi ${ticket.customerName || 'there'},\n\nOur support team replied to your ticket ${ticket.ticketNumber}:\n\n${content}`,
+    });
+  }
+}
+
+export async function listAgents(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const requested = String(req.query.module || 'support');
+    const moduleId = (AGENT_MODULES as readonly string[]).includes(requested) ? (requested as AgentModule) : 'support';
+    assertQueueAccess(req, moduleId, 'view');
+    res.json({ success: true, data: await supportAgents(moduleId) });
+  } catch (err) {
+    next(err);
+  }
 }
 
 async function findTicketOrder(ticket: Pick<SupportTicketDocument, 'orderId' | 'orderNumber'>) {
@@ -107,7 +204,9 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
     const limit = Math.min(200, parseInt(req.query.limit as string) || 20);
     const skip = (page - 1) * limit;
 
-    const scope = await audienceFilter(String(req.query.audience || ''));
+    const audience = String(req.query.audience || '');
+    assertQueueAccess(req, audience === 'rider' ? 'rider-support' : audience === 'picker' ? 'picker-support' : 'support', 'view');
+    const scope = await audienceFilter(audience);
     const filter: Record<string, unknown> = { ...scope };
     const status = String(req.query.status || '');
     if (status === 'escalated') {
@@ -151,7 +250,7 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
 
 export async function getTicketById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await findTicketOr404(req.params.id);
+    const ticket = await findTicketOr404(req, 'view');
     const [notes, order, refund] = await Promise.all([
       SupportTicketNote.find({ ticketId: ticket._id }).sort({ createdAt: 1 }).lean(),
       findTicketOrder(ticket),
@@ -186,6 +285,7 @@ export async function getTicketById(req: Request, res: Response, next: NextFunct
 
 export async function createTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    assertQueueAccess(req, 'support', 'create');
     const body = req.body as Record<string, string | string[] | undefined>;
     const subject = String(body.subject || '').trim();
     if (!subject) throw AppError.badRequest('subject is required');
@@ -259,11 +359,21 @@ export async function updateTicket(req: Request, res: Response, next: NextFuncti
     if (update.status !== undefined && !TICKET_STATUSES.includes(update.status as TicketStatus)) {
       throw AppError.badRequest(`status must be one of: ${TICKET_STATUSES.join(', ')}`);
     }
+    if (update.priority !== undefined && !TICKET_PRIORITIES.includes(String(update.priority))) {
+      throw AppError.badRequest(`priority must be one of: ${TICKET_PRIORITIES.join(', ')}`);
+    }
     if (update.status === 'resolved' || update.status === 'closed') update.resolvedAt = new Date();
     if (update.status === 'open' || update.status === 'in_progress') update.resolvedAt = null;
+    if (update.status === 'open') update.escalatedTo = '';
 
+    const before = await findTicketOr404(req, 'edit');
     const ticket = await updateTicketOr404(req.params.id, { $set: update });
-    if (update.status) await logNote(req, ticket._id, 'status_change', `Status changed to ${update.status}`);
+    if (update.status && update.status !== before.status) {
+      await logNote(req, ticket._id, 'status_change', `Status changed from ${before.status} to ${update.status}`);
+    }
+    if (update.priority && update.priority !== before.priority) {
+      await logNote(req, ticket._id, 'status_change', `Priority changed from ${before.priority} to ${update.priority}`);
+    }
 
     res.json({ success: true, data: ticket });
   } catch (err) {
@@ -273,18 +383,36 @@ export async function updateTicket(req: Request, res: Response, next: NextFuncti
 
 export async function assignTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { agent, agentName } = req.body as { agent?: string; agentName?: string };
+    const { agent } = req.body as { agent?: string };
     const me = actor(req);
-    const agentId = agent || me.id;
-    const name = agentName || (agent ? agent : me.name);
+    let agentId = me.id;
+    let name = me.name;
+    let agentEmail = '';
+    const current = await findTicketOr404(req, 'assign');
+    if (agent) {
+      const chosen = (await supportAgents(agentModuleFor(current))).find((a) => a.id === agent);
+      if (!chosen) throw AppError.badRequest('That user is not an active agent for this support queue');
+      agentId = chosen.id;
+      name = chosen.name;
+      agentEmail = chosen.email;
+    }
 
-    const current = await findTicketOr404(req.params.id);
     const set: Record<string, unknown> = { assignedToName: name, assignedAt: new Date() };
-    if (mongoose.Types.ObjectId.isValid(agentId)) set.assignedTo = agentId;
+    if (/^[a-f\d]{24}$/i.test(agentId)) set.assignedTo = agentId;
     if (current.status === 'open') set.status = 'in_progress';
 
     const ticket = await updateTicketOr404(req.params.id, { $set: set });
-    await logNote(req, ticket._id, 'assignment', `Assigned to ${name}`);
+    const from = current.assignedToName ? ` (was ${current.assignedToName})` : '';
+    await logNote(req, ticket._id, 'assignment', `Assigned to ${name}${from}`);
+    if (agentEmail && agentId !== me.id) {
+      fireAndForget('assignee email', () =>
+        sendTransactionalEmail({
+          to: agentEmail,
+          subject: `Ticket ${ticket.ticketNumber} assigned to you`,
+          text: `Hi ${name},\n\n${me.name} assigned support ticket ${ticket.ticketNumber} to you.\n\nSubject: ${ticket.subject}\nCustomer: ${ticket.customerName}\nPriority: ${ticket.priority}`,
+        }),
+      );
+    }
 
     res.json({ success: true, data: ticket });
   } catch (err) {
@@ -294,7 +422,7 @@ export async function assignTicket(req: Request, res: Response, next: NextFuncti
 
 export async function addTicketNote(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await findTicketOr404(req.params.id);
+    const ticket = await findTicketOr404(req, 'edit');
 
     const { text, content: bodyContent, isInternal, type } = req.body as Record<string, string | boolean>;
     const noteContent = String(text ?? bodyContent ?? '').trim();
@@ -317,6 +445,7 @@ export async function addTicketNote(req: Request, res: Response, next: NextFunct
       if (ticket.status === 'open' || ticket.status === 'waiting_for_customer') set.status = 'in_progress';
       if (ticket.responseTime == null) set.responseTime = Math.round((Date.now() - new Date(ticket.createdAt).getTime()) / 60000);
       if (Object.keys(set).length) await SupportTicket.updateOne({ _id: ticket._id }, { $set: set });
+      fireAndForget('customer reply notification', () => notifyCustomerOfReply(ticket, note._id, noteContent));
     }
 
     res.status(201).json({ success: true, data: { ...note.toObject(), ticketId: ticket._id } });
@@ -328,6 +457,7 @@ export async function addTicketNote(req: Request, res: Response, next: NextFunct
 export async function closeTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { resolutionNote } = req.body as { resolutionNote?: string };
+    await findTicketOr404(req, 'edit');
     const ticket = await updateTicketOr404(req.params.id, {
       $set: { status: 'closed', resolvedAt: new Date(), resolutionNote: resolutionNote || '' },
     });
@@ -342,7 +472,7 @@ export async function escalateTicket(req: Request, res: Response, next: NextFunc
   try {
     const { escalateTo, reason } = req.body as { escalateTo?: string; reason?: string };
     const target = (ESCALATION_TARGETS as readonly string[]).includes(String(escalateTo)) ? String(escalateTo) : 'admin';
-    const current = await findTicketOr404(req.params.id);
+    const current = await findTicketOr404(req, 'edit');
 
     const set: Record<string, unknown> = { escalatedTo: target, escalationType: reason || '', priority: 'urgent' };
     if (current.status === 'resolved' || current.status === 'closed' || current.status === 'open') {
@@ -350,7 +480,8 @@ export async function escalateTicket(req: Request, res: Response, next: NextFunc
       set.resolvedAt = null;
     }
     const ticket = await updateTicketOr404(req.params.id, { $set: set });
-    await logNote(req, ticket._id, 'status_change', `Escalated to ${target}${reason ? ': ' + reason : ''}`);
+    const bumped = current.priority !== 'urgent' ? ` (priority ${current.priority} → urgent)` : '';
+    await logNote(req, ticket._id, 'status_change', `Escalated to ${target}${reason ? ': ' + reason : ''}${bumped}`);
 
     res.json({ success: true, data: ticket });
   } catch (err) {
@@ -364,7 +495,7 @@ export async function escalateTicket(req: Request, res: Response, next: NextFunc
  */
 export async function refundTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await findTicketOr404(req.params.id);
+    const ticket = await findTicketOr404(req, 'refund');
     const order = await findTicketOrder(ticket);
     if (!order) throw AppError.badRequest('This ticket is not linked to an order, so a refund cannot be raised');
     if (order.paymentStatus !== 'paid') throw AppError.badRequest(`Order ${order.orderNumber} is not paid (payment status: ${order.paymentStatus})`);
@@ -411,7 +542,7 @@ export async function refundTicket(req: Request, res: Response, next: NextFuncti
 
 export async function redeliveryTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ticket = await findTicketOr404(req.params.id);
+    const ticket = await findTicketOr404(req, 'edit');
     await logNote(req, ticket._id, 'internal_note', 'Redelivery scheduled');
     res.json({ success: true, data: ticket, message: 'Redelivery scheduled' });
   } catch (err) {
@@ -420,16 +551,6 @@ export async function redeliveryTicket(req: Request, res: Response, next: NextFu
 }
 
 // ─── Agents / Categories / Canned Responses / SLA ────────────────────────────
-
-export async function listAgents(_req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    // Return admin users who have been assigned tickets as a shortcut
-    const agents = await SupportTicket.distinct('assignedToName', { assignedToName: { $exists: true, $ne: '' } });
-    res.json({ success: true, data: agents.map((name) => ({ name })), total: agents.length });
-  } catch (err) {
-    next(err);
-  }
-}
 
 export async function listCategories(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {

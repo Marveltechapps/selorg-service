@@ -14,6 +14,7 @@ import * as riderDetailCtrl from './rider-detail.controller';
 import * as supportCtrl from './admin-support.controller';
 import * as customersCtrl from './admin-customers.controller';
 import * as pickerOpsCtrl from './admin-picker-ops.controller';
+import * as rosterCtrl from './roster.controller';
 import * as trainingVideosCtrl from './admin-training-videos.controller';
 import * as pickerConfigCtrl from './admin-picker-config.controller';
 import * as pickerActionLogsCtrl from './admin-picker-action-logs.controller';
@@ -31,6 +32,7 @@ import fraudRoutes from './fraud.routes';
 import notificationCampaignRoutes from './notification-campaign.routes';
 import analyticsRoutes from './analytics.routes';
 import deliveryStallsRoutes from '../delivery-stalls/ops.routes';
+import stallNetworkRoutes from '../stall-network/stall-network.routes';
 import { containerStallAdminRouter } from '../stall-managers/stall-manager.routes';
 import deliveryAdminRoutes from '../delivery/delivery-admin.routes';
 import { sessionsRouter, accessLogsRouter, auditLogsRouter } from './activity-logs.routes';
@@ -152,12 +154,14 @@ protectedRouter.use('/fraud', fraudRoutes);
 protectedRouter.use('/notifications', notificationCampaignRoutes);
 protectedRouter.use('/analytics', analyticsRoutes);
 protectedRouter.use('/', deliveryAdminRoutes);
+protectedRouter.use('/stall-network', stallNetworkRoutes);
 protectedRouter.use('/', deliveryStallsRoutes);
 protectedRouter.use('/container-stalls', containerStallAdminRouter);
 
 // ─── Rider Directory (workforce) ─────────────────────────────────────────────
 const riderMasterDataRouter = Router();
 riderMasterDataRouter.get('/',           riderCtrl.listRiders);
+riderMasterDataRouter.get('/earnings',   riderDetailCtrl.listRiderEarnings);
 riderMasterDataRouter.get('/:id',        riderCtrl.getRiderById);
 riderMasterDataRouter.get('/:id/history', riderDetailCtrl.getRiderHistory);
 riderMasterDataRouter.patch('/:id',      riderCtrl.updateRider);
@@ -172,6 +176,8 @@ riderAppRouter.get('/',                                       riderCtrl.listRide
 riderAppRouter.get('/:id',                                    riderCtrl.getRiderById);
 riderAppRouter.patch('/:id',                                  riderCtrl.updateRider);
 riderAppRouter.patch('/:id/status',                           riderCtrl.updateRiderStatus);
+riderAppRouter.post('/:id/approve',                           riderCtrl.approveRiderApplication);
+riderAppRouter.post('/:id/reject',                            riderCtrl.rejectRiderApplication);
 riderAppRouter.get('/:id/documents',                          riderCtrl.getRiderDocuments);
 riderAppRouter.patch('/:id/documents/:docId/review',          riderCtrl.reviewRiderDocument);
 riderAppRouter.patch('/:id/face-verification/override',       riderCtrl.overrideRiderFaceVerification);
@@ -233,6 +239,8 @@ adminOrdersRouter.get('/', adminOrdersCtrl.listAdminOrders);
 adminOrdersRouter.get('/:id/logs', adminOrdersCtrl.getAdminOrderLogs);
 adminOrdersRouter.get('/:id', adminOrdersCtrl.getAdminOrder);
 adminOrdersRouter.post('/', adminOrdersCtrl.placeOrderOnBehalf);
+adminOrdersRouter.post('/:id/assign-rider', adminOrdersCtrl.assignRiderToAdminOrder);
+adminOrdersRouter.post('/:id/refund', adminOrdersCtrl.createAdminOrderRefundHandler);
 protectedRouter.use('/orders', adminOrdersRouter);
 
 // ─── Picker Ops ───────────────────────────────────────────────────────────────
@@ -271,10 +279,12 @@ pickerOpsRouter.get('/shift-change-requests', pickerOpsCtrl.listShiftChangeReque
 pickerOpsRouter.post('/shift-change-requests/:requestId/decision', pickerOpsCtrl.decideShiftChangeRequest);
 pickerOpsRouter.get('/attendance', pickerOpsCtrl.listAttendance);
 pickerOpsRouter.get('/attendance/export', pickerOpsCtrl.exportAttendance);
-pickerOpsRouter.get('/roster', pickerOpsCtrl.listPickerRoster);
-pickerOpsRouter.get('/roster/available-pickers', pickerOpsCtrl.listAvailablePickersForShift);
-pickerOpsRouter.post('/roster/assign', pickerOpsCtrl.assignPickerToShift);
-pickerOpsRouter.post('/roster/remove', pickerOpsCtrl.removePickerFromShift);
+pickerOpsRouter.get('/roster', rosterCtrl.listPickerRoster);
+pickerOpsRouter.get('/roster/available-pickers', rosterCtrl.listAvailablePickersForShift);
+pickerOpsRouter.post('/roster/assign', rosterCtrl.assignPickerToShift);
+pickerOpsRouter.post('/roster/swap', rosterCtrl.swapPickerShift);
+pickerOpsRouter.post('/roster/remove', rosterCtrl.removePickerFromShift);
+pickerOpsRouter.post('/roster/remind', rosterCtrl.remindShiftPickers);
 protectedRouter.use('/picker', pickerOpsRouter);
 
 // Legacy path alias: /pickers/* → the pickerApprovals subset (same handlers as /picker/pickers/*)
@@ -322,6 +332,7 @@ const earningRulesRouter = Router();
 earningRulesRouter.get('/', workforceConfigCtrl.listEarningRules);
 earningRulesRouter.post('/', workforceConfigCtrl.createEarningRule);
 earningRulesRouter.put('/:id', workforceConfigCtrl.updateEarningRule);
+earningRulesRouter.post('/:id/:action(submit|approve|schedule|resolve|expire)', workforceConfigCtrl.transitionEarningRule);
 earningRulesRouter.delete('/:id', workforceConfigCtrl.deleteEarningRule);
 protectedRouter.use('/config/earning-rules', earningRulesRouter);
 
@@ -330,6 +341,7 @@ shiftTemplatesRouter.get('/', workforceConfigCtrl.listShiftTemplates);
 shiftTemplatesRouter.post('/', workforceConfigCtrl.createShiftTemplate);
 shiftTemplatesRouter.post('/:id/activate', workforceConfigCtrl.activateShiftTemplate);
 shiftTemplatesRouter.post('/:id/duplicate', workforceConfigCtrl.duplicateShiftTemplate);
+shiftTemplatesRouter.get('/:id/impact', workforceConfigCtrl.shiftTemplateImpact);
 shiftTemplatesRouter.put('/:id', workforceConfigCtrl.updateShiftTemplate);
 shiftTemplatesRouter.delete('/:id', workforceConfigCtrl.deleteShiftTemplate);
 protectedRouter.use('/config/shift-templates', shiftTemplatesRouter);

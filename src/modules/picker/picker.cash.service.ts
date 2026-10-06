@@ -272,6 +272,60 @@ export async function findDepositByGatewayTxn(
   };
 }
 
+export interface CodReconcileResult {
+  orderId: string;
+  orderNumber: string;
+  amount: number;
+  ref: string | null;
+}
+
+/**
+ * Finance confirms the cash for one delivered COD order reached Selorg outside the app
+ * (e.g. handed over at the store). Clears the rider's float for that order through a
+ * matching deposit row so cash-in-hand stays derived from the ledger, then settles the order.
+ */
+export async function reconcileCodOrder(orderId: string, actorName: string, note = ''): Promise<CodReconcileResult> {
+  if (!mongoose.isValidObjectId(orderId)) throw AppError.badRequest('Invalid order id');
+  const order = await Order.findById(orderId).select('orderNumber status paymentStatus paymentMethod totalBill codCollectedAmount').lean();
+  if (!order) throw AppError.notFound('Order');
+  if (order.paymentMethod?.methodType !== 'cash') throw AppError.badRequest('Only cash-on-delivery orders can be COD reconciled');
+  if (order.paymentStatus === 'paid') throw AppError.badRequest('This COD payment is already reconciled');
+  if (order.status !== 'delivered' || order.paymentStatus !== 'cod_pending') {
+    throw AppError.badRequest('Cash is only collected once the order is delivered');
+  }
+
+  const amount = Math.round(order.codCollectedAmount ?? order.totalBill ?? 0);
+  let ref: string | null = null;
+  const collection = await PickerCashLedger.findOneAndUpdate(
+    { orderId: order._id, type: 'cod_collected', status: 'confirmed' },
+    { $set: { status: 'reconciled' } },
+    { new: true },
+  ).lean();
+  if (collection) {
+    ref = await generateDepositRef();
+    await PickerCashLedger.create({
+      pickerId: collection.pickerId,
+      type: 'deposit',
+      amount: collection.amount,
+      direction: 'out',
+      label: `COD reconciled by finance · ${order.orderNumber}`,
+      method: null,
+      ref,
+      hubKey: collection.hubKey,
+      note: [`Reconciled by ${actorName}`, note.trim()].filter(Boolean).join(' — '),
+      status: 'confirmed',
+      reconciledOrderIds: [order._id],
+    });
+  }
+
+  const settled = await Order.updateOne(
+    { _id: order._id, paymentStatus: 'cod_pending' },
+    { $set: { paymentStatus: 'paid' } },
+  );
+  if (settled.modifiedCount === 0 && !collection) throw AppError.badRequest('This COD payment is already reconciled');
+  return { orderId: String(order._id), orderNumber: order.orderNumber, amount: collection?.amount ?? amount, ref };
+}
+
 export async function recordDeposit(
   pickerId: string,
   input: {

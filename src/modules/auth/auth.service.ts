@@ -199,6 +199,12 @@ function resolveDelivery(
   return { deliveryStatus: 'failed', devNote: `SMS was NOT delivered: ${reason}` };
 }
 
+function assertNotBlocked(user: { status?: string } | null | undefined): void {
+  if (user?.status === 'blocked') {
+    throw new AppError('Your account has been blocked. Please contact support.', 403, 'ACCOUNT_BLOCKED');
+  }
+}
+
 export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
   const channel = String(params.preferredChannel || params.channel || 'sms').toLowerCase();
 
@@ -216,6 +222,7 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
           'USER_NOT_FOUND',
         );
       }
+      assertNotBlocked(existing);
     }
     if (params.intent === 'signup') {
       const existing = await authRepo.findCustomerByEmail(normalizedEmail);
@@ -279,6 +286,7 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
         'USER_NOT_FOUND',
       );
     }
+    assertNotBlocked(existing);
   }
   if (params.intent === 'signup') {
     const existing = await authRepo.findCustomerByPhone(digits);
@@ -370,13 +378,14 @@ export async function verifyOtp(
       );
     }
   }
-  if (session.intent === 'login') {
+  if (session.intent !== 'signup') {
     const existing = session.email
       ? await authRepo.findCustomerByEmail(session.email)
       : session.phoneNumber
         ? await authRepo.findCustomerByPhone(session.phoneNumber)
         : null;
-    if (!existing) {
+    assertNotBlocked(existing);
+    if (!existing && session.intent === 'login') {
       throw new AppError(
         session.email
           ? 'No account found for this email. Please sign up before logging in.'

@@ -39,8 +39,17 @@ import {
   mergeWarehouseFilter,
   warehouseKeyMatch,
   type ScopedWarehouseKey,
+  type IWDTransferRequest,
 } from './warehouse.models';
 import { WarehouseInventory } from '../products/store-inventory.model';
+import { Product as CustomerProduct } from '../products/products.model';
+import { AppError } from '../../utils/AppError';
+import { recordAuditLog } from '../../services/audit.service';
+import type {
+  AcceptWDTransferInput,
+  DispatchWDTransferInput,
+  PackWDTransferInput,
+} from '../darkstore/wd-transfer.validation';
 
 const ACTIVE_PICKLIST_FILTER = { status: { $nin: ['completed', 'cancelled'] } };
 
@@ -1777,88 +1786,269 @@ export async function getWDTransferLogs(req: Request, res: Response, next: NextF
   } catch (err) { next(err); }
 }
 
+type WDRequestDoc = mongoose.HydratedDocument<IWDTransferRequest>;
+type WDItem = {
+  product_id?: mongoose.Types.ObjectId;
+  product_name: string;
+  sku: string;
+  requested_qty: number;
+  approved_qty: number;
+  packed_qty: number;
+  received_qty: number;
+};
+
+function wdActor(req: Request): string {
+  return req.user?.userId || req.user?.email || 'system';
+}
+
+async function loadWDRequest(id: string, expected: WDRequestDoc['status'], verb: string): Promise<WDRequestDoc> {
+  const request = await WDTransferRequest.findOne({ transfer_id: id });
+  if (!request) throw AppError.notFound('Transfer request not found');
+  if (request.status !== expected) throw AppError.conflict(`Cannot ${verb} a request that is ${request.status}`);
+  return request;
+}
+
+function wdItems(request: WDRequestDoc): WDItem[] {
+  return (request.toObject().items as WDItem[]).map((i) => ({ ...i }));
+}
+
+/** Fills in missing product_id from the catalogue so stock can be matched by product. */
+async function withProductIds(items: WDItem[]): Promise<WDItem[]> {
+  const missing = items.filter((i) => !i.product_id && i.sku).map((i) => i.sku);
+  if (missing.length === 0) return items;
+  const products = await CustomerProduct.find({ sku: { $in: missing } }).select('_id sku').lean();
+  const bySku = new Map(products.map((p) => [String(p.sku), p._id as mongoose.Types.ObjectId]));
+  return items.map((i) => (i.product_id ? i : { ...i, product_id: bySku.get(i.sku) }));
+}
+
+/** Units the warehouse can still promise: on hand − reserved − approved/packed on other open requests. */
+async function findStockShortages(
+  warehouseId: mongoose.Types.ObjectId,
+  lines: Array<{ sku: string; productId?: mongoose.Types.ObjectId; qty: number }>,
+  excludeId: unknown,
+): Promise<Array<{ sku: string; available: number }>> {
+  const wanted = lines.filter((l) => l.qty > 0);
+  const unlinked = wanted.find((l) => !l.productId);
+  if (unlinked) throw AppError.badRequest(`SKU ${unlinked.sku} isn't linked to a catalogue product`);
+  const ids = wanted.map((l) => l.productId as mongoose.Types.ObjectId);
+  const [stock, committed] = await Promise.all([
+    WarehouseInventory.find({ warehouseId, productId: { $in: ids } }).select('productId quantity reservedQty').lean(),
+    WDTransferRequest.aggregate<{ _id: mongoose.Types.ObjectId; qty: number }>([
+      { $match: { warehouse_id: warehouseId, status: { $in: ['accepted', 'packed'] }, stock_deducted: { $ne: true }, _id: { $ne: excludeId } } },
+      { $unwind: '$items' },
+      { $match: { 'items.product_id': { $in: ids } } },
+      {
+        $group: {
+          _id: '$items.product_id',
+          qty: { $sum: { $cond: [{ $eq: ['$status', 'packed'] }, '$items.packed_qty', '$items.approved_qty'] } },
+        },
+      },
+    ]),
+  ]);
+  const onHand = new Map(stock.map((s) => [String(s.productId), s.quantity - (s.reservedQty ?? 0)]));
+  const promised = new Map(committed.map((c) => [String(c._id), c.qty]));
+  return wanted.flatMap((l) => {
+    const key = String(l.productId);
+    const available = Math.max(0, (onHand.get(key) ?? 0) - (promised.get(key) ?? 0));
+    return l.qty > available ? [{ sku: l.sku, available }] : [];
+  });
+}
+
+function auditWD(
+  req: Request,
+  action: string,
+  request: WDRequestDoc,
+  details: Record<string, unknown>,
+  severity: 'info' | 'warning' = 'info',
+) {
+  return recordAuditLog({
+    module: 'wh-approvals',
+    action,
+    entityType: 'WDTransferRequest',
+    entityId: request.transfer_id,
+    userId: req.user?.userId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    severity,
+    details: { darkStore: request.dark_store_id, warehouseId: String(request.warehouse_id), ...details },
+  });
+}
+
+const sumBy = (items: WDItem[], key: 'requested_qty' | 'approved_qty' | 'packed_qty') =>
+  items.reduce((s, i) => s + (i[key] || 0), 0);
+
 export async function acceptWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { items } = req.body as { items?: Array<{ sku: string; approved_qty: number }> };
-    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
-    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
-    if (request.status !== 'pending') { res.status(400).json({ success: false, message: `Cannot accept a request with status: ${request.status}` }); return; }
+    const { items, note } = req.body as AcceptWDTransferInput;
+    const request = await loadWDRequest(String(req.params.id), 'pending', 'approve');
+    const current = wdItems(request);
 
-    if (items && items.length > 0) {
-      const itemMap = new Map(items.map((i) => [i.sku, i.approved_qty]));
-      request.items = request.items.map((item) => ({
-        ...item,
-        approved_qty: itemMap.has(item.sku) ? itemMap.get(item.sku)! : item.requested_qty,
-      })) as typeof request.items;
-    } else {
-      request.items = request.items.map((item) => ({ ...item, approved_qty: item.requested_qty })) as typeof request.items;
+    const approvedBySku = new Map((items ?? []).map((i) => [i.sku, i.approved_qty]));
+    const unknown = [...approvedBySku.keys()].find((sku) => !current.some((i) => i.sku === sku));
+    if (unknown) throw AppError.badRequest(`SKU ${unknown} is not part of this request`);
+
+    const nextItems = await withProductIds(
+      current.map((i) => ({ ...i, approved_qty: approvedBySku.get(i.sku) ?? i.requested_qty })),
+    );
+    const over = nextItems.find((i) => i.approved_qty > i.requested_qty);
+    if (over) throw AppError.badRequest(`Approved quantity for ${over.sku} can't exceed the ${over.requested_qty} requested`);
+    const totalApproved = sumBy(nextItems, 'approved_qty');
+    const totalRequested = sumBy(nextItems, 'requested_qty');
+    if (totalApproved === 0) throw AppError.badRequest('Approve at least one unit, or reject the request instead');
+    const partial = totalApproved < totalRequested;
+    if (partial && !note) throw AppError.badRequest('Add a note explaining why quantities were reduced');
+
+    const shortages = await findStockShortages(
+      request.warehouse_id,
+      nextItems.map((i) => ({ sku: i.sku, productId: i.product_id, qty: i.approved_qty })),
+      request._id,
+    );
+    if (shortages.length > 0) {
+      throw AppError.conflict(
+        `Not enough warehouse stock: ${shortages.map((s) => `${s.sku} (${s.available} available)`).join(', ')}`,
+      );
     }
 
-    const actor = req.user?.userId || req.user?.email || 'system';
-    request.status = 'accepted';
-    request.accepted_by = actor;
-    await request.save();
-    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'accepted', performed_by: actor, snapshot: { items: request.items } });
-    res.json({ success: true, data: request });
+    const actor = wdActor(req);
+    const updated = await WDTransferRequest.findOneAndUpdate(
+      { _id: request._id, status: 'pending' },
+      { $set: { status: 'accepted', items: nextItems, accepted_by: actor } },
+      { new: true },
+    );
+    if (!updated) throw AppError.conflict('This request was already actioned by someone else');
+
+    const summary = partial
+      ? `Partially approved: ${totalApproved} of ${totalRequested} units. ${note}`
+      : `Approved all ${totalApproved} units.${note ? ` ${note}` : ''}`;
+    await WDTransferLog.create({ transfer_id: updated.transfer_id, action: 'accepted', performed_by: actor, note: summary, snapshot: { items: nextItems } });
+    await auditWD(req, partial ? 'wd_partial_approve' : 'wd_approve', updated, {
+      totalRequested,
+      totalApproved,
+      note,
+      changes: nextItems
+        .filter((i) => i.approved_qty !== i.requested_qty)
+        .map((i) => ({ sku: i.sku, from: i.requested_qty, to: i.approved_qty })),
+    });
+    res.json({ success: true, data: updated });
   } catch (err) { next(err); }
 }
 
 export async function rejectWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
-    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
-    if (!['pending'].includes(request.status)) { res.status(400).json({ success: false, message: `Cannot reject a request with status: ${request.status}` }); return; }
-    const actor = req.user?.userId || req.user?.email || 'system';
-    request.status = 'rejected';
-    if (req.body.notes) request.notes = req.body.notes;
-    await request.save();
-    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'rejected', performed_by: actor, note: req.body.notes });
-    res.json({ success: true, data: request });
+    const { reason } = req.body as { reason: string };
+    const request = await loadWDRequest(String(req.params.id), 'pending', 'reject');
+    const actor = wdActor(req);
+    const updated = await WDTransferRequest.findOneAndUpdate(
+      { _id: request._id, status: 'pending' },
+      { $set: { status: 'rejected', rejected_by: actor, reject_reason: reason } },
+      { new: true },
+    );
+    if (!updated) throw AppError.conflict('This request was already actioned by someone else');
+    await WDTransferLog.create({ transfer_id: updated.transfer_id, action: 'rejected', performed_by: actor, note: reason });
+    await auditWD(req, 'wd_reject', updated, { reason, totalRequested: sumBy(wdItems(updated), 'requested_qty') }, 'warning');
+    res.json({ success: true, data: updated });
   } catch (err) { next(err); }
 }
 
 export async function packWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { items } = req.body as { items?: Array<{ sku: string; packed_qty: number }> };
-    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
-    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
-    if (request.status !== 'accepted') { res.status(400).json({ success: false, message: `Cannot pack a request with status: ${request.status}` }); return; }
+    const { items } = req.body as PackWDTransferInput;
+    const request = await loadWDRequest(String(req.params.id), 'accepted', 'pack');
+    const current = wdItems(request);
 
-    if (items && items.length > 0) {
-      const itemMap = new Map(items.map((i) => [i.sku, i.packed_qty]));
-      request.items = request.items.map((item) => ({
-        ...item,
-        packed_qty: itemMap.has(item.sku) ? itemMap.get(item.sku)! : item.approved_qty,
-      })) as typeof request.items;
-    } else {
-      request.items = request.items.map((item) => ({ ...item, packed_qty: item.approved_qty })) as typeof request.items;
-    }
+    const packedBySku = new Map((items ?? []).map((i) => [i.sku, i.packed_qty]));
+    const unknown = [...packedBySku.keys()].find((sku) => !current.some((i) => i.sku === sku));
+    if (unknown) throw AppError.badRequest(`SKU ${unknown} is not part of this request`);
 
-    const actor = req.user?.userId || req.user?.email || 'system';
-    request.status = 'packed';
-    await request.save();
-    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'packed', performed_by: actor, snapshot: { items: request.items } });
-    res.json({ success: true, data: request });
+    const nextItems = current.map((i) => ({ ...i, packed_qty: packedBySku.get(i.sku) ?? i.approved_qty }));
+    const over = nextItems.find((i) => i.packed_qty > i.approved_qty);
+    if (over) throw AppError.badRequest(`Packed quantity for ${over.sku} can't exceed the ${over.approved_qty} approved`);
+    const totalPacked = sumBy(nextItems, 'packed_qty');
+    if (totalPacked === 0) throw AppError.badRequest('Pack at least one unit before marking the request packed');
+
+    const actor = wdActor(req);
+    const updated = await WDTransferRequest.findOneAndUpdate(
+      { _id: request._id, status: 'accepted' },
+      { $set: { status: 'packed', items: nextItems } },
+      { new: true },
+    );
+    if (!updated) throw AppError.conflict('This request was already packed');
+    await WDTransferLog.create({ transfer_id: updated.transfer_id, action: 'packed', performed_by: actor, note: `${totalPacked} units packed`, snapshot: { items: nextItems } });
+    await auditWD(req, 'wd_pack', updated, {
+      totalPacked,
+      shortPacked: nextItems
+        .filter((i) => i.packed_qty !== i.approved_qty)
+        .map((i) => ({ sku: i.sku, from: i.approved_qty, to: i.packed_qty })),
+    });
+    res.json({ success: true, data: updated });
   } catch (err) { next(err); }
 }
 
 export async function dispatchWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { driver_name, driver_phone, vehicle_no, notes } = req.body;
-    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id });
-    if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
-    if (request.status !== 'packed') { res.status(400).json({ success: false, message: `Cannot dispatch a request with status: ${request.status}` }); return; }
+    const { driver_name, driver_phone, vehicle_no, notes } = req.body as DispatchWDTransferInput;
+    const request = await loadWDRequest(String(req.params.id), 'packed', 'dispatch');
+    const items = await withProductIds(wdItems(request));
+    const toShip = items.filter((i) => i.packed_qty > 0);
+    const unlinked = toShip.find((i) => !i.product_id);
+    if (unlinked) throw AppError.badRequest(`SKU ${unlinked.sku} isn't linked to a catalogue product`);
 
-    const actor = req.user?.userId || req.user?.email || 'system';
-    request.status = 'dispatched';
-    request.dispatch_date = new Date();
-    if (driver_name) request.driver_name = driver_name;
-    if (driver_phone) request.driver_phone = driver_phone;
-    if (vehicle_no) request.vehicle_no = vehicle_no;
-    if (notes) request.notes = notes;
-    await request.save();
-    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'dispatched', performed_by: actor, note: `Driver: ${driver_name || '—'}, Vehicle: ${vehicle_no || '—'}` });
-    res.json({ success: true, data: request });
+    const actor = wdActor(req);
+    let updated: WDRequestDoc | null = null;
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        updated = await WDTransferRequest.findOneAndUpdate(
+          { _id: request._id, status: 'packed' },
+          {
+            $set: {
+              status: 'dispatched',
+              dispatch_date: new Date(),
+              driver_name,
+              driver_phone,
+              vehicle_no,
+              items,
+              stock_deducted: true,
+            },
+          },
+          { new: true, session },
+        );
+        if (!updated) throw AppError.conflict('This request was already dispatched');
+        for (const item of toShip) {
+          const filter = { warehouseId: request.warehouse_id, productId: item.product_id };
+          const result = await WarehouseInventory.updateOne(
+            { ...filter, quantity: { $gte: item.packed_qty } },
+            { $inc: { quantity: -item.packed_qty } },
+            { session },
+          );
+          if (result.modifiedCount !== 1) {
+            const row = await WarehouseInventory.findOne(filter).session(session).select('quantity').lean();
+            throw AppError.conflict(
+              `Only ${row?.quantity ?? 0} units of ${item.sku} are in the warehouse — can't dispatch ${item.packed_qty}`,
+            );
+          }
+        }
+      });
+    } finally {
+      await session.endSession();
+    }
+    const dispatched = updated as WDRequestDoc | null;
+    if (!dispatched) throw AppError.conflict('This request was already dispatched');
+
+    const totalUnits = sumBy(toShip, 'packed_qty');
+    await WDTransferLog.create({
+      transfer_id: dispatched.transfer_id,
+      action: 'dispatched',
+      performed_by: actor,
+      note: `${totalUnits} units dispatched. Driver: ${driver_name} (${driver_phone}), Vehicle: ${vehicle_no}.${notes ? ` ${notes}` : ''} Warehouse stock decreased.`,
+    });
+    await auditWD(req, 'wd_dispatch', dispatched, {
+      totalUnits,
+      driver: driver_name,
+      vehicle: vehicle_no,
+      stockDeducted: toShip.map((i) => ({ sku: i.sku, qty: i.packed_qty })),
+    });
+    res.json({ success: true, data: dispatched });
   } catch (err) { next(err); }
 }
 
@@ -1867,8 +2057,30 @@ export async function dispatchWDTransferRequest(req: Request, res: Response, nex
 export async function getZones(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const zones = await StorageLocation.distinct('zone', warehouseKeyMatch(wk));
-    res.json({ success: true, data: zones.filter(Boolean) });
+    const bins = await StorageLocation.find(warehouseKeyMatch(wk)).select('zone aisle rack status sku').lean();
+    const zones = new Map<string, Map<string, { bins: number; used: number; skus: Set<string> }>>();
+    for (const bin of bins) {
+      const zoneName = bin.zone || `Aisle ${bin.aisle}`;
+      if (!zones.has(zoneName)) zones.set(zoneName, new Map());
+      const rackId = `${bin.aisle}-${String(bin.rack).padStart(2, '0')}`;
+      const racks = zones.get(zoneName)!;
+      if (!racks.has(rackId)) racks.set(rackId, { bins: 0, used: 0, skus: new Set() });
+      const rack = racks.get(rackId)!;
+      rack.bins += 1;
+      if (bin.status === 'occupied') rack.used += 1;
+      if (bin.sku) rack.skus.add(bin.sku);
+    }
+    const data = [...zones.entries()].map(([name, racks]) => {
+      const rackRows = [...racks.entries()].map(([id, r]) => ({ id, bins: r.bins, used: r.used, skus: r.skus.size }));
+      return {
+        name,
+        description: `${rackRows.length} racks`,
+        capacity: rackRows.reduce((s, r) => s + r.bins, 0),
+        used: rackRows.reduce((s, r) => s + r.used, 0),
+        racks: rackRows,
+      };
+    });
+    res.json({ success: true, data });
   } catch (err) {
     next(err);
   }

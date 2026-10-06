@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
+import mongoose from 'mongoose';
 import { Product } from './products.model';
 import { AppError } from '../../utils/AppError';
 import { normalizeSelorgCdnUrl } from '../../utils/mediaEnrichment';
@@ -37,6 +38,20 @@ function applyPickLocation(body: Record<string, unknown>): void {
   delete body.rack;
   delete body.shelf;
   delete body.bin;
+}
+
+const YES_NO_FIELDS = ['thresholdAlertRequired', 'isArsApplicable'] as const;
+
+function applyYesNoFields(body: Record<string, unknown>): void {
+  for (const key of YES_NO_FIELDS) {
+    const value = body[key];
+    if (value === undefined || typeof value === 'boolean') continue;
+    const text = String(value ?? '').trim().toLowerCase();
+    if (text === '') delete body[key];
+    else if (['yes', 'true', '1', 'y'].includes(text)) body[key] = true;
+    else if (['no', 'false', '0', 'n'].includes(text)) body[key] = false;
+    else throw AppError.badRequest(`${key} must be Yes or No`);
+  }
 }
 
 export async function uploadProductImage(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -79,7 +94,7 @@ const MASTERSHEET_HEADERS = [
 ];
 
 async function productListFilter(req: Request): Promise<Record<string, unknown>> {
-  const filter: Record<string, unknown> = {};
+  const filter: Record<string, unknown> = { deletedAt: null };
   if (req.query.status) filter.status = req.query.status;
   if (req.query.categoryId) filter.categoryId = req.query.categoryId;
   if (req.query.q) {
@@ -105,11 +120,14 @@ export async function listProducts(req: Request, res: Response, next: NextFuncti
       Product.find(filter).select('-udf -styleAttributes -storeLinks').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       Product.countDocuments(filter),
     ]);
-    const { StoreInventory } = await import('./store-inventory.model');
+    const { StoreInventory, WarehouseInventory } = await import('./store-inventory.model');
     const ids = products.map((product) => product._id);
-    const storeRows = ids.length
-      ? await StoreInventory.find({ productId: { $in: ids } }).select('productId quantity').lean()
-      : [];
+    const warehouseId = req.query.warehouseId ? String(req.query.warehouseId) : '';
+    const storeRows = !ids.length
+      ? []
+      : warehouseId
+        ? await WarehouseInventory.find({ warehouseId, productId: { $in: ids } }).select('productId quantity').lean()
+        : await StoreInventory.find({ productId: { $in: ids } }).select('productId quantity').lean();
     const onHand = new Map<string, number>();
     for (const row of storeRows) {
       const key = String(row.productId);
@@ -210,8 +228,14 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
     const body = req.body as Record<string, unknown>;
     const { sku, name } = body as { sku?: string; name?: string };
     if (!sku || !name) throw AppError.badRequest('sku and name are required');
-    const exists = await Product.findOne({ sku }).lean();
-    if (exists) throw AppError.badRequest(`Product with SKU "${sku}" already exists`);
+    const exists = await Product.findOne({ sku }).select('deletedAt').lean();
+    if (exists) {
+      throw AppError.badRequest(
+        exists.deletedAt
+          ? `SKU "${sku}" belongs to a deleted product; use a different SKU`
+          : `Product with SKU "${sku}" already exists`,
+      );
+    }
 
     // Strip warehouse fields + convert description string before saving product
     const warehouseStock = (body.warehouseStock ?? []) as Array<{ warehouseId: string; quantity: number }>;
@@ -223,6 +247,7 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
       productFields.imageUrl = productFields.images[0];
     }
     applyPickLocation(productFields);
+    applyYesNoFields(productFields);
     const product = await insertProductWithBarcode(productFields, (fields) =>
       Product.create({ ...fields, status: (fields.status as string) ?? 'draft' }),
     );
@@ -256,6 +281,11 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
 export async function updateProduct(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const body = { ...req.body as Record<string, unknown> };
+    const warehouseStock = Array.isArray(body.warehouseStock)
+      ? (body.warehouseStock as Array<{ warehouseId?: string; quantity?: number }>).filter(
+          (row) => row.warehouseId && mongoose.Types.ObjectId.isValid(row.warehouseId),
+        )
+      : [];
     // Strip warehouse fields — not stored on the Product doc
     delete body.warehouseStock;
     delete body.warehouseIds;
@@ -272,6 +302,7 @@ export async function updateProduct(req: Request, res: Response, next: NextFunct
     const existing = await Product.findById(req.params.id).select('upcEan').lean();
     if (!existing) throw AppError.notFound('Product not found');
     applyPickLocation(body);
+    applyYesNoFields(body);
     await applyBarcodeOnUpdate(body, existing.upcEan, existing._id);
     let product;
     try {
@@ -283,6 +314,21 @@ export async function updateProduct(req: Request, res: Response, next: NextFunct
       throw err;
     }
     if (!product) throw AppError.notFound('Product not found');
+    if (warehouseStock.length > 0) {
+      const { WarehouseInventory } = await import('./store-inventory.model');
+      await Promise.all(
+        warehouseStock.map((row) =>
+          WarehouseInventory.updateOne(
+            { warehouseId: row.warehouseId, productId: product._id },
+            {
+              $set: { quantity: Math.max(0, Number(row.quantity) || 0) },
+              $setOnInsert: { reservedQty: 0, isAvailable: true, lowStockThreshold: 5 },
+            },
+            { upsert: true },
+          ),
+        ),
+      );
+    }
     res.status(200).json({ success: true, data: presentProduct(product) });
   } catch (err) {
     next(err);
@@ -291,7 +337,7 @@ export async function updateProduct(req: Request, res: Response, next: NextFunct
 
 export async function deleteProduct(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const product = await Product.findByIdAndUpdate(req.params.id, { $set: { status: 'inactive', isActive: false } }, { new: true }).lean();
+    const product = await Product.findByIdAndUpdate(req.params.id, { $set: { status: 'inactive', isActive: false, deletedAt: new Date() } }, { new: true }).lean();
     if (!product) throw AppError.notFound('Product not found');
     res.status(200).json({ success: true, data: { message: 'Product deactivated' } });
   } catch (err) {
@@ -446,9 +492,10 @@ export async function bulkUpload(req: Request, res: Response, next: NextFunction
       const row = rows[i]!;
       const sku = String(row['SKU Code'] ?? row.sku ?? row.SKU ?? '').trim();
 
+      const name = String(row['SKU Name'] ?? row.name ?? row.Name ?? '').trim();
+      if (!sku && name) { results.errors.push({ row: i + 2, sku, error: 'Missing SKU Code' }); continue; }
       if (isMetaRow(sku)) { results.skipped++; continue; }
 
-      const name = String(row['SKU Name'] ?? row.name ?? row.Name ?? '').trim();
       if (!name) { results.errors.push({ row: i + 2, sku, error: 'Missing SKU Name' }); continue; }
 
       try {

@@ -2,14 +2,22 @@ import type { Request, Response, NextFunction } from 'express';
 import * as service from './analytics.service';
 import { buildAnalyticsExport, renderCsv, renderPdf, renderXlsx, serializeBundle, type ExportReportId } from './analytics.export';
 import type { RangeQuery, ExportQuery, CustomReportInput, PickerDrilldownQuery } from './analytics.validation';
+import { applyStoreScope } from './admin-orders.controller';
 
 function rangeOf(req: Request): RangeQuery['range'] {
   return (req.query as unknown as RangeQuery).range;
 }
 
+/** Location-scoped callers only see their own stores' orders; a warehouse-only scope matches none. */
+export async function storeScope(req: Request): Promise<service.StoreScope> {
+  const filter: Record<string, unknown> = {};
+  await applyStoreScope(req, filter);
+  return filter;
+}
+
 export async function getRealtimeMetrics(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getRealtimeMetrics(rangeOf(req)) });
+    res.json({ success: true, data: await service.getRealtimeMetrics(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -17,7 +25,7 @@ export async function getRealtimeMetrics(req: Request, res: Response, next: Next
 
 export async function getTimeSeriesData(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getTimeSeriesData(rangeOf(req)) });
+    res.json({ success: true, data: await service.getTimeSeriesData(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -25,7 +33,7 @@ export async function getTimeSeriesData(req: Request, res: Response, next: NextF
 
 export async function getProductPerformance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getProductPerformance(rangeOf(req)) });
+    res.json({ success: true, data: await service.getProductPerformance(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -33,7 +41,7 @@ export async function getProductPerformance(req: Request, res: Response, next: N
 
 export async function getCategoryAnalytics(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getCategoryAnalytics(rangeOf(req)) });
+    res.json({ success: true, data: await service.getCategoryAnalytics(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -41,7 +49,7 @@ export async function getCategoryAnalytics(req: Request, res: Response, next: Ne
 
 export async function getRegionalPerformance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getRegionalPerformance(rangeOf(req)) });
+    res.json({ success: true, data: await service.getRegionalPerformance(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -49,7 +57,7 @@ export async function getRegionalPerformance(req: Request, res: Response, next: 
 
 export async function getCustomerMetrics(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getCustomerMetrics(rangeOf(req)) });
+    res.json({ success: true, data: await service.getCustomerMetrics(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -57,7 +65,7 @@ export async function getCustomerMetrics(req: Request, res: Response, next: Next
 
 export async function getOperationalMetrics(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getOperationalMetrics(rangeOf(req)) });
+    res.json({ success: true, data: await service.getOperationalMetrics(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -65,7 +73,7 @@ export async function getOperationalMetrics(req: Request, res: Response, next: N
 
 export async function getRevenueBreakdown(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getRevenueBreakdown(rangeOf(req)) });
+    res.json({ success: true, data: await service.getRevenueBreakdown(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -73,7 +81,7 @@ export async function getRevenueBreakdown(req: Request, res: Response, next: Nex
 
 export async function getGrowthTrends(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getGrowthTrends(rangeOf(req)) });
+    res.json({ success: true, data: await service.getGrowthTrends(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -81,7 +89,7 @@ export async function getGrowthTrends(req: Request, res: Response, next: NextFun
 
 export async function getPeakHours(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getPeakHours(rangeOf(req)) });
+    res.json({ success: true, data: await service.getPeakHours(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -93,7 +101,15 @@ export function getConversionFunnel(req: Request, res: Response): void {
 
 export async function getPaymentMethods(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getPaymentMethods(rangeOf(req)) });
+    res.json({ success: true, data: await service.getPaymentMethods(rangeOf(req), await storeScope(req)) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getStoreOperations(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json({ success: true, data: await service.getStoreOperations(rangeOf(req), undefined, await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -101,7 +117,7 @@ export async function getPaymentMethods(req: Request, res: Response, next: NextF
 
 export async function getOrdersByHour(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getOrdersByHour(rangeOf(req)) });
+    res.json({ success: true, data: await service.getOrdersByHour(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -125,7 +141,7 @@ export async function getInventoryHealth(req: Request, res: Response, next: Next
 
 export async function getFinancialSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getFinancialSummary(rangeOf(req)) });
+    res.json({ success: true, data: await service.getFinancialSummary(rangeOf(req), await storeScope(req)) });
   } catch (err) {
     next(err);
   }
@@ -143,7 +159,7 @@ export async function createCustomReport(req: Request, res: Response, next: Next
 export async function exportReport(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { format = 'json', range, report = 'overview' } = req.query as unknown as ExportQuery;
-    const bundle = await buildAnalyticsExport(report as ExportReportId, range);
+    const bundle = await buildAnalyticsExport(report as ExportReportId, range, await storeScope(req));
     const filename = `selorg-${bundle.id}-${bundle.range}`;
 
     if (format === 'csv') {
@@ -174,26 +190,17 @@ export async function exportReport(req: Request, res: Response, next: NextFuncti
   }
 }
 
-export async function getLiveAlerts(_req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function getLiveAlerts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getLiveAlerts() });
+    res.json({ success: true, data: await service.getLiveAlerts(await storeScope(req)) });
   } catch (err) {
     next(err);
   }
 }
 
-export async function getLiveExceptions(_req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function getLiveExceptions(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getLiveExceptions() });
-  } catch (err) {
-    next(err);
-  }
-}
-
-export async function assignLiveException(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const owner = String((req.body as { owner?: string } | undefined)?.owner || '');
-    res.json({ success: true, data: await service.assignLiveException(req.params.id, owner) });
+    res.json({ success: true, data: await service.getLiveExceptions(await storeScope(req)) });
   } catch (err) {
     next(err);
   }

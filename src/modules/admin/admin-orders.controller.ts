@@ -1,6 +1,12 @@
 import type { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { Order } from '../orders/order.model';
+import { orderFilter } from '../orders/order.repository';
+import { DEFAULT_HUB_KEY, runPostOrderIntegrations } from '../orders/fulfillment.service';
+import { resolveStoreId } from '../store/store.repository';
+import { adminAssignRider } from '../picker/picker.order.service';
+import { createAdminOrderRefund } from '../orders/admin-refund.service';
+import { z } from 'zod';
 import { Product } from '../products/products.model';
 import { CustomerUser } from '../auth/auth.model';
 import { CustomerAddress } from '../addresses/addresses.model';
@@ -10,7 +16,8 @@ import { ResponseFormatter } from '../../utils/response';
 import { DarkStore } from '../store/dark-store.model';
 import { HHDOrder, HHDUser, HHDItem, HHDBag, HHDPhoto, HHDAssignOrder, HHDAssignmentLog } from '../hhd/hhd.models';
 import type { AssignmentAction } from '../hhd/hhd.models';
-import { PickerUser } from '../picker/picker.models';
+import { notifyHhdOrderAssignment } from '../hhd/hhd.notification.service';
+import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { scopeKeys } from '../../middleware/scope.middleware';
 import { identifiersForKeys } from '../locations/location-registry.service';
 import { assertDarkStoreAccess } from './staff-scope';
@@ -39,20 +46,21 @@ export async function applyStoreScope(req: Request, filter: Record<string, unkno
   }
 
   const { ids, values } = await identifiersForKeys(keys);
-  const candidates: unknown[] = [
-    ...ids.filter((id) => mongoose.Types.ObjectId.isValid(id)).map((id) => new mongoose.Types.ObjectId(id)),
-    ...values,
-  ];
+  // Order.storeId is an ObjectId: a code in the filter makes find/countDocuments throw a CastError.
+  const toObjectIds = (list: string[]) =>
+    list.filter((id) => mongoose.Types.ObjectId.isValid(id)).map((id) => new mongoose.Types.ObjectId(id));
 
   if (req.query.storeId) {
     const requested = String(req.query.storeId);
     const permitted = ids.includes(requested) || values.some((v) => v.toLowerCase() === requested.toLowerCase());
     if (!permitted) throw AppError.forbidden('You do not have access to this location.', 'SCOPE_VIOLATION');
-    filter.storeId = mongoose.Types.ObjectId.isValid(requested) ? new mongoose.Types.ObjectId(requested) : requested;
+    filter.storeId = mongoose.Types.ObjectId.isValid(requested)
+      ? new mongoose.Types.ObjectId(requested)
+      : { $in: toObjectIds((await identifiersForKeys([requested])).ids) };
     return;
   }
 
-  filter.storeId = { $in: candidates };
+  filter.storeId = { $in: toObjectIds(ids) };
 }
 
 
@@ -105,7 +113,7 @@ export async function getAdminOrder(req: Request, res: Response, next: NextFunct
   try {
     const { id } = req.params;
     const order = await Order.findOne(
-      mongoose.Types.ObjectId.isValid(id) ? { _id: id } : { orderNumber: id }
+      orderFilter(id)
     ).lean();
     if (!order) {
       res.status(404).json({ success: false, error: 'Order not found' });
@@ -267,7 +275,7 @@ export async function getAdminOrderLogs(req: Request, res: Response, next: NextF
   try {
     const { id } = req.params;
     const order = await Order.findOne(
-      mongoose.Types.ObjectId.isValid(id) ? { _id: id } : { orderNumber: id }
+      orderFilter(id)
     ).select('timeline').lean();
     if (!order) {
       res.status(404).json({ success: false, error: 'Order not found' });
@@ -463,6 +471,49 @@ async function logAssignment(entry: {
   await HHDAssignmentLog.create(entry);
 }
 
+const CLOSED_PICK_STATUSES = ['handed_off', 'completed'];
+const CLOSED_ORDER_STATUSES = ['on-the-way', 'arrived', 'delivered', 'cancelled'];
+
+/** Loads the pick ticket for a store-scoped assignment and rejects tickets that can no longer change hands. */
+async function loadAssignableTicket(req: Request, storeId: string, orderId: string) {
+  await assertDarkStoreAccess(req, storeId);
+  const hubKey = await resolveHubKey(storeId);
+  if (!hubKey) throw AppError.notFound('Store');
+  const ticket = await HHDOrder.findOne({ orderId }).lean();
+  if (!ticket) throw AppError.notFound('Order');
+  if (ticket.hubKey && ticket.hubKey !== hubKey) {
+    throw AppError.badRequest(`Order ${orderId} belongs to ${ticket.hubKey}, not ${hubKey}`);
+  }
+  if (CLOSED_PICK_STATUSES.includes(String(ticket.status))) {
+    throw AppError.conflict(`Order ${orderId} has already left the store; the picker can no longer be changed`);
+  }
+  const customerOrder = await Order.findOne({ orderNumber: orderId }).select('status').lean();
+  if (customerOrder && CLOSED_ORDER_STATUSES.includes(String(customerOrder.status))) {
+    throw AppError.conflict(`Order ${orderId} is ${customerOrder.status}; the picker can no longer be changed`);
+  }
+  return { ticket, hubKey };
+}
+
+/** In-app message to the picker-app account linked to a handheld user (if any). */
+async function notifyLinkedPicker(hhdUserId: unknown, title: string, body: string, data: Record<string, unknown>): Promise<void> {
+  if (!hhdUserId) return;
+  try {
+    const account = await PickerUser.findOne({ hhdUserId }).select('_id').lean() as { _id: mongoose.Types.ObjectId } | null;
+    if (!account) return;
+    await PickerNotification.create({ userId: account._id, type: 'order.picker_assignment', title, body, data, read: false });
+  } catch (err) {
+    logger.warn('[AdminOrder] picker notification failed', { error: (err as Error).message });
+  }
+}
+
+async function notifyPickerChange(orderId: string, toHhdUserId: unknown, fromHhdUserId: unknown): Promise<void> {
+  await notifyHhdOrderAssignment(orderId, toHhdUserId, fromHhdUserId);
+  await notifyLinkedPicker(toHhdUserId, 'New order to pick', `Order ${orderId} has been assigned to you.`, { orderId });
+  if (fromHhdUserId && String(fromHhdUserId) !== String(toHhdUserId)) {
+    await notifyLinkedPicker(fromHhdUserId, 'Order reassigned', `Order ${orderId} has been moved to another picker.`, { orderId });
+  }
+}
+
 export async function listDarkstorePickersForStore(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { storeId } = req.params;
@@ -495,14 +546,31 @@ export async function assignPickerToOrder(req: Request, res: Response, next: Nex
     const { pickerId, note } = req.body as { pickerId: string; note?: string };
     if (!pickerId) { res.status(400).json({ success: false, error: 'pickerId is required' }); return; }
 
-    const [picker, currentOrder] = await Promise.all([
-      HHDUser.findById(pickerId).lean(),
-      HHDOrder.findOne({ orderId }).lean(),
-    ]);
-    if (!picker) { res.status(404).json({ success: false, error: 'Picker not found' }); return; }
-    if (!currentOrder) { res.status(404).json({ success: false, error: 'Order not found' }); return; }
+    if (!mongoose.isValidObjectId(pickerId)) { res.status(400).json({ success: false, error: 'pickerId is invalid' }); return; }
 
-    const hubKey = await resolveHubKey(storeId);
+    // The dashboard lists picker-app accounts; HHD tickets are owned by the linked handheld user.
+    let picker = await HHDUser.findById(pickerId).lean();
+    if (!picker) {
+      const pickerUser = await PickerUser.findById(pickerId).select('name hhdUserId').lean() as { name?: string; hhdUserId?: mongoose.Types.ObjectId | null } | null;
+      if (!pickerUser) { res.status(404).json({ success: false, error: 'Picker not found' }); return; }
+      if (!pickerUser.hhdUserId) {
+        res.status(409).json({ success: false, error: `${pickerUser.name || 'This picker'} has not signed in on a handheld device yet` });
+        return;
+      }
+      picker = await HHDUser.findById(pickerUser.hhdUserId).lean();
+      if (!picker) { res.status(404).json({ success: false, error: 'Linked handheld user not found' }); return; }
+    }
+
+    const { ticket: currentOrder, hubKey } = await loadAssignableTicket(req, storeId, orderId);
+    const pickerName = (picker as unknown as { name?: string }).name || 'This picker';
+    const pickerHub = (picker as unknown as { darkstore?: string }).darkstore;
+    if (pickerHub && pickerHub !== hubKey) {
+      throw AppError.badRequest(`${pickerName} works at ${pickerHub}, not ${hubKey}`);
+    }
+    if (currentOrder.userId && String(currentOrder.userId) === String(picker._id)) {
+      throw AppError.conflict(`${pickerName} is already assigned to ${orderId}`);
+    }
+
     const isReassign = !!currentOrder.userId;
     const prevPickerId = currentOrder.userId ?? null;
 
@@ -529,6 +597,7 @@ export async function assignPickerToOrder(req: Request, res: Response, next: Nex
       adminId: req.user?.userId,
       note,
     });
+    await notifyPickerChange(orderId, picker._id, prevPickerId);
 
     res.status(200).json(ResponseFormatter.success({
       orderId,
@@ -542,17 +611,16 @@ export async function assignPickerToOrder(req: Request, res: Response, next: Nex
 export async function autoAssignPickerToOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { storeId, orderId } = req.params;
-    const hubKey = await resolveHubKey(storeId);
-    if (!hubKey) { res.status(404).json({ success: false, error: 'Store not found' }); return; }
-
-    const currentOrder = await HHDOrder.findOne({ orderId }).lean();
-    if (!currentOrder) { res.status(404).json({ success: false, error: 'Order not found' }); return; }
+    const { ticket: currentOrder, hubKey } = await loadAssignableTicket(req, storeId, orderId);
 
     const { chooseOnShiftHhdPicker } = await import('../hhd/hhd.shift-assign');
     const best = await chooseOnShiftHhdPicker(String(currentOrder.hubKey || hubKey));
     if (!best) {
       res.status(409).json({ success: false, error: 'No picker is on shift for this store' });
       return;
+    }
+    if (currentOrder.userId && String(currentOrder.userId) === String(best.hhdUserId)) {
+      throw AppError.conflict(`${best.name || 'The on-shift picker'} is already assigned to ${orderId}`);
     }
 
     const isReassign = !!currentOrder.userId;
@@ -579,6 +647,7 @@ export async function autoAssignPickerToOrder(req: Request, res: Response, next:
       adminId: req.user?.userId,
       note: 'Assigned to the picker who is on shift',
     });
+    await notifyPickerChange(orderId, best.hhdUserId, prevPickerId);
 
     res.status(200).json(ResponseFormatter.success({
       orderId,
@@ -594,6 +663,42 @@ export async function getDarkstoreOrderAssignmentLogs(req: Request, res: Respons
     const { orderId } = req.params;
     const logs = await HHDAssignmentLog.find({ orderId }).sort({ createdAt: -1 }).lean();
     res.status(200).json(ResponseFormatter.success(logs));
+  } catch (err) { next(err); }
+}
+
+export async function assignRiderToAdminOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { id } = req.params;
+    const { riderId, note } = req.body as { riderId?: string; note?: string };
+    if (!riderId) throw AppError.badRequest('riderId is required');
+    const order = await Order.findOne(orderFilter(id)).select('storeId').lean();
+    if (!order) throw AppError.notFound('Order');
+    await assertDarkStoreAccess(req, order.storeId);
+    const result = await adminAssignRider(id, riderId, { note });
+    logger.info('[AdminOrder] rider assigned', { ...result, adminId: req.user?.userId });
+    res.status(200).json(ResponseFormatter.success(result));
+  } catch (err) { next(err); }
+}
+
+const adminRefundSchema = z.object({
+  amount: z.coerce.number().positive('Enter a refund amount greater than 0'),
+  method: z.enum(['original_payment', 'wallet']),
+  reasonCode: z.enum(['item_damaged', 'expired', 'late_delivery', 'wrong_item', 'customer_cancelled', 'item_not_available', 'quality_issue', 'partial_delivery', 'other']),
+  reasonText: z.string().trim().min(1).max(200),
+  note: z.string().trim().max(1000).optional(),
+});
+
+export async function createAdminOrderRefundHandler(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const parsed = adminRefundSchema.safeParse(req.body);
+    if (!parsed.success) throw AppError.badRequest(parsed.error.issues[0]?.message || 'Invalid refund request');
+    const order = await Order.findOne(orderFilter(req.params.id)).select('storeId').lean();
+    if (!order) throw AppError.notFound('Order');
+    await assertDarkStoreAccess(req, order.storeId);
+    const staff = req.user?.name || req.user?.email;
+    const result = await createAdminOrderRefund(req.params.id, parsed.data, staff ? `admin · ${staff}` : 'admin');
+    logger.info('[AdminOrder] refund queued', { ...result, adminId: req.user?.userId });
+    res.status(201).json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
 
@@ -646,11 +751,17 @@ export async function placeOrderOnBehalf(req: Request, res: Response, next: Next
 
     const orderNumber = `ADM-${Date.now().toString(36).toUpperCase()}`;
     const paymentMethodType = paymentMethod ?? 'cash';
+    const storeObjectId = await resolveStoreId(DEFAULT_HUB_KEY);
 
-    const order = await Order.create({
+    const created = await Order.create({
       userId: new mongoose.Types.ObjectId(customerId),
       orderNumber,
-      status: 'confirmed',
+      status: 'pending',
+      timeline: [{ status: 'pending', timestamp: new Date(), note: 'Placed by admin on behalf of customer', actor: 'admin' }],
+      storeId: storeObjectId || undefined,
+      offerHubKey: DEFAULT_HUB_KEY,
+      customerName: customer.name || '',
+      customerPhone: customer.phoneNumber || '',
       items: orderItems,
       itemTotal: subtotal,
       deliveryFee: 0,
@@ -665,7 +776,10 @@ export async function placeOrderOnBehalf(req: Request, res: Response, next: Next
       checkoutCouponCode: couponCode || undefined,
     });
 
-    logger.info('[AdminOrder] placed on behalf', { orderId: String(order._id), customerId, adminId: req.user?.userId });
+    await runPostOrderIntegrations(customerId, { id: String(created._id) });
+    const order = await Order.findById(created._id).lean();
+
+    logger.info('[AdminOrder] placed on behalf', { orderId: String(created._id), customerId, adminId: req.user?.userId });
     res.status(201).json({ success: true, data: order });
   } catch (err) {
     next(err);

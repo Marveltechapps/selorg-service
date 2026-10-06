@@ -5,13 +5,21 @@ import { Product } from '../products/products.model';
 import { PickerAttendance, PickerUser } from '../picker/picker.models';
 import { StoreInventory } from '../products/store-inventory.model';
 import { Alert } from '../shared/shared.models';
+import { ESCALATION_TARGETS, RESOLUTION_CODES } from './exception.validation';
 import { DarkstoreDevice, HSDDeviceIssue } from '../darkstore/darkstore.models';
 import { ProductionHSDDevice } from '../production/production.models';
 import { HHDAssignOrder, HHDScannedItem } from '../hhd/hhd.models';
 import { WDTransferRequest } from '../warehouse/warehouse.models';
 import { emitOpsUpdate } from '../../services/realtime.service';
+import { DarkStore } from '../store/dark-store.model';
+import { Store } from '../store/store.model';
 
 export type Range = '24h' | '7d' | '30d' | '90d';
+
+/** Order/inventory filter for a location-scoped caller (built by `applyStoreScope`); `{}` reads every store. */
+export type StoreScope = { storeId?: unknown };
+
+const isScoped = (scope: StoreScope): boolean => scope.storeId !== undefined;
 
 const CHART_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
 
@@ -37,23 +45,23 @@ function getDateRange(range?: string): { start: Date; end: Date } {
   return { start, end: now };
 }
 
-export async function getRealtimeMetrics(range?: Range) {
+export async function getRealtimeMetrics(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range);
   const prevEnd = new Date(start);
   const prevStart = new Date(prevEnd.getTime() - (end.getTime() - start.getTime()));
 
   const [currentAgg, prevAgg, uniqueUsers] = await Promise.all([
     Order.aggregate([
-      { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+      { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
       { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 }, paidOrders: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, 1, 0] } } } },
       { $project: { _id: 0, totalRevenue: 1, totalOrders: 1, paidOrders: 1 } },
     ]),
     Order.aggregate([
-      { $match: { createdAt: { $gte: prevStart, $lt: prevEnd }, status: { $nin: ['cancelled'] } } },
+      { $match: { ...scope, createdAt: { $gte: prevStart, $lt: prevEnd }, status: { $nin: ['cancelled'] } } },
       { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 }, paidOrders: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, 1, 0] } } } },
       { $project: { _id: 0, totalRevenue: 1, totalOrders: 1, paidOrders: 1 } },
     ]),
-    Order.distinct('userId', { createdAt: { $gte: start, $lte: end } }),
+    Order.distinct('userId', { ...scope, createdAt: { $gte: start, $lte: end } }),
   ]);
 
   const curr = currentAgg[0] || { totalRevenue: 0, totalOrders: 0, paidOrders: 0 };
@@ -72,10 +80,13 @@ export async function getRealtimeMetrics(range?: Range) {
     revenueGrowth,
     ordersGrowth,
     usersGrowth: 0,
+    /** Growth is reported as 0 when these are 0 — callers use them to tell "no history" from "flat". */
+    previousTotalOrders: prev.totalOrders,
+    previousTotalRevenue: prev.totalRevenue,
   };
 }
 
-export async function getTimeSeriesData(range?: Range) {
+export async function getTimeSeriesData(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range);
   const groupBy =
     range === '24h' || !range
@@ -83,7 +94,7 @@ export async function getTimeSeriesData(range?: Range) {
       : { year: { $year: '$createdAt' }, month: { $month: '$createdAt' }, day: { $dayOfMonth: '$createdAt' } };
 
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: groupBy, revenue: { $sum: paidRevenue }, orders: { $sum: 1 }, users: { $addToSet: '$userId' } } },
     { $sort: { '_id.year': 1, '_id.month': 1, '_id.day': 1, '_id.hour': 1 } },
     {
@@ -111,10 +122,10 @@ export async function getTimeSeriesData(range?: Range) {
   return result.map((r) => ({ timestamp: r.timestamp, revenue: r.revenue, orders: r.orders, users: r.users, conversionRate: r.conversionRate }));
 }
 
-export async function getProductPerformance(range?: Range) {
+export async function getProductPerformance(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
     { $unwind: '$items' },
     { $group: { _id: '$items.productId', totalRevenue: { $sum: { $multiply: ['$items.price', '$items.quantity'] } }, unitsSold: { $sum: '$items.quantity' } } },
     { $lookup: { from: 'customer_products', localField: '_id', foreignField: '_id', as: 'product' } },
@@ -143,10 +154,10 @@ export async function getProductPerformance(range?: Range) {
   }));
 }
 
-export async function getCategoryAnalytics(range?: Range) {
+export async function getCategoryAnalytics(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
     { $unwind: '$items' },
     { $lookup: { from: 'customer_products', localField: 'items.productId', foreignField: '_id', as: 'prod' } },
     { $unwind: { path: '$prod', preserveNullAndEmptyArrays: true } },
@@ -168,10 +179,10 @@ export async function getCategoryAnalytics(range?: Range) {
   }));
 }
 
-export async function getRegionalPerformance(range?: Range) {
+export async function getRegionalPerformance(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: { $ifNull: ['$deliveryAddress.city', 'Unknown'] }, revenue: { $sum: paidRevenue }, orders: { $sum: 1 }, users: { $addToSet: '$userId' } } },
     { $project: { city: '$_id', revenue: 1, orders: 1, activeUsers: { $size: '$users' } } },
     { $sort: { revenue: -1 } },
@@ -182,10 +193,10 @@ export async function getRegionalPerformance(range?: Range) {
   return result.map((r) => ({ region: r.city, city: r.city, revenue: r.revenue, orders: r.orders, activeUsers: r.activeUsers, averageDeliveryTime: 0, customerSatisfaction: 0 }));
 }
 
-export async function getCustomerMetrics(range?: Range) {
+export async function getCustomerMetrics(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: null, totalCustomers: { $addToSet: '$userId' }, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 } } },
   ];
 
@@ -204,12 +215,12 @@ export async function getCustomerMetrics(range?: Range) {
   };
 }
 
-export async function getOperationalMetrics(range?: Range) {
+export async function getOperationalMetrics(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const [total, delivered, cancelled] = await Promise.all([
-    Order.countDocuments({ createdAt: { $gte: start, $lte: end } }),
-    Order.countDocuments({ createdAt: { $gte: start, $lte: end }, status: 'delivered' }),
-    Order.countDocuments({ createdAt: { $gte: start, $lte: end }, status: 'cancelled' }),
+    Order.countDocuments({ ...scope, createdAt: { $gte: start, $lte: end } }),
+    Order.countDocuments({ ...scope, createdAt: { $gte: start, $lte: end }, status: 'delivered' }),
+    Order.countDocuments({ ...scope, createdAt: { $gte: start, $lte: end }, status: 'cancelled' }),
   ]);
 
   return {
@@ -222,10 +233,10 @@ export async function getOperationalMetrics(range?: Range) {
   };
 }
 
-export async function getRevenueBreakdown(range?: Range) {
+export async function getRevenueBreakdown(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] }, paymentStatus: 'paid' } },
     { $unwind: '$items' },
     { $lookup: { from: 'customer_products', localField: 'items.productId', foreignField: '_id', as: 'prod' } },
     { $unwind: { path: '$prod', preserveNullAndEmptyArrays: true } },
@@ -247,10 +258,10 @@ export async function getRevenueBreakdown(range?: Range) {
 
 const MONTH_NAMES = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export async function getGrowthTrends(range?: Range) {
+export async function getGrowthTrends(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '90d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } }, revenue: { $sum: paidRevenue }, orders: { $sum: 1 } } },
     { $sort: { '_id.year': 1, '_id.month': 1 } },
   ];
@@ -268,10 +279,10 @@ function hourLabels(): string[] {
   return Array.from({ length: 24 }, (_, i) => `${i % 12 || 12} ${i < 12 ? 'AM' : 'PM'}`);
 }
 
-async function peakHoursLogic(range?: Range) {
+async function peakHoursLogic(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '7d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: { $hour: '$createdAt' }, orders: { $sum: 1 }, revenue: { $sum: paidRevenue } } },
     { $sort: { _id: 1 } },
   ];
@@ -282,18 +293,18 @@ async function peakHoursLogic(range?: Range) {
   return Array.from({ length: 24 }, (_, i) => byHour.get(i) || { hour: labels[i], orders: 0, revenue: 0 });
 }
 
-export async function getPeakHours(range?: Range) {
-  return peakHoursLogic(range || '7d');
+export async function getPeakHours(range?: Range, scope: StoreScope = {}) {
+  return peakHoursLogic(range || '7d', scope);
 }
 
 export function getConversionFunnel() {
   return [];
 }
 
-export async function getPaymentMethods(range?: Range) {
+export async function getPaymentMethods(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const pipeline: PipelineStage[] = [
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: { $ifNull: ['$paymentMethod.methodType', 'cash'] }, transactions: { $sum: 1 }, revenue: { $sum: paidRevenue } } },
     { $sort: { revenue: -1 } },
   ];
@@ -309,8 +320,139 @@ export async function getPaymentMethods(range?: Range) {
   }));
 }
 
-export async function getOrdersByHour(range?: Range) {
-  return peakHoursLogic(range || '7d');
+export interface StoreOperationsRow {
+  storeId: string;
+  code: string;
+  name: string;
+  city: string;
+  isActive: boolean;
+  orders: number;
+  picking: number;
+  packing: number;
+  /** On-time delivery % for orders with a deadline; null when none were delivered against one. */
+  slaPct: number | null;
+}
+
+const ACTIVE_ORDER_STATUSES = ['pending', 'confirmed', 'getting-packed'];
+
+interface StoreRef {
+  id: string;
+  code: string;
+  name: string;
+  city: string;
+  isActive: boolean;
+}
+
+export async function getStoreOperations(range?: Range, limit = 8, scope: StoreScope = {}): Promise<StoreOperationsRow[]> {
+  const { start, end } = getDateRange(range || '30d');
+  const inRange = { $and: [{ $gte: ['$createdAt', start] }, { $lte: ['$createdAt', end] }] };
+  const noStage = { $in: [{ $ifNull: ['$preparationStage', null] }, [null, '']] };
+  const isActiveOrder = { $in: ['$status', ACTIVE_ORDER_STATUSES] };
+  const deadline = { $ifNull: ['$slaDeadline', '$estimatedDelivery'] };
+  const deliveredAgainstDeadline = {
+    $and: [inRange, { $eq: ['$status', 'delivered'] }, { $ne: [{ $ifNull: [deadline, null] }, null] }, { $ne: [{ $ifNull: ['$deliveredAt', null] }, null] }],
+  };
+
+  const [grouped, darkStores, stores] = await Promise.all([
+    Order.aggregate<{ _id: mongoose.Types.ObjectId | string | null; orders: number; picking: number; packing: number; slaTotal: number; slaOnTime: number }>([
+      {
+        $match: {
+          ...scope,
+          $or: [{ createdAt: { $gte: start, $lte: end }, status: { $ne: 'cancelled' } }, { status: { $in: ACTIVE_ORDER_STATUSES } }],
+        },
+      },
+      {
+        $group: {
+          _id: { $ifNull: ['$storeId', '$offerHubKey'] },
+          orders: { $sum: { $cond: [{ $and: [inRange, { $ne: ['$status', 'cancelled'] }] }, 1, 0] } },
+          picking: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    isActiveOrder,
+                    { $or: [{ $in: ['$preparationStage', ['awaiting_picker', 'picking']] }, { $and: [noStage, { $in: ['$status', ['pending', 'confirmed']] }] }] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+          packing: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    isActiveOrder,
+                    { $or: [{ $in: ['$preparationStage', ['packed', 'ready_for_pickup']] }, { $and: [noStage, { $eq: ['$status', 'getting-packed'] }] }] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+          slaTotal: { $sum: { $cond: [deliveredAgainstDeadline, 1, 0] } },
+          slaOnTime: { $sum: { $cond: [{ $and: [deliveredAgainstDeadline, { $lte: ['$deliveredAt', deadline] }] }, 1, 0] } },
+        },
+      },
+    ]),
+    DarkStore.find({}, { name: 1, code: 1, 'address.city': 1, isActive: 1 }).lean(),
+    Store.find({ type: 'dark_store' }, { name: 1, code: 1, state: 1, status: 1 }).lean(),
+  ]);
+
+  // Orders reference either collection by _id, or only carry the store code in offerHubKey.
+  const byId = new Map<string, StoreRef>();
+  const byCode = new Map<string, StoreRef>();
+  for (const s of stores) {
+    const ref: StoreRef = { id: String(s._id), code: s.code ?? '', name: s.name, city: s.state ?? '', isActive: s.status === 'active' };
+    byId.set(ref.id, ref);
+    if (ref.code) byCode.set(ref.code, ref);
+  }
+  for (const d of darkStores) {
+    const ref: StoreRef = { id: String(d._id), code: d.code, name: d.name, city: d.address?.city ?? '', isActive: d.isActive };
+    byId.set(ref.id, ref);
+    if (ref.code) byCode.set(ref.code, ref);
+  }
+
+  const rows = new Map<string, StoreOperationsRow & { slaTotal: number; slaOnTime: number }>();
+  const rowFor = (ref: StoreRef) => {
+    const key = ref.code || ref.id;
+    let row = rows.get(key);
+    if (!row) {
+      row = { storeId: ref.id, code: ref.code, name: ref.name, city: ref.city, isActive: ref.isActive, orders: 0, picking: 0, packing: 0, slaPct: null, slaTotal: 0, slaOnTime: 0 };
+      rows.set(key, row);
+    }
+    return row;
+  };
+
+  for (const g of grouped) {
+    const rawKey = g._id == null ? '' : String(g._id);
+    const ref = byId.get(rawKey) ?? byCode.get(rawKey) ?? { id: rawKey, code: rawKey, name: rawKey || 'Unassigned', city: '', isActive: true };
+    const row = rowFor(ref);
+    row.orders += g.orders;
+    row.picking += g.picking;
+    row.packing += g.packing;
+    row.slaTotal += g.slaTotal;
+    row.slaOnTime += g.slaOnTime;
+  }
+
+  const permitted = isScoped(scope)
+    ? new Set(((scope.storeId as { $in?: unknown[] }).$in ?? [scope.storeId]).map(String))
+    : null;
+  for (const ref of byCode.values()) {
+    if (ref.isActive && (!permitted || permitted.has(ref.id) || permitted.has(ref.code))) rowFor(ref);
+  }
+
+  return [...rows.values()]
+    .map(({ slaTotal, slaOnTime, ...row }) => ({ ...row, slaPct: slaTotal > 0 ? round1((slaOnTime / slaTotal) * 100) : null }))
+    .sort((a, b) => b.orders - a.orders || b.picking + b.packing - (a.picking + a.packing) || a.name.localeCompare(b.name))
+    .slice(0, limit);
+}
+
+export async function getOrdersByHour(range?: Range, scope: StoreScope = {}) {
+  return peakHoursLogic(range || '7d', scope);
 }
 
 export interface EmployeeReportRow {
@@ -620,10 +762,10 @@ export async function getTransferSummary(range?: Range) {
   }));
 }
 
-export async function getFinancialSummary(range?: Range) {
+export async function getFinancialSummary(range?: Range, scope: StoreScope = {}) {
   const { start, end } = getDateRange(range || '30d');
   const agg = await Order.aggregate([
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 }, totalDiscount: { $sum: '$discount' }, totalDeliveryFee: { $sum: '$deliveryFee' } } },
   ]);
 
@@ -674,17 +816,17 @@ export interface ExportReportParams {
   report?: 'orders-by-hour' | 'financial-summary' | 'overview' | 'sales' | 'operations' | 'customers' | 'people';
 }
 
-export async function exportReportData(params: ExportReportParams) {
+export async function exportReportData(params: ExportReportParams, scope: StoreScope = {}) {
   const { range, report = 'overview' } = params;
   const { start, end } = getDateRange(range || '30d');
 
-  if (report === 'orders-by-hour') return peakHoursLogic(range || '7d');
+  if (report === 'orders-by-hour') return peakHoursLogic(range || '7d', scope);
 
-  if (report === 'sales') return getProductPerformance(range);
+  if (report === 'sales') return getProductPerformance(range, scope);
 
-  if (report === 'operations') return getRegionalPerformance(range);
+  if (report === 'operations') return getRegionalPerformance(range, scope);
 
-  if (report === 'customers') return [await getCustomerMetrics(range)];
+  if (report === 'customers') return [await getCustomerMetrics(range, scope)];
 
   if (report === 'people') {
     const [pickers, riders] = await Promise.all([getPickerAnalytics(range), getRiderPerformance(range)]);
@@ -693,14 +835,14 @@ export async function exportReportData(params: ExportReportParams) {
 
   if (report === 'financial-summary') {
     const agg = await Order.aggregate([
-      { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+      { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
       { $group: { _id: null, totalRevenue: { $sum: paidRevenue }, totalOrders: { $sum: 1 } } },
     ]);
     return agg[0] || { totalRevenue: 0, totalOrders: 0 };
   }
 
   return Order.aggregate([
-    { $match: { createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
+    { $match: { ...scope, createdAt: { $gte: start, $lte: end }, status: { $nin: ['cancelled'] } } },
     { $group: { _id: { $dateToString: { date: '$createdAt', format: '%Y-%m-%d' } }, revenue: { $sum: paidRevenue }, orders: { $sum: 1 } } },
     { $sort: { _id: 1 } },
   ]);
@@ -729,7 +871,7 @@ function countLabel(count: number, singular: string, plural: string): string {
  * Operational problems the command centre should act on. Derived from open orders,
  * store stock, and any alerts already recorded — empty when nothing needs action.
  */
-export async function getLiveAlerts(): Promise<LiveAlert[]> {
+export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]> {
   const now = new Date();
   const staleAt = new Date(now.getTime() - 15 * 60 * 1000);
   const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
@@ -737,28 +879,34 @@ export async function getLiveAlerts(): Promise<LiveAlert[]> {
 
   const [sla, unassigned, paymentFailed, stuckPacking, refunds, deliveryFailed, outOfStock, lowStock, stored] = await Promise.all([
     Order.countDocuments({
+      ...scope,
       status: open,
       $or: [{ slaDeadline: { $lt: now } }, { estimatedDelivery: { $lt: now } }],
     }),
     Order.countDocuments({
+      ...scope,
       status: open,
       riderId: null,
       pickerId: null,
       createdAt: { $lte: staleAt },
     }),
-    Order.countDocuments({ paymentStatus: 'failed', status: open, createdAt: { $gte: dayAgo } }),
-    Order.countDocuments({ status: 'getting-packed', updatedAt: { $lte: staleAt } }),
-    Order.countDocuments({ refundStatus: 'pending' }),
-    Order.countDocuments({ deliveryFailedAt: { $exists: true, $ne: null }, status: open }),
-    StoreInventory.countDocuments({ quantity: { $lte: 0 } }),
+    Order.countDocuments({ ...scope, paymentStatus: 'failed', status: open, createdAt: { $gte: dayAgo } }),
+    Order.countDocuments({ ...scope, status: 'getting-packed', updatedAt: { $lte: staleAt } }),
+    Order.countDocuments({ ...scope, refundStatus: 'pending' }),
+    Order.countDocuments({ ...scope, deliveryFailedAt: { $exists: true, $ne: null }, status: open }),
+    StoreInventory.countDocuments({ ...scope, quantity: { $lte: 0 } }),
     StoreInventory.countDocuments({
+      ...scope,
       $expr: { $and: [{ $gt: ['$quantity', 0] }, { $lte: ['$quantity', '$lowStockThreshold'] }] },
     }),
-    Alert.find({ status: { $in: ['open', 'acknowledged'] } })
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .select('id title description priority createdAt')
-      .lean(),
+    // Recorded alerts carry no location, so they are network-wide and only shown to global callers.
+    isScoped(scope)
+      ? []
+      : Alert.find({ status: { $in: ['open', 'acknowledged'] } })
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .select('id title description priority createdAt')
+          .lean(),
   ]);
 
   const at = now.toISOString();
@@ -873,6 +1021,73 @@ export interface LiveExceptionCase {
   age: string;
   status: { label: string; tone: ExceptionTone };
   category: ExceptionCategory;
+  ownerId: string | null;
+  escalated: boolean;
+  acknowledgedBy: string | null;
+  acknowledgedAt: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  resolution: string | null;
+  resolutionNote: string | null;
+  escalatedTo: string | null;
+  escalatedAt: string | null;
+  escalationReason: string | null;
+  history: Array<{ at: string | null; status: string; note: string | null; actor: string | null }>;
+}
+
+type ExceptionOverlay = {
+  status?: string;
+  acknowledgedBy?: string;
+  acknowledgedAt?: Date;
+  ownerId?: string;
+  ownerName?: string;
+  resolvedBy?: string;
+  resolvedAt?: Date;
+  resolutionCode?: string;
+  resolutionNote?: string;
+  escalatedTo?: string;
+  escalatedAt?: Date;
+  escalationReason?: string;
+  timeline?: Array<{ at?: Date; status?: string; note?: string | null; actor?: string | null }>;
+};
+
+const isoOrNull = (d?: Date | null) => (d ? new Date(d).toISOString() : null);
+
+type ExceptionBase = Omit<LiveExceptionCase, 'ownerId' | 'escalated' | 'acknowledgedBy' | 'acknowledgedAt' | 'resolvedBy' | 'resolvedAt' | 'resolution' | 'resolutionNote' | 'escalatedTo' | 'escalatedAt' | 'escalationReason' | 'history'>;
+
+/** Folds the admin's actions (stored on the Alert keyed by the exception id) onto a detected case. */
+function withOverlay(base: ExceptionBase, o?: ExceptionOverlay | null): LiveExceptionCase {
+  const done = o?.status === 'resolved' || o?.status === 'dismissed';
+  const escalated = !done && Boolean(o?.escalatedAt);
+  const target = o?.escalatedTo ? ESCALATION_TARGETS[o.escalatedTo as keyof typeof ESCALATION_TARGETS] ?? o.escalatedTo : null;
+  const status = done
+    ? { label: 'Resolved', tone: 'green' as const }
+    : escalated
+      ? { label: `Escalated · ${target ?? 'Ops'}`, tone: 'red' as const }
+      : o?.acknowledgedAt
+        ? { label: 'Acknowledged', tone: 'amber' as const }
+        : base.status;
+  return {
+    ...base,
+    owner: o?.ownerName || o?.acknowledgedBy || (done ? o?.resolvedBy : undefined) || base.owner,
+    status,
+    category: done ? 'Resolved' : base.category,
+    ownerId: o?.ownerId ?? null,
+    escalated,
+    acknowledgedBy: o?.acknowledgedAt ? o.acknowledgedBy ?? null : null,
+    acknowledgedAt: isoOrNull(o?.acknowledgedAt),
+    resolvedBy: done ? o?.resolvedBy ?? null : null,
+    resolvedAt: done ? isoOrNull(o?.resolvedAt) : null,
+    resolution: done && o?.resolutionCode ? RESOLUTION_CODES[o.resolutionCode as keyof typeof RESOLUTION_CODES] ?? o.resolutionCode : null,
+    resolutionNote: done ? o?.resolutionNote ?? null : null,
+    escalatedTo: target,
+    escalatedAt: isoOrNull(o?.escalatedAt),
+    escalationReason: o?.escalationReason ?? null,
+    history: (o?.timeline ?? [])
+      .slice(-12)
+      .reverse()
+      .map((t) => ({ at: isoOrNull(t.at), status: String(t.status ?? ''), note: t.note ?? null, actor: t.actor ?? null })),
+  };
 }
 
 function clock(value?: Date | string | null): string {
@@ -927,23 +1142,25 @@ interface ExceptionOrder {
  * Open operational exceptions for the Exception Centre. Built from live orders plus
  * any alert already assigned an owner, so the board moves as fulfillment changes.
  */
-export async function getLiveExceptions(): Promise<LiveExceptionCase[]> {
+export async function getLiveExceptions(scope: StoreScope = {}): Promise<LiveExceptionCase[]> {
   const now = new Date();
   const staleAt = new Date(now.getTime() - 15 * 60 * 1000);
   const open = { $nin: ['delivered', 'cancelled'] as const };
   const select = 'orderNumber offerHubKey createdAt updatedAt adminFulfillment';
+  const scoped = isScoped(scope);
 
   const [delivery, payment, packing, unassigned, sla, stored, resolved] = await Promise.all([
-    Order.find({ status: open, deliveryFailedAt: { $exists: true, $ne: null } }).sort({ deliveryFailedAt: -1 }).limit(20).select(select).lean(),
-    Order.find({ status: open, paymentStatus: 'failed' }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
-    Order.find({ status: 'getting-packed', updatedAt: { $lte: staleAt } }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
-    Order.find({ status: open, riderId: null, pickerId: null, createdAt: { $lte: staleAt } }).sort({ createdAt: -1 }).limit(20).select(select).lean(),
+    Order.find({ ...scope, status: open, deliveryFailedAt: { $exists: true, $ne: null } }).sort({ deliveryFailedAt: -1 }).limit(20).select(select).lean(),
+    Order.find({ ...scope, status: open, paymentStatus: 'failed' }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
+    Order.find({ ...scope, status: 'getting-packed', updatedAt: { $lte: staleAt } }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
+    Order.find({ ...scope, status: open, riderId: null, pickerId: null, createdAt: { $lte: staleAt } }).sort({ createdAt: -1 }).limit(20).select(select).lean(),
     Order.find({
+      ...scope,
       status: open,
       $or: [{ slaDeadline: { $lt: now } }, { estimatedDelivery: { $lt: now } }],
     }).sort({ updatedAt: -1 }).limit(20).select(select).lean(),
-    Alert.find({ status: { $in: ['open', 'acknowledged'] } }).sort({ createdAt: -1 }).limit(40).lean(),
-    Alert.find({ status: { $in: ['resolved', 'dismissed'] } }).sort({ updatedAt: -1 }).limit(20).lean(),
+    scoped ? [] : Alert.find({ status: { $in: ['open', 'acknowledged'] } }).sort({ createdAt: -1 }).limit(40).lean(),
+    scoped ? [] : Alert.find({ status: { $in: ['resolved', 'dismissed'] } }).sort({ updatedAt: -1 }).limit(20).lean(),
   ]);
 
   const buckets: Array<{ kind: ExceptionKind; orders: ExceptionOrder[] }> = [
@@ -969,123 +1186,60 @@ export async function getLiveExceptions(): Promise<LiveExceptionCase[]> {
   }
 
   const ownerRows = draftIds.length
-    ? await Alert.find({ id: { $in: draftIds } }).select('id acknowledgedBy status').lean()
+    ? ((await Alert.find({ id: { $in: draftIds } }).lean()) as Array<ExceptionOverlay & { id: string }>)
     : [];
-  const owners = new Map(ownerRows.map((row) => [row.id, row]));
+  const overlays = new Map(ownerRows.map((row) => [row.id, row]));
 
   const cases: LiveExceptionCase[] = [];
   for (const draft of drafts) {
     const meta = KIND_META[draft.kind];
-    const overlay = owners.get(draft.id);
-    if (overlay?.status === 'resolved' || overlay?.status === 'dismissed') {
-      cases.push({
-        id: draft.id,
-        order: draft.order.orderNumber || draft.id,
-        store: storeLabel(draft.order),
-        type: meta.type,
-        raisedAt: clock(draft.at),
-        owner: overlay.acknowledgedBy || ownerLabel(draft.order),
-        age: ageLabel(draft.at),
-        status: { label: 'Resolved', tone: 'green' },
-        category: 'Resolved',
-      });
-      continue;
-    }
-    cases.push({
+    cases.push(withOverlay({
       id: draft.id,
       order: draft.order.orderNumber || draft.id,
       store: storeLabel(draft.order),
       type: meta.type,
       raisedAt: clock(draft.at),
-      owner: ownerLabel(draft.order, overlay?.acknowledgedBy),
+      owner: ownerLabel(draft.order),
       age: ageLabel(draft.at),
       status: { label: meta.label, tone: meta.tone },
       category: meta.category,
-    });
+    }, overlays.get(draft.id)));
   }
 
   for (const row of stored) {
     if (cases.some((item) => item.id === row.id)) continue;
     const priority = row.priority === 'critical' || row.priority === 'high' ? 'red' : row.priority === 'low' ? 'blue' : 'amber';
     const category: ExceptionCategory =
-      row.type === 'delayed_delivery' || row.type === 'rider_no_show' || row.type === 'rto_return'
-        ? 'Delivery'
-        : row.type === 'sla_breach'
-          ? 'Order stuck'
-          : 'Order stuck';
-    cases.push({
+      row.type === 'delayed_delivery' || row.type === 'rider_no_show' || row.type === 'rto_return' ? 'Delivery' : 'Order stuck';
+    cases.push(withOverlay({
       id: row.id,
       order: row.source?.orderId || row.id,
       store: row.source?.zone || 'Network',
       type: row.title,
       raisedAt: clock(row.createdAt),
-      owner: row.acknowledgedBy || 'Unassigned',
+      owner: 'Unassigned',
       age: ageLabel(row.createdAt),
       status: { label: row.status === 'acknowledged' ? 'In progress' : 'Open', tone: priority },
       category,
-    });
+    }, row));
   }
 
   for (const row of resolved) {
     if (cases.some((item) => item.id === row.id)) continue;
-    cases.push({
+    cases.push(withOverlay({
       id: row.id,
       order: row.source?.orderId || row.id,
       store: row.source?.zone || 'Network',
       type: row.title,
-      raisedAt: clock(row.updatedAt || row.createdAt),
-      owner: row.resolvedBy || row.acknowledgedBy || 'Unassigned',
-      age: ageLabel(row.updatedAt || row.createdAt),
+      raisedAt: clock(row.createdAt),
+      owner: 'Unassigned',
+      age: ageLabel(row.resolvedAt || row.updatedAt || row.createdAt),
       status: { label: 'Resolved', tone: 'green' },
       category: 'Resolved',
-    });
+    }, row));
   }
 
   return cases;
-}
-
-export async function assignLiveException(id: string, owner: string): Promise<LiveExceptionCase> {
-  const name = owner.trim();
-  if (!name) throw AppError.badRequest('Owner is required');
-
-  const existing = await Alert.findOne({ id });
-  if (existing) {
-    existing.acknowledgedBy = name;
-    if (existing.status === 'open') existing.status = 'acknowledged';
-    existing.lastUpdatedAt = new Date();
-    existing.timeline.push({ at: new Date(), status: existing.status, note: `Assigned to ${name}`, actor: name });
-    await existing.save();
-  } else {
-    await Alert.create({
-      id,
-      type: 'other',
-      title: 'Exception assigned',
-      description: `Assigned to ${name}`,
-      priority: 'medium',
-      status: 'acknowledged',
-      acknowledgedBy: name,
-      timeline: [{ at: new Date(), status: 'acknowledged', note: `Assigned to ${name}`, actor: name }],
-      lastUpdatedAt: new Date(),
-    });
-  }
-
-  emitOpsUpdate('exceptions', { id, owner: name });
-  emitOpsUpdate('alerts', { id });
-
-  const list = await getLiveExceptions();
-  const match = list.find((row) => row.id === id);
-  if (match) return { ...match, owner: name };
-  return {
-    id,
-    order: id,
-    store: 'Network',
-    type: 'Assigned',
-    raisedAt: clock(new Date()),
-    owner: name,
-    age: 'now',
-    status: { label: 'In progress', tone: 'amber' },
-    category: 'Order stuck',
-  };
 }
 
 export interface ScannerDeviceDto {

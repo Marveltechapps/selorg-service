@@ -4,8 +4,8 @@ import { hasGrant } from '../../config/rbac';
 import { ResponseFormatter } from '../../utils/response';
 import * as ordersService from './orders.service';
 import { statusCodeOf } from './order-pricing-guard';
-import mongoose from 'mongoose';
 import { Order } from './order.model';
+import { orderFilter } from './order.repository';
 import { scopeKeys } from '../../middleware/scope.middleware';
 import { applyStoreScope } from '../admin/admin-orders.controller';
 import { assertDarkStoreAccess } from '../admin/staff-scope';
@@ -19,8 +19,7 @@ import {
 /** A dark-store-scoped admin may only touch orders that belong to one of their stores. */
 async function assertOrderInScope(req: Request, idOrNumber: string): Promise<void> {
   if (scopeKeys(req, 'darkstore') === null) return;
-  const filter = mongoose.Types.ObjectId.isValid(idOrNumber) ? { _id: idOrNumber } : { orderNumber: idOrNumber };
-  const order = await Order.findOne(filter).select('storeId').lean();
+  const order = await Order.findOne(orderFilter(idOrNumber)).select('storeId').lean();
   if (!order) return;
   await assertDarkStoreAccess(req, order.storeId);
 }
@@ -219,7 +218,12 @@ export async function updateStatus(req: Request, res: Response, next: NextFuncti
       throw AppError.forbidden('You do not have permission to cancel orders', 'FORBIDDEN');
     }
     await assertOrderInScope(req, req.params.id!);
-    const result = await ordersService.updateCustomerOrderStatus(req.params.id, newStatus, { actor, note, riderId });
+    const staff = req.user?.name || req.user?.email;
+    const result = await ordersService.updateCustomerOrderStatus(req.params.id, newStatus, {
+      actor: actor || (staff ? `admin · ${staff}` : undefined),
+      note,
+      riderId,
+    });
     const statusErr = errorOf(result);
     if (statusErr) {
       res.status(400).json(ResponseFormatter.error(statusErr, 400));

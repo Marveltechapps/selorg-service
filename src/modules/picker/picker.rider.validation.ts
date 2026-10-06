@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { PICKER_VEHICLE_TYPES, PICKER_LANGUAGES, PICKER_DOCUMENT_TYPES } from './picker.models';
+import { PICKER_VEHICLE_TYPES, PICKER_UI_LANGUAGES, PICKER_DOCUMENT_TYPES } from './picker.models';
 import { RIDER_CANCEL_REASONS, BULK_EXCEPTION_REASONS } from '../orders/order.model';
 import { KIT_ITEMS, DEPOSIT_METHODS } from './picker.rider.models';
 
@@ -457,7 +457,7 @@ export const updatePreferencesSchema = z
     pushNotifications: z.boolean(),
     locationSharing: z.boolean(),
     orderSoundAlerts: z.boolean(),
-    language: z.enum(PICKER_LANGUAGES),
+    language: z.enum(PICKER_UI_LANGUAGES),
     shiftReminders: z.boolean(),
     payoutAlerts: z.boolean(),
     incentiveUpdates: z.boolean(),

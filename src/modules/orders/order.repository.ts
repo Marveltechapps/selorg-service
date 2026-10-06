@@ -1,10 +1,11 @@
 import mongoose from 'mongoose';
 import { Order, IOrder } from './order.model';
 
-function orderFilter(orderId: string) {
-  return mongoose.Types.ObjectId.isValid(orderId)
-    ? { _id: orderId }
-    : { orderNumber: orderId };
+// ObjectId.isValid() accepts any 12-char string, so order numbers like "ADM-MUWJ5XDQ" would be read as _id.
+const OBJECT_ID_HEX = /^[a-f\d]{24}$/i;
+
+export function orderFilter(orderId: string): { _id: string } | { orderNumber: string } {
+  return OBJECT_ID_HEX.test(orderId) ? { _id: orderId } : { orderNumber: orderId };
 }
 
 export function findById(orderId: string) {

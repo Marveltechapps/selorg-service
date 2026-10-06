@@ -272,7 +272,7 @@ export const InterStoreTransfer = mongoose.models.InterStoreTransfer || mongoose
 
 const alertSchema = new Schema(
   {
-    alert_id: { type: String, required: true, unique: true },
+    alert_id: { type: String, required: true },
     type: { type: String, enum: ['sla_breach', 'delayed_delivery', 'rider_no_show', 'zone_deviation', 'vehicle_breakdown', 'rto_return', 'other'], required: true },
     title: { type: String, required: true },
     description: { type: String, required: true },
@@ -287,10 +287,13 @@ const alertSchema = new Schema(
   },
   { timestamps: false }
 );
+alertSchema.index({ alert_id: 1 }, { unique: true, name: 'alert_id_1', partialFilterExpression: { alert_id: { $type: 'string' } } });
 alertSchema.index({ store_id: 1, status: 1 });
 alertSchema.index({ store_id: 1, priority: 1 });
 
-export const Alert = mongoose.models.Alert || mongoose.model('Alert', alertSchema);
+// Same `alerts` collection as the admin Alert model (shared.models) but a distinct model name:
+// a shared name means whichever module loads first imposes its schema on the other.
+export const Alert = mongoose.models.DarkstoreAlert || mongoose.model('DarkstoreAlert', alertSchema, 'alerts');
 
 // ─── Alert History ────────────────────────────────────────────────────────────
 

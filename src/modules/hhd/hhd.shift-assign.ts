@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { DarkStore } from '../store/dark-store.model';
 import { PickerShiftAssignment, PickerUser, PickerWorkLocation } from '../picker/picker.models';
 import { HHDAssignmentLog, HHDOrder, HHDUser } from './hhd.models';
+import { notifyHhdOrderAssignment } from './hhd.notification.service';
 
 const ACTIVE_ASSIGNED = ['received', 'bag_scanned', 'picking', 'photo_verified', 'rack_assigned'];
 
@@ -170,5 +171,6 @@ export async function assignOpenTicketsToShiftPickers(): Promise<void> {
       toPickerName: picker.name,
       note: 'Assigned to the picker who is on shift',
     });
+    await notifyHhdOrderAssignment(updated.orderId, picker.hhdUserId);
   }
 }

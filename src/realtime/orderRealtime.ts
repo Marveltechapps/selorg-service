@@ -283,6 +283,10 @@ export const orderRealtime = {
   notifyHhdHub(hubKey: string | null | undefined, event: string, payload: OrderEventPayload): void {
     emitToHhd(hubKey, event, payload);
   },
+  notifyHhdUser(userId: string | null | undefined, event: string, body: Record<string, unknown>): void {
+    if (!hhdIo || !userId) return;
+    hhdIo.to(`hhd:${userId}`).emit(event, body);
+  },
   notifyRiders(hubKey: string | null | undefined, event: string, payload: OrderEventPayload): void {
     emitToRiders(hubKey, event, payload);
   },

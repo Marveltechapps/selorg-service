@@ -237,7 +237,7 @@ export const ONBOARDING_STEP_LABELS: Record<OnboardingStepKey, string> = {
 export interface IPickerOnboardingApplication extends Document {
   applicationId: string;
   pickerId: mongoose.Types.ObjectId;
-  status: 'draft' | 'under_review' | 'approved' | 'rejected';
+  status: 'draft' | 'under_review' | 'docs_required' | 'approved' | 'rejected';
   hubKey?: string;
   submittedAt?: Date;
   reviewedAt?: Date;
@@ -259,7 +259,7 @@ const PickerOnboardingApplicationSchema = new Schema<IPickerOnboardingApplicatio
   {
     applicationId: { type: String, required: true, unique: true, index: true },
     pickerId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, unique: true, index: true },
-    status: { type: String, enum: ['draft', 'under_review', 'approved', 'rejected'], default: 'draft', index: true },
+    status: { type: String, enum: ['draft', 'under_review', 'docs_required', 'approved', 'rejected'], default: 'draft', index: true },
     hubKey: { type: String },
     submittedAt: { type: Date },
     reviewedAt: { type: Date },

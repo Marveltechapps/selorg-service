@@ -2,6 +2,13 @@ import { Router } from 'express';
 import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
 import { requireScope } from '../../middleware/scope.middleware';
 import * as ctrl from './darkstore.controller';
+import { validate } from '../../middleware/validate.middleware';
+import {
+  cancelWDTransferSchema,
+  createWDTransferSchema,
+  receiveWDTransferSchema,
+  updateWDTransferSchema,
+} from './wd-transfer.validation';
 
 const router = Router();
 
@@ -233,11 +240,13 @@ router.get('/logistics/orders/:id/tracking', ctrl.getLogisticsOrderTracking);
 router.post('/logistics/estimate', ctrl.getLogisticsEstimate);
 
 // ─── WD Transfer Requests (Darkstore → Warehouse) ─────────────────────────────
-router.post('/transfer-requests', ctrl.createWDTransferRequest);
+router.post('/transfer-requests', validate(createWDTransferSchema), ctrl.createWDTransferRequest);
 router.get('/transfer-requests', ctrl.getDarkstoreWDTransferRequests);
 router.get('/transfer-requests/:id', ctrl.getDarkstoreWDTransferRequestById);
+router.patch('/transfer-requests/:id', validate(updateWDTransferSchema), ctrl.updateWDTransferRequest);
 router.get('/transfer-requests/:id/logs', ctrl.getDarkstoreWDTransferLogs);
-router.post('/transfer-requests/:id/receive', ctrl.receiveWDTransferRequest);
+router.post('/transfer-requests/:id/cancel', validate(cancelWDTransferSchema), ctrl.cancelWDTransferRequest);
+router.post('/transfer-requests/:id/receive', validate(receiveWDTransferSchema), ctrl.receiveWDTransferRequest);
 
 // ─── Pick Ops ─────────────────────────────────────────────────────────────────
 router.get('/pick-ops', ctrl.getPicklists);

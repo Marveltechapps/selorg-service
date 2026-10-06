@@ -8,6 +8,8 @@ import { calculatePricing, compareWithLegacy } from '../../services/pricing.serv
 import * as cartService from '../cart/cart.service';
 import { resolveStoreId } from '../store/store.repository';
 import { DarkStore } from '../store/dark-store.model';
+import { HHDItem, HHDOrder, HHDUser } from '../hhd/hhd.models';
+import { PickerUser } from '../picker/picker.models';
 import { emitOrderStatus } from '../../services/realtime.service';
 import { notifyRiderAssigned } from '../../services/riderAssignment.notifier';
 import { geocodeAddress } from '../../services/geocoding.service';
@@ -899,8 +901,16 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   const allowed = VALID_TRANSITIONS[order.status];
   if (!allowed || !allowed.includes(newStatus)) return { error: `Cannot transition from "${order.status}" to "${newStatus}"` };
 
+  const previousStatus = order.status;
   order.status = newStatus as IOrder['status'];
-  order.timeline.push({ status: newStatus, timestamp: new Date(), note: note || STATUS_NOTE_MAP[newStatus] || '', actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
+  const baseNote = note || STATUS_NOTE_MAP[newStatus] || '';
+  const byStaff = String(actor || '').startsWith('admin');
+  order.timeline.push({
+    status: newStatus,
+    timestamp: new Date(),
+    note: byStaff ? `${baseNote ? `${baseNote} ` : ''}(${previousStatus} → ${newStatus})` : baseNote,
+    actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system',
+  });
 
   if (riderId) order.riderId = String(riderId);
   if (newStatus === 'delivered') {
@@ -912,7 +922,11 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   }
 
   await order.save();
-  notifyOrderStatus(order, newStatus, { actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
+  if (newStatus === 'cancelled') {
+    await fulfillment.onCustomerOrderCancelled(order);
+  } else {
+    notifyOrderStatus(order, newStatus, { actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
+  }
   emitOrderStatus(String(order._id), { status: newStatus, orderNumber: order.orderNumber, note: note || '' });
   // Manual assignment (admin sets riderId on a status change) must notify the
   // rider on both channels, exactly like auto-assign does.
@@ -1112,6 +1126,7 @@ export async function adminListOrders(
         .lean()
     : [];
   const userMap = new Map(users.map((u) => [String(u._id), u as { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } }]));
+  const assignees = await assigneeFields(orders);
 
   const enriched = orders.map((o) => {
     const u = userMap.get(String(o.userId));
@@ -1119,6 +1134,7 @@ export async function adminListOrders(
       ...formatOrderForApp(o as unknown as Record<string, unknown>),
       customer_name: u?.name || u?.savedCheckoutContact?.fullName || '',
       customer_phone: u?.phoneNumber || u?.savedCheckoutContact?.phone || '',
+      ...assignees(o),
     };
   });
 
@@ -1128,10 +1144,87 @@ export async function adminListOrders(
   };
 }
 
+export interface PickTicketSummary {
+  status: string;
+  pickerName: string | null;
+  assignedAt: Date | null;
+  startedAt: Date | null;
+  completedAt: Date | null;
+  units: number;
+  scannedUnits: number;
+}
+
+/** Handheld pick progress (`hhd_orders` + `hhd_items`), keyed by order number. */
+async function pickTicketsByOrderNumber(orderNumbers: string[]): Promise<Map<string, PickTicketSummary>> {
+  const ids = [...new Set(orderNumbers.filter(Boolean))];
+  if (!ids.length) return new Map();
+  const tickets = await HHDOrder.find({ orderId: { $in: ids } })
+    .select('orderId userId status assignedAt startedAt completedAt unitCount itemCount')
+    .lean();
+  if (!tickets.length) return new Map();
+  const [users, scanned] = await Promise.all([
+    HHDUser.find({ _id: { $in: tickets.map((t) => t.userId).filter(Boolean) } }).select('name').lean(),
+    HHDItem.aggregate<{ _id: string; units: number; scanned: number }>([
+      { $match: { orderId: { $in: tickets.map((t) => t.orderId) } } },
+      { $group: { _id: '$orderId', units: { $sum: '$quantity' }, scanned: { $sum: { $min: ['$scannedQuantity', '$quantity'] } } } },
+    ]),
+  ]);
+  const nameById = new Map(users.map((u) => [String(u._id), String((u as { name?: string }).name || '')]));
+  const scannedById = new Map(scanned.map((s) => [String(s._id), s]));
+  return new Map(
+    tickets.map((t) => {
+      const lines = scannedById.get(String(t.orderId));
+      return [String(t.orderId), {
+        status: String(t.status),
+        pickerName: t.userId ? nameById.get(String(t.userId)) || null : null,
+        assignedAt: t.assignedAt ?? null,
+        startedAt: t.startedAt ?? null,
+        completedAt: t.completedAt ?? null,
+        units: lines?.units ?? Number(t.unitCount ?? t.itemCount ?? 0),
+        scannedUnits: lines?.scanned ?? 0,
+      }];
+    }),
+  );
+}
+
+async function storeCodesById(storeIds: unknown[]): Promise<Map<string, string>> {
+  const ids = [...new Set(storeIds.filter(Boolean).map(String))].filter((id) => mongoose.isValidObjectId(id));
+  if (!ids.length) return new Map();
+  const stores = await DarkStore.find({ _id: { $in: ids } }).select('code name').lean();
+  return new Map(stores.map((s) => [String(s._id), String((s as { code?: string; name?: string }).code || (s as { name?: string }).name || '')]));
+}
+
+/** Rider names for `orders.pickerId` (the rider app account). */
+async function riderNamesById(riderIds: unknown[]): Promise<Map<string, string>> {
+  const ids = [...new Set(riderIds.filter(Boolean).map(String))].filter((id) => mongoose.isValidObjectId(id));
+  if (!ids.length) return new Map();
+  const riders = await PickerUser.find({ _id: { $in: ids } }).select('name').lean();
+  return new Map(riders.map((r) => [String(r._id), String((r as { name?: string }).name || '')]));
+}
+
+type OpsOrderRef = { orderNumber?: unknown; pickerId?: unknown; storeId?: unknown };
+
+async function assigneeFields(orders: OpsOrderRef[]) {
+  const [tickets, riders, stores] = await Promise.all([
+    pickTicketsByOrderNumber(orders.map((o) => String(o.orderNumber || ''))),
+    riderNamesById(orders.map((o) => o.pickerId)),
+    storeCodesById(orders.map((o) => o.storeId)),
+  ]);
+  return (o: OpsOrderRef): Record<string, unknown> => {
+    const ticket = tickets.get(String(o.orderNumber || ''));
+    const riderName = o.pickerId ? riders.get(String(o.pickerId)) : undefined;
+    const storeCode = o.storeId ? stores.get(String(o.storeId)) : undefined;
+    return {
+      ...(ticket ? { pickTicket: ticket } : {}),
+      ...(ticket?.pickerName ? { pickerAssignment: { pickerName: ticket.pickerName } } : {}),
+      ...(riderName ? { rider_name: riderName } : {}),
+      ...(storeCode ? { store_code: storeCode } : {}),
+    };
+  };
+}
+
 export async function adminGetOrderById(orderId: string): Promise<Record<string, unknown> | null> {
-  const filter = mongoose.Types.ObjectId.isValid(orderId)
-    ? { _id: orderId }
-    : { orderNumber: orderId };
+  const filter = orderRepo.orderFilter(orderId);
   const order = await Order.findOne(filter).lean();
   if (!order) return null;
   const worldlinePayment = await WorldlinePayment.findOne({ orderId: order._id, purpose: { $ne: 'wallet_topup' } })
@@ -1142,17 +1235,17 @@ export async function adminGetOrderById(orderId: string): Promise<Record<string,
         .select('name phoneNumber savedCheckoutContact')
         .lean() as { name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } } | null
     : null;
+  const assignees = await assigneeFields([order]);
   return {
     ...formatOrderForApp({ ...order, _worldlinePayment: worldlinePayment || null } as unknown as Record<string, unknown>),
     customer_name: user?.name || user?.savedCheckoutContact?.fullName || '',
     customer_phone: user?.phoneNumber || user?.savedCheckoutContact?.phone || '',
+    ...assignees(order),
   };
 }
 
 export async function adminAddOrderNote(orderId: string, note: string, visibility: string): Promise<Array<Record<string, unknown>> | null> {
-  const filter = mongoose.Types.ObjectId.isValid(orderId)
-    ? { _id: orderId }
-    : { orderNumber: orderId };
+  const filter = orderRepo.orderFilter(orderId);
   const order = await Order.findOne(filter);
   if (!order) return null;
   order.timeline.push({
@@ -1166,9 +1259,7 @@ export async function adminAddOrderNote(orderId: string, note: string, visibilit
 }
 
 export async function adminGetOrderLogs(orderId: string): Promise<Array<Record<string, unknown>> | null> {
-  const filter = mongoose.Types.ObjectId.isValid(orderId)
-    ? { _id: orderId }
-    : { orderNumber: orderId };
+  const filter = orderRepo.orderFilter(orderId);
   const order = await Order.findOne(filter).select('timeline orderNumber').lean();
   if (!order) return null;
   const timeline = (order.timeline as Array<Record<string, unknown>>) || [];

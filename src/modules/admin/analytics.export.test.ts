@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { renderCsv, renderPdf, renderXlsx, serializeBundle, type ExportBundle } from './analytics.export';
+import { buildAnalyticsExport, renderCsv, renderPdf, renderXlsx, serializeBundle, type ExportBundle } from './analytics.export';
 
 function bundle(): ExportBundle {
   return {
@@ -80,4 +80,15 @@ describe('analytics export renderers', () => {
     expect(json.sheets[2].rows).toEqual([]);
     expect(json.sheets[0].rows[0]).toEqual({ metric: 'totalRevenue', value: 125000.5 });
   });
+});
+
+describe('buildAnalyticsExport scope', () => {
+  it.each(['people', 'supply-chain', 'inventory', 'riders'] as const)(
+    'refuses the network-wide %s report to a store-scoped caller',
+    async (report) => {
+      await expect(buildAnalyticsExport(report, '30d', { storeId: { $in: [] } })).rejects.toMatchObject({
+        code: 'SCOPE_VIOLATION',
+      });
+    },
+  );
 });

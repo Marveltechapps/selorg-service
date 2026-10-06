@@ -4,6 +4,7 @@ import { DarkStore } from '../store/dark-store.model';
 import { AdminDirectoryUser } from '../admin/admin-directory.model';
 import { DashboardLoginUser } from '../admin/admin-login.model';
 import { ContainerStall, StallCustomerRecord } from './stall.model';
+import { StallEmployee } from '../stall-network/stall-network.models';
 import { AppError } from '../../utils/AppError';
 import { claimPublicId } from '../../utils/publicUserId';
 import { getDefaultPermissionsForRole } from '../../config/permissions';
@@ -603,8 +604,15 @@ export async function createMyRecord(email: string, input: RecordInput) {
   if (!stall) throw AppError.badRequest('Choose a stall in your dark store area.');
   if (stall.status !== 'active') throw AppError.badRequest('This container stall is inactive. Ask a Super Admin to activate it.');
   await assertPhoneFree(stall._id, input.phone);
+  const employee = stall.employeeId
+    ? await StallEmployee.findById(stall.employeeId).select('name').lean()
+    : null;
 
   const created = await StallCustomerRecord.create({
+    employeeId: employee ? stall.employeeId : null,
+    employeeName: employee?.name ?? '',
+    recordedBy: area.user.name,
+    registered: input.orderPlaced,
     stallId: stall._id,
     stallCode: stall.code,
     stallName: stall.name,

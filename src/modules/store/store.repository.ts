@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { getDeliveryRuntimeConfig } from '../../services/deliveryRuntime.service';
 import { Store } from './store.model';
+import { DarkStore } from './dark-store.model';
 
 export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371;
@@ -56,6 +57,8 @@ export async function findNearestDarkstore(latitude?: number | null, longitude?:
 /** Resolve a Store document _id from its code. Used to populate storeId on customer orders. */
 export async function resolveStoreId(code?: string | null): Promise<mongoose.Types.ObjectId | null> {
   if (!code) return null;
-  const store = await Store.findOne({ code }, { _id: 1 }).lean();
+  const store =
+    (await Store.findOne({ code }, { _id: 1 }).lean()) ??
+    (await DarkStore.findOne({ code }, { _id: 1 }).lean());
   return store ? (store._id as mongoose.Types.ObjectId) : null;
 }

@@ -1,6 +1,14 @@
 import { Router } from 'express';
 import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
 import { requireScope } from '../../middleware/scope.middleware';
+import { validate } from '../../middleware/validate.middleware';
+import {
+  acceptWDTransferSchema,
+  dispatchWDTransferSchema,
+  packWDTransferSchema,
+  rejectWDTransferSchema,
+  transferIdParamsSchema,
+} from '../darkstore/wd-transfer.validation';
 import {
   getWarehouseMetrics,
   getOrderFlow,
@@ -333,12 +341,12 @@ router.put('/transfers/:id/status', wh, updateInterWarehouseTransferStatus);
 
 // ─── WD Transfer Requests (Warehouse → Darkstore) ─────────────────────────────
 router.get('/darkstore-requests', wh, getWDTransferRequests);
-router.get('/darkstore-requests/:id', wh, getWDTransferRequestById);
-router.get('/darkstore-requests/:id/logs', wh, getWDTransferLogs);
-router.post('/darkstore-requests/:id/accept', wh, acceptWDTransferRequest);
-router.post('/darkstore-requests/:id/reject', wh, rejectWDTransferRequest);
-router.post('/darkstore-requests/:id/pack', wh, packWDTransferRequest);
-router.post('/darkstore-requests/:id/dispatch', wh, dispatchWDTransferRequest);
+router.get('/darkstore-requests/:id', wh, validate(transferIdParamsSchema, 'params'), getWDTransferRequestById);
+router.get('/darkstore-requests/:id/logs', wh, validate(transferIdParamsSchema, 'params'), getWDTransferLogs);
+router.post('/darkstore-requests/:id/accept', wh, validate(transferIdParamsSchema, 'params'), validate(acceptWDTransferSchema), acceptWDTransferRequest);
+router.post('/darkstore-requests/:id/reject', wh, validate(transferIdParamsSchema, 'params'), validate(rejectWDTransferSchema), rejectWDTransferRequest);
+router.post('/darkstore-requests/:id/pack', wh, validate(transferIdParamsSchema, 'params'), validate(packWDTransferSchema), packWDTransferRequest);
+router.post('/darkstore-requests/:id/dispatch', wh, validate(transferIdParamsSchema, 'params'), validate(dispatchWDTransferSchema), dispatchWDTransferRequest);
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 router.get('/utilities/zones', wh, getZones);

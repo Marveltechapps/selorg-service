@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
 import * as svc from './finance.service';
+import { reconcileCodOrder } from '../picker/picker.cash.service';
 
 function entityId(req: Request): string | undefined { return req.query.entityId as string | undefined; }
 function actor(req: Request): string { return req.user?.userId || req.user?.email || 'system'; }
@@ -61,6 +62,13 @@ export async function getCustomerPaymentDetails(req: Request, res: Response, nex
 
 export async function retryCustomerPayment(req: Request, res: Response, next: NextFunction) {
   try { res.json(ResponseFormatter.success(await svc.retryCustomerPayment(req.params.id))); } catch (err) { next(err); }
+}
+
+export async function reconcileCodPayment(req: Request, res: Response, next: NextFunction) {
+  try {
+    const by = req.user?.email || actor(req);
+    res.json(ResponseFormatter.success(await reconcileCodOrder(req.params.id, by, String(req.body?.note ?? ''))));
+  } catch (err) { next(err); }
 }
 
 // ─── Vendor Payments ──────────────────────────────────────────────────────────
@@ -202,7 +210,7 @@ export async function rejectRefund(req: Request, res: Response, next: NextFuncti
 }
 
 export async function markCompleted(req: Request, res: Response, next: NextFunction) {
-  try { res.json(ResponseFormatter.success(await svc.markRefundCompleted(req.params.id))); } catch (err) { next(err); }
+  try { res.json(ResponseFormatter.success(await svc.markRefundCompleted(req.params.id, actor(req), String(req.body?.reference ?? '')))); } catch (err) { next(err); }
 }
 
 // ─── Rider Cash ───────────────────────────────────────────────────────────────

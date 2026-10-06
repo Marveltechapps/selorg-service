@@ -40,6 +40,10 @@ export const pickerConfig = {
   get supportEmail() { return str('PICKER_SUPPORT_EMAIL', 'support@selorg.in'); },
   get supportHours() { return str('PICKER_SUPPORT_HOURS', '24×7'); },
   get supportEmailSlaHours() { return num('PICKER_SUPPORT_EMAIL_SLA_HOURS', 4); },
+  /** Live-chat staffing window in IST, `HH:MM-HH:MM` (may wrap midnight) or `24x7`. */
+  get supportChatHours() { return str('PICKER_SUPPORT_CHAT_HOURS', '24x7'); },
+  /** Kill switch for live chat (e.g. no agents on shift). */
+  get supportChatEnabled() { return bool('PICKER_SUPPORT_CHAT_ENABLED', true); },
 
   get minSupportedVersion() { return str('PICKER_MIN_SUPPORTED_VERSION', '1.0.0'); },
   get latestVersion() { return str('PICKER_LATEST_VERSION', '1.3.0'); },
@@ -95,12 +99,23 @@ export const pickerConfig = {
   get defaultBreakMinutes() { return num('PICKER_DEFAULT_BREAK_MINUTES', 30); },
 };
 
+/** Whether live chat is staffed right now, per `supportChatHours` evaluated in IST. */
+export function isSupportChatOnline(now: Date = new Date()): boolean {
+  if (!pickerConfig.supportChatEnabled) return false;
+  const hours = pickerConfig.supportChatHours.replace(/\s/g, '').toLowerCase();
+  if (hours === '24x7' || hours === '24×7') return true;
+  const m = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/.exec(hours);
+  if (!m) return true;
+  const start = Number(m[1]) * 60 + Number(m[2]);
+  const end = Number(m[3]) * 60 + Number(m[4]);
+  const istMinutes = (now.getUTCHours() * 60 + now.getUTCMinutes() + 330) % 1440;
+  return start <= end
+    ? istMinutes >= start && istMinutes < end
+    : istMinutes >= start || istMinutes < end;
+}
+
 export const PICKER_LANGUAGE_CATALOG = [
   { code: 'en', native: 'English', english: 'English' },
-  { code: 'hi', native: 'हिन्दी', english: 'Hindi' },
-  { code: 'kn', native: 'ಕನ್ನಡ', english: 'Kannada' },
-  { code: 'ta', native: 'தமிழ்', english: 'Tamil' },
-  { code: 'te', native: 'తెలుగు', english: 'Telugu' },
 ];
 
 export { VEHICLE_LABELS } from './picker.format';

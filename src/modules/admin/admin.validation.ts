@@ -85,7 +85,7 @@ export type UpdatePermissionInput = z.infer<typeof updatePermissionSchema>;
 
 export const createUserSchema = z.object({
   email: z.string().trim().email(),
-  password: z.string().min(6),
+  password: z.string().min(8, 'Password must be at least 8 characters'),
   name: z.string().trim().min(1),
   department: z.string().trim().optional(),
   roleId: z.string().trim().optional(),

@@ -282,7 +282,8 @@ async function resolveAssignedRole(roleId?: string): Promise<{
   const dashboardRole = getDashboardRole(raw);
   if (!dashboardRole) throw AppError.badRequest('Unknown role');
 
-  const nameCandidates = [raw, dashboardRole, dashboardRole.replace(/_/g, ' ')];
+  const registryName = roleDefinitionFor(raw)?.name;
+  const nameCandidates = [...(registryName ? [registryName] : []), raw, dashboardRole, dashboardRole.replace(/_/g, ' ')];
   let role: Record<string, any> | null = null;
   for (const name of nameCandidates) {
     const found = await repo.findRoleByName(name);
@@ -559,6 +560,14 @@ export async function updateUser(id: string, input: UpdateUserInput, actor?: Use
   }
   if (roleChanging) await assertRoleKeepsDashboardAccess(user.email, role?.name);
 
+  const changes: Record<string, { from: unknown; to: unknown }> = {};
+  const track = (field: string, from: unknown, to: unknown) => {
+    if (to !== undefined && to !== from) changes[field] = { from, to };
+  };
+  track('name', user.name, input.name || undefined);
+  track('department', user.department, input.department);
+  track('status', user.status, input.status);
+
   if (input.name) user.name = input.name;
   if (input.department !== undefined) user.department = input.department;
   if (roleChanging) {
@@ -588,6 +597,7 @@ export async function updateUser(id: string, input: UpdateUserInput, actor?: Use
       email: user.email,
       ...(roleChanging ? { previousRole, newRole: user.role } : {}),
       ...(input.status ? { status: input.status } : {}),
+      ...(Object.keys(changes).length ? { changes } : {}),
     },
   });
   await invalidateUsersCache();
@@ -624,8 +634,10 @@ export async function deleteUser(id: string, actorEmail?: string, actor?: UserAc
 export async function assignRole(id: string, roleId: string, actor?: UserActor) {
   const user = await repo.findDirectoryUserByIdRaw(id);
   if (!user) throw AppError.notFound('User', id);
-  const role = await repo.findRoleByIdRaw(roleId);
-  if (!role) throw AppError.notFound('Role', roleId);
+  const resolved = await resolveAssignedRole(roleId);
+  const role = resolved.role;
+  if (!role || !resolved.roleObjectId) throw AppError.notFound('Role', roleId);
+  roleId = resolved.roleObjectId;
 
   const previousRole = user.role;
   assertMayTouchSuperAdmin(actor, previousRole, role.name);
@@ -670,7 +682,11 @@ export async function resetPassword(id: string, sendEmail: boolean, actor?: User
   });
   await invalidateUsersCache();
 
-  return { newPassword: plainPassword, message: 'Password has been reset', emailSent: sendEmail };
+  return {
+    ...(sendEmail ? {} : { newPassword: plainPassword }),
+    message: 'Password has been reset',
+    emailSent: sendEmail,
+  };
 }
 
 export interface BulkUserActionInput {

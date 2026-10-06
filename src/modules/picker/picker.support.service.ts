@@ -4,7 +4,7 @@ import {
   PickerPushToken, PickerCancelReason, DEFAULT_CANCEL_REASONS,
 } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
-import { pickerConfig, PICKER_LANGUAGE_CATALOG } from './picker.config';
+import { pickerConfig, PICKER_LANGUAGE_CATALOG, isSupportChatOnline } from './picker.config';
 import { longDateDisplay } from './picker.format';
 import * as faqService from '../faq/faq.service';
 import * as legalRepo from '../legal/legal.repository';
@@ -50,7 +50,7 @@ function toPreferencesDto(user: { preferences?: Record<string, unknown> } | null
     pushNotifications,
     locationSharing,
     orderSoundAlerts,
-    language: (prefs.language as PickerLanguage) || DEFAULT_PREFERENCES.language,
+    language: DEFAULT_PREFERENCES.language,
     shiftReminders,
     payoutAlerts,
     incentiveUpdates,
@@ -202,6 +202,8 @@ export function getPublicConfig(query: { platform?: string; appVersion?: string 
       email: pickerConfig.supportEmail,
       hours: pickerConfig.supportHours,
       emailSlaHours: pickerConfig.supportEmailSlaHours,
+      chatHours: pickerConfig.supportChatHours,
+      chatOnline: isSupportChatOnline(),
     },
     app: {
       minSupportedVersion: min,

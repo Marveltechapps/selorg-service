@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { authenticateAdmin } from '../../middleware/auth.middleware';
 import * as ctrl from './vendor.controller';
+import { validate } from '../../middleware/validate.middleware';
+import { createVendorSchema, updateVendorSchema, vendorIdParamsSchema, vendorStatusSchema } from './vendor.validation';
 
 const router = Router();
 
@@ -23,7 +25,9 @@ router.post('/vendors/send-doc-request-email', ctrl.sendDocumentRequestEmail);
 router.post('/vendors/send-payment-email', ctrl.sendPaymentEmail);
 router.post('/vendors/send-rejection-email', ctrl.sendRejectionEmail);
 router.get('/vendors', ctrl.listVendors);
-router.post('/vendors', ctrl.createVendor);
+router.post('/vendors', validate(createVendorSchema), ctrl.createVendor);
+router.post('/vendors/:vendorId/approve', validate(vendorIdParamsSchema, 'params'), ctrl.approveVendor);
+router.patch('/vendors/:vendorId/status', validate(vendorIdParamsSchema, 'params'), validate(vendorStatusSchema), ctrl.setVendorStatus);
 router.get('/vendors/:vendorId/certificates', ctrl.listCertificates);
 router.get('/vendors/:vendorId/inventory', ctrl.listVendorInventory);
 router.get('/vendors/:vendorId/invoices', ctrl.listVendorInvoices);
@@ -35,10 +39,10 @@ router.get('/vendors/:vendorId/alerts', ctrl.listVendorAlerts);
 router.post('/vendors/:vendorId/alerts', ctrl.createVendorAlert);
 router.get('/vendors/:vendorId/performance', ctrl.getVendorPerformance);
 router.get('/vendors/:vendorId/health', ctrl.getVendorHealth);
-router.get('/vendors/:vendorId', ctrl.getVendorById);
-router.put('/vendors/:vendorId', ctrl.updateVendor);
+router.get('/vendors/:vendorId', validate(vendorIdParamsSchema, 'params'), ctrl.getVendorById);
+router.put('/vendors/:vendorId', validate(vendorIdParamsSchema, 'params'), validate(updateVendorSchema), ctrl.updateVendor);
 router.patch('/vendors/:vendorId/stage', ctrl.updateVendorStage);
-router.patch('/vendors/:vendorId', ctrl.updateVendor);
+router.patch('/vendors/:vendorId', validate(vendorIdParamsSchema, 'params'), validate(updateVendorSchema), ctrl.updateVendor);
 router.delete('/vendors/:vendorId', ctrl.archiveVendor);
 router.post('/vendors/:vendorId/actions', ctrl.postVendorAction);
 

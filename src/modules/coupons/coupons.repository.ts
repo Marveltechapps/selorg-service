@@ -93,7 +93,7 @@ export async function stats() {
   const [total, active, expired] = await Promise.all([
     PricingCoupon.countDocuments(),
     PricingCoupon.countDocuments({ status: 'active', isActive: true }),
-    PricingCoupon.countDocuments({ $or: [{ endDate: { $lt: new Date() } }, { validTo: { $lt: new Date() } }] }),
+    PricingCoupon.countDocuments({ $or: [{ status: 'expired' }, { endDate: { $lt: new Date() } }, { validTo: { $lt: new Date() } }] }),
   ]);
   const totalRedemptions = await PricingCoupon.aggregate([{ $group: { _id: null, count: { $sum: '$usageCount' } } }]);
   return { total, active, expired, inactive: total - active, totalRedemptions: totalRedemptions[0]?.count || 0 };

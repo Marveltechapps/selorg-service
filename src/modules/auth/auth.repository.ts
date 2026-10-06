@@ -50,11 +50,11 @@ export function phoneLookupFilter(phoneNumber: string): Record<string, unknown> 
 export function findCustomerByPhone(phoneNumber: string, excludeId?: string) {
   const filter: Record<string, unknown> = phoneLookupFilter(phoneNumber);
   if (excludeId) filter._id = { $ne: excludeId };
-  return CustomerUser.findOne(filter).select('_id phoneVerified').lean();
+  return CustomerUser.findOne(filter).select('_id phoneVerified status').lean();
 }
 
 export function findCustomerByEmail(email: string) {
-  return CustomerUser.findOne({ email }).select('_id phoneVerified').lean();
+  return CustomerUser.findOne({ email }).select('_id phoneVerified status').lean();
 }
 
 export function findCustomerById(id: string) {

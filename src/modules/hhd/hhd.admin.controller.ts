@@ -6,6 +6,7 @@ import { PickerUser } from '../picker/picker.models';
 import { HHDOrder, HHDBag, HHDItem, HHDRack, HHDUser } from './hhd.models';
 import { ORDER_STATUS } from './hhd.constants';
 import { deriveZoneFromRackIdentifier } from './hhd.mappers';
+import { releaseOtherRackSlots } from '../orders/fulfillment.service';
 
 /**
  * PUT /admin/picker-users/:pickerUserId/link
@@ -218,6 +219,7 @@ export async function adminAssignRack(req: Request, res: Response, next: NextFun
     rack.riderName = order.riderName ?? 'Admin assigned';
     rack.assignedAt = now;
     await rack.save();
+    await releaseOtherRackSlots(orderId, rack._id);
 
     order.rackLocation = parsedRackCode;
     order.targetRackCode = parsedRackCode;

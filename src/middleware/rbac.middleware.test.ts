@@ -208,7 +208,26 @@ describe('rbacGuard — per role', () => {
       ['post', '/api/v1/warehouse/darkstore-requests/r1/pack', 200],
       ['post', '/api/v1/warehouse/darkstore-requests/r1/dispatch', 200],
       ['post', '/api/v1/warehouse/inbound/grns/g1/start', 200],
+      ['post', '/api/v1/admin/goods-receipts', 200],
+      ['put', '/api/v1/admin/goods-receipts/GRN-1/lines', 200],
+      ['post', '/api/v1/admin/goods-receipts/GRN-1/complete', 200],
+      ['post', '/api/v1/admin/goods-receipts/GRN-1/reject', 200],
       ['get', '/api/v1/admin/store-warehouse/warehouse-inventory', 200],
+      ['get', '/api/v1/admin/stock-transfers', 200],
+      ['post', '/api/v1/admin/stock-transfers', 200],
+      ['post', '/api/v1/admin/stock-transfers/WTR-1/approve', 200],
+      ['post', '/api/v1/admin/stock-transfers/WTR-1/reject', 200],
+      ['post', '/api/v1/admin/stock-transfers/WTR-1/dispatch', 200],
+      ['post', '/api/v1/admin/stock-transfers/WTR-1/receive', 200],
+      ['post', '/api/v1/admin/stock-transfers/WTR-1/cancel', 200],
+      ['post', '/api/v1/admin/warehouse-audits', 200],
+      ['put', '/api/v1/admin/warehouse-audits/WAUD-1/counts', 200],
+      ['post', '/api/v1/admin/warehouse-audits/WAUD-1/submit', 200],
+      ['post', '/api/v1/admin/vendor/vendors', 200],
+      ['patch', '/api/v1/admin/vendor/vendors/v1/status', 200],
+      ['post', '/api/v1/admin/vendor/vendors/v1/approve', 403],
+      ['post', '/api/v1/darkstore/transfer-requests/t1/receive', 403],
+      ['get', '/api/v1/admin/store-audits', 403],
       ['get', '/api/v1/admin/orders', 403],
       ['get', '/api/v1/darkstore/inventory/stock-levels', 403],
       ['get', '/api/v1/admin/customers', 403],
@@ -226,8 +245,19 @@ describe('rbacGuard — per role', () => {
       ['post', '/api/v1/admin/orders/o1/reassign-picker', 200],
       ['post', '/api/v1/darkstore/transfer-requests', 200],
       ['post', '/api/v1/darkstore/transfer-requests/t1/receive', 200],
+      ['patch', '/api/v1/darkstore/transfer-requests/t1', 200],
+      ['post', '/api/v1/darkstore/transfer-requests/t1/cancel', 200],
       ['get', '/api/v1/admin/staging-racks', 200],
+      ['post', '/api/v1/admin/store-audits', 200],
+      ['put', '/api/v1/admin/store-audits/AUD-1/counts', 200],
+      ['post', '/api/v1/admin/store-audits/AUD-1/cancel', 200],
+      ['post', '/api/v1/admin/store-audits/AUD-1/submit', 403],
+      ['get', '/api/v1/admin/goods-receipts', 403],
+      ['post', '/api/v1/warehouse/darkstore-requests/r1/reject', 403],
       ['get', '/api/v1/warehouse/transfers', 403],
+      ['get', '/api/v1/admin/stock-transfers', 403],
+      ['post', '/api/v1/admin/stock-transfers/WTR-1/approve', 403],
+      ['get', '/api/v1/admin/warehouse-audits', 403],
       ['get', '/api/v1/admin/finance/customer-payments', 403],
     ]);
   });
@@ -239,9 +269,25 @@ describe('rbacGuard — per role', () => {
       ['patch', '/api/v1/admin/rider-applications/r1/status', 200],
       ['get', '/api/v1/admin/ops-routes/bd-queue', 200],
       ['post', '/api/v1/admin/bulk-orders/b1/assign-rider', 200],
+      ['get', '/api/v1/admin/support/tickets', 200],
+      ['get', '/api/v1/admin/support/agents', 200],
+      ['post', '/api/v1/admin/support/tickets/t1/notes', 200],
+      ['post', '/api/v1/admin/support/tickets/t1/assign', 200],
+      ['get', '/api/v1/admin/support/faqs', 403],
       ['get', '/api/v1/admin/finance/customer-payments', 403],
       ['get', '/api/v1/admin/customers', 403],
     ]);
+  });
+
+  it('worker support queues grant assign only on the queue a role works', () => {
+    const rbac = jest.requireActual('../config/rbac');
+    const grantsFor = (role: string) => rbac.defaultPermissionsFor(rbac.canonicalRoleKey(role));
+    const rider = grantsFor('rider');
+    expect(rbac.hasGrant(rider, 'rider-support', 'assign')).toBe(true);
+    expect(rbac.hasGrant(rider, 'picker-support', 'view')).toBe(false);
+    const cx = grantsFor('customer_support');
+    expect(rbac.hasGrant(cx, 'rider-support', 'assign')).toBe(true);
+    expect(rbac.hasGrant(cx, 'picker-support', 'assign')).toBe(true);
   });
 
   it('Customer Support handles customers and tickets; orders are read-only', async () => {
@@ -256,6 +302,7 @@ describe('rbacGuard — per role', () => {
       ['post', '/api/v1/admin/orders/ORD1/reassign-picker', 403],
       ['post', '/api/v1/admin/finance/refunds/r1/approve', 403],
       ['get', '/api/v1/admin/finance/customer-payments', 403],
+      ['post', '/api/v1/admin/finance/customer-payments/o1/reconcile-cod', 403],
     ]);
   });
 
@@ -263,6 +310,7 @@ describe('rbacGuard — per role', () => {
     await expectCases('finance', NO_LOCATION, [
       ['get', '/api/v1/admin/finance/customer-payments', 200],
       ['post', '/api/v1/admin/finance/refunds/r1/approve', 200],
+      ['post', '/api/v1/admin/finance/customer-payments/o1/reconcile-cod', 200],
       ['get', '/api/v1/admin/picker/earnings', 200],
       ['post', '/api/v1/admin/finance/vendor-payments/payments', 200],
       ['get', '/api/v1/admin/config/earning-rules', 200],
@@ -284,12 +332,133 @@ describe('rbacGuard — per role', () => {
     ]);
   });
 
+  it('stall network routes follow the areas / stalls / stall-staff grants', async () => {
+    await expectCases('merch', NO_LOCATION, [
+      ['get', '/api/v1/admin/stall-network/areas', 200],
+      ['post', '/api/v1/admin/stall-network/areas', 200],
+      ['delete', '/api/v1/admin/stall-network/areas/abc', 403],
+      ['post', '/api/v1/admin/stall-network/stalls', 200],
+      ['post', '/api/v1/admin/stall-network/stalls/abc/deactivate', 200],
+      ['get', '/api/v1/admin/stall-network/employees', 403],
+      ['post', '/api/v1/admin/stall-network/employees/abc/assign', 403],
+    ]);
+    await expectCases('finance', GLOBAL_SCOPE, [
+      ['get', '/api/v1/admin/stall-network/employees', 200],
+      ['patch', '/api/v1/admin/stall-network/employees/abc', 200],
+      ['post', '/api/v1/admin/stall-network/employees/abc/assign', 200],
+      ['post', '/api/v1/admin/stall-network/employees', 403],
+      ['get', '/api/v1/admin/stall-network/stalls/options', 200],
+      ['post', '/api/v1/admin/stall-network/stalls', 403],
+      ['post', '/api/v1/admin/stall-network/stalls/abc/status', 403],
+    ]);
+  });
+
+  it('stall ads and conversions follow their own module grants', async () => {
+    await expectCases('merch', NO_LOCATION, [
+      ['post', '/api/v1/admin/stall-network/ads', 200],
+      ['patch', '/api/v1/admin/stall-network/ads/abc', 200],
+      ['post', '/api/v1/admin/stall-network/ads/abc/publish', 200],
+      ['post', '/api/v1/admin/stall-network/ads/abc/end', 200],
+      ['delete', '/api/v1/admin/stall-network/ads/abc', 403],
+      ['post', '/api/v1/admin/stall-network/conversions', 403],
+    ]);
+    await expectCases('finance', GLOBAL_SCOPE, [
+      ['get', '/api/v1/admin/stall-network/ads', 403],
+      ['get', '/api/v1/admin/stall-network/conversions', 403],
+    ]);
+  });
+
   it('Stall Manager only reaches its own stall APIs', async () => {
     await expectCases('stall_manager', STORE_SCOPE, [
       ['get', '/api/v1/stall-manager/me', 200],
       ['post', '/api/v1/stall-manager/records', 200],
       ['get', '/api/v1/admin/orders', 403],
       ['get', '/api/v1/admin/container-stalls', 403],
+    ]);
+  });
+
+  it('worker onboarding decisions need the approvals module, not just directory access', async () => {
+    await expectCases('rider_manager', GLOBAL_SCOPE, [
+      ['get', '/api/v1/admin/rider-applications', 200],
+      ['post', '/api/v1/admin/rider-applications/r1/approve', 200],
+      ['post', '/api/v1/admin/rider-applications/r1/reject', 200],
+      ['post', '/api/v1/admin/rider-applications/r1/request-info', 200],
+      ['patch', '/api/v1/admin/rider-applications/r1/status', 200],
+      ['put', '/api/v1/admin/pickers/p1/approve', 403],
+    ]);
+    await expectCases('dark_store_manager', STORE_SCOPE, [
+      ['get', '/api/v1/admin/rider-applications', 200],
+      ['post', '/api/v1/admin/rider-applications/r1/approve', 403],
+      ['post', '/api/v1/admin/rider-applications/r1/reject', 403],
+      ['patch', '/api/v1/admin/rider-applications/r1/status', 403],
+      ['put', '/api/v1/admin/pickers/p1/approve', 200],
+      ['put', '/api/v1/admin/pickers/p1/reject', 200],
+      ['post', '/api/v1/admin/pickers/p1/request-info', 200],
+    ]);
+  });
+
+  it('earning rule approval needs earn-rules.approve; view-only roles cannot change rules', async () => {
+    await expectCases('finance', GLOBAL_SCOPE, [
+      ['post', '/api/v1/admin/config/earning-rules', 200],
+      ['put', '/api/v1/admin/config/earning-rules/r1', 200],
+      ['post', '/api/v1/admin/config/earning-rules/r1/approve', 200],
+      ['post', '/api/v1/admin/config/earning-rules/r1/expire', 200],
+      ['delete', '/api/v1/admin/config/earning-rules/r1', 200],
+    ]);
+    await expectCases('rider_manager', GLOBAL_SCOPE, [
+      ['get', '/api/v1/admin/config/earning-rules', 200],
+      ['post', '/api/v1/admin/config/earning-rules', 403],
+      ['put', '/api/v1/admin/config/earning-rules/r1', 403],
+      ['post', '/api/v1/admin/config/earning-rules/r1/approve', 403],
+      ['post', '/api/v1/admin/config/earning-rules/r1/submit', 403],
+      ['delete', '/api/v1/admin/config/earning-rules/r1', 403],
+    ]);
+  });
+
+  it('shift template activation needs shifts.publish; delete needs shifts.delete', async () => {
+    await expectCases('rider_manager', GLOBAL_SCOPE, [
+      ['post', '/api/v1/admin/config/shift-templates', 200],
+      ['put', '/api/v1/admin/config/shift-templates/t1', 200],
+      ['post', '/api/v1/admin/config/shift-templates/t1/activate', 200],
+      ['post', '/api/v1/admin/config/shift-templates/t1/duplicate', 200],
+      ['get', '/api/v1/admin/config/shift-templates/t1/impact', 200],
+      ['delete', '/api/v1/admin/config/shift-templates/t1', 403],
+    ]);
+    await expectCases('dark_store_manager', STORE_SCOPE, [
+      ['get', '/api/v1/admin/config/shift-templates', 200],
+      ['post', '/api/v1/admin/config/shift-templates/t1/activate', 403],
+      ['post', '/api/v1/admin/config/shift-templates', 403],
+    ]);
+  });
+
+  it('roster assign, swap, remove and remind need roster.assign', async () => {
+    await expectCases('dark_store_manager', STORE_SCOPE, [
+      ['get', '/api/v1/admin/picker/roster', 200],
+      ['post', '/api/v1/admin/picker/roster/assign', 200],
+      ['post', '/api/v1/admin/picker/roster/swap', 200],
+      ['post', '/api/v1/admin/picker/roster/remove', 200],
+      ['post', '/api/v1/admin/picker/roster/remind', 200],
+    ]);
+    await expectCases('finance', GLOBAL_SCOPE, [
+      ['post', '/api/v1/admin/picker/roster/assign', 403],
+      ['post', '/api/v1/admin/picker/roster/swap', 403],
+      ['post', '/api/v1/admin/picker/roster/remove', 403],
+    ]);
+  });
+
+  it('exception centre: acknowledge/resolve/escalate need edit, assign needs assign', async () => {
+    const base = '/api/v1/admin/analytics/live-exceptions';
+    await expectCases('dark_store_manager', STORE_SCOPE, [
+      ['get', base, 200],
+      ['get', `${base}/owners`, 200],
+      ['post', `${base}/ord:abc:sla/acknowledge`, 200],
+      ['post', `${base}/ord:abc:sla/resolve`, 200],
+      ['post', `${base}/ord:abc:sla/escalate`, 200],
+      ['post', `${base}/ord:abc:sla/assign`, 403],
+    ]);
+    await expectCases('finance', GLOBAL_SCOPE, [
+      ['post', `${base}/ord:abc:sla/acknowledge`, 403],
+      ['post', `${base}/ord:abc:sla/resolve`, 403],
     ]);
   });
 

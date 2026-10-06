@@ -231,7 +231,7 @@ export async function getCustomerPaymentsSummary(filters: Record<string, string>
     today: Array<{ amount: number; count: number }>;
     yesterday: Array<{ amount: number }>;
     pending: Array<{ amount: number; count: number; cod: number; online: number }>;
-    overall: Array<{ total: number; failed: number; success: number }>;
+    overall: Array<{ total: number; failed: number; success: number; codCollected: number }>;
   }>([
     { $match: baseMatch },
     {
@@ -263,6 +263,15 @@ export async function getCustomerPaymentsSummary(filters: Record<string, string>
               total: { $sum: 1 },
               failed: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'failed'] }, 1, 0] } },
               success: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, 1, 0] } },
+              codCollected: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $eq: ['$paymentStatus', 'paid'] }, { $eq: ['$paymentMethod.methodType', 'cash'] }] },
+                    '$totalBill',
+                    0,
+                  ],
+                },
+              },
             },
           },
         ],
@@ -273,7 +282,7 @@ export async function getCustomerPaymentsSummary(filters: Record<string, string>
   const today = result?.today[0] ?? { amount: 0, count: 0 };
   const yesterdayAmount = result?.yesterday[0]?.amount ?? 0;
   const pending = result?.pending[0] ?? { amount: 0, count: 0, cod: 0, online: 0 };
-  const overall = result?.overall[0] ?? { total: 0, failed: 0, success: 0 };
+  const overall = result?.overall[0] ?? { total: 0, failed: 0, success: 0, codCollected: 0 };
 
   return {
     totalReceivedToday: today.amount,
@@ -282,6 +291,7 @@ export async function getCustomerPaymentsSummary(filters: Record<string, string>
     pendingSettlementsAmount: pending.amount,
     pendingSettlementsCount: pending.count,
     pendingCodAmount: pending.cod,
+    codCollectedAmount: overall.codCollected,
     pendingOnlineAmount: pending.online,
     failedPaymentsCount: overall.failed,
     failedPaymentsRatePercent: overall.total > 0 ? (overall.failed / overall.total) * 100 : 0,

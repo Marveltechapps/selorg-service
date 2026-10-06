@@ -20,7 +20,18 @@ export interface IAlert extends Document {
   };
   timeline: Array<{ at: Date; status: string; note?: string; actor?: string }>;
   acknowledgedBy?: string;
+  acknowledgedAt?: Date;
+  ownerId?: string;
+  ownerName?: string;
+  assignedAt?: Date;
   resolvedBy?: string;
+  resolvedAt?: Date;
+  resolutionCode?: string;
+  resolutionNote?: string;
+  escalatedTo?: string;
+  escalatedBy?: string;
+  escalatedAt?: Date;
+  escalationReason?: string;
   lastUpdatedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -28,7 +39,7 @@ export interface IAlert extends Document {
 
 const alertSchema = new Schema<IAlert>(
   {
-    id: { type: String, required: true, unique: true, index: true },
+    id: { type: String, required: true },
     type: {
       type: String,
       required: true,
@@ -53,7 +64,18 @@ const alertSchema = new Schema<IAlert>(
       },
     ],
     acknowledgedBy: String,
+    acknowledgedAt: Date,
+    ownerId: String,
+    ownerName: String,
+    assignedAt: Date,
     resolvedBy: String,
+    resolvedAt: Date,
+    resolutionCode: String,
+    resolutionNote: String,
+    escalatedTo: String,
+    escalatedBy: String,
+    escalatedAt: Date,
+    escalationReason: String,
     lastUpdatedAt: Date,
   },
   { timestamps: true },
@@ -62,9 +84,35 @@ const alertSchema = new Schema<IAlert>(
 alertSchema.index({ priority: -1, createdAt: -1 });
 alertSchema.index({ status: 1, type: 1 });
 
+// `alerts` also holds darkstore alerts (keyed by `alert_id`, no `id`) and vice versa, so each
+// unique key may only apply to documents that actually carry it.
+const ALERT_UNIQUE_KEYS = ['id', 'alert_id'] as const;
+for (const key of ALERT_UNIQUE_KEYS) {
+  alertSchema.index({ [key]: 1 }, { unique: true, name: `${key}_1`, partialFilterExpression: { [key]: { $type: 'string' } } });
+}
+
 export const Alert =
   (mongoose.models.Alert as mongoose.Model<IAlert>) ||
   mongoose.model<IAlert>('Alert', alertSchema, 'alerts');
+
+/** Replaces full unique indexes on `id` / `alert_id` (every doc lacking the key collides on null) with partial ones. */
+let alertIndexesReady: Promise<void> | null = null;
+export function ensureAlertIndexes(): Promise<void> {
+  alertIndexesReady ??= (async () => {
+    const indexes = await Alert.collection.indexes();
+    for (const key of ALERT_UNIQUE_KEYS) {
+      const name = `${key}_1`;
+      const current = indexes.find((i) => i.name === name);
+      if (current && current.partialFilterExpression) continue;
+      if (current) await Alert.collection.dropIndex(name);
+      await Alert.collection.createIndex({ [key]: 1 }, { unique: true, name, partialFilterExpression: { [key]: { $type: 'string' } } });
+    }
+  })().catch((err) => {
+    alertIndexesReady = null;
+    throw err;
+  });
+  return alertIndexesReady;
+}
 
 // ─── ApprovalRequest ──────────────────────────────────────────────────────────
 

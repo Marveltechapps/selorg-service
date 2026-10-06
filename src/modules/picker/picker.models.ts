@@ -29,7 +29,10 @@ export function deriveDeliveryMode(vehicleType?: string | null): 'standard' | 'b
   return BULK_VEHICLE_TYPES.includes(vehicleType as PickerVehicleType) ? 'bulk' : 'standard';
 }
 
+/** Stored values; older riders may still have a non-English code saved. */
 export const PICKER_LANGUAGES = ['en', 'hi', 'kn', 'ta', 'te'] as const;
+/** Languages the rider app UI is offered in. */
+export const PICKER_UI_LANGUAGES = ['en'] as const;
 export type PickerLanguage = (typeof PICKER_LANGUAGES)[number];
 
 export interface IPickerPreferences {
@@ -46,6 +49,8 @@ export interface IPickerPreferences {
 
 export type PickerUserStatus =
   | 'PENDING'
+  | 'UNDER_REVIEW'
+  | 'DOCS_REQUIRED'
   | 'ACTIVE'
   | 'INACTIVE'
   | 'REJECTED'
@@ -174,7 +179,7 @@ const PickerUserSchema = new Schema<IPickerUser>(
     phone: { type: String, required: true, unique: true },
     status: {
       type: String,
-      enum: ['PENDING', 'ACTIVE', 'INACTIVE', 'REJECTED', 'SUSPENDED', 'BLOCKED', 'DELETION_PENDING'],
+      enum: ['PENDING', 'UNDER_REVIEW', 'DOCS_REQUIRED', 'ACTIVE', 'INACTIVE', 'REJECTED', 'SUSPENDED', 'BLOCKED', 'DELETION_PENDING'],
       default: 'PENDING',
       index: true,
     },

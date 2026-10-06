@@ -571,15 +571,31 @@ export async function releaseDispatchRack(order: {
   );
 }
 
+/** Customer statuses where the bag can no longer be sitting on a rack. */
+const OFF_RACK_STATUSES = ['on-the-way', 'arrived', 'delivered', 'cancelled'];
+const OFF_RACK_RIDER_STAGES = ['picked_up', 'delivered'];
+
 /** True while the bag is still waiting on the rack for the rider. */
 export async function rackSlotHeldForRider(orderId: string): Promise<boolean> {
   const customer = await findCustomerOrderByHhdOrderId(orderId);
   if (!customer) return false;
+  if (OFF_RACK_STATUSES.includes(String(customer.status))) return false;
   const stage = String(customer.riderStage || '');
-  return stage !== 'picked_up' && stage !== 'delivered' && stage !== 'cancelled';
+  return !OFF_RACK_RIDER_STAGES.includes(stage) && stage !== 'cancelled';
 }
 
-/** Empty racks whose orders have already left with a rider. */
+/** Frees every slot held by `orderNumber` except `keepRackId` (an order sits on one slot at a time). */
+export async function releaseOtherRackSlots(orderNumber: string, keepRackId: unknown): Promise<void> {
+  await HHDRack.updateMany(
+    { currentOrderId: orderNumber, _id: { $ne: keepRackId } },
+    {
+      $set: { isAvailable: true, riderName: null, riderId: null, assignedAt: null },
+      $unset: { currentOrderId: 1 },
+    },
+  );
+}
+
+/** Empty racks whose orders have left the store (collected, out for delivery, delivered or cancelled). */
 export async function releaseCollectedDispatchRacks(): Promise<void> {
   const occupied = await HHDRack.find({ isAvailable: false })
     .select('currentOrderId rackCode')
@@ -592,12 +608,46 @@ export async function releaseCollectedDispatchRacks(): Promise<void> {
   if (rackCodes.length) match.push({ dispatchBay: { $in: rackCodes } });
   if (!match.length) return;
   const collected = await Order.find({
-    riderStage: { $in: ['picked_up', 'delivered'] },
-    $or: match,
+    $and: [
+      { $or: [{ riderStage: { $in: OFF_RACK_RIDER_STAGES } }, { status: { $in: OFF_RACK_STATUSES } }] },
+      { $or: match },
+    ],
   })
     .select('orderNumber dispatchBay')
     .lean();
   await Promise.all(collected.map((order) => releaseDispatchRack(order)));
+}
+
+/** Read-only handover checks; run before claiming a rack slot so a rejected scan holds nothing. */
+export async function assertReadyForHandover(hhdOrderId: string, hub?: string | null) {
+  const customer = await findCustomerOrderByHhdOrderId(hhdOrderId);
+  if (!customer) {
+    throw new AppError('Invalid order/package', 404, 'ORDER_NOT_FOUND');
+  }
+  if (customer.status === 'cancelled') {
+    throw new AppError('This order has been cancelled', 409, 'ORDER_CANCELLED');
+  }
+
+  const existingHandover = await HHDAssignOrder.findOne({
+    orderId: hhdOrderId,
+    handedOver: true,
+  }).lean();
+  // `offered` is set when the order is confirmed, before the bag is racked.
+  // Only a finished rack scan, or a rider who already left with the bag, blocks another scan.
+  const riderHasBag =
+    customer.riderStage === 'picked_up' || customer.riderStage === 'delivered';
+  if (existingHandover || riderHasBag) {
+    throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
+  }
+
+  if (!['confirmed', 'getting-packed'].includes(customer.status)) {
+    throw new AppError(`Order is ${customer.status} and can't be racked`, 409, 'WRONG_STATUS');
+  }
+
+  if (hub && customer.offerHubKey && hub !== customer.offerHubKey) {
+    throw new AppError('This order does not belong to this hub', 409, 'WRONG_HUB');
+  }
+  return customer;
 }
 
 export async function completeHandover(input: {
@@ -611,33 +661,7 @@ export async function completeHandover(input: {
   dispatchBay?: string | null;
   rackCode?: string | null;
 }): Promise<{ orderNumber: string; customerOrderId: string; dispatchBay: string | null }> {
-  const customer = await findCustomerOrderByHhdOrderId(input.hhdOrderId);
-  if (!customer) {
-    throw new AppError('Invalid order/package', 404, 'ORDER_NOT_FOUND');
-  }
-  if (customer.status === 'cancelled') {
-    throw new AppError('This order has been cancelled', 409, 'ORDER_CANCELLED');
-  }
-
-  const existingHandover = await HHDAssignOrder.findOne({
-    orderId: input.hhdOrderId,
-    handedOver: true,
-  }).lean();
-  // `offered` is set when the order is confirmed, before the bag is racked.
-  // Only a finished rack scan, or a rider who already left with the bag, blocks another scan.
-  const riderHasBag =
-    customer.riderStage === 'picked_up' || customer.riderStage === 'delivered';
-  if (existingHandover || riderHasBag) {
-    throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
-  }
-
-  if (!['confirmed', 'getting-packed'].includes(customer.status)) {
-    throw new AppError('Order is not ready for handover', 409, 'WRONG_STATUS');
-  }
-
-  if (input.hub && customer.offerHubKey && input.hub !== customer.offerHubKey) {
-    throw new AppError('This order does not belong to this hub', 409, 'WRONG_HUB');
-  }
+  const customer = await assertReadyForHandover(input.hhdOrderId, input.hub);
 
   const now = new Date();
   const bagCode = input.bagId || customer.bagCode || bagCodeForOrderNumber(customer.orderNumber);
@@ -778,6 +802,15 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
     await Order.updateOne(
       { _id: order._id },
       { $set: { pickerId: null, riderStage: 'cancelled' } },
+    );
+    if (order.pickerId) {
+      await PickerUser.updateOne({ _id: order.pickerId, activeOrderId: String(order._id) }, { $set: { activeOrderId: null } });
+    }
+  }
+
+  if (order.riderStage !== 'picked_up') {
+    await releaseDispatchRack(order).catch((err) =>
+      logger.warn('[fulfillment] rack release on cancel failed', { error: (err as Error)?.message }),
     );
   }
 

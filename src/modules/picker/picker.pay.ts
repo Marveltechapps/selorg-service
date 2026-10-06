@@ -61,21 +61,13 @@ function perHourValue(amount: string): number | null {
   return rupeeValue(amount);
 }
 
+/** Inserts the built-in rule once. Admin-created rules with the same name are left alone. */
 async function ensureSeedRule(seed: typeof FIXED_SALARY_RULE): Promise<void> {
-  const matches = await EarningRule.find({
-    appliesTo: 'Picker',
-    component: seed.component,
-    name: seed.name,
-  }).sort({ createdAt: 1 });
-  if (matches.length > 1) {
-    await EarningRule.deleteMany({ _id: { $in: matches.slice(1).map((rule) => rule._id) } });
-  }
-  const keeper = matches[0];
-  if (keeper) {
-    if (keeper.seedKey !== seed.seedKey) {
-      keeper.seedKey = seed.seedKey;
-      await keeper.save();
-    }
+  if (await EarningRule.exists({ seedKey: seed.seedKey })) return;
+  const legacy = await EarningRule.findOne({ appliesTo: 'Picker', component: seed.component, name: seed.name, seedKey: null }).sort({ createdAt: 1 });
+  if (legacy) {
+    legacy.seedKey = seed.seedKey;
+    await legacy.save();
     return;
   }
   try {

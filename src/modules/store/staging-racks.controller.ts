@@ -6,6 +6,38 @@ import { HHDCompletedOrder, HHDOrder, HHDRack, HHDUser, ensurePerStoreRackSlots 
 import { ResponseFormatter } from '../../utils/response';
 import { AppError } from '../../utils/AppError';
 import { releaseCollectedDispatchRacks } from '../orders/fulfillment.service';
+import { assertDarkStoreAccess, darkStoreCandidates } from '../admin/staff-scope';
+import { recordAuditLog } from '../../services/audit.service';
+import type { CreateStagingRackInput, UpdateStagingRackInput } from './staging-racks.validation';
+
+/** Mongo filter limiting racks to the caller's dark stores, or null for a global caller. */
+async function rackScopeFilter(req: Request): Promise<Record<string, unknown> | null> {
+  const candidates = await darkStoreCandidates(req);
+  if (candidates === null) return null;
+  const ids = candidates.filter((c) => /^[a-f0-9]{24}$/i.test(c)).map((c) => new mongoose.Types.ObjectId(c));
+  return { $or: [{ darkStoreId: { $in: ids } }, { darkStoreCode: { $in: candidates } }] };
+}
+
+async function loadScopedRack(req: Request): Promise<IStagingRackLean> {
+  const rack = await StagingRack.findById(req.params.id).lean() as IStagingRackLean | null;
+  if (!rack) throw AppError.notFound('Staging rack');
+  await assertDarkStoreAccess(req, String(rack.darkStoreId), rack.darkStoreCode);
+  return rack;
+}
+
+function auditRack(req: Request, action: string, rack: IStagingRackLean, details: Record<string, unknown>, severity?: 'warning') {
+  return recordAuditLog({
+    module: 'racks',
+    action,
+    entityType: 'StagingRack',
+    entityId: String(rack._id),
+    userId: req.user?.userId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    severity,
+    details: { rack: `${rack.darkStoreCode}-${rack.rackIdentifier}`, name: rack.name, ...details },
+  });
+}
 
 const DISPATCH_RACK_COUNT = 100;
 
@@ -15,6 +47,13 @@ function generateRackId(): string {
   const ts = Date.now().toString(36).toUpperCase();
   const rand = Math.random().toString(36).substring(2, 5).toUpperCase();
   return `SR-${ts}-${rand}`;
+}
+
+/** R001–R100 are recreated by ensureDispatchRackPool, so deleting one would not stick. */
+function isDispatchPoolRack(rackIdentifier: string): boolean {
+  if (!/^\d{3}$/.test(rackIdentifier)) return false;
+  const n = Number(rackIdentifier);
+  return n >= 1 && n <= DISPATCH_RACK_COUNT;
 }
 
 function generateBarcode(storeCode: string, rackIdentifier: string): string {
@@ -124,9 +163,15 @@ export async function listStagingRacks(req: Request, res: Response, next: NextFu
     const limit = Math.min(2000, parseInt(limitQ, 10) || 50);
 
     const filter: Record<string, unknown> = {};
-    if (darkStoreId) filter.darkStoreId = new mongoose.Types.ObjectId(darkStoreId);
+    if (darkStoreId) {
+      if (!mongoose.Types.ObjectId.isValid(darkStoreId)) throw AppError.badRequest('Invalid darkStoreId');
+      await assertDarkStoreAccess(req, darkStoreId);
+      filter.darkStoreId = new mongoose.Types.ObjectId(darkStoreId);
+    }
     if (status) filter.status = status;
-    if (zone) filter.zone = { $regex: zone, $options: 'i' };
+    if (zone) filter.zone = { $regex: zone.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    const scope = await rackScopeFilter(req);
+    if (scope) Object.assign(filter, scope);
 
     const [racks, total] = await Promise.all([
       StagingRack.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
@@ -230,8 +275,7 @@ export async function listStagingRacks(req: Request, res: Response, next: NextFu
 
 export async function getStagingRack(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const rack = await StagingRack.findById(req.params.id).lean() as IStagingRackLean | null;
-    if (!rack) throw new AppError('Staging rack not found', 404, 'NOT_FOUND');
+    const rack = await loadScopedRack(req);
     res.json(ResponseFormatter.success(rack));
   } catch (err) {
     next(err);
@@ -242,25 +286,13 @@ export async function getStagingRack(req: Request, res: Response, next: NextFunc
 
 export async function createStagingRack(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { darkStoreId, name, zone, bagSlots, rackIdentifier } = req.body as {
-      darkStoreId: string;
-      name: string;
-      zone: string;
-      bagSlots: number;
-      rackIdentifier: string;
-    };
-
-    if (!darkStoreId || !name?.trim() || !zone?.trim() || !rackIdentifier?.trim()) {
-      throw new AppError('darkStoreId, name, zone, and rackIdentifier are required', 400, 'VALIDATION_ERROR');
-    }
-    if (!mongoose.Types.ObjectId.isValid(darkStoreId)) {
-      throw new AppError('Invalid darkStoreId', 400, 'VALIDATION_ERROR');
-    }
+    const { darkStoreId, name, zone, bagSlots, rackIdentifier } = req.body as CreateStagingRackInput;
 
     const store = await DarkStore.findById(darkStoreId).lean() as IDarkStoreLean | null;
-    if (!store) throw new AppError('Dark store not found', 404, 'NOT_FOUND');
+    if (!store) throw AppError.notFound('Dark store');
+    await assertDarkStoreAccess(req, darkStoreId, store.code);
 
-    const identifier = rackIdentifier.trim().toUpperCase();
+    const identifier = rackIdentifier;
 
     const existing = await StagingRack.findOne({
       rackIdentifier: identifier,
@@ -275,19 +307,20 @@ export async function createStagingRack(req: Request, res: Response, next: NextF
 
     const rack = await StagingRack.create({
       rackId,
-      name: name.trim(),
+      name,
       rackIdentifier: identifier,
       darkStoreId: new mongoose.Types.ObjectId(darkStoreId),
       darkStoreName: store.name,
       darkStoreCode: store.code,
-      zone: zone.trim(),
-      bagSlots: Math.max(1, Math.min(50, Number(bagSlots) || 10)),
+      zone,
+      bagSlots,
       status: 'active',
       barcode,
       labelPrinted: false,
       occupiedSlots: 0,
     });
 
+    await auditRack(req, 'rack_create', rack.toObject() as unknown as IStagingRackLean, { zone, bagSlots });
     res.status(201).json(ResponseFormatter.success(serializeRack(rack), 'Staging rack created'));
   } catch (err) {
     next(err);
@@ -298,22 +331,42 @@ export async function createStagingRack(req: Request, res: Response, next: NextF
 
 export async function updateStagingRack(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const allowed: Record<string, unknown> = {};
-    const body = req.body as Record<string, unknown>;
+    const input = req.body as UpdateStagingRackInput;
+    const existing = await loadScopedRack(req);
 
-    if (body.name !== undefined) allowed.name = String(body.name).trim();
-    if (body.zone !== undefined) allowed.zone = String(body.zone).trim();
-    if (body.bagSlots !== undefined) allowed.bagSlots = Math.max(1, Math.min(50, Number(body.bagSlots)));
-    if (body.status !== undefined && ['active', 'inactive'].includes(String(body.status))) {
-      allowed.status = body.status;
+    if (input.bagSlots !== undefined && input.bagSlots < existing.bagSlots) {
+      const blocking = await HHDRack.find({
+        storeCode: String(existing.darkStoreCode || '').toUpperCase(),
+        rackIdentifier: String(existing.rackIdentifier || '').toUpperCase(),
+        isAvailable: false,
+        slotNumber: { $gt: input.bagSlots },
+      })
+        .select('slotNumber')
+        .lean();
+      if (blocking.length) {
+        const slots = blocking.map((s) => Number(s.slotNumber)).sort((a, b) => a - b);
+        throw AppError.conflict(
+          `Slot${slots.length === 1 ? '' : 's'} ${slots.join(', ')} still hold${slots.length === 1 ? 's' : ''} a bag. ` +
+            `Clear ${slots.length === 1 ? 'it' : 'them'} before reducing this rack to ${input.bagSlots} slot${input.bagSlots === 1 ? '' : 's'}.`,
+        );
+      }
+    }
+
+    const changes: Record<string, { from: unknown; to: unknown }> = {};
+    for (const key of Object.keys(input) as (keyof UpdateStagingRackInput)[]) {
+      if (input[key] !== existing[key]) changes[key] = { from: existing[key], to: input[key] };
     }
 
     const rack = await StagingRack.findByIdAndUpdate(
-      req.params.id,
-      { $set: allowed },
-      { new: true },
+      existing._id,
+      { $set: input },
+      { new: true, runValidators: true },
     );
-    if (!rack) throw new AppError('Staging rack not found', 404, 'NOT_FOUND');
+    if (!rack) throw AppError.notFound('Staging rack');
+    if (Object.keys(changes).length) {
+      const action = Object.keys(changes).length === 1 && changes.status ? 'rack_status' : 'rack_update';
+      await auditRack(req, action, existing, { changes });
+    }
     res.json(ResponseFormatter.success(serializeRack(rack)));
   } catch (err) {
     next(err);
@@ -324,12 +377,13 @@ export async function updateStagingRack(req: Request, res: Response, next: NextF
 
 export async function markLabelPrinted(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    await loadScopedRack(req);
     const rack = await StagingRack.findByIdAndUpdate(
       req.params.id,
       { $set: { labelPrinted: true } },
       { new: true },
     );
-    if (!rack) throw new AppError('Staging rack not found', 404, 'NOT_FOUND');
+    if (!rack) throw AppError.notFound('Staging rack');
     res.json(ResponseFormatter.success(serializeRack(rack), 'Label marked as printed'));
   } catch (err) {
     next(err);
@@ -340,19 +394,29 @@ export async function markLabelPrinted(req: Request, res: Response, next: NextFu
 
 export async function deleteStagingRack(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const rack = await StagingRack.findById(req.params.id).lean() as IStagingRackLean | null;
-    if (!rack) throw new AppError('Staging rack not found', 404, 'NOT_FOUND');
-
-    const inUse = await HHDRack.findOne({
+    const rack = await loadScopedRack(req);
+    if (isDispatchPoolRack(rack.rackIdentifier)) {
+      throw AppError.conflict(
+        `Rack ${rack.rackIdentifier} is one of the store's standard dispatch racks (001–${String(DISPATCH_RACK_COUNT).padStart(3, '0')}) and can't be deleted. Set it inactive instead.`,
+      );
+    }
+    const slotFilter = {
       storeCode: String(rack.darkStoreCode || '').toUpperCase(),
       rackIdentifier: String(rack.rackIdentifier || '').toUpperCase(),
-      isAvailable: false,
-    }).lean();
-    if (inUse) {
-      throw new AppError('Cannot delete a rack that has occupied slots', 409, 'RACK_IN_USE');
+    };
+
+    const occupied = await HHDRack.countDocuments({ ...slotFilter, isAvailable: false });
+    if (occupied) {
+      throw new AppError(
+        `This rack still holds ${occupied} bag${occupied === 1 ? '' : 's'}. Clear ${occupied === 1 ? 'it' : 'them'} before deleting.`,
+        409,
+        'RACK_IN_USE',
+      );
     }
 
-    await StagingRack.findByIdAndDelete(req.params.id);
+    await StagingRack.deleteOne({ _id: rack._id });
+    const slots = await HHDRack.deleteMany({ ...slotFilter, isAvailable: true });
+    await auditRack(req, 'rack_delete', rack, { zone: rack.zone, bagSlots: rack.bagSlots, slotRowsRemoved: slots.deletedCount }, 'warning');
     res.json(ResponseFormatter.success(null, 'Staging rack deleted'));
   } catch (err) {
     next(err);
@@ -367,8 +431,11 @@ export async function getStagingRacksReport(req: Request, res: Response, next: N
 
     const matchStage: Record<string, unknown> = {};
     if (darkStoreId && mongoose.Types.ObjectId.isValid(darkStoreId)) {
+      await assertDarkStoreAccess(req, darkStoreId);
       matchStage.darkStoreId = new mongoose.Types.ObjectId(darkStoreId);
     }
+    const scope = await rackScopeFilter(req);
+    if (scope) Object.assign(matchStage, scope);
 
     const racks = await StagingRack.find(matchStage).lean() as IStagingRackLean[];
 

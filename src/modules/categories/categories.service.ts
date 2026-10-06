@@ -213,6 +213,7 @@ export async function listAllCategories() {
       slug: c.slug,
       parentId: c.parentId ? String(c.parentId) : null,
       isActive: c.isActive,
+      description: c.description || '',
       order: c.order ?? 0,
       imageUrl: media.imageUrl || '',
       thumbnailUrl: media.thumbnailUrl || '',

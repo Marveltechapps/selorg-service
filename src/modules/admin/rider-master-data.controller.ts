@@ -10,8 +10,35 @@ import { sendToTokens } from '../../services/fcm.service';
 import { getIO } from '../../services/realtime.service';
 import { ensurePublicIds } from '../../utils/publicUserId';
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
+import { assertChecksPassed, DECISION_COPY, logApproval, notifyWorker, openApprovalChecks, parseOrThrow } from './worker-approval.service';
+import {
+  approveWorkerSchema,
+  rejectWorkerSchema,
+  requestWorkerInfoSchema,
+  riderStatusSchema,
+  type RiderStatusInput,
+} from './worker-approval.validation';
 
 const SLA_HOURS = 48;
+const FINAL_STATUSES = ['approved', 'rejected'];
+
+function assertOpenApplication(status: unknown): void {
+  if (FINAL_STATUSES.includes(String(status))) throw AppError.conflict(`This application is already ${status}`);
+}
+
+async function afterRiderDecision(
+  req: Request,
+  applicationId: string,
+  userId: mongoose.Types.ObjectId | string | undefined,
+  from: string,
+  to: string,
+  note?: string,
+): Promise<void> {
+  if (to === 'approved') notifyWorker(userId, { ...DECISION_COPY.approved, data: { applicationId } });
+  if (to === 'rejected') notifyWorker(userId, { ...DECISION_COPY.rejected(note ?? ''), data: { applicationId } });
+  const action = { approved: 'rider_approve', rejected: 'rider_reject', under_review: 'rider_review', docs_required: 'rider_docs_required' }[to] ?? `rider_${to}`;
+  await logApproval(req, 'rider', action, applicationId, userId, { from, to, note: note ?? null }, to === 'rejected' ? 'warning' : undefined);
+}
 
 function isSlaBreached(createdAt: Date, status: string): boolean {
   if (status === 'approved' || status === 'rejected') return false;
@@ -380,76 +407,110 @@ export async function getRiderById(req: Request, res: Response, next: NextFuncti
   }
 }
 
-/** PATCH /api/v1/admin/riders/:id/status */
+/** PATCH /api/v1/admin/rider-applications/:id/status — review states only; decisions have their own routes so RBAC can tell them apart. */
 export async function updateRiderStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const input = parseOrThrow(riderStatusSchema, req.body);
+    if (input.status === 'approved' || input.status === 'rejected') {
+      throw AppError.badRequest(`Use POST /rider-applications/:id/${input.status === 'approved' ? 'approve' : 'reject'}`);
+    }
+    await applyRiderStatus(req, res, next, input);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /api/v1/admin/rider-applications/:id/approve */
+export async function approveRiderApplication(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { note } = parseOrThrow(approveWorkerSchema, req.body ?? {});
+    await applyRiderStatus(req, res, next, { status: 'approved', note });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /api/v1/admin/rider-applications/:id/reject */
+export async function rejectRiderApplication(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { reason } = parseOrThrow(rejectWorkerSchema, req.body ?? {});
+    await applyRiderStatus(req, res, next, { status: 'rejected', note: reason });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function applyRiderStatus(req: Request, res: Response, next: NextFunction, input: RiderStatusInput): Promise<void> {
   try {
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) throw AppError.badRequest('Invalid rider id');
 
-    const body = req.body as { status?: string; note?: string };
-    const rawStatus = String(body.status ?? '').toLowerCase().replace(/[\s-]+/g, '_');
+    const { status, note } = input;
+    const now = new Date();
+    const decision: Record<string, unknown> = { status };
+    if (status === 'approved') decision.approvedAt = now;
+    if (status === 'rejected') Object.assign(decision, { rejectedAt: now, rejectedReason: note });
 
-    const VALID = new Set(['pending', 'under_review', 'vehicle_check', 'docs_required', 'sla_breached', 'approved', 'rejected']);
-    // also accept english synonyms from the frontend decision buttons
-    const mapped: Record<string, string> = {
-      approve: 'approved', active: 'approved',
-      reject: 'rejected',
-      start_review: 'under_review',
-      docs_required: 'docs_required',
-      request_information: 'docs_required',
-    };
-    const status = mapped[rawStatus] ?? (VALID.has(rawStatus) ? rawStatus : null);
-    if (!status) throw AppError.badRequest('Invalid status value');
-
-    const pickerAccount = await PickerUser.findById(id).select('currentLocationId').lean() as { currentLocationId?: string } | null;
-    if (pickerAccount) {
-      await assertDarkStoreAccess(req, pickerAccount.currentLocationId);
-    } else {
-      const application = await RiderApplication.findById(id).select('hubKey').lean() as { hubKey?: string } | null;
-      if (application) await assertDarkStoreAccess(req, application.hubKey);
-    }
-
-    const update: Record<string, unknown> = { status };
-    if (body.note) update['notes'] = 1; // handled below via push
-    if (status === 'approved') update['approvedAt'] = new Date();
-    if (status === 'rejected') { update['rejectedAt'] = new Date(); if (body.note) update['rejectedReason'] = body.note; }
-
-    let updated = await RiderApplication.findByIdAndUpdate(
-      id,
-      {
-        $set: update,
-        ...(body.note ? { $push: { notes: body.note } } : {}),
-      },
-      { new: true },
-    ).lean();
-
-    if (!updated) {
-      // Picker-flow rider
-      const appUpdate: Record<string, unknown> = { status };
-      if (status === 'approved') appUpdate['approvedAt'] = new Date();
-      if (status === 'rejected') { appUpdate['rejectedAt'] = new Date(); if (body.note) appUpdate['rejectedReason'] = body.note; }
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const pickerApp = await PickerOnboardingApplication.findByIdAndUpdate(
-        id,
-        { $set: appUpdate },
-        { new: true },
-      ).lean() as any;
-      if (!pickerApp) throw AppError.notFound('Rider application', id);
-
-      // Approving the application activates the rider account
-      if (status === 'approved' && pickerApp.pickerId) {
-        await PickerUser.findByIdAndUpdate(pickerApp.pickerId, { $set: { status: 'ACTIVE', workforceRole: 'rider' } });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const legacy = await RiderApplication.findById(id).lean() as any;
+    if (legacy) {
+      await assertDarkStoreAccess(req, legacy.hubKey);
+      assertOpenApplication(legacy.status);
+      if (status === 'approved') {
+        assertChecksPassed(await openApprovalChecks({
+          faceStatus: legacy.faceVerificationStatus,
+          vehicleStatus: legacy.vehicleStatus === 'Verified' ? 'approved' : 'pending',
+          embeddedDocs: legacy.documents ?? [],
+        }));
       }
-
-      const [user, kycStatus] = await Promise.all([
-        PickerUser.findById(pickerApp.pickerId).lean() as any,
-        getKycStatus(pickerApp.pickerId),
-      ]);
-      res.status(200).json(ResponseFormatter.success(pickerAppToApprovalShape(pickerApp, user, kycStatus), 'Status updated'));
+      const updated = await RiderApplication.findOneAndUpdate(
+        { _id: id, status: { $nin: FINAL_STATUSES } },
+        { $set: decision, ...(note ? { $push: { notes: note } } : {}) },
+        { new: true },
+      ).lean();
+      if (!updated) throw AppError.conflict('This application was already decided. Refresh to see its status.');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const account = legacy.phone ? await PickerUser.findOne({ phone: legacy.phone }).select('_id').lean() as any : null;
+      await afterRiderDecision(req, id, account?._id, legacy.status, status, note);
+      res.status(200).json(ResponseFormatter.success(toApprovalShape(updated), 'Status updated'));
       return;
     }
 
-    res.status(200).json(ResponseFormatter.success(toApprovalShape(updated), 'Status updated'));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const application = await PickerOnboardingApplication.findById(id).lean() as any;
+    if (!application) throw AppError.notFound('Rider application', id);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const account = await PickerUser.findById(application.pickerId).select('currentLocationId faceVerificationStatus').lean() as any;
+    await assertDarkStoreAccess(req, account?.currentLocationId);
+    assertOpenApplication(application.status);
+    if (status === 'approved') {
+      const face = [application.faceVerificationStatus, account?.faceVerificationStatus].find((s) => s === 'verified' || s === 'overridden_approved');
+      assertChecksPassed(await openApprovalChecks({
+        userId: application.pickerId,
+        faceStatus: face ?? application.faceVerificationStatus,
+        vehicleStatus: application.vehicleCheckStatus ?? 'pending',
+      }));
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const pickerApp = await PickerOnboardingApplication.findOneAndUpdate(
+      { _id: id, status: { $nin: FINAL_STATUSES } },
+      { $set: decision },
+      { new: true },
+    ).lean() as any;
+    if (!pickerApp) throw AppError.conflict('This application was already decided. Refresh to see its status.');
+
+    if (status === 'approved') {
+      await PickerUser.findByIdAndUpdate(pickerApp.pickerId, { $set: { status: 'ACTIVE', workforceRole: 'rider', approvedAt: now } });
+    } else if (status === 'rejected') {
+      await PickerUser.findByIdAndUpdate(pickerApp.pickerId, { $set: { status: 'REJECTED', rejectedReason: note, rejectedAt: now } });
+    }
+    await afterRiderDecision(req, id, pickerApp.pickerId, application.status, status, note);
+
+    const [user, kycStatus] = await Promise.all([
+      PickerUser.findById(pickerApp.pickerId).lean() as any,
+      getKycStatus(pickerApp.pickerId),
+    ]);
+    res.status(200).json(ResponseFormatter.success(pickerAppToApprovalShape(pickerApp, user, kycStatus), 'Status updated'));
   } catch (error) {
     next(error);
   }
@@ -728,80 +789,51 @@ export async function requestRiderInformation(req: Request, res: Response, next:
   try {
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) throw AppError.badRequest('Invalid rider id');
-    const body = req.body as { items?: string[]; message?: string };
-    const note = body.message
-      ? `Info requested: ${(body.items ?? []).join(', ')} — ${body.message}`
-      : `Info requested: ${(body.items ?? []).join(', ')}`;
+    const { items, message } = parseOrThrow(requestWorkerInfoSchema, req.body);
+    const note = message ? `Info requested: ${items.join(', ')} — ${message}` : `Info requested: ${items.join(', ')}`;
 
     let pickerId: mongoose.Types.ObjectId | null = null;
-
-    const legacyUpdated = await RiderApplication.findByIdAndUpdate(id, {
-      $set: { status: 'docs_required' },
-      $push: { notes: note },
-    }).lean() as any;
-
-    if (!legacyUpdated) {
-      // Picker-flow rider — update PickerOnboardingApplication status
-      const pickerApp = await PickerOnboardingApplication.findByIdAndUpdate(
-        id,
-        { $set: { status: 'docs_required', docsRequiredItems: body.items ?? [], docsRequiredMessage: body.message ?? '' } },
-        { new: true },
-      ).lean() as any;
-      if (pickerApp?.pickerId) {
-        pickerId = pickerApp.pickerId;
-      }
+    let from = '';
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const legacy = await RiderApplication.findById(id).select('status phone hubKey').lean() as any;
+    if (legacy) {
+      await assertDarkStoreAccess(req, legacy.hubKey);
+      assertOpenApplication(legacy.status);
+      from = legacy.status;
+      const updated = await RiderApplication.findOneAndUpdate(
+        { _id: id, status: { $nin: FINAL_STATUSES } },
+        { $set: { status: 'docs_required' }, $push: { notes: note } },
+      ).lean();
+      if (!updated) throw AppError.conflict('This application was already decided. Refresh to see its status.');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const account = legacy.phone ? await PickerUser.findOne({ phone: legacy.phone }).select('_id').lean() as any : null;
+      pickerId = account?._id ?? null;
     } else {
-      // Legacy rider — try to find associated PickerUser by phone
-      if (legacyUpdated.phone) {
-        const pu = await PickerUser.findOne({ phone: legacyUpdated.phone }).select('_id').lean() as any;
-        if (pu) pickerId = pu._id;
-      }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const application = await PickerOnboardingApplication.findById(id).select('status pickerId').lean() as any;
+      if (!application) throw AppError.notFound('Rider application', id);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const account = await PickerUser.findById(application.pickerId).select('currentLocationId').lean() as any;
+      await assertDarkStoreAccess(req, account?.currentLocationId);
+      assertOpenApplication(application.status);
+      from = application.status;
+      const updated = await PickerOnboardingApplication.findOneAndUpdate(
+        { _id: id, status: { $nin: FINAL_STATUSES } },
+        { $set: { status: 'docs_required', docsRequiredItems: items, docsRequiredMessage: message ?? '' } },
+      ).lean();
+      if (!updated) throw AppError.conflict('This application was already decided. Refresh to see its status.');
+      pickerId = application.pickerId;
     }
 
-    // Notify rider in real-time and via push if we have a pickerId
-    if (pickerId) {
-      const notifTitle = 'Documents Required';
-      const itemsLabel = (body.items ?? []).join(', ') || 'documents';
-      const notifBody = body.message
-        ? `Admin has requested: ${itemsLabel}. ${body.message}`
-        : `Admin has requested additional documents: ${itemsLabel}. Please upload them to continue.`;
-
-      // 1. Instant socket update — app banner changes without needing a refresh
-      const io = getIO();
-      if (io) {
-        io.to(`rider:${String(pickerId)}`).emit('rider:docs_required', {
-          status: 'docs_required',
-          title: notifTitle,
-          body: notifBody,
-          items: body.items ?? [],
-          ts: Date.now(),
-        });
-      }
-
-      // 2. FCM push + in-app notification (fire-and-forget)
-      void (async () => {
-        try {
-          const tokenDocs = await PickerPushToken.find({ pickerId }).select('token').lean() as any[];
-          const tokens = tokenDocs.map((t: any) => t.token).filter(Boolean);
-          if (tokens.length) {
-            await sendToTokens(tokens, {
-              title: notifTitle,
-              body: notifBody,
-              data: { type: 'docs_required', applicationId: id },
-            });
-          }
-          await PickerNotification.create({
-            userId: pickerId,
-            type: 'docs_required',
-            title: notifTitle,
-            body: notifBody,
-            data: { applicationId: id, items: body.items ?? [] },
-          });
-        } catch {
-          // Notification failure must never break the admin action
-        }
-      })();
-    }
+    notifyWorker(pickerId, {
+      type: 'docs_required',
+      title: 'Documents Required',
+      body: message
+        ? `Admin has requested: ${items.join(', ')}. ${message}`
+        : `Admin has requested additional documents: ${items.join(', ')}. Please upload them to continue.`,
+      data: { applicationId: id, items },
+    });
+    await logApproval(req, 'rider', 'rider_docs_required', id, pickerId, { from, to: 'docs_required', items, message: message ?? null });
 
     res.status(200).json(ResponseFormatter.success(null, 'Information requested'));
   } catch (error) {

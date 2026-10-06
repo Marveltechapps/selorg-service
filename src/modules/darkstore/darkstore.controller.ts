@@ -2,11 +2,12 @@ import type { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { ResponseFormatter } from '../../utils/response';
 import * as svc from './darkstore.service';
-import { WDTransferRequest, WDTransferLog } from '../warehouse/warehouse.models';
+import { WDTransferRequest, WDTransferLog, WarehouseLocation } from '../warehouse/warehouse.models';
 import { WarehouseInventory, StoreInventory } from '../products/store-inventory.model';
 import { Product as CustomerProduct } from '../products/products.model';
 import { DarkStore } from '../store/dark-store.model';
 import { AppError } from '../../utils/AppError';
+import type { CreateWDTransferInput, ReceiveWDTransferInput, UpdateWDTransferInput } from './wd-transfer.validation';
 
 /**
  * The dark store this request operates on.
@@ -667,7 +668,7 @@ export async function getSystemStatus(req: Request, res: Response, next: NextFun
 }
 
 export async function getAuditLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try { res.json(ResponseFormatter.success(await svc.getAuditLogs(storeId(req), parseInt(req.query.page as string) || 1, parseInt(req.query.limit as string) || 50))); } catch (err) { next(err); }
+  try { res.json(ResponseFormatter.success(await svc.getAuditLogs(req.locationKey ?? null, parseInt(req.query.page as string) || 1, parseInt(req.query.limit as string) || 50))); } catch (err) { next(err); }
 }
 
 export async function exportAuditLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -903,14 +904,9 @@ export async function getAlertsDebugIds(_req: Request, res: Response, next: Next
 
 export async function createWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { warehouse_id, items, notes } = req.body as {
-      warehouse_id: string;
-      items: Array<{ product_id: string; product_name?: string; sku: string; requested_qty: number }>;
-      notes?: string;
-    };
+    const { warehouse_id, items, notes } = req.body as CreateWDTransferInput;
     const dark_store_id = storeId(req);
-    if (!warehouse_id) { res.status(400).json(ResponseFormatter.error('warehouse_id is required', 400)); return; }
-    if (!items || items.length === 0) { res.status(400).json(ResponseFormatter.error('items are required', 400)); return; }
+    if (!(await WarehouseLocation.exists({ _id: warehouse_id }))) throw AppError.notFound('Warehouse');
 
     const transfer_id = `WDT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     const by = actor(req);
@@ -962,18 +958,83 @@ export async function getDarkstoreWDTransferLogs(req: Request, res: Response, ne
   } catch (err) { next(err); }
 }
 
+export async function updateWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const input = req.body as UpdateWDTransferInput;
+    const request = await WDTransferRequest.findOne({ transfer_id: req.params.id, dark_store_id: storeId(req) }).lean();
+    if (!request) throw AppError.notFound('Transfer request');
+    if (request.status !== 'pending') {
+      throw AppError.conflict(`Only pending requests can be edited; this one is ${request.status}`);
+    }
+    const $set: Record<string, unknown> = {};
+    if (input.notes !== undefined) $set.notes = input.notes;
+    if (input.items) {
+      $set.items = input.items.map((i) => ({
+        product_id: i.product_id ? new mongoose.Types.ObjectId(i.product_id) : undefined,
+        product_name: i.product_name,
+        sku: i.sku,
+        requested_qty: i.requested_qty,
+        approved_qty: 0,
+        packed_qty: 0,
+        received_qty: 0,
+      }));
+    }
+    const updated = await WDTransferRequest.findOneAndUpdate(
+      { _id: request._id, status: 'pending' },
+      { $set },
+      { new: true, runValidators: true },
+    ).lean();
+    if (!updated) throw AppError.conflict('The warehouse picked this request up while you were editing. Reload and try again.');
+
+    const describe = (items: Array<{ sku: string; requested_qty: number }>) =>
+      items.map((i) => `${i.sku}×${i.requested_qty}`).join(', ');
+    const changes: string[] = [];
+    if (input.items) changes.push(`items ${describe(request.items)} → ${describe(updated.items)}`);
+    if (input.notes !== undefined && input.notes !== (request.notes ?? '')) changes.push('notes updated');
+    await WDTransferLog.create({
+      transfer_id: request.transfer_id,
+      action: 'updated',
+      performed_by: actor(req),
+      note: changes.join('; ') || 'No changes',
+      snapshot: { before: { items: request.items, notes: request.notes }, after: { items: updated.items, notes: updated.notes } },
+    });
+    res.json(ResponseFormatter.success(updated));
+  } catch (err) { next(err); }
+}
+
+export async function cancelWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { reason } = req.body as { reason: string };
+    const by = actor(req);
+    const updated = await WDTransferRequest.findOneAndUpdate(
+      { transfer_id: req.params.id, dark_store_id: storeId(req), status: { $in: ['pending', 'accepted'] } },
+      { $set: { status: 'cancelled', cancelled_by: by, cancel_reason: reason } },
+      { new: true },
+    ).lean();
+    if (!updated) {
+      const existing = await WDTransferRequest.findOne({ transfer_id: req.params.id, dark_store_id: storeId(req) }).select('status').lean();
+      if (!existing) throw AppError.notFound('Transfer request');
+      throw AppError.conflict(`A ${existing.status} request can't be cancelled. Only requests the warehouse hasn't packed yet can be.`);
+    }
+    await WDTransferLog.create({ transfer_id: updated.transfer_id, action: 'cancelled', performed_by: by, note: reason });
+    res.json(ResponseFormatter.success(updated));
+  } catch (err) { next(err); }
+}
+
 export async function receiveWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { items } = req.body as { items?: Array<{ sku: string; received_qty: number }> };
+    const { items } = req.body as ReceiveWDTransferInput;
     const request = await WDTransferRequest.findOne({ transfer_id: req.params.id, dark_store_id: storeId(req) });
     if (!request) { res.status(404).json(ResponseFormatter.error('Transfer request not found', 404)); return; }
     if (request.status !== 'dispatched') {
-      res.status(400).json(ResponseFormatter.error(`Cannot receive a request with status: ${request.status}`, 400));
-      return;
+      throw AppError.conflict(`Cannot receive a request with status: ${request.status}`);
     }
 
-    // Apply received quantities from body or default to packed_qty
     const itemMap = new Map((items || []).map((i) => [i.sku, i.received_qty]));
+    const unknownSku = [...itemMap.keys()].find((sku) => !request.items.some((i) => i.sku === sku));
+    if (unknownSku) throw AppError.badRequest(`SKU ${unknownSku} is not part of this shipment`);
+    const over = request.items.find((i) => (itemMap.get(i.sku) ?? i.packed_qty) > i.packed_qty);
+    if (over) throw AppError.badRequest(`Received quantity for ${over.sku} can't exceed the ${over.packed_qty} packed`);
     request.items = request.items.map((item) => ({
       ...item,
       received_qty: itemMap.has(item.sku) ? itemMap.get(item.sku)! : item.packed_qty,
@@ -1003,18 +1064,26 @@ export async function receiveWDTransferRequest(req: Request, res: Response, next
     const session = await mongoose.startSession();
     session.startTransaction();
     try {
+      const claimed = await WDTransferRequest.updateOne(
+        { _id: request._id, status: 'dispatched' },
+        { $set: { status: 'completed', items: request.items } },
+        { session },
+      );
+      if (claimed.modifiedCount !== 1) throw AppError.conflict('This shipment was already received');
       for (const item of request.items) {
         const qty = (item as any).received_qty as number;
         if (qty <= 0) continue;
         const productId = item.product_id ?? skuMap.get(item.sku);
         if (!productId) continue;
 
-        // Decrease warehouse stock
-        await WarehouseInventory.findOneAndUpdate(
-          { warehouseId: request.warehouse_id, productId },
-          { $inc: { quantity: -qty } },
-          { session },
-        );
+        // Requests dispatched before stock moved at dispatch time still deduct here
+        if (!request.stock_deducted) {
+          await WarehouseInventory.findOneAndUpdate(
+            { warehouseId: request.warehouse_id, productId },
+            { $inc: { quantity: -qty } },
+            { session },
+          );
+        }
 
         // Increase darkstore stock (upsert using ObjectId storeId)
         await StoreInventory.findOneAndUpdate(
@@ -1025,7 +1094,6 @@ export async function receiveWDTransferRequest(req: Request, res: Response, next
       }
 
       request.status = 'completed';
-      await request.save({ session });
       await session.commitTransaction();
     } catch (txErr) {
       await session.abortTransaction();
@@ -1036,7 +1104,12 @@ export async function receiveWDTransferRequest(req: Request, res: Response, next
 
     const totalReceived = request.items.reduce((s, i) => s + ((i as any).received_qty as number || 0), 0);
     await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'received', performed_by: actor(req), note: `${totalReceived} units received. Stock updated.`, snapshot: { items: request.items } });
-    await WDTransferLog.create({ transfer_id: request.transfer_id, action: 'completed', performed_by: 'system', note: 'Warehouse stock decreased, darkstore stock increased.' });
+    await WDTransferLog.create({
+      transfer_id: request.transfer_id,
+      action: 'completed',
+      performed_by: 'system',
+      note: request.stock_deducted ? 'Dark store stock increased.' : 'Warehouse stock decreased, darkstore stock increased.',
+    });
 
     res.json(ResponseFormatter.success(request));
   } catch (err) { next(err); }

@@ -94,7 +94,7 @@ function firstInt(value: string | undefined, fallback: number): number {
 }
 
 /** Hubs a template's free-text `scope` covers: "All dark stores", or a list of hub keys / names. */
-async function hubsForScope(scope?: string): Promise<Array<{ warehouseKey: string; type: string }>> {
+export async function hubsForScope(scope?: string): Promise<Array<{ warehouseKey: string; type: string }>> {
   const hubs = (await PickerWorkLocation.find({ isActive: true }).select('warehouseKey name type').lean()) as Array<{
     warehouseKey: string; name: string; type: string;
   }>;
@@ -129,6 +129,22 @@ async function cancelUnbooked(filter: Record<string, unknown>): Promise<number> 
 /** Withdraws every unbooked upcoming slot of a deactivated template; booked slots still run. */
 export async function retireTemplateSlots(templateId: string | mongoose.Types.ObjectId): Promise<number> {
   return cancelUnbooked({ templateId: new mongoose.Types.ObjectId(String(templateId)) });
+}
+
+/** What deleting a template would touch: upcoming slots, pickers booked on them, and slots being worked now. */
+export async function templateImpact(templateId: string | mongoose.Types.ObjectId): Promise<{ upcomingSlots: number; bookedPickers: number; inProgress: number }> {
+  const slots = (await PickerShift.find({
+    templateId: new mongoose.Types.ObjectId(String(templateId)),
+    status: { $in: ['SCHEDULED', 'ACTIVE'] },
+    date: { $gte: hubDayStart() },
+  }).select('_id').lean()) as Array<{ _id: mongoose.Types.ObjectId }>;
+  const ids = slots.map((s) => s._id);
+  if (ids.length === 0) return { upcomingSlots: 0, bookedPickers: 0, inProgress: 0 };
+  const [bookedPickers, inProgress] = await Promise.all([
+    PickerShiftAssignment.countDocuments({ shiftId: { $in: ids }, status: 'ASSIGNED' }),
+    PickerShiftAssignment.countDocuments({ shiftId: { $in: ids }, status: 'STARTED' }),
+  ]);
+  return { upcomingSlots: ids.length, bookedPickers, inProgress };
 }
 
 /** Withdraws a deleted template's slots from the picker app, releasing bookings that have not started. */

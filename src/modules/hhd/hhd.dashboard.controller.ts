@@ -2,7 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
-import { HHDUser, HHDOrder, HHDCompletedOrder, IHHDCompletedOrder } from './hhd.models';
+import { HHDUser, HHDOrder, HHDCompletedOrder, IHHDCompletedOrder, HHDNotification } from './hhd.models';
+import { mapNotificationView } from './hhd.notification.service';
 import { ORDER_STATUS } from './hhd.constants';
 
 const ACTIVE_STATUSES = [
@@ -54,6 +55,11 @@ export async function getDashboard(
     if (!user) {
       return next(new AppError('User not found', 404, 'NOT_FOUND'));
     }
+
+    const recentNotifications = await HHDNotification.find({ userId })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .lean();
 
     const lastLogin = user.lastLogin ? new Date(user.lastLogin) : null;
     const connectionStatus =
@@ -181,7 +187,7 @@ export async function getDashboard(
         queuePosition: null,
       },
       shift,
-      notifications: [],
+      notifications: recentNotifications.map((n) => mapNotificationView(n)),
     };
 
     res.status(200).json(ResponseFormatter.success(dashboardData));

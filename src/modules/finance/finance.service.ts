@@ -14,6 +14,11 @@ import { Order } from '../orders/order.model';
 import { RefundRequest as CustomerRefund } from '../orders/refund-request.model';
 import { creditWallet } from '../wallet/wallet.service';
 import { refundWorldlinePayment } from '../payments/worldline-refund.service';
+import { CustomerUser } from '../auth/auth.model';
+import { Notification } from '../notifications/notifications.model';
+import { CATEGORIES } from '../notifications/notifications.constants';
+import { orderRealtime } from '../../realtime/orderRealtime';
+import { logger } from '../../utils/logger';
 import * as customerPayments from './customer-payments.service';
 
 function genId(prefix: string) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
@@ -281,9 +286,39 @@ function mapRefundForDashboard(refund: Record<string, any>) {
     provider: refund.provider || '',
     providerReference: refund.providerReference || '',
     providerStatus: refund.providerStatus || '',
+    transactionReference: refund.providerReference || refund.transactionId || '',
+    rejectionReason: refund.rejectionReason || '',
     createdAt: refund.createdAt || refund.requestedAt,
     completedAt: refund.completedAt,
   };
+}
+
+/** In-app inbox notification for the customer; never fails the refund action itself. */
+async function notifyRefundCustomer(refund: Record<string, any>, title: string, body: string): Promise<void> {
+  try {
+    const customerId = String(refund.customerId ?? '');
+    if (!mongoose.isValidObjectId(customerId) || !(await CustomerUser.exists({ _id: customerId }))) return;
+    const created = await Notification.create({
+      userId: new mongoose.Types.ObjectId(customerId),
+      title,
+      body,
+      read: false,
+      category: CATEGORIES.ORDER,
+      data: { refundId: String(refund._id), orderNumber: refund.orderNumber, type: 'refund_update', status: refund.status },
+      dedupeKey: `refund:${String(refund._id)}:${refund.status}`,
+      deliveryStatus: 'pending',
+    });
+    orderRealtime.publishInboxNotification(customerId, created);
+  } catch (err) {
+    logger.warn('Refund notification failed', { refundId: String(refund._id), error: (err as Error).message });
+  }
+}
+
+const rupees = (amount: unknown) => `₹${(Number(amount) || 0).toLocaleString('en-IN')}`;
+
+async function notifyRefundCompleted(refund: Record<string, any>): Promise<void> {
+  const where = refund.refundMethod === 'wallet' ? 'your Selorg Wallet' : refund.refundMethod === 'bank_transfer' ? 'your bank account' : 'your original payment method';
+  await notifyRefundCustomer(refund, 'Refund processed', `${rupees(refund.amount)} for order ${refund.orderNumber} has been refunded to ${where}.`);
 }
 
 async function syncOrderRefundStatus(orderId: unknown, orderNumber: string, refundStatus: 'pending' | 'processed') {
@@ -330,22 +365,35 @@ export async function getRefundById(id: string) {
   return refund ? mapRefundForDashboard(refund as Record<string, any>) : null;
 }
 
+/** Sign-off only: no money moves until the refund is processed from the approved state. */
 export async function approveRefund(id: string, approvedBy: string) {
-  return initiateRefund(id, approvedBy);
+  const refund = await CustomerRefund.findById(id);
+  if (!refund) throw AppError.notFound('Refund');
+  if (refund.status !== 'pending') throw AppError.badRequest(`Only pending refunds can be approved (this one is ${refund.status})`);
+  refund.status = 'approved';
+  refund.timeline.push({ status: 'approved', timestamp: new Date(), actor: approvedBy, note: 'Refund approved' });
+  await refund.save();
+  await notifyRefundCustomer(refund.toObject(), 'Refund approved', `Your ${rupees(refund.amount)} refund for order ${refund.orderNumber} is approved.`);
+  return mapRefundForDashboard(refund.toObject());
 }
 
 export async function rejectRefund(id: string, rejectedBy: string, reason: string) {
   const refund = await CustomerRefund.findById(id);
   if (!refund) throw AppError.notFound('Refund');
   if (refund.status === 'completed' || refund.status === 'processed') throw AppError.badRequest('This refund is already finished');
+  if (refund.status === 'rejected') throw AppError.badRequest('This refund is already rejected');
+  if (refund.providerReference) throw AppError.badRequest('The bank refund is already in progress and can no longer be rejected');
+  const why = String(reason || '').trim();
+  if (!why) throw AppError.badRequest('A rejection reason is required');
   refund.status = 'rejected';
-  refund.rejectionReason = reason;
-  refund.timeline.push({ status: 'rejected', timestamp: new Date(), actor: rejectedBy, note: reason || 'Rejected' });
+  refund.rejectionReason = why;
+  refund.timeline.push({ status: 'rejected', timestamp: new Date(), actor: rejectedBy, note: why });
   await refund.save();
   await Order.updateOne(
     mongoose.Types.ObjectId.isValid(String(refund.orderId)) ? { _id: refund.orderId } : { orderNumber: refund.orderNumber },
     { $set: { refundStatus: 'rejected' } },
   );
+  await notifyRefundCustomer(refund.toObject(), 'Refund request declined', `Your ${rupees(refund.amount)} refund for order ${refund.orderNumber} was declined: ${why}`);
   return mapRefundForDashboard(refund.toObject());
 }
 
@@ -365,11 +413,13 @@ export async function initiateRefund(id: string, actorName: string) {
     });
     if (result && 'error' in result) throw AppError.badRequest(result.error);
     refund.status = 'completed';
+    refund.transactionId = `dash-refund-${refund._id}`;
     refund.processedAt = new Date();
     refund.completedAt = new Date();
     refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: 'Credited to Selorg Wallet from the dashboard' });
     await refund.save();
     await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
+    await notifyRefundCompleted(refund.toObject());
     return mapRefundForDashboard(refund.toObject());
   }
 
@@ -391,32 +441,40 @@ export async function initiateRefund(id: string, actorName: string) {
       refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: sent.message });
       await refund.save();
       await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
+      await notifyRefundCompleted(refund.toObject());
       return mapRefundForDashboard(refund.toObject());
     }
     refund.status = 'approved';
     refund.timeline.push({ status: 'approved', timestamp: new Date(), actor: actorName, note: sent.message });
     await refund.save();
+    await notifyRefundCustomer(refund.toObject(), 'Refund approved', `Your ${rupees(refund.amount)} refund for order ${refund.orderNumber} is approved and on its way to your bank.`);
     return mapRefundForDashboard(refund.toObject());
   }
 
-  refund.status = 'approved';
-  refund.timeline.push({ status: 'approved', timestamp: new Date(), actor: actorName, note: 'Refund approved' });
-  await refund.save();
-  return mapRefundForDashboard(refund.toObject());
+  if (refund.status === 'approved') return mapRefundForDashboard(refund.toObject());
+  return approveRefund(id, actorName);
 }
 
-export async function markRefundCompleted(id: string) {
+export async function markRefundCompleted(id: string, actorName = 'dashboard', reference = '') {
   const refund = await CustomerRefund.findById(id);
   if (!refund) throw AppError.notFound('Refund');
+  if (refund.status === 'completed' || refund.status === 'processed' || refund.status === 'rejected') {
+    throw AppError.badRequest('This refund is already finished');
+  }
   if (refund.refundMethod === 'bank_transfer' && refund.status === 'pending') {
     throw AppError.badRequest('Initiate the bank transfer before marking it sent');
   }
+  if (refund.status !== 'approved') throw AppError.badRequest('Approve the refund before marking it sent');
+  const ref = String(reference || '').trim();
+  if (ref) refund.transactionId = ref;
+  if (!refund.providerReference && !refund.transactionId) throw AppError.badRequest('A transaction reference is required');
   refund.status = 'completed';
   refund.completedAt = new Date();
   refund.processedAt = refund.processedAt || new Date();
-  refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: 'dashboard', note: 'Refund marked sent' });
+  refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: `Refund marked sent (ref ${refund.providerReference || refund.transactionId})` });
   await refund.save();
   await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
+  await notifyRefundCompleted(refund.toObject());
   return mapRefundForDashboard(refund.toObject());
 }
 

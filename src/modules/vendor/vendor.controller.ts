@@ -1,6 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
 import * as svc from './vendor.service';
+import { recordAuditLog } from '../../services/audit.service';
+import type { CreateVendorInput, UpdateVendorInput, VendorStatusInput } from './vendor.validation';
 
 function hubKey(req: Request): string | undefined { return (req as any).vendorHubKey || req.query.hubKey as string || process.env.DEFAULT_HUB_KEY; }
 function actor(req: Request): string { return req.user?.userId || req.user?.email || 'system'; }
@@ -23,12 +25,51 @@ export async function getVendorById(req: Request, res: Response, next: NextFunct
   } catch (err) { next(err); }
 }
 
+function auditVendor(req: Request, action: string, vendor: any, details: Record<string, unknown>, severity: 'info' | 'warning' = 'info') {
+  return recordAuditLog({
+    module: 'vendors',
+    action,
+    entityType: 'Vendor',
+    entityId: String(vendor._id),
+    userId: req.user?.userId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    severity,
+    details: { vendorCode: vendor.vendorCode, vendorName: vendor.vendorName, ...details },
+  });
+}
+
 export async function createVendor(req: Request, res: Response, next: NextFunction) {
-  try { res.status(201).json(ResponseFormatter.success(await svc.createVendor(req.body, hubKey(req)))); } catch (err) { next(err); }
+  try {
+    const vendor = await svc.createVendor(req.body as CreateVendorInput, hubKey(req));
+    await auditVendor(req, 'vendor_create', vendor, { category: vendor.category, gstin: vendor.taxInfo?.gstin || undefined });
+    res.status(201).json(ResponseFormatter.success(vendor));
+  } catch (err) { next(err); }
 }
 
 export async function updateVendor(req: Request, res: Response, next: NextFunction) {
-  try { res.json(ResponseFormatter.success(await svc.updateVendor(req.params.vendorId, req.body))); } catch (err) { next(err); }
+  try {
+    const { vendor, changes } = await svc.updateVendor(String(req.params.vendorId), req.body as UpdateVendorInput);
+    if (changes.length > 0) await auditVendor(req, 'vendor_update', vendor, { changes });
+    res.json(ResponseFormatter.success(vendor));
+  } catch (err) { next(err); }
+}
+
+export async function approveVendor(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { vendor, from } = await svc.setVendorStatus(String(req.params.vendorId), 'active');
+    await auditVendor(req, 'vendor_approve', vendor, { from, to: 'active' });
+    res.json(ResponseFormatter.success(vendor));
+  } catch (err) { next(err); }
+}
+
+export async function setVendorStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { status, reason } = req.body as VendorStatusInput;
+    const { vendor, from } = await svc.setVendorStatus(String(req.params.vendorId), status, reason);
+    await auditVendor(req, status === 'offboarded' ? 'vendor_offboard' : 'vendor_hold', vendor, { from, to: status, reason }, 'warning');
+    res.json(ResponseFormatter.success(vendor));
+  } catch (err) { next(err); }
 }
 
 export async function updateVendorStage(req: Request, res: Response, next: NextFunction) {

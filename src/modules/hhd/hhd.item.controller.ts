@@ -354,6 +354,44 @@ export async function markItemNotFound(
 }
 
 /**
+ * PUT /items/:itemId/unscan
+ * Removes one counted unit from an open line (picker miscount).
+ */
+export async function unscanItem(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const userId = requireUserId(req);
+    const { itemId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(itemId)) {
+      return next(new AppError('itemId must be a valid ObjectId', 400, 'VALIDATION_ERROR'));
+    }
+
+    const item = await HHDItem.findById(itemId);
+    if (!item) {
+      return next(new AppError(`Item not found with id of ${itemId}`, 404, 'NOT_FOUND'));
+    }
+
+    await assertOrderOwnership(item.orderId, userId);
+
+    if (RESOLVED_ITEM_STATUSES.has(String(item.status))) {
+      return next(new AppError('Item is already resolved', 409, 'ITEM_ALREADY_RESOLVED'));
+    }
+
+    const scanned = Number(item.scannedQuantity ?? 0);
+    if (scanned <= 0) {
+      return next(new AppError('No scanned units to remove', 409, 'NOTHING_TO_UNSCAN'));
+    }
+
+    item.scannedQuantity = scanned - 1;
+    await item.save();
+
+    res.status(200).json(ResponseFormatter.success(mapItemView(item)));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * PUT /items/:itemId
  * Body: { status, location, notes }
  */

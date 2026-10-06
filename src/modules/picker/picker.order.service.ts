@@ -17,7 +17,8 @@ import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { normalizeRiderHubKey } from './picker.hub';
 import { DarkStore } from '../store/dark-store.model';
 import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../services/realtime.service';
-import { withdrawOffer } from '../../services/riderAssignment.notifier';
+import { notifyRiderAssigned, withdrawOffer } from '../../services/riderAssignment.notifier';
+import { orderFilter } from '../orders/order.repository';
 import { geocodeAddress } from '../../services/geocoding.service';
 
 /**
@@ -742,6 +743,92 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   };
 }
 
+/**
+ * Ops-dashboard assignment/reassignment of a customer order to a rider app account.
+ * Unlike `acceptOrder` it does not require an open offer or an online rider, but it
+ * refuses once the bag has left the store, and releases the previous rider's hold.
+ */
+export async function adminAssignRider(
+  orderIdOrNumber: string,
+  riderId: string,
+  opts: { note?: string } = {},
+): Promise<{ orderNumber: string; riderId: string; riderName: string; action: 'assigned' | 'reassigned' }> {
+  if (!mongoose.isValidObjectId(riderId)) throw AppError.badRequest('riderId is invalid');
+  const rider = (await PickerUser.findById(riderId).select('name status workforceRole').lean()) as
+    | { _id: mongoose.Types.ObjectId; name?: string; status?: string; workforceRole?: string | null }
+    | null;
+  if (!rider) throw AppError.notFound('Rider');
+  if (rider.workforceRole === 'picker') throw AppError.badRequest('This account is a picker, not a rider');
+  if (rider.status !== 'ACTIVE') throw AppError.conflict(`${rider.name || 'This rider'} is not active (status ${rider.status || 'unknown'})`);
+
+  const existing = await Order.findOne(orderFilter(orderIdOrNumber));
+  if (!existing) throw AppError.notFound('Order');
+  if (existing.status === 'cancelled' || existing.status === 'delivered') {
+    throw AppError.conflict(`Order is ${existing.status}; a rider cannot be assigned`);
+  }
+  if (existing.riderStage === 'picked_up' || existing.riderStage === 'delivered') {
+    throw AppError.conflict('The rider has already picked up this order');
+  }
+
+  const previousRiderId = existing.pickerId ? String(existing.pickerId) : null;
+  const riderName = rider.name || 'rider';
+  if (previousRiderId === String(rider._id)) {
+    return { orderNumber: existing.orderNumber, riderId: previousRiderId, riderName, action: 'assigned' };
+  }
+  const wasOffered = existing.riderStage === 'offered';
+
+  const hub = await resolveHubForOrder(existing);
+  const distanceKm = existing.distanceKm ?? computeDistanceKm(hub, existing.deliveryAddress as any);
+  const payout = computeRiderPayout(distanceKm);
+  const assignedAt = new Date();
+  const action = previousRiderId ? 'reassigned' : 'assigned';
+
+  existing.set({
+    pickerId: rider._id,
+    riderId: String(rider._id),
+    riderStage: 'accepted',
+    acceptedAt: assignedAt,
+    assignedAt,
+    offerExpiresAt: null,
+    riderPayout: payout.total,
+    riderEarningBreakdown: { base: payout.base, distance: payout.distance },
+    ...(distanceKm != null ? { distanceKm, etaMinutes: computeEtaMinutes(distanceKm) } : {}),
+    ...(hub.key ? { offerHubKey: hub.key } : {}),
+    bagCode: bagCodeFor(existing),
+  });
+  existing.timeline.push({
+    status: 'accepted',
+    timestamp: assignedAt,
+    actor: 'admin',
+    note: `${action === 'reassigned' ? 'Reassigned' : 'Assigned'} to ${riderName} by admin${opts.note ? ` — ${opts.note}` : ''}`,
+  });
+  await existing.save();
+
+  const orderId = String(existing._id);
+  if (previousRiderId) {
+    await PickerUser.updateOne({ _id: previousRiderId, activeOrderId: orderId }, { $set: { activeOrderId: null } });
+  }
+  await PickerUser.updateOne({ _id: rider._id }, { $set: { activeOrderId: orderId } });
+
+  if (wasOffered) {
+    void (async () => {
+      const others = (await PickerUser.find({ status: 'ACTIVE', isOnline: true, _id: { $ne: rider._id } })
+        .select('_id')
+        .lean()) as Array<{ _id: unknown }>;
+      await withdrawOffer(String(existing.offerHubKey || DEFAULT_HUB_KEY), orderId, String(rider._id), others.map((o) => String(o._id)));
+    })().catch((err) => logger.warn('[admin-assign] withdraw offer failed', { orderId, error: (err as Error).message }));
+  }
+  void notifyRiderAssigned(String(rider._id), orderId, {
+    orderNum: existing.orderNumber,
+    deliver: [existing.deliveryAddress?.line1, existing.deliveryAddress?.city].filter(Boolean).join(', '),
+    payout: payout.total,
+    time: String(existing.etaMinutes ?? 30),
+    items: Array.isArray(existing.items) ? existing.items.length : 0,
+  });
+
+  return { orderNumber: existing.orderNumber, riderId: String(rider._id), riderName, action };
+}
+
 async function confirmPickup(
   pickerId: string,
   orderId: string,
@@ -948,7 +1035,7 @@ export interface CompleteDeliveryDto {
 }
 
 /**
- * Rider delivery completion. Proof is the delivery photo. Customer OTP is not required.
+ * Rider delivery completion. Proof is the delivery photo; a customer OTP is optional and verified when sent.
  */
 export async function completeDelivery(
   pickerId: string,
@@ -970,7 +1057,30 @@ export async function completeDelivery(
     throw AppError.conflict('Complete pickup before delivering this order.', 'INVALID_ORDER_STAGE');
   }
 
-  const expectedCod = input.noContactDelivery ? null : codAmountOf(order);
+  const orderCod = codAmountOf(order);
+  if (input.noContactDelivery && orderCod != null && orderCod > 0) {
+    throw new AppError('Cash on delivery orders cannot be left at the door. Collect the cash or report the customer unavailable.', 409, 'NO_CONTACT_COD_NOT_ALLOWED', { codAmount: orderCod });
+  }
+
+  let otpVerified = false;
+  const otp = input.otp?.trim();
+  if (otp) {
+    if (!order.deliveryOtp) {
+      throw new AppError('This order has no delivery code. Confirm with a photo instead.', 400, 'OTP_NOT_AVAILABLE');
+    }
+    order.otpAttempts = (order.otpAttempts || 0) + 1;
+    if (order.otpAttempts > 5) {
+      await order.save();
+      throw new AppError('Too many incorrect delivery codes. Confirm with a photo instead.', 429, 'OTP_ATTEMPTS_EXCEEDED');
+    }
+    if (order.deliveryOtp !== otp) {
+      await order.save();
+      throw new AppError('Incorrect delivery code.', 400, 'INVALID_OTP', { attemptsRemaining: 5 - order.otpAttempts });
+    }
+    otpVerified = true;
+  }
+
+  const expectedCod = orderCod;
   if (expectedCod != null && expectedCod > 0) {
     if (input.codCollected == null) {
       throw new AppError(`Record the ${expectedCod} rupees collected for this COD order.`, 400, 'VALIDATION_ERROR', { codAmount: expectedCod });
@@ -990,7 +1100,7 @@ export async function completeDelivery(
   order.riderStage = 'delivered';
   order.status = 'delivered';
   order.deliveredAt = deliveredAt;
-  order.otpVerified = false;
+  order.otpVerified = otpVerified;
   order.podPhotoId = podPhotoId;
   if (expectedCod != null && expectedCod > 0) {
     order.codCollectedAmount = Math.round(input.codCollected as number);

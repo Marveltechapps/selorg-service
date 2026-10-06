@@ -1,7 +1,22 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
+import { AppError } from '../../utils/AppError';
+import { validate } from '../../middleware/validate.middleware';
+import { assertDarkStoreAccess, darkStoreCandidates } from './staff-scope';
+import {
+  addStoreInventorySchema,
+  inventoryIdParamsSchema,
+  updateStoreInventorySchema,
+  addWarehouseInventorySchema,
+  updateWarehouseInventorySchema,
+  type AddStoreInventoryInput,
+  type UpdateStoreInventoryInput,
+  type AddWarehouseInventoryInput,
+  type UpdateWarehouseInventoryInput,
+} from './store-inventory.validation';
 
 const router = Router();
+const isObjectId = (v: string) => /^[a-f0-9]{24}$/i.test(v);
 
 // ── Warehouse Inventory ───────────────────────────────────────────────────────
 
@@ -13,7 +28,10 @@ router.get('/warehouse-inventory', async (req: Request, res: Response, next: Nex
     const limit = Math.min(200, parseInt(req.query.limit as string, 10) || 50);
     const { warehouseId } = req.query as Record<string, string>;
     const query: Record<string, unknown> = {};
-    if (warehouseId) query.warehouseId = warehouseId;
+    if (warehouseId) {
+      if (!isObjectId(warehouseId)) throw AppError.badRequest('Invalid warehouseId');
+      query.warehouseId = warehouseId;
+    }
     const [items, total] = await Promise.all([
       WarehouseInventory.find(query).sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       WarehouseInventory.countDocuments(query),
@@ -36,45 +54,95 @@ router.get('/warehouse-inventory', async (req: Request, res: Response, next: Nex
   } catch (err) { next(err); }
 });
 
-router.post('/warehouse-inventory', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+async function auditWarehouseStock(req: Request, action: string, entityId: string, details: Record<string, unknown>, severity?: 'warning') {
+  const { recordAuditLog } = await import('../../services/audit.service');
+  await recordAuditLog({
+    module: 'wh-products',
+    action,
+    entityType: 'WarehouseInventory',
+    entityId,
+    userId: req.user?.userId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    severity,
+    details,
+  });
+}
+
+const OPEN_WD_STATUSES = ['pending', 'accepted', 'packed'];
+
+router.post('/warehouse-inventory', validate(addWarehouseInventorySchema), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { WarehouseInventory } = await import('../products/store-inventory.model');
-    const { warehouseId, productId, quantity, isAvailable, lowStockThreshold } = req.body as Record<string, unknown>;
-    if (!warehouseId || !productId) {
-      res.status(400).json({ success: false, message: 'warehouseId and productId are required' }); return;
+    const { Product } = await import('../products/products.model');
+    const { WarehouseLocation } = await import('../warehouse/warehouse.models');
+    const input = req.body as AddWarehouseInventoryInput;
+    const [warehouse, product] = await Promise.all([
+      WarehouseLocation.findById(input.warehouseId).select('code type').lean(),
+      Product.findById(input.productId).select('sku name').lean<{ sku?: string; name?: string }>(),
+    ]);
+    if (!warehouse || warehouse.type !== 'warehouse') throw AppError.notFound('Warehouse');
+    if (!product) throw AppError.notFound('Product');
+    if (await WarehouseInventory.exists({ warehouseId: input.warehouseId, productId: input.productId })) {
+      throw AppError.conflict(`${product.name ?? 'This product'} is already stocked at ${warehouse.code}`);
     }
-    const existing = await WarehouseInventory.findOne({ warehouseId, productId }).lean();
-    if (existing) {
-      res.status(409).json({ success: false, message: 'This product is already added to this warehouse' }); return;
-    }
-    const item = await WarehouseInventory.create({
-      warehouseId, productId,
-      quantity: Number(quantity) || 0,
-      isAvailable: isAvailable !== false,
-      reservedQty: 0,
-      lowStockThreshold: Number(lowStockThreshold) || 5,
+    const item = await WarehouseInventory.create({ ...input, reservedQty: 0 });
+    await auditWarehouseStock(req, 'stock_add', String(item._id), {
+      warehouse: warehouse.code, sku: product.sku, quantity: item.quantity, lowStockThreshold: item.lowStockThreshold,
     });
     res.status(201).json(ResponseFormatter.success(item));
-  } catch (err) { next(err); }
+  } catch (err) {
+    if ((err as { code?: number }).code === 11000) { next(AppError.conflict('This product is already stocked at this warehouse')); return; }
+    next(err);
+  }
 });
 
-router.put('/warehouse-inventory/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const { WarehouseInventory } = await import('../products/store-inventory.model');
-    const body = { ...req.body as Record<string, unknown> };
-    delete body._id; delete body.warehouseId; delete body.productId;
-    if (body.quantity !== undefined) body.quantity = Math.max(0, Number(body.quantity));
-    if (body.lowStockThreshold !== undefined) body.lowStockThreshold = Math.max(0, Number(body.lowStockThreshold));
-    const item = await WarehouseInventory.findByIdAndUpdate(req.params.id, { $set: body }, { new: true }).lean();
-    if (!item) { res.status(404).json({ success: false, message: 'Warehouse inventory record not found' }); return; }
-    res.json(ResponseFormatter.success(item));
-  } catch (err) { next(err); }
-});
+router.put(
+  '/warehouse-inventory/:id',
+  validate(inventoryIdParamsSchema, 'params'),
+  validate(updateWarehouseInventorySchema),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const { WarehouseInventory } = await import('../products/store-inventory.model');
+      const input = req.body as UpdateWarehouseInventoryInput;
+      const existing = await WarehouseInventory.findById(req.params.id).lean();
+      if (!existing) throw AppError.notFound('Warehouse inventory record');
+      const filter: Record<string, unknown> = { _id: existing._id };
+      if (input.quantity !== undefined) filter.reservedQty = { $lte: input.quantity };
+      const item = await WarehouseInventory.findOneAndUpdate(filter, { $set: input }, { new: true, runValidators: true }).lean();
+      if (!item) throw AppError.conflict(`Stock can't go below the ${existing.reservedQty} unit(s) already reserved`);
+      const changes = Object.fromEntries(
+        Object.entries(input)
+          .filter(([k, v]) => (existing as unknown as Record<string, unknown>)[k] !== v)
+          .map(([k, v]) => [k, { from: (existing as unknown as Record<string, unknown>)[k], to: v }]),
+      );
+      if (Object.keys(changes).length) {
+        await auditWarehouseStock(req, 'stock_update', String(existing._id), { productId: String(existing.productId), changes });
+      }
+      res.json(ResponseFormatter.success(item));
+    } catch (err) { next(err); }
+  },
+);
 
-router.delete('/warehouse-inventory/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+router.delete('/warehouse-inventory/:id', validate(inventoryIdParamsSchema, 'params'), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { WarehouseInventory } = await import('../products/store-inventory.model');
-    await WarehouseInventory.findByIdAndDelete(req.params.id);
+    const { WDTransferRequest } = await import('../warehouse/warehouse.models');
+    const existing = await WarehouseInventory.findById(req.params.id).lean();
+    if (!existing) throw AppError.notFound('Warehouse inventory record');
+    const openRequests = await WDTransferRequest.countDocuments({
+      warehouse_id: existing.warehouseId,
+      status: { $in: OPEN_WD_STATUSES },
+      'items.product_id': existing.productId,
+    });
+    if (openRequests) {
+      throw AppError.conflict(`${openRequests} open goods request${openRequests === 1 ? '' : 's'} still need this product. Dispatch or reject them first.`);
+    }
+    const removed = await WarehouseInventory.deleteOne({ _id: existing._id, reservedQty: { $lte: 0 } });
+    if (removed.deletedCount === 0) throw AppError.conflict('This product has reserved stock and cannot be removed');
+    await auditWarehouseStock(req, 'stock_remove', String(existing._id), {
+      productId: String(existing.productId), quantity: existing.quantity,
+    }, 'warning');
     res.json(ResponseFormatter.success(null, 'Product removed from warehouse'));
   } catch (err) { next(err); }
 });
@@ -95,7 +163,13 @@ router.get('/inventories', async (req: Request, res: Response, next: NextFunctio
     const limit = Math.min(200, parseInt(req.query.limit as string, 10) || 50);
     const { storeId } = req.query as Record<string, string>;
     const query: Record<string, unknown> = {};
-    if (storeId) query.storeId = storeId;
+    const scoped = await darkStoreCandidates(req);
+    if (scoped !== null) query.storeId = { $in: scoped.filter(isObjectId) };
+    if (storeId) {
+      if (!isObjectId(storeId)) throw AppError.badRequest('Invalid storeId');
+      await assertDarkStoreAccess(req, storeId);
+      query.storeId = storeId;
+    }
     const [items, total] = await Promise.all([
       StoreInventory.find(query).sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       StoreInventory.countDocuments(query),
@@ -118,46 +192,59 @@ router.get('/inventories/:id', async (req: Request, res: Response, next: NextFun
   } catch (err) { next(err); }
 });
 
-router.post('/inventories', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+router.post('/inventories', validate(addStoreInventorySchema), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { StoreInventory } = await import('../products/store-inventory.model');
-    const { storeId, productId, quantity, isAvailable, lowStockThreshold } = req.body as Record<string, unknown>;
-    if (!storeId || !productId) {
-      res.status(400).json({ success: false, message: 'storeId and productId are required' }); return;
+    const { Product } = await import('../products/products.model');
+    const { DarkStore } = await import('../store/dark-store.model');
+    const input = req.body as AddStoreInventoryInput;
+    await assertDarkStoreAccess(req, input.storeId);
+    const [store, product] = await Promise.all([
+      DarkStore.exists({ _id: input.storeId }),
+      Product.exists({ _id: input.productId }),
+    ]);
+    if (!store) throw AppError.notFound('Dark store');
+    if (!product) throw AppError.notFound('Product');
+    if (await StoreInventory.exists({ storeId: input.storeId, productId: input.productId })) {
+      throw AppError.conflict('This product is already added to this dark store');
     }
-    const existing = await StoreInventory.findOne({ storeId, productId }).lean();
-    if (existing) {
-      res.status(409).json({ success: false, message: 'This product is already added to this dark store' }); return;
-    }
-    const item = await StoreInventory.create({
-      storeId,
-      productId,
-      quantity: Number(quantity) || 0,
-      isAvailable: isAvailable !== false,
-      reservedQty: 0,
-      lowStockThreshold: Number(lowStockThreshold) || 5,
-    });
+    const item = await StoreInventory.create({ ...input, reservedQty: 0 });
     res.status(201).json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 });
 
-router.put('/inventories/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const { StoreInventory } = await import('../products/store-inventory.model');
-    const body = { ...req.body as Record<string, unknown> };
-    delete body._id; delete body.storeId; delete body.productId;
-    if (body.quantity !== undefined) body.quantity = Math.max(0, Number(body.quantity));
-    if (body.lowStockThreshold !== undefined) body.lowStockThreshold = Math.max(0, Number(body.lowStockThreshold));
-    const item = await StoreInventory.findByIdAndUpdate(req.params.id, { $set: body }, { new: true }).lean();
-    if (!item) { res.status(404).json({ success: false, message: 'Inventory not found' }); return; }
-    res.json(ResponseFormatter.success(item));
-  } catch (err) { next(err); }
-});
+router.put(
+  '/inventories/:id',
+  validate(inventoryIdParamsSchema, 'params'),
+  validate(updateStoreInventorySchema),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const { StoreInventory } = await import('../products/store-inventory.model');
+      const input = req.body as UpdateStoreInventoryInput;
+      const existing = await StoreInventory.findById(req.params.id).lean();
+      if (!existing) throw AppError.notFound('Inventory');
+      await assertDarkStoreAccess(req, String(existing.storeId));
+      const filter: Record<string, unknown> = { _id: existing._id };
+      if (input.quantity !== undefined) filter.reservedQty = { $lte: input.quantity };
+      const item = await StoreInventory.findOneAndUpdate(filter, { $set: input }, { new: true, runValidators: true }).lean();
+      if (!item) {
+        throw AppError.conflict(`Stock can't go below the ${existing.reservedQty} unit(s) reserved by open orders`);
+      }
+      res.json(ResponseFormatter.success(item));
+    } catch (err) { next(err); }
+  },
+);
 
-router.delete('/inventories/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+router.delete('/inventories/:id', validate(inventoryIdParamsSchema, 'params'), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { StoreInventory } = await import('../products/store-inventory.model');
-    await StoreInventory.findByIdAndDelete(req.params.id);
+    const existing = await StoreInventory.findById(req.params.id).select('storeId reservedQty').lean();
+    if (!existing) throw AppError.notFound('Inventory');
+    await assertDarkStoreAccess(req, String(existing.storeId));
+    const removed = await StoreInventory.deleteOne({ _id: existing._id, reservedQty: { $lte: 0 } });
+    if (removed.deletedCount === 0) {
+      throw AppError.conflict('This product has stock reserved by open orders. Fulfil or cancel those orders first.');
+    }
     res.json(ResponseFormatter.success(null, 'Product removed from dark store'));
   } catch (err) { next(err); }
 });

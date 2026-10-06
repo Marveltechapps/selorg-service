@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import PDFDocument from 'pdfkit';
 import type { Range } from './analytics.service';
 import * as analytics from './analytics.service';
+import { AppError } from '../../utils/AppError';
 
 export type ExportFormat = 'xlsx' | 'csv' | 'pdf' | 'json';
 export type ExportReportId =
@@ -89,16 +90,27 @@ function rangeOf(range?: string): Range {
   return '30d';
 }
 
-export async function buildAnalyticsExport(report: ExportReportId, rangeInput?: string): Promise<ExportBundle> {
+/** Reports built from aggregates that are not store-aware yet. */
+const NETWORK_ONLY_REPORTS: ReadonlySet<ExportReportId> = new Set<ExportReportId>(['people', 'supply-chain', 'inventory', 'riders']);
+
+export async function buildAnalyticsExport(
+  report: ExportReportId,
+  rangeInput?: string,
+  scope: analytics.StoreScope = {},
+): Promise<ExportBundle> {
+  const scoped = scope.storeId !== undefined;
+  if (scoped && NETWORK_ONLY_REPORTS.has(report)) {
+    throw AppError.forbidden('This report covers every location and is only available to network-wide roles.', 'SCOPE_VIOLATION');
+  }
   const range = rangeOf(rangeInput);
   const filters = [
     { label: 'Date range', value: report === 'inventory' ? 'Current snapshot' : RANGE_LABEL[range] },
-    { label: 'Location', value: 'All locations' },
+    { label: 'Location', value: scoped ? 'Your assigned stores' : 'All locations' },
   ];
   if (report === 'operations' || report === 'people') {
     filters.push({ label: 'Peak hours window', value: 'Last 7 days' });
   }
-  const sheets = await sheetsFor(report, range);
+  const sheets = await sheetsFor(report, range, scope);
   return {
     id: report,
     title: REPORT_TITLE[report],
@@ -110,12 +122,12 @@ export async function buildAnalyticsExport(report: ExportReportId, rangeInput?: 
   };
 }
 
-async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSheet[]> {
+async function sheetsFor(report: ExportReportId, range: Range, scope: analytics.StoreScope): Promise<ExportSheet[]> {
   if (report === 'overall') {
     const [realtime, financial, revenue] = await Promise.all([
-      analytics.getRealtimeMetrics(range),
-      analytics.getFinancialSummary(range),
-      analytics.getRevenueBreakdown(range),
+      analytics.getRealtimeMetrics(range, scope),
+      analytics.getFinancialSummary(range, scope),
+      analytics.getRevenueBreakdown(range, scope),
     ]);
     return [
       kv('Summary', { ...realtime, ...financial }, {
@@ -138,10 +150,10 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
 
   if (report === 'sales') {
     const [realtime, products, categories, growth] = await Promise.all([
-      analytics.getRealtimeMetrics(range),
-      analytics.getProductPerformance(range),
-      analytics.getCategoryAnalytics(range),
-      analytics.getGrowthTrends(range),
+      analytics.getRealtimeMetrics(range, scope),
+      analytics.getProductPerformance(range, scope),
+      analytics.getCategoryAnalytics(range, scope),
+      analytics.getGrowthTrends(range, scope),
     ]);
     return [
       kv('Summary', realtime, {
@@ -181,9 +193,9 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
 
   if (report === 'operations' || report === 'orders-by-hour') {
     const [ops, hours, regional] = await Promise.all([
-      analytics.getOperationalMetrics(range),
-      analytics.getPeakHours('7d'),
-      analytics.getRegionalPerformance(range),
+      analytics.getOperationalMetrics(range, scope),
+      analytics.getPeakHours('7d', scope),
+      analytics.getRegionalPerformance(range, scope),
     ]);
     const hourSheet = sheet('Peak hours', [
       col('hour', 'Hour'),
@@ -212,9 +224,9 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
 
   if (report === 'customers') {
     const [customers, payments, regional] = await Promise.all([
-      analytics.getCustomerMetrics(range),
-      analytics.getPaymentMethods(range),
-      analytics.getRegionalPerformance(range),
+      analytics.getCustomerMetrics(range, scope),
+      analytics.getPaymentMethods(range, scope),
+      analytics.getRegionalPerformance(range, scope),
     ]);
     return [
       kv('Summary', customers, {
@@ -241,8 +253,8 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
     const [pickers, riders, ops, hours] = await Promise.all([
       analytics.getPickerAnalytics(range),
       analytics.getRiderPerformance(range),
-      analytics.getOperationalMetrics(range),
-      analytics.getPeakHours('7d'),
+      analytics.getOperationalMetrics(range, scope),
+      analytics.getPeakHours('7d', scope),
     ]);
     const staffColumns = [
       col('name', 'Employee'),
@@ -315,7 +327,7 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
   }
 
   if (report === 'payments') {
-    const payments = await analytics.getPaymentMethods(range);
+    const payments = await analytics.getPaymentMethods(range, scope);
     return [sheet('Payment methods', [
       col('method', 'Method'),
       col('transactions', 'Transactions', 'number'),
@@ -325,7 +337,7 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
   }
 
   if (report === 'financial-summary') {
-    const financial = await analytics.getFinancialSummary(range);
+    const financial = await analytics.getFinancialSummary(range, scope);
     return [kv('Collected revenue', financial, {
       totalRevenue: 'currency',
       totalDiscount: 'currency',
@@ -334,7 +346,7 @@ async function sheetsFor(report: ExportReportId, range: Range): Promise<ExportSh
     })];
   }
 
-  const series = await analytics.getTimeSeriesData(range);
+  const series = await analytics.getTimeSeriesData(range, scope);
   return [sheet('Orders by day', [
     col('timestamp', 'Timestamp', 'date'),
     col('orders', 'Orders', 'number'),

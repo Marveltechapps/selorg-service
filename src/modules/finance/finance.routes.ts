@@ -20,6 +20,7 @@ router.post('/dashboard/export', ctrl.exportFinanceReport);
 router.get('/customer-payments', ctrl.getCustomerPayments);
 router.get('/customer-payments/:id', ctrl.getCustomerPaymentDetails);
 router.post('/customer-payments/:id/retry', ctrl.retryCustomerPayment);
+router.post('/customer-payments/:id/reconcile-cod', ctrl.reconcileCodPayment);
 
 // ─── Vendor Payments ──────────────────────────────────────────────────────────
 router.get('/vendor-payments/summary', ctrl.getVendorPaymentsSummary);

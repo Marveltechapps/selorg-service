@@ -649,6 +649,45 @@ export const HHDPickIssue =
   (mongoose.models.HHDPickIssue as mongoose.Model<IHHDPickIssue>) ||
   mongoose.model<IHHDPickIssue>('HHDPickIssue', HHDPickIssueSchema);
 
+// ─── HHD Notification ─────────────────────────────────────────────────────────
+
+export const HHD_NOTIFICATION_TYPES = ['order_assigned', 'order_reassigned', 'task_assigned'] as const;
+export type HHDNotificationType = (typeof HHD_NOTIFICATION_TYPES)[number];
+
+export interface IHHDNotification extends Document {
+  userId: mongoose.Types.ObjectId;
+  type: HHDNotificationType;
+  title: string;
+  body: string;
+  orderId?: string;
+  taskId?: mongoose.Types.ObjectId;
+  readAt?: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const HHDNotificationSchema = new Schema<IHHDNotification>(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'HHDUser', required: true },
+    type: { type: String, enum: HHD_NOTIFICATION_TYPES, required: true },
+    title: { type: String, required: true, maxlength: 120 },
+    body: { type: String, required: true, maxlength: 500 },
+    orderId: { type: String },
+    taskId: { type: Schema.Types.ObjectId, ref: 'HHDTask' },
+    readAt: { type: Date, default: null },
+  },
+  { timestamps: true, collection: 'hhd_notifications' },
+);
+
+HHDNotificationSchema.index({ userId: 1, createdAt: -1 });
+HHDNotificationSchema.index({ userId: 1, readAt: 1 });
+// Inbox only needs recent history.
+HHDNotificationSchema.index({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 });
+
+export const HHDNotification =
+  (mongoose.models.HHDNotification as mongoose.Model<IHHDNotification>) ||
+  mongoose.model<IHHDNotification>('HHDNotification', HHDNotificationSchema);
+
 // ─── HHD Completed Order ──────────────────────────────────────────────────────
 
 export interface IHHDCompletedOrder extends Document {

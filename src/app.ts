@@ -72,6 +72,10 @@ import productionRoutes from './modules/production/production.routes';
 import adminProductsRoutes from './modules/products/products.admin.routes';
 import mastersheetRoutes from './modules/mastersheet/mastersheet.routes';
 import stagingRacksRouter from './modules/store/staging-racks.routes';
+import storeAuditRouter from './modules/store-audit/store-audit.routes';
+import goodsReceiptRouter from './modules/receiving/goods-receipt.routes';
+import warehouseAuditRouter from './modules/warehouse-audit/warehouse-audit.routes';
+import stockTransferRouter from './modules/stock-transfer/stock-transfer.routes';
 import hhdAdminRouter from './modules/hhd/hhd.admin.routes';
 import { registerEventListeners } from './events/registerListeners';
 
@@ -248,6 +252,10 @@ export function createApp() {
   app.use('/api/v1/customer/admin/merch', customerMerchAdminRoutes);
   app.use('/api/v1/admin/darkstores', adminDarkstoreRouter);
   app.use('/api/v1/admin/staging-racks', stagingRacksRouter);
+  app.use('/api/v1/admin/store-audits', storeAuditRouter);
+  app.use('/api/v1/admin/goods-receipts', goodsReceiptRouter);
+  app.use('/api/v1/admin/warehouse-audits', warehouseAuditRouter);
+  app.use('/api/v1/admin/stock-transfers', stockTransferRouter);
   app.use('/api/v1/admin/hhd', hhdAdminRouter);
   app.use('/api/v1/customer/admin/cancellation-policies', cancellationPolicyAdminRouter);
   app.use('/api/v1/customer/search', searchRoutes);

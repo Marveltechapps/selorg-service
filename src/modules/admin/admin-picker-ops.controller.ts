@@ -1,4 +1,4 @@
-import { Request, Response, NextFunction } from 'express';
+﻿import { Request, Response, NextFunction } from 'express';
 import * as pickerService from '../picker/picker.service';
 import mongoose from 'mongoose';
 import {
@@ -19,6 +19,9 @@ import { PickerOnboardingApplication } from '../picker/picker.rider.models';
 import { isRiderOnboarding } from './rider-master-data.controller';
 import { getAdminPickerActivity } from '../picker/picker.app.service';
 import { allowanceSecondsOf } from '../picker/picker.break.service';
+import { AppError } from '../../utils/AppError';
+import { assertChecksPassed, DECISION_COPY, logApproval, notifyWorker, openApprovalChecks, parseOrThrow } from './worker-approval.service';
+import { approveWorkerSchema, rejectWorkerSchema, requestWorkerInfoSchema, workerIdParamsSchema } from './worker-approval.validation';
 
 function logAdminAction(pickerId: string, action: string, details: Record<string, unknown>, req: Request) {
   const adminId = (req as any).admin?._id || (req as any).user?._id;
@@ -412,12 +415,15 @@ export async function updatePickerStatus(req: Request, res: Response, next: Next
       return;
     }
     const status = rawStatus.toUpperCase().replace(/\s+/g, '_');
-    const existing = await PickerUser.findById(req.params.id).select('currentLocationId').lean() as { currentLocationId?: string } | null;
+    const existing = await PickerUser.findById(req.params.id).select('currentLocationId status').lean() as { currentLocationId?: string; status?: string } | null;
     if (!existing) {
       res.status(404).json({ success: false, message: 'Picker not found' });
       return;
     }
     await assertDarkStoreAccess(req, existing.currentLocationId);
+    if (['PENDING', 'UNDER_REVIEW', 'DOCS_REQUIRED'].includes(String(existing.status)) && DECIDED_PICKER_STATUSES.includes(status)) {
+      throw AppError.badRequest('Use Approve or Reject on Picker Approvals to decide an application');
+    }
     const { note } = req.body;
     const update: Record<string, unknown> = { status };
     if (status === 'SUSPENDED' && note) update.rejectedReason = note;
@@ -433,22 +439,45 @@ export async function updatePickerStatus(req: Request, res: Response, next: Next
   }
 }
 
+const DECIDED_PICKER_STATUSES = ['ACTIVE', 'REJECTED'];
+
+/** Loads an undecided picker application the caller may act on. */
+async function loadOpenPicker(req: Request) {
+  const { id } = parseOrThrow(workerIdParamsSchema, req.params);
+  const picker = await PickerUser.findById(id).select('status currentLocationId faceVerificationStatus workforceRole').lean() as any;
+  if (!picker || picker.workforceRole === 'rider') throw AppError.notFound('Picker application', id);
+  await assertDarkStoreAccess(req, picker.currentLocationId);
+  if (DECIDED_PICKER_STATUSES.includes(picker.status)) {
+    throw AppError.conflict(`This application is already ${picker.status === 'ACTIVE' ? 'approved' : 'rejected'}`);
+  }
+  return { id, picker };
+}
+
+async function claimPicker(id: string, set: Record<string, unknown>, unset?: Record<string, 1>) {
+  const updated = await PickerUser.findOneAndUpdate(
+    { _id: id, status: { $nin: DECIDED_PICKER_STATUSES } },
+    { $set: set, ...(unset ? { $unset: unset } : {}) },
+    { new: true },
+  ).lean();
+  if (!updated) throw AppError.conflict('This application was already decided. Refresh to see its status.');
+  return updated;
+}
+
 export async function approvePickerApplication(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { note } = req.body;
-    const adminId = (req as any).admin?._id || (req as any).user?._id;
-    const update: Record<string, unknown> = {
-      status: 'ACTIVE',
-      approvedAt: new Date(),
-      ...(adminId ? { approvedBy: adminId } : {}),
-    };
-    const picker = await PickerUser.findByIdAndUpdate(req.params.id, { $set: update }, { new: true }).lean();
-    if (!picker) {
-      res.status(404).json({ success: false, message: 'Picker not found' });
-      return;
-    }
-    logAdminAction(req.params.id, 'APPROVED', { note: note || null }, req);
-    res.status(200).json({ success: true, data: toApprovalShape(picker), message: 'Picker approved' });
+    const { note } = parseOrThrow(approveWorkerSchema, req.body ?? {});
+    const { id, picker } = await loadOpenPicker(req);
+    assertChecksPassed(await openApprovalChecks({ userId: id, faceStatus: picker.faceVerificationStatus }));
+    const adminId = req.user?.userId;
+    const updated = await claimPicker(
+      id,
+      { status: 'ACTIVE', approvedAt: new Date(), ...(adminId && mongoose.isValidObjectId(adminId) ? { approvedBy: adminId } : {}) },
+      { infoRequest: 1 },
+    );
+    await PickerOnboardingApplication.updateMany({ pickerId: id, status: { $nin: ['approved', 'rejected'] } }, { $set: { status: 'approved', approvedAt: new Date() } });
+    notifyWorker(id, { ...DECISION_COPY.approved, data: { applicationId: id } });
+    await logApproval(req, 'picker', 'picker_approve', id, id, { from: picker.status, to: 'ACTIVE', note: note ?? null });
+    res.status(200).json({ success: true, data: toApprovalShape(updated), message: 'Picker approved' });
   } catch (error) {
     next(error);
   }
@@ -456,19 +485,13 @@ export async function approvePickerApplication(req: Request, res: Response, next
 
 export async function rejectPickerApplication(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { note, reason } = req.body;
-    const rejectedReason = reason || note || 'Application rejected';
-    const picker = await PickerUser.findByIdAndUpdate(
-      req.params.id,
-      { $set: { status: 'REJECTED', rejectedReason, rejectedAt: new Date() } },
-      { new: true },
-    ).lean();
-    if (!picker) {
-      res.status(404).json({ success: false, message: 'Picker not found' });
-      return;
-    }
-    logAdminAction(req.params.id, 'REJECTED', { reason: rejectedReason }, req);
-    res.status(200).json({ success: true, data: toApprovalShape(picker), message: 'Picker rejected' });
+    const { reason } = parseOrThrow(rejectWorkerSchema, req.body ?? {});
+    const { id, picker } = await loadOpenPicker(req);
+    const updated = await claimPicker(id, { status: 'REJECTED', rejectedReason: reason, rejectedAt: new Date() });
+    await PickerOnboardingApplication.updateMany({ pickerId: id, status: { $nin: ['approved', 'rejected'] } }, { $set: { status: 'rejected', rejectedAt: new Date(), rejectedReason: reason } });
+    notifyWorker(id, { ...DECISION_COPY.rejected(reason), data: { applicationId: id } });
+    await logApproval(req, 'picker', 'picker_reject', id, id, { from: picker.status, to: 'REJECTED', reason }, 'warning');
+    res.status(200).json({ success: true, data: toApprovalShape(updated), message: 'Picker rejected' });
   } catch (error) {
     next(error);
   }
@@ -476,25 +499,20 @@ export async function rejectPickerApplication(req: Request, res: Response, next:
 
 export async function requestPickerInformation(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { items, message, note } = req.body as { items?: string[]; message?: string; note?: string };
-    const infoMessage = message || note || '';
-    const infoItems: string[] = Array.isArray(items) && items.length > 0 ? items : [];
-    const picker = await PickerUser.findByIdAndUpdate(
-      req.params.id,
-      {
-        $set: {
-          status: 'DOCS_REQUIRED',
-          infoRequest: { items: infoItems, message: infoMessage, requestedAt: new Date() },
-        },
-      },
-      { new: true },
-    ).lean();
-    if (!picker) {
-      res.status(404).json({ success: false, message: 'Picker not found' });
-      return;
-    }
-    logAdminAction(req.params.id, 'DOCS_REQUIRED', { items: infoItems, message: infoMessage }, req);
-    res.status(200).json({ success: true, data: toApprovalShape(picker), message: 'Information requested' });
+    const { items, message } = parseOrThrow(requestWorkerInfoSchema, req.body ?? {});
+    const { id, picker } = await loadOpenPicker(req);
+    const updated = await claimPicker(id, {
+      status: 'DOCS_REQUIRED',
+      infoRequest: { items, message: message ?? '', requestedAt: new Date() },
+    });
+    notifyWorker(id, {
+      type: 'docs_required',
+      title: 'Documents Required',
+      body: message ? `Please re-upload: ${items.join(', ')}. ${message}` : `Please re-upload: ${items.join(', ')} to continue your application.`,
+      data: { applicationId: id, items },
+    });
+    await logApproval(req, 'picker', 'picker_docs_required', id, id, { from: picker.status, to: 'DOCS_REQUIRED', items, message: message ?? null });
+    res.status(200).json({ success: true, data: toApprovalShape(updated), message: 'Information requested' });
   } catch (error) {
     next(error);
   }
@@ -867,243 +885,3 @@ export async function exportAttendance(_req: Request, res: Response, next: NextF
   }
 }
 
-// ─── Roster (Picker Shift Assignment View) ────────────────────────────────────
-
-export async function listPickerRoster(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    // Optional date filter — defaults to today (YYYY-MM-DD)
-    const dateParam = String(req.query.date || '');
-    const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
-    const targetDate = dateParam || localToday();
-
-    // 1. All active pickers who have selected at least one shift on the target date
-    const pickers = await PickerUser.find({
-      status: { $in: ['ACTIVE', 'active'] },
-      'selectedShifts.date': targetDate,
-    }).select('_id name phone phoneIsPlaceholder selectedShifts currentLocationId isOnline').lean() as any[];
-
-    // 2. Get shift templates for target headcount
-    const ShiftTemplate = mongoose.connection.collection('admin_shift_templates');
-    const templates = await ShiftTemplate.find({ appliesTo: 'Picker' }).toArray();
-    const templateByName: Record<string, any> = {};
-    for (const t of templates) templateByName[t.name] = t;
-
-    // 3. Attendance for the target date (confirmed = punched in that day)
-    const dayStart = new Date(targetDate + 'T00:00:00.000Z');
-    const dayEnd = new Date(targetDate + 'T23:59:59.999Z');
-    const todayAttendance = await PickerAttendance.find({
-      punchIn: { $gte: dayStart, $lte: dayEnd },
-    }).select('userId status').lean() as any[];
-    const confirmedUserIds = new Set(todayAttendance.map((a: any) => String(a.userId)));
-    const noShowUserIds = new Set(
-      todayAttendance.filter((a: any) => a.status === 'absent').map((a: any) => String(a.userId))
-    );
-
-    // 4. Group pickers by their selected shift for the target date
-    const shiftGroups: Record<string, { shift: any; pickers: any[] }> = {};
-    for (const picker of pickers) {
-      const shifts: any[] = (picker.selectedShifts || []).filter((s: any) => s.date === targetDate);
-      for (const s of shifts) {
-        const key = s.name || s.id || 'Unknown';
-        if (!shiftGroups[key]) shiftGroups[key] = { shift: s, pickers: [] };
-        shiftGroups[key].pickers.push(picker);
-      }
-    }
-
-    // 5. Build roster entries
-    const parseHeadcount = (val: string): number => {
-      const m = String(val || '').match(/\d+/);
-      return m ? parseInt(m[0], 10) : 0;
-    };
-
-    const parseStartTime = (time: string): string => {
-      // time format examples: "06:00 – 14:00", "14:00", "14:00-22:00"
-      const m = String(time || '').match(/(\d{2}:\d{2})/);
-      return m ? m[1] : time || '—';
-    };
-
-    const data: any[] = [];
-
-    for (const [shiftName, group] of Object.entries(shiftGroups)) {
-      const template = templateByName[shiftName];
-      const assignedPickers = group.pickers;
-      const assigned = assignedPickers.length;
-      const target = template ? parseHeadcount(template.headcountTarget) : assigned;
-      const confirmed = assignedPickers.filter((p: any) => confirmedUserIds.has(String(p._id))).length;
-      const noShows = assignedPickers.filter((p: any) => noShowUserIds.has(String(p._id))).length;
-      const gap = Math.max(0, target - assigned);
-
-      const starts = template?.hours ? parseStartTime(template.hours) : group.shift.time || '—';
-      const location = template?.scope || 'All dark stores';
-      const templateStatus = template?.statusLabel || 'Active';
-
-      // Determine shift status
-      const statusLabel = gap > 2 ? 'Understaffed'
-        : gap > 0 ? 'Short staffed'
-        : confirmed === assigned && assigned > 0 ? 'Fully staffed'
-        : 'Awaiting confirm';
-      const statusTone = gap > 2 ? 'red' : gap > 0 ? 'amber' : confirmed >= assigned && assigned > 0 ? 'green' : 'amber';
-
-      // Picker summary — include id + name so frontend can show Remove button
-      const pickers = assignedPickers.map((p: any) => {
-        const uid = String(p._id);
-        const raw = (p.name || '').trim();
-        const isGeneric = !raw || raw.toLowerCase() === 'unknown' || raw.toLowerCase() === 'automation picker';
-        const phone = !p.phoneIsPlaceholder && p.phone ? String(p.phone) : null;
-        const displayName = isGeneric ? (phone ?? `Picker ···${uid.slice(-4).toUpperCase()}`) : raw;
-        return { id: uid, name: displayName };
-      });
-
-      data.push({
-        id: `roster-${shiftName.replace(/\s+/g, '-').toLowerCase()}`,
-        shift: shiftName,
-        location,
-        assigned: String(assigned),
-        target: String(target),
-        confirmed: String(confirmed),
-        noShows: String(noShows),
-        gap: String(gap),
-        starts,
-        days: template?.days || 'Mon–Sun',
-        hours: template?.hours || '',
-        status: { label: statusLabel, tone: statusTone },
-        templateStatus,
-        pickers,
-        pickerNames: pickers.map((p: any) => p.name), // keep for backward compat
-        tab: 'Today',
-      });
-    }
-
-    // Sort: understaffed first, then by shift start time
-    data.sort((a, b) => {
-      if (a.status.tone === 'red' && b.status.tone !== 'red') return -1;
-      if (b.status.tone === 'red' && a.status.tone !== 'red') return 1;
-      return a.starts.localeCompare(b.starts);
-    });
-
-    // KPI summary
-    const totalAssigned = data.reduce((s, e) => s + parseInt(e.assigned, 10), 0);
-    const totalConfirmed = data.reduce((s, e) => s + parseInt(e.confirmed, 10), 0);
-    const totalTarget = data.reduce((s, e) => s + parseInt(e.target, 10), 0);
-    const totalGap = data.reduce((s, e) => s + parseInt(e.gap, 10), 0);
-    const totalNoShows = data.reduce((s, e) => s + parseInt(e.noShows, 10), 0);
-    const fillRate = totalTarget > 0 ? Math.round((totalAssigned / totalTarget) * 100) : 0;
-
-    res.status(200).json({
-      success: true,
-      data: {
-        entries: data,
-        kpis: {
-          rosteredToday: totalAssigned,
-          confirmed: totalConfirmed,
-          unfilled: totalGap,
-          noShows: totalNoShows,
-          swapRequests: 0,
-          fillRate,
-        },
-      },
-    });
-  } catch (error) {
-    next(error);
-  }
-}
-
-// ─── Roster: available pickers for a shift ────────────────────────────────────
-
-export async function listAvailablePickersForShift(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const shiftName = String(req.query.shift || '');
-
-    // Fix: include both ACTIVE and active (case variants in DB)
-    const pickers = await PickerUser.find({ status: { $in: ['ACTIVE', 'active'] } })
-      .select('_id name phone phoneIsPlaceholder selectedShifts currentLocationId')
-      .lean() as any[];
-
-    const data: any[] = [];
-
-    for (const p of pickers) {
-      const uid = String(p._id);
-      const raw = (p.name || '').trim();
-      const isGeneric = !raw || raw.toLowerCase() === 'unknown' || raw.toLowerCase() === 'automation picker';
-      const phone = !p.phoneIsPlaceholder && p.phone ? String(p.phone) : null;
-      const displayName = raw && !isGeneric ? raw : (phone ?? `Picker ···${uid.slice(-4).toUpperCase()}`);
-
-      const assignedShifts: string[] = (p.selectedShifts || []).map((s: any) => s.name);
-      const alreadyAssignedToThisShift = shiftName ? assignedShifts.includes(shiftName) : false;
-      // If assigned to a different shift, note the shift name so admin can move them
-      const currentShift = assignedShifts.find((s) => s !== shiftName) ?? null;
-
-      data.push({
-        id: uid,
-        name: displayName,
-        phone: phone || null,
-        location: p.currentLocationId ? String(p.currentLocationId) : '—',
-        alreadyAssigned: alreadyAssignedToThisShift,
-        currentShift,
-      });
-    }
-
-    res.status(200).json({ success: true, data });
-  } catch (error) {
-    next(error);
-  }
-}
-
-// ─── Roster: assign picker to shift ──────────────────────────────────────────
-
-export async function assignPickerToShift(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const { pickerId, shiftName, shiftTime, rosterDate } = req.body as { pickerId: string; shiftName: string; shiftTime?: string; rosterDate?: string };
-    if (!pickerId || !shiftName) {
-      res.status(400).json({ success: false, message: 'pickerId and shiftName are required' });
-      return;
-    }
-
-    const picker = await PickerUser.findById(pickerId).lean() as any;
-    if (!picker) { res.status(404).json({ success: false, message: 'Picker not found' }); return; }
-    if (!['ACTIVE', 'active'].includes(picker.status)) {
-      res.status(400).json({ success: false, message: 'Only ACTIVE pickers can be rostered' });
-      return;
-    }
-
-    // Check if already assigned to this shift on this date
-    const existing = (picker.selectedShifts || []).some(
-      (s: any) => s.name === shiftName && (!rosterDate || s.date === rosterDate)
-    );
-    if (existing) {
-      res.status(409).json({ success: false, message: 'Picker already assigned to this shift' });
-      return;
-    }
-
-    const shiftEntry = {
-      id: shiftName.toLowerCase().replace(/\s+/g, '-'),
-      name: shiftName,
-      time: shiftTime || '',
-      date: rosterDate || (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; })(),
-    };
-    await PickerUser.findByIdAndUpdate(pickerId, { $push: { selectedShifts: shiftEntry } });
-
-    logAdminAction(pickerId, 'SHIFT_ASSIGNED', { shiftName, rosterDate: shiftEntry.date }, req);
-    res.status(200).json({ success: true, data: { pickerId, shiftName }, message: 'Picker assigned to shift' });
-  } catch (error) {
-    next(error);
-  }
-}
-
-// ─── Roster: remove picker from shift ────────────────────────────────────────
-
-export async function removePickerFromShift(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const { pickerId, shiftName } = req.body as { pickerId: string; shiftName: string };
-    if (!pickerId || !shiftName) {
-      res.status(400).json({ success: false, message: 'pickerId and shiftName are required' });
-      return;
-    }
-
-    await PickerUser.findByIdAndUpdate(pickerId, { $pull: { selectedShifts: { name: shiftName } } });
-    logAdminAction(pickerId, 'SHIFT_REMOVED', { shiftName }, req);
-    res.status(200).json({ success: true, data: { pickerId, shiftName }, message: 'Picker removed from shift' });
-  } catch (error) {
-    next(error);
-  }
-}

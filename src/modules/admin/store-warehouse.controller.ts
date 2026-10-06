@@ -1,6 +1,17 @@
 import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
 import * as storeWarehouseService from './store-warehouse.service';
+import { AppError } from '../../utils/AppError';
+import { assertDarkStoreAccess, darkStoreCandidates } from './staff-scope';
+import type { CreateDarkStoreUserInput, UpdateDarkStoreUserInput } from './darkstore-users.validation';
+import { recordAuditLog } from '../../services/audit.service';
+import {
+  warehouseRuleIssues,
+  type CreateWarehouseLocationInput,
+  type CreateWarehouseUserInput,
+  type UpdateWarehouseLocationInput,
+  type UpdateWarehouseUserInput,
+} from './warehouse-admin.validation';
 
 export async function listStores(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -189,38 +200,89 @@ export async function getWarehouseUser(req: Request, res: Response, next: NextFu
   } catch (err) { next(err); }
 }
 
+async function assertWarehouseStaffUnique(
+  warehouseId: string,
+  email: string | undefined,
+  role: string | undefined,
+  excludeId?: unknown,
+): Promise<void> {
+  const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
+  const notSelf = excludeId ? { _id: { $ne: excludeId } } : {};
+  if (email && (await WarehouseStaffMapping.exists({ warehouseId, email, ...notSelf }))) {
+    throw AppError.conflict('A staff member with this email already exists in this warehouse');
+  }
+  if (role === 'manager' && (await WarehouseStaffMapping.exists({ warehouseId, role: 'manager', ...notSelf }))) {
+    throw AppError.conflict('This warehouse already has a manager. Only one manager is allowed per warehouse.');
+  }
+}
+
+function auditWarehouse(
+  req: Request,
+  module: 'wh-create' | 'wh-users',
+  action: string,
+  entityType: string,
+  entityId: string,
+  details: Record<string, unknown>,
+  severity?: 'warning',
+) {
+  return recordAuditLog({
+    module,
+    action,
+    entityType,
+    entityId,
+    userId: req.user?.userId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    severity,
+    details,
+  });
+}
+
+function changedFields<T extends Record<string, unknown>>(before: T, patch: Partial<T>): Record<string, { from: unknown; to: unknown }> {
+  const changes: Record<string, { from: unknown; to: unknown }> = {};
+  for (const [key, to] of Object.entries(patch)) {
+    if (to !== undefined && before[key] !== to) changes[key] = { from: before[key], to };
+  }
+  return changes;
+}
+
 export async function createWarehouseUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
-    const { warehouseId, userId, name, email, phone, role, shift, status } = req.body as {
-      warehouseId: string; userId?: string; name: string; email: string; phone?: string;
-      role: string; shift: string; status?: boolean;
-    };
-    if (!warehouseId || !name || !email || !role || !shift) {
-      res.status(400).json({ success: false, message: 'warehouseId, name, email, role and shift are required' }); return;
-    }
-    const duplicate = await WarehouseStaffMapping.findOne({ warehouseId, email: email.toLowerCase().trim() }).lean();
-    if (duplicate) {
-      res.status(409).json({ success: false, message: 'A staff member with this email already exists in this warehouse' }); return;
-    }
-    if (role === 'manager') {
-      const managerExists = await WarehouseStaffMapping.findOne({ warehouseId, role: 'manager' }).lean();
-      if (managerExists) {
-        res.status(409).json({ success: false, message: 'This warehouse already has a manager. Only one manager is allowed per warehouse.' }); return;
-      }
-    }
-    const item = await WarehouseStaffMapping.create({ warehouseId, userId: userId ?? undefined, name, email, phone: phone ?? '', role, shift, status: status ?? true });
+    const { WarehouseStaffMapping, WarehouseLocation } = await import('../warehouse/warehouse.models');
+    const input = req.body as CreateWarehouseUserInput;
+    const warehouse = await WarehouseLocation.findById(input.warehouseId).select('code type').lean();
+    if (!warehouse || warehouse.type !== 'warehouse') throw AppError.notFound('Warehouse');
+    await assertWarehouseStaffUnique(input.warehouseId, input.email, input.role);
+    const item = await WarehouseStaffMapping.create({ ...input, userId: input.userId || undefined });
+    await auditWarehouse(req, 'wh-users', 'staff_create', 'WarehouseStaffMapping', String(item._id), {
+      warehouse: warehouse.code, name: item.name, email: item.email, role: item.role, shift: item.shift,
+    });
     res.status(201).json(ResponseFormatter.success(item));
-  } catch (err) { next(err); }
+  } catch (err) {
+    if ((err as { code?: number }).code === 11000) {
+      next(AppError.conflict('A staff member with this email already exists in this warehouse')); return;
+    }
+    next(err);
+  }
 }
 
 export async function updateWarehouseUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
-    const body = { ...req.body as Record<string, unknown> };
-    delete body._id;
-    const item = await WarehouseStaffMapping.findByIdAndUpdate(req.params.id, { $set: body }, { new: true }).lean();
-    if (!item) { res.status(404).json({ success: false, message: 'Warehouse user mapping not found' }); return; }
+    const input = req.body as UpdateWarehouseUserInput;
+    const existing = await WarehouseStaffMapping.findById(req.params.id).lean();
+    if (!existing) throw AppError.notFound('Warehouse staff member');
+    const warehouseId = String(existing.warehouseId);
+    const emailChanged = input.email !== undefined && input.email !== existing.email;
+    const becomesManager = input.role === 'manager' && existing.role !== 'manager';
+    if (emailChanged || becomesManager) {
+      await assertWarehouseStaffUnique(warehouseId, emailChanged ? input.email : undefined, becomesManager ? 'manager' : undefined, existing._id);
+    }
+    const item = await WarehouseStaffMapping.findByIdAndUpdate(existing._id, { $set: input }, { new: true, runValidators: true }).lean();
+    const changes = changedFields(existing as unknown as Record<string, unknown>, input);
+    if (Object.keys(changes).length) {
+      await auditWarehouse(req, 'wh-users', 'staff_update', 'WarehouseStaffMapping', String(existing._id), { name: existing.name, changes });
+    }
     res.json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }
@@ -228,8 +290,12 @@ export async function updateWarehouseUser(req: Request, res: Response, next: Nex
 export async function deleteWarehouseUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
-    await WarehouseStaffMapping.findByIdAndDelete(req.params.id);
-    res.json(ResponseFormatter.success(null, 'Warehouse user mapping removed'));
+    const existing = await WarehouseStaffMapping.findByIdAndDelete(req.params.id).lean();
+    if (!existing) throw AppError.notFound('Warehouse staff member');
+    await auditWarehouse(req, 'wh-users', 'staff_delete', 'WarehouseStaffMapping', String(existing._id), {
+      name: existing.name, email: existing.email, role: existing.role,
+    }, 'warning');
+    res.json(ResponseFormatter.success(null, 'Warehouse staff member removed'));
   } catch (err) { next(err); }
 }
 
@@ -241,7 +307,12 @@ export async function listDarkStoreUsers(req: Request, res: Response, next: Next
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(100, parseInt(req.query.limit as string, 10) || 50);
     const filter: Record<string, unknown> = {};
-    if (req.query.darkStoreId) filter.darkStoreId = req.query.darkStoreId;
+    const scoped = await darkStoreCandidates(req);
+    if (scoped !== null) filter.darkStoreId = { $in: scoped.filter((v) => /^[a-f0-9]{24}$/i.test(v)) };
+    if (typeof req.query.darkStoreId === 'string' && req.query.darkStoreId) {
+      await assertDarkStoreAccess(req, req.query.darkStoreId);
+      filter.darkStoreId = req.query.darkStoreId;
+    }
     const [items, total] = await Promise.all([
       DarkStoreStaff.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       DarkStoreStaff.countDocuments(filter),
@@ -260,25 +331,12 @@ export async function listDarkStoreUsers(req: Request, res: Response, next: Next
 
 export async function createDarkStoreUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { DarkStoreStaff } = await import('../store/dark-store.model');
-    const { darkStoreId, name, email, phone, role, shift, isActive } = req.body as {
-      darkStoreId: string; name: string; email: string; phone?: string;
-      role: string; shift: string; isActive?: boolean;
-    };
-    if (!darkStoreId || !name || !email || !role || !shift) {
-      res.status(400).json({ success: false, message: 'darkStoreId, name, email, role and shift are required' }); return;
-    }
-    const duplicate = await DarkStoreStaff.findOne({ darkStoreId, email: email.toLowerCase().trim() }).lean();
-    if (duplicate) {
-      res.status(409).json({ success: false, message: 'A staff member with this email already exists in this dark store' }); return;
-    }
-    if (role === 'manager') {
-      const managerExists = await DarkStoreStaff.findOne({ darkStoreId, role: 'manager' }).lean();
-      if (managerExists) {
-        res.status(409).json({ success: false, message: 'This dark store already has a manager. Only one manager is allowed per store.' }); return;
-      }
-    }
-    const item = await DarkStoreStaff.create({ darkStoreId, name, email, phone: phone ?? '', role, shift, isActive: isActive ?? true });
+    const { DarkStoreStaff, DarkStore } = await import('../store/dark-store.model');
+    const input = req.body as CreateDarkStoreUserInput;
+    await assertDarkStoreAccess(req, input.darkStoreId);
+    if (!(await DarkStore.exists({ _id: input.darkStoreId }))) throw AppError.notFound('Dark store');
+    await assertDarkStoreStaffUnique(input.darkStoreId, input.email, input.role);
+    const item = await DarkStoreStaff.create(input);
     res.status(201).json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }
@@ -286,11 +344,17 @@ export async function createDarkStoreUser(req: Request, res: Response, next: Nex
 export async function updateDarkStoreUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { DarkStoreStaff } = await import('../store/dark-store.model');
-    const body = { ...req.body as Record<string, unknown> };
-    delete body._id;
-    if (body.email) body.email = String(body.email).toLowerCase().trim();
-    const item = await DarkStoreStaff.findByIdAndUpdate(req.params.id, { $set: body }, { new: true }).lean();
-    if (!item) { res.status(404).json({ success: false, message: 'Dark store staff not found' }); return; }
+    const input = req.body as UpdateDarkStoreUserInput;
+    const existing = await DarkStoreStaff.findById(req.params.id).lean();
+    if (!existing) throw AppError.notFound('Dark store staff');
+    const darkStoreId = String(existing.darkStoreId);
+    await assertDarkStoreAccess(req, darkStoreId);
+    const emailChanged = input.email !== undefined && input.email !== existing.email;
+    const becomesManager = input.role === 'manager' && existing.role !== 'manager';
+    if (emailChanged || becomesManager) {
+      await assertDarkStoreStaffUnique(darkStoreId, emailChanged ? input.email : undefined, becomesManager ? 'manager' : undefined, existing._id);
+    }
+    const item = await DarkStoreStaff.findByIdAndUpdate(existing._id, { $set: input }, { new: true, runValidators: true }).lean();
     res.json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }
@@ -298,9 +362,28 @@ export async function updateDarkStoreUser(req: Request, res: Response, next: Nex
 export async function deleteDarkStoreUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { DarkStoreStaff } = await import('../store/dark-store.model');
-    await DarkStoreStaff.findByIdAndDelete(req.params.id);
+    const existing = await DarkStoreStaff.findById(req.params.id).select('darkStoreId').lean();
+    if (!existing) throw AppError.notFound('Dark store staff');
+    await assertDarkStoreAccess(req, String(existing.darkStoreId));
+    await DarkStoreStaff.deleteOne({ _id: existing._id });
     res.json(ResponseFormatter.success(null, 'Dark store staff removed'));
   } catch (err) { next(err); }
+}
+
+async function assertDarkStoreStaffUnique(
+  darkStoreId: string,
+  email: string | undefined,
+  role: string | undefined,
+  excludeId?: unknown,
+): Promise<void> {
+  const { DarkStoreStaff } = await import('../store/dark-store.model');
+  const notSelf = excludeId ? { _id: { $ne: excludeId } } : {};
+  if (email && (await DarkStoreStaff.exists({ darkStoreId, email, ...notSelf }))) {
+    throw AppError.conflict('A staff member with this email already exists in this dark store');
+  }
+  if (role === 'manager' && (await DarkStoreStaff.exists({ darkStoreId, role: 'manager', ...notSelf }))) {
+    throw AppError.conflict('This dark store already has a manager. Only one manager is allowed per store.');
+  }
 }
 
 // ── Warehouse Locations (schema-driven CRUD) ─────────────────────────────────
@@ -334,45 +417,15 @@ export async function getWarehouseLocation(req: Request, res: Response, next: Ne
 export async function createWarehouseLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { WarehouseLocation } = await import('../warehouse/warehouse.models');
-    const body = req.body as Record<string, unknown>;
-    const required = ['name', 'code', 'address', 'city', 'state', 'pincode', 'latitude', 'longitude'];
-    for (const field of required) {
-      if (body[field] === undefined || body[field] === null || String(body[field]).trim() === '') {
-        res.status(400).json({ success: false, message: `${field} is required` });
-        return;
-      }
-    }
-    const lat = Number(body.latitude);
-    const lng = Number(body.longitude);
-    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
-      res.status(400).json({ success: false, message: 'latitude must be between -90 and 90' }); return;
-    }
-    if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
-      res.status(400).json({ success: false, message: 'longitude must be between -180 and 180' }); return;
-    }
-    const payload = {
-      name: String(body.name).trim(),
-      code: String(body.code).trim().toUpperCase(),
-      type: ['warehouse', 'dark_store'].includes(String(body.type)) ? body.type : 'warehouse',
-      address: String(body.address).trim(),
-      city: String(body.city).trim(),
-      state: String(body.state).trim(),
-      pincode: String(body.pincode).trim(),
-      latitude: lat,
-      longitude: lng,
-      service_radius_km: Math.max(1, Number(body.service_radius_km) || 5),
-      status: body.status !== false && body.status !== 'false',
-      open_time: String(body.open_time ?? '09:00'),
-      close_time: String(body.close_time ?? '21:00'),
-      max_orders_per_day: Math.max(1, Number(body.max_orders_per_day) || 500),
-      max_orders_per_hour: Math.max(1, Number(body.max_orders_per_hour) || 50),
-    };
-    const item = await WarehouseLocation.create(payload);
+    const input = req.body as CreateWarehouseLocationInput;
+    if (await WarehouseLocation.exists({ code: input.code })) throw AppError.conflict(`Warehouse code ${input.code} already exists`);
+    const item = await WarehouseLocation.create(input);
+    await auditWarehouse(req, 'wh-create', 'warehouse_create', 'WarehouseLocation', String(item._id), {
+      code: item.code, name: item.name, city: item.city,
+    });
     res.status(201).json(ResponseFormatter.success(item));
   } catch (err: unknown) {
-    if ((err as { code?: number }).code === 11000) {
-      res.status(409).json({ success: false, message: 'Warehouse code already exists' }); return;
-    }
+    if ((err as { code?: number }).code === 11000) { next(AppError.conflict('Warehouse code already exists')); return; }
     next(err);
   }
 }
@@ -380,27 +433,50 @@ export async function createWarehouseLocation(req: Request, res: Response, next:
 export async function updateWarehouseLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { WarehouseLocation } = await import('../warehouse/warehouse.models');
-    const body = { ...req.body as Record<string, unknown> };
-    delete body._id;
-    if (body.code) body.code = String(body.code).toUpperCase().trim();
-    if (body.latitude !== undefined) body.latitude = Number(body.latitude);
-    if (body.longitude !== undefined) body.longitude = Number(body.longitude);
-    const item = await WarehouseLocation.findByIdAndUpdate(req.params.id, { $set: body }, { new: true, runValidators: true }).lean();
-    if (!item) { res.status(404).json({ success: false, message: 'Warehouse not found' }); return; }
+    const input = req.body as UpdateWarehouseLocationInput;
+    const existing = await WarehouseLocation.findById(req.params.id).lean();
+    if (!existing) throw AppError.notFound('Warehouse');
+    const issue = warehouseRuleIssues({ ...existing, ...input })[0];
+    if (issue) throw AppError.badRequest(issue.message);
+    if (input.code && input.code !== existing.code && (await WarehouseLocation.exists({ code: input.code, _id: { $ne: existing._id } }))) {
+      throw AppError.conflict(`Warehouse code ${input.code} already exists`);
+    }
+    const item = await WarehouseLocation.findByIdAndUpdate(existing._id, { $set: input }, { new: true, runValidators: true }).lean();
+    const changes = changedFields(existing as unknown as Record<string, unknown>, input);
+    if (Object.keys(changes).length) {
+      await auditWarehouse(req, 'wh-create', 'warehouse_update', 'WarehouseLocation', String(existing._id), { code: existing.code, changes });
+    }
     res.json(ResponseFormatter.success(item));
   } catch (err: unknown) {
-    if ((err as { code?: number }).code === 11000) {
-      res.status(409).json({ success: false, message: 'Warehouse code already exists' }); return;
-    }
+    if ((err as { code?: number }).code === 11000) { next(AppError.conflict('Warehouse code already exists')); return; }
     next(err);
   }
 }
 
 export async function deleteWarehouseLocation(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { WarehouseLocation } = await import('../warehouse/warehouse.models');
-    const item = await WarehouseLocation.findByIdAndDelete(req.params.id).lean();
-    if (!item) { res.status(404).json({ success: false, message: 'Warehouse not found' }); return; }
+    const { WarehouseLocation, WarehouseStaffMapping, WDTransferRequest } = await import('../warehouse/warehouse.models');
+    const { WarehouseInventory } = await import('../products/store-inventory.model');
+    const existing = await WarehouseLocation.findById(req.params.id).lean();
+    if (!existing) throw AppError.notFound('Warehouse');
+    const [stocked, staff, openRequests] = await Promise.all([
+      WarehouseInventory.countDocuments({ warehouseId: existing._id, quantity: { $gt: 0 } }),
+      WarehouseStaffMapping.countDocuments({ warehouseId: existing._id }),
+      WDTransferRequest.countDocuments({ warehouse_id: existing._id, status: { $in: ['pending', 'accepted', 'packed', 'dispatched'] } }),
+    ]);
+    const blockers = [
+      stocked && `${stocked} product${stocked === 1 ? '' : 's'} in stock`,
+      staff && `${staff} staff member${staff === 1 ? '' : 's'}`,
+      openRequests && `${openRequests} open goods request${openRequests === 1 ? '' : 's'}`,
+    ].filter(Boolean);
+    if (blockers.length) {
+      throw AppError.conflict(`${existing.name} still has ${blockers.join(', ')}. Clear them or set the warehouse inactive instead.`);
+    }
+    await WarehouseLocation.deleteOne({ _id: existing._id });
+    await WarehouseInventory.deleteMany({ warehouseId: existing._id });
+    await auditWarehouse(req, 'wh-create', 'warehouse_delete', 'WarehouseLocation', String(existing._id), {
+      code: existing.code, name: existing.name,
+    }, 'warning');
     res.json(ResponseFormatter.success(null, 'Warehouse deleted'));
   } catch (err) { next(err); }
 }

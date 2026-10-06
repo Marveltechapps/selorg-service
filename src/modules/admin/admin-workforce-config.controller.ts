@@ -1,7 +1,13 @@
-import { Request, Response, NextFunction } from 'express';
+﻿import { Request, Response, NextFunction } from 'express';
 import { EarningRule, ShiftTemplate } from './admin-workforce.models';
 import { ensurePickerPayRules } from '../picker/picker.pay';
-import { syncTemplateSlotsById, deleteTemplateSlots } from '../picker/picker.shift-template.sync';
+import { syncTemplateSlotsById, deleteTemplateSlots, hubsForScope, templateImpact } from '../picker/picker.shift-template.sync';
+import { hubDateKey } from '../picker/picker.format';
+import { createShiftTemplateSchema, shiftMinutes, templateIdParamsSchema, updateShiftTemplateSchema } from './shift-template.validation';
+import { AppError } from '../../utils/AppError';
+import { recordAuditLog } from '../../services/audit.service';
+import { parseOrThrow } from './worker-approval.service';
+import { createEarningRuleSchema, mergedRuleSchema, ruleIdParamsSchema, updateEarningRuleSchema } from './earning-rule.validation';
 
 const DEFAULT_EARNING_RULES = [
   { name: 'Base delivery', appliesTo: 'Rider', component: 'Base order earning', condition: 'Every completed delivery', amount: '₹32', scope: 'Global', version: 'v4', statusLabel: 'Active', statusTone: 'green' },
@@ -32,19 +38,8 @@ function toRuleShape(r: any) {
     version: r.version,
     status: { label: r.statusLabel, tone: r.statusTone },
     conflictWith: r.conflictWith ?? undefined,
+    builtIn: Boolean(r.seedKey),
   };
-}
-
-const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
-const MAX_TEMPLATE_DATES = 90;
-
-/** Distinct, sorted `YYYY-MM-DD` keys; null when the input is not a list of valid dates. */
-function normalizeDates(value: unknown): string[] | null {
-  if (value == null) return [];
-  if (!Array.isArray(value)) return null;
-  const keys = [...new Set(value.map((v) => String(v).trim()))];
-  if (keys.some((k) => !DATE_KEY.test(k) || Number.isNaN(Date.parse(`${k}T00:00:00Z`)))) return null;
-  return keys.sort();
 }
 
 function toShiftShape(t: any) {
@@ -76,61 +71,130 @@ export async function listEarningRules(_req: Request, res: Response, next: NextF
   } catch (err) { next(err); }
 }
 
+const RULE_FIELDS = ['name', 'appliesTo', 'component', 'condition', 'amount', 'scope'] as const;
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+async function assertUniqueRuleName(appliesTo: string, name: string, excludeId?: string) {
+  const clash = await EarningRule.findOne({
+    appliesTo,
+    name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+    statusLabel: { $ne: 'Expired' },
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+  }).select('_id').lean();
+  if (clash) throw AppError.conflict(`A ${appliesTo.toLowerCase()} rule named "${name}" already exists`);
+}
+
+function auditRule(req: Request, action: string, ruleId: string, details: Record<string, unknown>, severity?: 'warning') {
+  return recordAuditLog({
+    module: 'earn-rules',
+    action,
+    entityType: 'EarningRule',
+    entityId: ruleId,
+    userId: req.user?.userId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    severity,
+    details,
+  });
+}
+
+const nextVersion = (v?: string) => `v${(Number(String(v ?? 'v1').replace(/\D/g, '')) || 1) + 1}`;
+
 export async function createEarningRule(req: Request, res: Response, next: NextFunction) {
   try {
-    const { name, appliesTo, component, condition, amount, scope, version } = req.body;
-    const rule = await EarningRule.create({
-      name, appliesTo, component, condition, amount,
-      scope: scope ?? 'Global',
-      version: version ?? 'v1',
-      statusLabel: 'Active',
-      statusTone: 'green',
-    });
-    res.status(201).json({ success: true, data: toRuleShape(rule) });
+    const input = parseOrThrow(createEarningRuleSchema, req.body ?? {});
+    await assertUniqueRuleName(input.appliesTo, input.name);
+    const rule = await EarningRule.create({ ...input, version: 'v1', statusLabel: 'Active', statusTone: 'green' });
+    await auditRule(req, 'earning_rule_create', String(rule._id), { rule: input });
+    res.status(201).json({ success: true, data: toRuleShape(rule), message: 'Earning rule created' });
   } catch (err) { next(err); }
 }
 
+/** PUT /config/earning-rules/:id — field edits only; status changes use the POST action routes. */
 export async function updateEarningRule(req: Request, res: Response, next: NextFunction) {
   try {
-    const { action, ...fields } = req.body;
-
-    // Map action string → status
-    if (action) {
-      const statusMap: Record<string, { statusLabel: string; statusTone: string }> = {
-        'Submit for approval': { statusLabel: 'Pending approval', statusTone: 'amber' },
-        'Approve rule':        { statusLabel: 'Active',           statusTone: 'green' },
-        'Schedule rule':       { statusLabel: 'Scheduled',        statusTone: 'blue'  },
-        'Resolve conflict':    { statusLabel: 'Active',           statusTone: 'green' },
-        'Expire rule':         { statusLabel: 'Expired',          statusTone: 'grey'  },
-      };
-      const s = statusMap[action as string];
-      if (s) {
-        Object.assign(fields, s);
-        if (action === 'Resolve conflict') fields.conflictWith = null;
-      }
+    const { id } = parseOrThrow(ruleIdParamsSchema, req.params);
+    if (req.body && 'action' in req.body) throw AppError.badRequest('Use POST /config/earning-rules/:id/<action> to change a rule status');
+    const patch = parseOrThrow(updateEarningRuleSchema, req.body ?? {});
+    const existing = await EarningRule.findById(id).lean();
+    if (!existing) throw AppError.notFound('Earning rule', id);
+    if (existing.statusLabel === 'Expired') throw AppError.conflict('Expired rules cannot be edited. Create a new rule instead.');
+    if (existing.seedKey && ((patch.appliesTo && patch.appliesTo !== existing.appliesTo) || (patch.component && patch.component !== existing.component))) {
+      throw AppError.conflict('Payroll depends on this built-in rule. You can change its amount, condition or name, not what it applies to.');
     }
 
-    // Flatten status object if sent from frontend
-    if (fields.status && typeof fields.status === 'object') {
-      fields.statusLabel = fields.status.label;
-      fields.statusTone = fields.status.tone;
-      delete fields.status;
+    const changes: Array<{ field: string; from: unknown; to: unknown }> = [];
+    for (const field of RULE_FIELDS) {
+      const to = patch[field];
+      if (to !== undefined && to !== existing[field]) changes.push({ field, from: existing[field], to });
     }
+    if (changes.length === 0) {
+      res.json({ success: true, data: toRuleShape(existing), message: 'No changes' });
+      return;
+    }
+    const merged = { ...existing, ...patch };
+    parseOrThrow(mergedRuleSchema, merged);
+    if (patch.name || patch.appliesTo) await assertUniqueRuleName(merged.appliesTo, merged.name, id);
 
-    const updated = await EarningRule.findByIdAndUpdate(
-      req.params.id,
-      { $set: fields },
-      { new: true }
+    const version = nextVersion(existing.version);
+    const updated = await EarningRule.findOneAndUpdate(
+      { _id: id, updatedAt: existing.updatedAt },
+      { $set: { ...patch, version } },
+      { new: true },
     ).lean();
-    if (!updated) { res.status(404).json({ success: false, message: 'Rule not found' }); return; }
-    res.json({ success: true, data: toRuleShape(updated) });
+    if (!updated) throw AppError.conflict('This rule was changed by someone else. Refresh and try again.');
+    await auditRule(req, 'earning_rule_update', id, { changes, version: { from: existing.version, to: version } });
+    res.json({ success: true, data: toRuleShape(updated), message: 'Earning rule updated' });
+  } catch (err) { next(err); }
+}
+
+const RULE_STATUS_ALL = ['Active', 'Pending approval', 'Scheduled', 'Draft', 'Expired'];
+
+const RULE_TRANSITIONS: Record<string, { from?: string[]; notFrom?: string[]; to: { statusLabel: string; statusTone: string }; label: string }> = {
+  submit: { notFrom: ['Pending approval', 'Expired'], to: { statusLabel: 'Pending approval', statusTone: 'amber' }, label: 'submitted for approval' },
+  approve: { from: ['Pending approval'], to: { statusLabel: 'Active', statusTone: 'green' }, label: 'approved' },
+  schedule: { from: ['Pending approval'], to: { statusLabel: 'Scheduled', statusTone: 'blue' }, label: 'scheduled' },
+  resolve: { notFrom: ['Expired'], to: { statusLabel: 'Active', statusTone: 'green' }, label: 'conflict resolved' },
+  expire: { notFrom: ['Expired'], to: { statusLabel: 'Expired', statusTone: 'grey' }, label: 'expired' },
+};
+
+/** POST /config/earning-rules/:id/(submit|approve|schedule|resolve|expire) */
+export async function transitionEarningRule(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = parseOrThrow(ruleIdParamsSchema, req.params);
+    const step = RULE_TRANSITIONS[req.params.action];
+    if (!step) throw AppError.notFound('Rule action', req.params.action);
+    const existing = await EarningRule.findById(id).lean();
+    if (!existing) throw AppError.notFound('Earning rule', id);
+    if (req.params.action === 'resolve' && !existing.conflictWith) throw AppError.conflict('This rule has no conflict to resolve');
+    if (existing.seedKey && req.params.action === 'expire') {
+      throw AppError.conflict('Payroll needs this built-in rule. Edit its amount instead of expiring it.');
+    }
+    const allowed = step.from ? step.from : RULE_STATUS_ALL.filter((s) => !step.notFrom?.includes(s));
+    if (!allowed.includes(existing.statusLabel)) {
+      throw AppError.conflict(`A rule that is "${existing.statusLabel}" cannot be ${step.label}`);
+    }
+    const updated = await EarningRule.findOneAndUpdate(
+      { _id: id, statusLabel: existing.statusLabel },
+      { $set: step.to, ...(req.params.action === 'resolve' ? { $unset: { conflictWith: 1 } } : {}) },
+      { new: true },
+    ).lean();
+    if (!updated) throw AppError.conflict('This rule was changed by someone else. Refresh and try again.');
+    await auditRule(req, `earning_rule_${req.params.action}`, id, { from: existing.statusLabel, to: step.to.statusLabel }, req.params.action === 'expire' ? 'warning' : undefined);
+    res.json({ success: true, data: toRuleShape(updated), message: `Rule ${step.label}` });
   } catch (err) { next(err); }
 }
 
 export async function deleteEarningRule(req: Request, res: Response, next: NextFunction) {
   try {
-    await EarningRule.findByIdAndDelete(req.params.id);
-    res.json({ success: true });
+    const { id } = parseOrThrow(ruleIdParamsSchema, req.params);
+    const existing = await EarningRule.findById(id).lean();
+    if (!existing) throw AppError.notFound('Earning rule', id);
+    if (existing.seedKey) throw AppError.conflict('Payroll needs this built-in rule, so it cannot be deleted. Edit its amount instead.');
+    await EarningRule.deleteOne({ _id: id });
+    await EarningRule.updateMany({ conflictWith: existing.name, appliesTo: existing.appliesTo }, { $unset: { conflictWith: 1 } });
+    await auditRule(req, 'earning_rule_delete', id, { rule: { name: existing.name, appliesTo: existing.appliesTo, component: existing.component, amount: existing.amount, status: existing.statusLabel } }, 'warning');
+    res.json({ success: true, message: 'Earning rule deleted' });
   } catch (err) { next(err); }
 }
 
@@ -148,93 +212,168 @@ export async function listShiftTemplates(_req: Request, res: Response, next: Nex
   } catch (err) { next(err); }
 }
 
+const TEMPLATE_FIELDS = ['name', 'hours', 'days', 'dates', 'breakTime', 'headcountTarget', 'scope'] as const;
+
+async function assertUniqueTemplateName(name: string, excludeId?: string) {
+  const clash = await ShiftTemplate.findOne({
+    appliesTo: 'Picker',
+    name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+  }).select('_id').lean();
+  if (clash) throw AppError.conflict(`A shift template named "${name}" already exists`);
+}
+
+async function assertScopeHasHubs(scope: string) {
+  if ((await hubsForScope(scope)).length === 0) {
+    throw AppError.badRequest(`Scope "${scope}" matches no active hub. Use "All dark stores" or hub codes separated by commas.`);
+  }
+}
+
+/** Shared checks on the template as it will be saved. */
+async function checkTemplate(t: { hours: string; breakTime?: string; scope?: string; dates?: string[] }, keepDates: string[] = []) {
+  const shift = shiftMinutes(t.hours);
+  const breakMin = Number(String(t.breakTime ?? '0').match(/\d+/)?.[0] ?? 0);
+  if (breakMin >= shift) throw AppError.badRequest('Break must be shorter than the shift');
+  const today = hubDateKey(new Date());
+  const past = (t.dates ?? []).filter((d) => d < today && !keepDates.includes(d));
+  if (past.length) throw AppError.badRequest(`Dates cannot be in the past: ${past.join(', ')}`);
+  if (t.scope) await assertScopeHasHubs(t.scope);
+}
+
+function auditTemplate(req: Request, action: string, templateId: string, details: Record<string, unknown>, severity?: 'warning') {
+  return recordAuditLog({
+    module: 'shifts',
+    action,
+    entityType: 'ShiftTemplate',
+    entityId: templateId,
+    userId: req.user?.userId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    severity,
+    details,
+  });
+}
+
+async function loadTemplate(req: Request) {
+  const { id } = parseOrThrow(templateIdParamsSchema, req.params);
+  const template = await ShiftTemplate.findOne({ _id: id, appliesTo: 'Picker' }).lean();
+  if (!template) throw AppError.notFound('Shift template', id);
+  return { id, template };
+}
+
 export async function createShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
-    const { name, hours, days, breakTime, headcountTarget, scope } = req.body;
-    if (req.body.appliesTo === 'Rider') {
-      res.status(400).json({ success: false, message: 'Riders do not use shift templates. They work while the store is open.' });
-      return;
-    }
-    const dates = normalizeDates(req.body.dates);
-    if (!dates || dates.length > MAX_TEMPLATE_DATES) {
-      res.status(400).json({ success: false, message: `Dates must be up to ${MAX_TEMPLATE_DATES} days in YYYY-MM-DD format.` });
-      return;
-    }
-    const template = await ShiftTemplate.create({
-      name, appliesTo: 'Picker', hours, dates,
-      days: dates.length > 0 ? 'Selected dates' : days,
-      breakTime: breakTime ?? '30 min',
-      headcountTarget,
-      scope: scope ?? 'All dark stores',
-      statusLabel: req.body.statusLabel === 'Active' ? 'Active' : 'Draft',
-      statusTone: req.body.statusLabel === 'Active' ? 'green' : 'grey',
-    });
+    const input = parseOrThrow(createShiftTemplateSchema, req.body ?? {});
+    const dates = input.dates ?? [];
+    const doc = {
+      name: input.name,
+      appliesTo: 'Picker' as const,
+      hours: input.hours,
+      dates,
+      days: dates.length > 0 ? 'Selected dates' : input.days!,
+      breakTime: input.breakTime ?? '30 min',
+      headcountTarget: input.headcountTarget,
+      scope: input.scope ?? 'All dark stores',
+      statusLabel: input.statusLabel === 'Active' ? 'Active' : 'Draft',
+      statusTone: input.statusLabel === 'Active' ? 'green' : 'grey',
+    };
+    await checkTemplate(doc);
+    await assertUniqueTemplateName(doc.name);
+    const template = await ShiftTemplate.create(doc);
     if (template.statusLabel === 'Active') await syncTemplateSlotsById(String(template._id));
-    res.status(201).json({ success: true, data: toShiftShape(template) });
+    await auditTemplate(req, 'shift_template_create', String(template._id), { template: doc });
+    res.status(201).json({ success: true, data: toShiftShape(template), message: 'Shift template created' });
   } catch (err) { next(err); }
 }
 
 export async function updateShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
-    const fields: Record<string, unknown> = { ...req.body };
-    if (fields.status && typeof fields.status === 'object') {
-      const s = fields.status as { label: string; tone: string };
-      fields.statusLabel = s.label;
-      fields.statusTone = s.tone;
-      delete fields.status;
-    }
-    if ('dates' in fields) {
-      const dates = normalizeDates(fields.dates);
-      if (!dates || dates.length > MAX_TEMPLATE_DATES) {
-        res.status(400).json({ success: false, message: `Dates must be up to ${MAX_TEMPLATE_DATES} days in YYYY-MM-DD format.` });
-        return;
+    const { id, template: existing } = await loadTemplate(req);
+    const patch: Record<string, unknown> = { ...parseOrThrow(updateShiftTemplateSchema, req.body ?? {}) };
+    if (Array.isArray(patch.dates)) {
+      if ((patch.dates as string[]).length > 0) patch.days = 'Selected dates';
+      else if (!patch.days || patch.days === 'Selected dates') {
+        if (existing.days === 'Selected dates') throw AppError.badRequest('Pick at least one date, or a weekly pattern like Mon–Sun');
       }
-      fields.dates = dates;
-      if (dates.length > 0) fields.days = 'Selected dates';
+    } else if (patch.days && patch.days !== 'Selected dates') {
+      patch.dates = [];
     }
-    const updated = await ShiftTemplate.findByIdAndUpdate(
-      req.params.id,
-      { $set: fields },
-      { new: true }
-    ).lean();
-    if (!updated) { res.status(404).json({ success: false, message: 'Template not found' }); return; }
-    await syncTemplateSlotsById(String(updated._id));
-    res.json({ success: true, data: toShiftShape(updated) });
+    const merged = { ...existing, ...patch } as typeof existing;
+    if (merged.days === 'Selected dates' && (merged.dates?.length ?? 0) === 0) throw AppError.badRequest('Pick at least one date for this shift');
+    await checkTemplate({ hours: merged.hours, breakTime: merged.breakTime, scope: patch.scope as string | undefined, dates: patch.dates as string[] | undefined }, existing.dates ?? []);
+    if (patch.name) await assertUniqueTemplateName(String(patch.name), id);
+
+    const changes: Array<{ field: string; from: unknown; to: unknown }> = [];
+    for (const field of TEMPLATE_FIELDS) {
+      if (!(field in patch)) continue;
+      const from = existing[field];
+      const to = patch[field];
+      if (JSON.stringify(from ?? null) !== JSON.stringify(to ?? null)) changes.push({ field, from, to });
+    }
+    if (changes.length === 0) {
+      res.json({ success: true, data: toShiftShape(existing), message: 'No changes' });
+      return;
+    }
+    const $set = Object.fromEntries(changes.map((c) => [c.field, c.to]));
+    const updated = await ShiftTemplate.findOneAndUpdate({ _id: id, updatedAt: existing.updatedAt }, { $set }, { new: true }).lean();
+    if (!updated) throw AppError.conflict('This template was changed by someone else. Refresh and try again.');
+    await syncTemplateSlotsById(id);
+    await auditTemplate(req, 'shift_template_update', id, { changes });
+    res.json({ success: true, data: toShiftShape(updated), message: 'Shift template updated' });
   } catch (err) { next(err); }
 }
 
 export async function activateShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
-    const updated = await ShiftTemplate.findByIdAndUpdate(
-      req.params.id,
+    const { id, template } = await loadTemplate(req);
+    if (template.statusLabel === 'Active') throw AppError.conflict('This template is already active');
+    await checkTemplate({ hours: parseOrThrow(updateShiftTemplateSchema, { hours: template.hours }).hours!, breakTime: template.breakTime, scope: template.scope });
+    const updated = await ShiftTemplate.findOneAndUpdate(
+      { _id: id, statusLabel: template.statusLabel },
       { $set: { statusLabel: 'Active', statusTone: 'green' } },
-      { new: true }
+      { new: true },
     ).lean();
-    if (!updated) { res.status(404).json({ success: false, message: 'Template not found' }); return; }
-    await syncTemplateSlotsById(String(updated._id));
-    res.json({ success: true, data: toShiftShape(updated) });
+    if (!updated) throw AppError.conflict('This template was changed by someone else. Refresh and try again.');
+    await syncTemplateSlotsById(id);
+    await auditTemplate(req, 'shift_template_activate', id, { from: template.statusLabel, to: 'Active' });
+    res.json({ success: true, data: toShiftShape(updated), message: 'Shift template activated' });
   } catch (err) { next(err); }
 }
 
 export async function duplicateShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
-    const source = await ShiftTemplate.findById(req.params.id).lean();
-    if (!source) { res.status(404).json({ success: false, message: 'Template not found' }); return; }
+    const { id, template: source } = await loadTemplate(req);
     const { _id, createdAt, updatedAt, ...rest } = source as any;
-    const copy = await ShiftTemplate.create({
-      ...rest,
-      name: `${source.name} (copy)`,
-      statusLabel: 'Draft',
-      statusTone: 'grey',
-    });
-    res.status(201).json({ success: true, data: toShiftShape(copy) });
+    let name = `${source.name} (copy)`.slice(0, 60);
+    for (let n = 2; await ShiftTemplate.exists({ appliesTo: 'Picker', name }); n += 1) name = `${source.name} (copy ${n})`.slice(0, 60);
+    const copy = await ShiftTemplate.create({ ...rest, name, statusLabel: 'Draft', statusTone: 'grey' });
+    await auditTemplate(req, 'shift_template_duplicate', String(copy._id), { sourceId: id, name });
+    res.status(201).json({ success: true, data: toShiftShape(copy), message: `Duplicated as "${name}"` });
+  } catch (err) { next(err); }
+}
+
+/** GET /config/shift-templates/:id/impact — what a delete would cancel, shown in the confirm dialog. */
+export async function shiftTemplateImpact(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = await loadTemplate(req);
+    res.json({ success: true, data: await templateImpact(id) });
   } catch (err) { next(err); }
 }
 
 export async function deleteShiftTemplate(req: Request, res: Response, next: NextFunction) {
   try {
-    await ShiftTemplate.findByIdAndDelete(req.params.id);
-    await deleteTemplateSlots(req.params.id);
-    res.json({ success: true });
+    const { id, template } = await loadTemplate(req);
+    const impact = await templateImpact(id);
+    const removed = await ShiftTemplate.deleteOne({ _id: id });
+    if (removed.deletedCount === 0) throw AppError.notFound('Shift template', id);
+    const withdrawn = await deleteTemplateSlots(id);
+    await auditTemplate(req, 'shift_template_delete', id, {
+      template: { name: template.name, hours: template.hours, days: template.days, scope: template.scope, status: template.statusLabel },
+      slotsWithdrawn: withdrawn,
+      bookingsCancelled: impact.bookedPickers,
+      inProgressLeftRunning: impact.inProgress,
+    }, 'warning');
+    res.json({ success: true, data: { slotsWithdrawn: withdrawn, bookingsCancelled: impact.bookedPickers, inProgress: impact.inProgress }, message: 'Shift template deleted' });
   } catch (err) { next(err); }
 }
+

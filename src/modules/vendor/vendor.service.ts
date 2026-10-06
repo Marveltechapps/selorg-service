@@ -1,17 +1,24 @@
 import { Vendor, PurchaseOrder, VendorGRN, VendorContract, VendorRating, VendorInvoice, VendorPayment, VendorQCCheck, Certificate, VendorInventoryItem, VendorAlert, Shipment, ProcurementApproval, VendorNotification, RTV, SystemLog } from './vendor.models';
 
+import { AppError } from '../../utils/AppError';
+import type { CreateVendorInput, UpdateVendorInput } from './vendor.validation';
+
 function genId(prefix: string) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // ─── Vendors ──────────────────────────────────────────────────────────────────
 
 export async function listVendors(filters: Record<string, string> = {}, hubKey?: string) {
-  const query: any = {};
+  const query: any = { archived: { $ne: true } };
   if (hubKey) query.hubKey = hubKey;
-  if (filters.status) query.status = filters.status;
-  if (filters.stage) query.stage = filters.stage;
-  if (filters.search) query.$or = [{ vendorName: { $regex: filters.search, $options: 'i' } }, { name: { $regex: filters.search, $options: 'i' } }, { vendorCode: { $regex: filters.search, $options: 'i' } }];
-  const page = parseInt(filters.page) || 1;
-  const limit = parseInt(filters.limit) || 50;
+  if (typeof filters.status === 'string') query.status = filters.status;
+  if (typeof filters.stage === 'string') query.stage = filters.stage;
+  if (typeof filters.search === 'string' && filters.search.trim()) {
+    const re = { $regex: escapeRegex(filters.search.trim().slice(0, 100)), $options: 'i' };
+    query.$or = [{ vendorName: re }, { name: re }, { vendorCode: re }, { category: re }];
+  }
+  const page = Math.max(1, parseInt(filters.page) || 1);
+  const limit = Math.min(200, Math.max(1, parseInt(filters.limit) || 50));
   const [vendors, total] = await Promise.all([Vendor.find(query).skip((page - 1) * limit).limit(limit).sort({ createdAt: -1 }).lean(), Vendor.countDocuments(query)]);
   return { vendors, total, page, limit };
 }
@@ -20,13 +27,69 @@ export async function getVendorById(vendorId: string) {
   return Vendor.findById(vendorId).lean();
 }
 
-export async function createVendor(data: Record<string, unknown>, hubKey?: string) {
-  const vendorCode = genId('VND');
-  return Vendor.create({ vendorCode, code: vendorCode, ...data, hubKey });
+async function assertVendorUnique(input: { contact?: { email?: string }; taxInfo?: { gstin?: string } }, excludeId?: string) {
+  const exclude = excludeId ? { _id: { $ne: excludeId } } : {};
+  const email = input.contact?.email;
+  if (email && (await Vendor.exists({ ...exclude, 'contact.email': email, archived: { $ne: true } }))) {
+    throw AppError.conflict('A vendor with this email already exists');
+  }
+  const gstin = input.taxInfo?.gstin;
+  if (gstin && (await Vendor.exists({ ...exclude, 'taxInfo.gstin': gstin }))) {
+    throw AppError.conflict('A vendor with this GSTIN already exists');
+  }
 }
 
-export async function updateVendor(vendorId: string, updates: Record<string, unknown>) {
-  return Vendor.findByIdAndUpdate(vendorId, updates, { new: true }).lean();
+export async function createVendor(data: CreateVendorInput, hubKey?: string) {
+  await assertVendorUnique(data);
+  const vendorCode = genId('VND');
+  return Vendor.create({
+    ...data,
+    vendorCode,
+    code: vendorCode,
+    name: data.vendorName,
+    status: 'pending',
+    hubKey,
+  });
+}
+
+const flatten = (obj: Record<string, unknown>, prefix = ''): Record<string, unknown> =>
+  Object.entries(obj).reduce<Record<string, unknown>>((acc, [k, v]) => {
+    const key = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) Object.assign(acc, flatten(v as Record<string, unknown>, key));
+    else acc[key] = v;
+    return acc;
+  }, {});
+
+/** Applies a validated patch and returns the before/after values of the fields that changed. */
+export async function updateVendor(vendorId: string, updates: UpdateVendorInput) {
+  const current = await Vendor.findById(vendorId).lean<Record<string, any>>();
+  if (!current || current.archived) throw AppError.notFound('Vendor not found');
+  await assertVendorUnique(updates, vendorId);
+
+  const set = flatten(updates as Record<string, unknown>);
+  if (updates.vendorName) set.name = updates.vendorName;
+  const before = flatten({ vendorName: current.vendorName, category: current.category, contact: current.contact ?? {}, address: current.address ?? {}, taxInfo: current.taxInfo ?? {}, paymentTerms: current.paymentTerms, leadTimeDays: current.leadTimeDays });
+  const changes = Object.entries(set)
+    .filter(([k, v]) => k !== 'name' && (before[k] ?? '') !== (v ?? ''))
+    .map(([field, to]) => ({ field, from: before[field] ?? null, to }));
+  if (changes.length === 0) return { vendor: current, changes };
+
+  const vendor = await Vendor.findByIdAndUpdate(vendorId, { $set: set }, { new: true, runValidators: true }).lean();
+  return { vendor, changes };
+}
+
+export async function setVendorStatus(vendorId: string, status: 'active' | 'on_hold' | 'offboarded', reason?: string) {
+  const current = await Vendor.findById(vendorId).lean<Record<string, any>>();
+  if (!current || current.archived) throw AppError.notFound('Vendor not found');
+  if (current.status === status) throw AppError.conflict(`Vendor is already ${status.replace('_', ' ')}`);
+  if (current.status === 'offboarded') throw AppError.conflict('Offboarded vendors cannot be changed. Create a new vendor instead.');
+  const vendor = await Vendor.findOneAndUpdate(
+    { _id: vendorId, status: current.status },
+    { $set: { status, statusReason: reason ?? '', ...(status === 'active' ? { stage: 'approved' } : {}) } },
+    { new: true },
+  ).lean();
+  if (!vendor) throw AppError.conflict('Vendor was changed by someone else. Refresh and try again.');
+  return { vendor, from: current.status as string };
 }
 
 export async function updateVendorStage(vendorId: string, stage: string, updatedBy: string) {

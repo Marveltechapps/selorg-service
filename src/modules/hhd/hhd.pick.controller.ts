@@ -12,6 +12,7 @@ import {
   PickIssueType,
 } from './hhd.constants';
 import mongoose from 'mongoose';
+import { notifyHhdUser } from './hhd.notification.service';
 
 /**
  * Map extended pick-issue outcomes onto valid ITEM_STATUS enum values.
@@ -102,13 +103,20 @@ export async function reportIssue(
           { $inc: { quantity: -1 } },
           { upsert: false },
         );
-        await HHDTask.create({
+        const task = await HHDTask.create({
           title: `Bin Audit Required: ${binId}`,
           description: `Item ${sku} reported as missing in bin ${binId} for order ${orderId}`,
           userId,
           orderId,
           status: TASK_STATUS.PENDING,
           priority: TASK_PRIORITY.HIGH,
+        });
+        await notifyHhdUser(userId, {
+          type: 'task_assigned',
+          title: task.title,
+          body: task.description ?? `New task for order ${orderId}`,
+          orderId,
+          taskId: task._id,
         });
         const alternateBin = await HHDInventory.findOne({
           sku,
@@ -144,13 +152,20 @@ export async function reportIssue(
       }
 
       case PICK_ISSUE_TYPE.WRONG_ITEM: {
-        await HHDTask.create({
+        const task = await HHDTask.create({
           title: `Bin Correction Required: ${binId}`,
           description: `Wrong item found in bin ${binId} for order ${orderId}. Expected: ${sku}`,
           userId,
           orderId,
           status: TASK_STATUS.PENDING,
           priority: TASK_PRIORITY.URGENT,
+        });
+        await notifyHhdUser(userId, {
+          type: 'task_assigned',
+          title: task.title,
+          body: task.description ?? `New task for order ${orderId}`,
+          orderId,
+          taskId: task._id,
         });
         const alternateBin = await HHDInventory.findOne({
           sku,

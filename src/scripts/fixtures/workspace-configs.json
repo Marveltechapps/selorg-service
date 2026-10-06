@@ -1,0 +1,738 @@
+{
+  "inbound-asn": {
+    "hint": "Advance Shipment Notices — expected stock arrivals from suppliers with pre-declared contents",
+    "flow": [],
+    "kpis": [
+      {
+        "value": "6",
+        "label": "Expected today"
+      },
+      {
+        "value": "2",
+        "label": "Arriving now"
+      },
+      {
+        "value": "4",
+        "label": "Scheduled"
+      },
+      {
+        "value": "1,840",
+        "label": "Units expected"
+      },
+      {
+        "value": "3",
+        "label": "Suppliers"
+      },
+      {
+        "value": "96.4%",
+        "label": "Fill rate"
+      }
+    ],
+    "tabs": [
+      "Today",
+      "This week",
+      "Overdue"
+    ],
+    "columns": [
+      "ASN",
+      "Supplier",
+      "PO",
+      "SKUs",
+      "Expected qty",
+      "Expected date",
+      "Carrier",
+      "Status"
+    ],
+    "rows": {
+      "Today": [
+        [
+          "ASN-6610",
+          "Freshfarm Agro Pvt Ltd",
+          "PO-4412",
+          "8",
+          "480",
+          "12 Sep 10:00",
+          "Blue Dart",
+          {
+            "label": "Arriving",
+            "tone": "blue"
+          }
+        ],
+        [
+          "ASN-6611",
+          "Nandini Dairy",
+          "PO-4413",
+          "4",
+          "640",
+          "12 Sep 11:30",
+          "Own vehicle",
+          {
+            "label": "On route",
+            "tone": "blue"
+          }
+        ],
+        [
+          "ASN-6612",
+          "Sunrise Oils",
+          "PO-4414",
+          "3",
+          "300",
+          "12 Sep 14:00",
+          "DTDC",
+          {
+            "label": "Scheduled",
+            "tone": "grey"
+          }
+        ],
+        [
+          "ASN-6613",
+          "Green Valley Farms",
+          "PO-4415",
+          "6",
+          "420",
+          "12 Sep 15:00",
+          "Delhivery",
+          {
+            "label": "Scheduled",
+            "tone": "grey"
+          }
+        ]
+      ],
+      "This week": [
+        [
+          "ASN-6614",
+          "Freshfarm Agro Pvt Ltd",
+          "PO-4416",
+          "10",
+          "600",
+          "13 Sep",
+          "Blue Dart",
+          {
+            "label": "Confirmed",
+            "tone": "green"
+          }
+        ],
+        [
+          "ASN-6615",
+          "Nandini Dairy",
+          "PO-4417",
+          "5",
+          "800",
+          "14 Sep",
+          "Own vehicle",
+          {
+            "label": "Confirmed",
+            "tone": "green"
+          }
+        ],
+        [
+          "ASN-6616",
+          "MTR Foods Pvt Ltd",
+          "PO-4418",
+          "12",
+          "480",
+          "15 Sep",
+          "DTDC",
+          {
+            "label": "Pending ASN",
+            "tone": "amber"
+          }
+        ]
+      ],
+      "Overdue": [
+        [
+          "ASN-6608",
+          "Sunrise Oils",
+          "PO-4410",
+          "4",
+          "300",
+          "10 Sep",
+          "Delhivery",
+          {
+            "label": "Overdue 2 days",
+            "tone": "red"
+          }
+        ],
+        [
+          "ASN-6609",
+          "Green Valley Farms",
+          "PO-4411",
+          "6",
+          "240",
+          "11 Sep",
+          "Blue Dart",
+          {
+            "label": "Overdue 1 day",
+            "tone": "amber"
+          }
+        ]
+      ]
+    }
+  },
+  "wh-transfer": {
+    "hint": "Internal warehouse transfers between zones and rack locations",
+    "flow": [],
+    "kpis": [
+      {
+        "value": "4",
+        "label": "Active transfers"
+      },
+      {
+        "value": "2",
+        "label": "In progress"
+      },
+      {
+        "value": "1",
+        "label": "Completed today"
+      },
+      {
+        "value": "1",
+        "label": "Delayed",
+        "color": "var(--red-tx)"
+      },
+      {
+        "value": "840",
+        "label": "Units moved"
+      },
+      {
+        "value": "99.1%",
+        "label": "Accuracy"
+      }
+    ],
+    "tabs": [
+      "Active",
+      "Completed",
+      "Discrepancy"
+    ],
+    "columns": [
+      "Transfer",
+      "From zone",
+      "To zone",
+      "SKU",
+      "Qty",
+      "Operator",
+      "Started",
+      "Status"
+    ],
+    "rows": {
+      "Active": [
+        [
+          "WTR-4410",
+          "Zone B · R09",
+          "Zone A · R04",
+          "SEL-4410 Basmati Rice 5kg",
+          "240",
+          "Kiran D.",
+          "09:10",
+          {
+            "label": "In progress",
+            "tone": "amber"
+          }
+        ],
+        [
+          "WTR-4411",
+          "Zone C · R01",
+          "Zone C · R03",
+          "SEL-2214 Amul Gold Milk 1L",
+          "120",
+          "Ganesh R.",
+          "09:40",
+          {
+            "label": "In progress",
+            "tone": "amber"
+          }
+        ],
+        [
+          "WTR-4412",
+          "Zone A · R12",
+          "Zone D · R01",
+          "SEL-5501 Chicken Breast 500g",
+          "80",
+          "Mahesh B.",
+          "10:00",
+          {
+            "label": "Delayed",
+            "tone": "red"
+          }
+        ],
+        [
+          "WTR-4413",
+          "Zone B · R11",
+          "Zone B · R07",
+          "SEL-4415 Ghee 500ml",
+          "160",
+          "Anil V.",
+          "10:20",
+          {
+            "label": "Assigned",
+            "tone": "blue"
+          }
+        ]
+      ],
+      "Completed": [
+        [
+          "WTR-4408",
+          "Zone C · R02",
+          "Zone C · R04",
+          "SEL-1187 Farm Eggs 12pc",
+          "180",
+          "Ganesh R.",
+          "08:00",
+          {
+            "label": "Completed",
+            "tone": "green"
+          }
+        ],
+        [
+          "WTR-4409",
+          "Zone A · R04",
+          "Zone A · R06",
+          "SEL-1102 Organic Tomato 500g",
+          "220",
+          "Kiran D.",
+          "08:30",
+          {
+            "label": "Completed",
+            "tone": "green"
+          }
+        ]
+      ],
+      "Discrepancy": [
+        [
+          "WTR-4407",
+          "Zone B · R09",
+          "Zone B · R11",
+          "SEL-4410 Basmati Rice 5kg",
+          "200",
+          "Mahesh B.",
+          "07:00",
+          {
+            "label": "8 units short",
+            "tone": "red"
+          }
+        ]
+      ]
+    }
+  },
+  "wh-transfer-approve": {
+    "hint": "Approval queue for inter-zone warehouse transfer requests before operations team executes",
+    "flow": [],
+    "kpis": [
+      {
+        "value": "3",
+        "label": "Pending"
+      },
+      {
+        "value": "1",
+        "label": "Urgent",
+        "color": "var(--amber-tx)"
+      },
+      {
+        "value": "2",
+        "label": "Normal"
+      },
+      {
+        "value": "4",
+        "label": "Approved today"
+      },
+      {
+        "value": "0",
+        "label": "Rejected"
+      },
+      {
+        "value": "₹1.8L",
+        "label": "Value"
+      }
+    ],
+    "tabs": [
+      "Pending",
+      "Approved",
+      "Rejected"
+    ],
+    "columns": [
+      "Transfer",
+      "From zone",
+      "To zone",
+      "SKUs",
+      "Qty",
+      "Value",
+      "Requested by",
+      "Status"
+    ],
+    "rows": {
+      "Pending": [
+        [
+          "WTR-4414",
+          "Zone C · R01",
+          "Zone C · R05",
+          "SEL-2214",
+          "360",
+          "₹28,800",
+          "Latha S.",
+          {
+            "label": "Urgent",
+            "tone": "amber"
+          }
+        ],
+        [
+          "WTR-4415",
+          "Zone B · R09",
+          "Zone B · R12",
+          "SEL-4410",
+          "200",
+          "₹70,000",
+          "Kiran D.",
+          {
+            "label": "Pending",
+            "tone": "grey"
+          }
+        ],
+        [
+          "WTR-4416",
+          "Zone A · R04",
+          "Zone A · R08",
+          "SEL-1102",
+          "140",
+          "₹8,400",
+          "Anil V.",
+          {
+            "label": "Pending",
+            "tone": "grey"
+          }
+        ]
+      ],
+      "Approved": [
+        [
+          "WTR-4410",
+          "Zone B · R09",
+          "Zone A · R04",
+          "SEL-4410",
+          "240",
+          "₹84,000",
+          "Kiran D.",
+          {
+            "label": "Approved",
+            "tone": "green"
+          }
+        ],
+        [
+          "WTR-4411",
+          "Zone C · R01",
+          "Zone C · R03",
+          "SEL-2214",
+          "120",
+          "₹9,600",
+          "Ganesh R.",
+          {
+            "label": "Approved",
+            "tone": "green"
+          }
+        ],
+        [
+          "WTR-4412",
+          "Zone A · R12",
+          "Zone D · R01",
+          "SEL-5501",
+          "80",
+          "₹12,000",
+          "Mahesh B.",
+          {
+            "label": "Approved",
+            "tone": "green"
+          }
+        ],
+        [
+          "WTR-4413",
+          "Zone B · R11",
+          "Zone B · R07",
+          "SEL-4415",
+          "160",
+          "₹36,000",
+          "Anil V.",
+          {
+            "label": "Approved",
+            "tone": "green"
+          }
+        ]
+      ],
+      "Rejected": []
+    }
+  },
+  "wh-audit": {
+    "hint": "Warehouse stock audits — zone cycle counts, rack-level variance investigation and compliance",
+    "flow": [],
+    "kpis": [
+      {
+        "value": "2",
+        "label": "Audits due"
+      },
+      {
+        "value": "1",
+        "label": "In progress"
+      },
+      {
+        "value": "12",
+        "label": "Completed this month"
+      },
+      {
+        "value": "3,284",
+        "label": "SKUs audited"
+      },
+      {
+        "value": "8",
+        "label": "Discrepancies",
+        "color": "var(--amber-tx)"
+      },
+      {
+        "value": "99.8%",
+        "label": "Accuracy"
+      }
+    ],
+    "tabs": [
+      "Due",
+      "In progress",
+      "Completed"
+    ],
+    "columns": [
+      "Audit",
+      "Zone",
+      "Rack",
+      "SKUs",
+      "Scanned",
+      "Variance",
+      "Auditor",
+      "Status"
+    ],
+    "rows": {
+      "Due": [
+        [
+          "AUD-311",
+          "Zone C",
+          "R01",
+          "42",
+          "—",
+          "—",
+          "Ganesh R.",
+          {
+            "label": "Due today",
+            "tone": "amber"
+          }
+        ],
+        [
+          "AUD-312",
+          "Zone B",
+          "R09",
+          "64",
+          "—",
+          "—",
+          "Mahesh B.",
+          {
+            "label": "Due today",
+            "tone": "grey"
+          }
+        ]
+      ],
+      "In progress": [
+        [
+          "AUD-310",
+          "Zone A",
+          "R04 – R06",
+          "128",
+          "96",
+          "+2 / −1",
+          "Kiran D.",
+          {
+            "label": "In progress",
+            "tone": "amber"
+          }
+        ]
+      ],
+      "Completed": [
+        [
+          "AUD-309",
+          "Zone D",
+          "R01 – R02",
+          "48",
+          "48",
+          "0",
+          "Latha S.",
+          {
+            "label": "Clean",
+            "tone": "green"
+          }
+        ],
+        [
+          "AUD-308",
+          "Zone C",
+          "R02 – R03",
+          "86",
+          "86",
+          "+1",
+          "Ganesh R.",
+          {
+            "label": "Minor variance",
+            "tone": "amber"
+          }
+        ],
+        [
+          "AUD-307",
+          "Zone B",
+          "R07 – R08",
+          "110",
+          "110",
+          "0",
+          "Mahesh B.",
+          {
+            "label": "Clean",
+            "tone": "green"
+          }
+        ]
+      ]
+    }
+  },
+  "ds-audit": {
+    "hint": "Dark store stock audits — cycle counts, discrepancy investigation and accuracy reporting",
+    "flow": [],
+    "kpis": [
+      {
+        "value": "3",
+        "label": "Audits due"
+      },
+      {
+        "value": "1",
+        "label": "In progress"
+      },
+      {
+        "value": "8",
+        "label": "Completed this month"
+      },
+      {
+        "value": "2,840",
+        "label": "SKUs audited"
+      },
+      {
+        "value": "14",
+        "label": "Discrepancies",
+        "color": "var(--amber-tx)"
+      },
+      {
+        "value": "99.5%",
+        "label": "Accuracy"
+      }
+    ],
+    "tabs": [
+      "Due",
+      "In progress",
+      "Completed"
+    ],
+    "columns": [
+      "Audit",
+      "Store",
+      "Zone",
+      "SKUs",
+      "Scanned",
+      "Discrepancy",
+      "Auditor",
+      "Status"
+    ],
+    "rows": {
+      "Due": [
+        [
+          "AUD-DS-088",
+          "DS-02 Koramangala",
+          "Chilled section",
+          "86",
+          "—",
+          "—",
+          "Arjun P.",
+          {
+            "label": "Due today",
+            "tone": "red"
+          }
+        ],
+        [
+          "AUD-DS-089",
+          "DS-04 Whitefield",
+          "Dry goods",
+          "120",
+          "—",
+          "—",
+          "Sanjay L.",
+          {
+            "label": "Due today",
+            "tone": "amber"
+          }
+        ],
+        [
+          "AUD-DS-090",
+          "DS-03 HSR Layout",
+          "Produce",
+          "74",
+          "—",
+          "—",
+          "Divya M.",
+          {
+            "label": "Due tomorrow",
+            "tone": "grey"
+          }
+        ]
+      ],
+      "In progress": [
+        [
+          "AUD-DS-087",
+          "DS-01 Indiranagar",
+          "Dairy section",
+          "64",
+          "48",
+          "2",
+          "Nisha R.",
+          {
+            "label": "In progress",
+            "tone": "amber"
+          }
+        ]
+      ],
+      "Completed": [
+        [
+          "AUD-DS-086",
+          "DS-05 Jayanagar",
+          "Full store",
+          "280",
+          "280",
+          "1",
+          "Rekha N.",
+          {
+            "label": "Completed",
+            "tone": "green"
+          }
+        ],
+        [
+          "AUD-DS-085",
+          "DS-03 HSR Layout",
+          "Staples zone",
+          "190",
+          "190",
+          "0",
+          "Divya M.",
+          {
+            "label": "Completed",
+            "tone": "green"
+          }
+        ],
+        [
+          "AUD-DS-084",
+          "DS-01 Indiranagar",
+          "Produce zone",
+          "140",
+          "140",
+          "3",
+          "Nisha R.",
+          {
+            "label": "Completed",
+            "tone": "green"
+          }
+        ]
+      ]
+    }
+  }
+}

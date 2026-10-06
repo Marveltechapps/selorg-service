@@ -258,6 +258,9 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
           }
         }
 
+        const hub = await fulfillment.resolveHhdHub(userId);
+        await fulfillment.assertReadyForHandover(ticketId, hub);
+
         let rack = await HHDRack.findOne({ storeCode, rackIdentifier, slotNumber });
         if (!rack) {
           const zone = deriveZoneFromRackIdentifier(rackIdentifier);
@@ -327,6 +330,7 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
         if (riderId) rack.riderId = riderId;
         rack.assignedAt = completedAt;
         await rack.save();
+        await fulfillment.releaseOtherRackSlots(ticketId, rack._id);
 
         order.rackLocation = parsedRackCode;
         order.targetRackCode = parsedRackCode;
@@ -340,7 +344,6 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
         order.pickTime = pickTimeMinutes;
         await order.save();
 
-        const hub = await fulfillment.resolveHhdHub(userId);
         // Persist rack on CustomerOrder.dispatchBay so Rider App shows the same location.
         await fulfillment.completeHandover({
           hhdOrderId: ticketId,

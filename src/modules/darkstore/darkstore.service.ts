@@ -331,11 +331,12 @@ export async function getProductLocation(sku: string, storeId: string) {
   return locations;
 }
 
-export async function getAuditLog(storeId: string, page = 1, limit = 50) {
-  const sid = resolveStoreId(storeId);
+/** `storeId` null = a global caller with no store selected, which reads across every store. */
+export async function getAuditLog(storeId: string | null, page = 1, limit = 50) {
+  const filter = storeId ? { store_id: resolveStoreId(storeId) } : {};
   const [logs, total] = await Promise.all([
-    AuditLog.find({ store_id: sid }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
-    AuditLog.countDocuments({ store_id: sid }),
+    AuditLog.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    AuditLog.countDocuments(filter),
   ]);
   return { logs, total, page, limit };
 }
@@ -832,7 +833,7 @@ export async function getSystemStatus(storeId: string) {
   return { status: 'operational', store_id: resolveStoreId(storeId), timestamp: new Date().toISOString() };
 }
 
-export async function getAuditLogs(storeId: string, page = 1, limit = 50) {
+export async function getAuditLogs(storeId: string | null, page = 1, limit = 50) {
   return getAuditLog(storeId, page, limit);
 }
 

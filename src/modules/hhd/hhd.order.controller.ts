@@ -28,6 +28,7 @@ import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
 import { alignHhdOrderId, claimHhdOrder, findHhdOrderByRef, listAvailableHhdOrders } from './hhd.claim';
 import { hydrateHhdItemsForOrder } from './hhd.catalog';
+import { notifyHhdOrderAssignment } from './hhd.notification.service';
 import { assignOpenTicketsToShiftPickers, isHhdUserOnShift, releaseOffShiftPending } from './hhd.shift-assign';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 
@@ -1005,6 +1006,7 @@ export async function assignOrder(
     }
 
     const now = new Date();
+    const previousUserId = order.userId ? String(order.userId) : null;
     order.userId = new mongoose.Types.ObjectId(assigneeId);
     order.assignedAt = now;
     if (order.targetTime != null && order.targetTime > 0) {
@@ -1026,6 +1028,10 @@ export async function assignOrder(
       },
       { upsert: true },
     );
+
+    if (previousUserId !== assigneeId) {
+      await notifyHhdOrderAssignment(orderId, assigneeId, previousUserId);
+    }
 
     logger.info('[HHD Order] Assigned', { orderId, userId: assigneeId });
     res.status(200).json(ResponseFormatter.success(mapOrderView(order), 'Order assigned'));

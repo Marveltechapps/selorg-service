@@ -56,6 +56,7 @@ import {
   scanItem,
   getSubstitutes,
   markItemNotFound,
+  unscanItem,
   updateItem,
 } from './hhd.item.controller';
 
@@ -80,6 +81,11 @@ import {
 } from './hhd.scanneditem.controller';
 import { reportIssue } from './hhd.pick.controller';
 import { listTasks, updateTask } from './hhd.task.controller';
+import {
+  listNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
+} from './hhd.notification.controller';
 
 // ─── Multer setup for photo uploads ──────────────────────────────────────────
 
@@ -166,6 +172,7 @@ itemRouter.get('/order/:orderId', getOrderItems);
 itemRouter.get('/substitutes', validate(substitutesQuerySchema, 'query'), getSubstitutes);
 itemRouter.post('/scan', validate(scanItemBodySchema), scanItem);
 itemRouter.put('/:itemId/not-found', validate(markNotFoundBodySchema), markItemNotFound);
+itemRouter.put('/:itemId/unscan', unscanItem);
 itemRouter.put('/:itemId', updateItem);
 
 // ── Bag routes (/bags) ────────────────────────────────────────────────────────
@@ -244,6 +251,13 @@ taskRouter.use(protect);
 taskRouter.get('/', validate(paginationQuerySchema, 'query'), listTasks);
 taskRouter.put('/:taskId', validate(updateTaskBodySchema), updateTask);
 
+// ── Notification routes (/notifications) ──────────────────────────────────────
+const notificationRouter = Router();
+notificationRouter.use(protect);
+notificationRouter.get('/', validate(paginationQuerySchema, 'query'), listNotifications);
+notificationRouter.put('/read-all', markAllNotificationsRead);
+notificationRouter.put('/:id/read', markNotificationRead);
+
 // ─── Mount all sub-routers ────────────────────────────────────────────────────
 router.use('/auth', authRouter);
 router.use('/orders', orderRouter);
@@ -258,5 +272,6 @@ router.use('/devices', deviceRouter);
 router.use('/scanned-items', scannedItemRouter);
 router.use('/pick', pickRouter);
 router.use('/tasks', taskRouter);
+router.use('/notifications', notificationRouter);
 
 export default router;
