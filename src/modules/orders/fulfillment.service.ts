@@ -10,6 +10,7 @@ import { Product } from '../products/products.model';
 import { StoreInventory, WarehouseInventory } from '../products/store-inventory.model';
 import { HHDOrder, HHDItem, HHDAssignOrder, HHDUser, HHDInventory, HHDRack } from '../hhd/hhd.models';
 import { ORDER_STATUS, ORDER_PRIORITY, ZONE, ITEM_STATUS } from '../hhd/hhd.constants';
+import { isCustomerOrderOffHsdLive } from '../hhd/hhd.shift-assign';
 import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { PickerLocationPing } from '../picker/picker.rider.models';
 import { notifyRiderAssigned, broadcastOfferToHub, listOnlineRiderIds } from '../../services/riderAssignment.notifier';
@@ -107,6 +108,75 @@ export async function findCancelledOrderNumbers(orderNumbers: string[]): Promise
     .select('orderNumber')
     .lean();
   return new Set(blocked.map((o) => String(o.orderNumber)));
+}
+
+const LIVE_HHD_STATUSES = [
+  ORDER_STATUS.PENDING,
+  ORDER_STATUS.RECEIVED,
+  ORDER_STATUS.BAG_SCANNED,
+  ORDER_STATUS.PICKING,
+  ORDER_STATUS.PHOTO_VERIFIED,
+  ORDER_STATUS.RACK_ASSIGNED,
+];
+
+function orderKeys(orderNumbers: string[]): { keys: string[]; objectIds: string[] } {
+  const keys = [...new Set(orderNumbers.map((id) => String(id || '').trim()).filter(Boolean))];
+  return { keys, objectIds: keys.filter((id) => mongoose.isValidObjectId(id)) };
+}
+
+/** Ticket ids the HSD app must drop: cancelled, out for delivery, arrived, or delivered. */
+export async function findOrdersOffHsdLive(orderNumbers: string[]): Promise<Set<string>> {
+  const { keys, objectIds } = orderKeys(orderNumbers);
+  if (!keys.length) return new Set();
+  const blocked = await Order.find({
+    $or: [{ orderNumber: { $in: keys } }, ...(objectIds.length ? [{ _id: { $in: objectIds } }] : [])],
+    status: { $in: ['cancelled', 'on-the-way', 'arrived', 'delivered'] },
+  })
+    .select('orderNumber status')
+    .lean();
+  const off = new Set<string>();
+  for (const order of blocked) {
+    if (!isCustomerOrderOffHsdLive(String(order.status))) continue;
+    if (order.orderNumber) off.add(String(order.orderNumber));
+    off.add(String(order._id));
+  }
+  return off;
+}
+
+/**
+ * Dashboard (or rider) completion leaves the handheld ticket in a live status.
+ * Close those tickets and tell the assigned device so the order leaves the live list.
+ */
+export async function closeHhdTicketsOffLive(orderNumbers: string[]): Promise<void> {
+  const { keys, objectIds } = orderKeys(orderNumbers);
+  if (!keys.length) return;
+  const customers = await Order.find({
+    $or: [{ orderNumber: { $in: keys } }, ...(objectIds.length ? [{ _id: { $in: objectIds } }] : [])],
+  })
+    .select('orderNumber')
+    .lean();
+  const ticketIds = [
+    ...new Set([...keys, ...customers.flatMap((order) => [String(order.orderNumber || ''), String(order._id)].filter(Boolean))]),
+  ];
+  const tickets = await HHDOrder.find({
+    orderId: { $in: ticketIds },
+    status: { $in: LIVE_HHD_STATUSES },
+  }).select('orderId userId');
+  if (!tickets.length) return;
+  const now = new Date();
+  await HHDOrder.updateMany(
+    { _id: { $in: tickets.map((ticket) => ticket._id) } },
+    { $set: { status: ORDER_STATUS.HANDED_OFF, completedAt: now } },
+  );
+  for (const ticket of tickets) {
+    if (!ticket.userId) continue;
+    if (typeof orderRealtime.notifyHhdUser === 'function') {
+      orderRealtime.notifyHhdUser(String(ticket.userId), 'assignment:completed', {
+        orderId: ticket.orderId,
+        status: 'completed',
+      });
+    }
+  }
 }
 
 function parseBagQr(qrCode: string): { bagId: string; litres: number; size: string; sizeLabel: string } | null {
@@ -400,7 +470,8 @@ async function tryAutoAssignRiderForOrder(order: IOrder): Promise<void> {
 
   // Every online rider can accept. Hub-key matching used to drop them all when
   // the rider's store id and the order's hub key were different strings.
-  const matched = await listOnlineRiderIds();
+  const orderKind = order.deliveryType === 'bulk' ? 'bulk' : 'standard';
+  const matched = await listOnlineRiderIds(orderKind);
 
   // Mark the order offered even when nobody is online right now. Returning
   // early used to leave `riderStage: null`, which fails `availableOrdersFilter`

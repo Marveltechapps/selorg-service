@@ -19,12 +19,16 @@ import { getWallet } from './picker.service';
  * Dashboard, incentives, earnings and wallet reads (APIs 24, 25, 41–43).
  */
 
-function periodBounds(period: 'week' | 'month' | 'custom', dateFrom?: string, dateTo?: string): { from: Date; to: Date } {
+function periodBounds(period: 'today' | 'week' | 'month' | 'custom', dateFrom?: string, dateTo?: string): { from: Date; to: Date } {
   if (period === 'custom') {
     const from = parseHubDate(dateFrom);
     const to = parseHubDate(dateTo);
     if (!from || !to) throw AppError.validation('dateFrom and dateTo are required when period is "custom"');
     return { from, to: hubDayEnd(to) };
+  }
+  if (period === 'today') {
+    const day = new Date();
+    return { from: hubDayStart(day), to: hubDayEnd(day) };
   }
   if (period === 'month') {
     const bounds = hubMonthBounds();
@@ -62,12 +66,14 @@ async function liveOnlineMinutes(user: { isOnline?: boolean; onlineSince?: Date 
  * include because it had its own hand-rolled copy of the query.
  */
 async function countAvailableOrders(pickerId: string): Promise<number> {
-  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode vehicleType').lean()) as any;
   if (!user?.isOnline) return 0;
   const { normalizeRiderHubKey } = await import('./picker.hub');
   const { availableOrdersFilter } = await import('./picker.order.service');
+  const { deriveDeliveryMode } = await import('./picker.models');
   const riderHubKey = await normalizeRiderHubKey(pickerId, user.currentLocationId);
-  return Order.countDocuments(availableOrdersFilter(riderHubKey, user.deliveryMode));
+  const kind = user.vehicleType ? deriveDeliveryMode(user.vehicleType) : user.deliveryMode;
+  return Order.countDocuments(availableOrdersFilter(riderHubKey, kind));
 }
 
 // ─── API 24 ───────────────────────────────────────────────────────────────────
@@ -88,7 +94,7 @@ export async function getTodayDashboard(pickerId: string, date?: string) {
       { $group: { _id: null, total: { $sum: '$amount' } } },
     ]),
     Order.aggregate<{ count: number; earnings: number }>([
-      { $match: { pickerId: userId, riderStage: 'delivered', deliveredAt: { $gte: from, $lte: to } } },
+      { $match: deliveredByRider(pickerId, from, to) },
       { $group: { _id: null, count: { $sum: 1 }, earnings: { $sum: '$riderPayout' } } },
     ]),
     onlineHoursInRange(pickerId, from, to, liveMinutes),
@@ -208,16 +214,33 @@ function nextPayoutDue(): Date {
 
 // ─── API 41 ───────────────────────────────────────────────────────────────────
 
+/** Delivered work for this rider, including orders closed from the dashboard. */
+function deliveredByRider(pickerId: string, from: Date, to: Date): Record<string, unknown> {
+  const userId = new mongoose.Types.ObjectId(pickerId);
+  return {
+    $and: [
+      { $or: [{ pickerId: userId }, { riderId: pickerId }] },
+      { $or: [{ riderStage: 'delivered' }, { status: 'delivered' }] },
+      {
+        $or: [
+          { deliveredAt: { $gte: from, $lte: to } },
+          { deliveredAt: null, updatedAt: { $gte: from, $lte: to } },
+        ],
+      },
+    ],
+  };
+}
+
 export async function getEarningsSummary(
   pickerId: string,
-  params: { period: 'week' | 'month' | 'custom'; dateFrom?: string; dateTo?: string },
+  params: { period: 'today' | 'week' | 'month' | 'custom'; dateFrom?: string; dateTo?: string },
 ) {
   const { from, to } = periodBounds(params.period, params.dateFrom, params.dateTo);
   const userId = new mongoose.Types.ObjectId(pickerId);
 
   const [byType, hours, wallet] = await Promise.all([
     Order.aggregate<{ _id: string; amount: number; count: number }>([
-      { $match: { pickerId: userId, riderStage: 'delivered', deliveredAt: { $gte: from, $lte: to } } },
+      { $match: deliveredByRider(pickerId, from, to) },
       { $group: { _id: { $ifNull: ['$deliveryType', 'standard'] }, amount: { $sum: '$riderPayout' }, count: { $sum: 1 } } },
     ]),
     onlineHoursInRange(pickerId, from, to),
@@ -261,7 +284,7 @@ export async function getEarningsSummary(
 
 export async function getDailyEarnings(
   pickerId: string,
-  params: { period: 'week' | 'month'; dateFrom?: string; dateTo?: string; limit: number },
+  params: { period: 'today' | 'week' | 'month'; dateFrom?: string; dateTo?: string; limit: number },
 ) {
   const bounds = params.dateFrom || params.dateTo
     ? periodBounds('custom', params.dateFrom, params.dateTo)
@@ -270,12 +293,12 @@ export async function getDailyEarnings(
 
   const [orderDays, attendanceDays] = await Promise.all([
     Order.aggregate<{ _id: string; orders: number; amount: number }>([
-      { $match: { pickerId: userId, riderStage: 'delivered', deliveredAt: { $gte: bounds.from, $lte: bounds.to } } },
+      { $match: deliveredByRider(pickerId, bounds.from, bounds.to) },
       {
         $group: {
-          _id: { $dateToString: { format: '%Y-%m-%d', date: { $add: ['$deliveredAt', 330 * 60 * 1000] } } },
+          _id: { $dateToString: { format: '%Y-%m-%d', date: { $add: [{ $ifNull: ['$deliveredAt', '$updatedAt'] }, 330 * 60 * 1000] } } },
           orders: { $sum: 1 },
-          amount: { $sum: '$riderPayout' },
+          amount: { $sum: { $ifNull: ['$riderPayout', 0] } },
         },
       },
     ]),

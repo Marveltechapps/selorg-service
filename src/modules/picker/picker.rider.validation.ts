@@ -395,7 +395,7 @@ export const batchIdParamSchema = z.object({
 
 export const earningsSummaryQuerySchema = z
   .object({
-    period: z.enum(['week', 'month', 'custom']).default('week'),
+    period: z.enum(['today', 'week', 'month', 'custom']).default('week'),
     dateFrom: isoDate.optional(),
     dateTo: isoDate.optional(),
   })
@@ -410,7 +410,7 @@ export const earningsSummaryQuerySchema = z
 
 export const dailyEarningsQuerySchema = withOrderedRange(
   z.object({
-    period: z.enum(['week', 'month']).default('week'),
+    period: z.enum(['today', 'week', 'month']).default('week'),
     dateFrom: isoDate.optional(),
     dateTo: isoDate.optional(),
     limit: z.coerce.number().int().min(1).max(90).default(7),

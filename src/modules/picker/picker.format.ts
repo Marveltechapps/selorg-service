@@ -311,7 +311,7 @@ export function titleCase(value?: string | null): string | null {
 
 export const VEHICLE_LABELS: Record<string, string> = {
   bike: 'Motorbike',
-  scooter: 'Scooter',
+  scooter: 'Scooty',
   ev: 'EV Scooter',
   cycle: 'Bicycle',
   auto: 'Auto',

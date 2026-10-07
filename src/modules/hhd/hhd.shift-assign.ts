@@ -96,7 +96,7 @@ async function leastBusy(pickers: OnShiftPicker[]): Promise<OnShiftPicker | null
   if (!pickers.length) return null;
   const ids = pickers.map((picker) => new mongoose.Types.ObjectId(picker.hhdUserId));
   const counts = await HHDOrder.aggregate([
-    { $match: { userId: { $in: ids }, status: { $in: ACTIVE_ASSIGNED } } },
+    { $match: { userId: { $in: ids }, status: { $in: ACTIVE_ASSIGNED }, ...hsdBusinessDayClause() } },
     { $group: { _id: '$userId', count: { $sum: 1 } } },
   ]);
   const countMap = new Map(counts.map((row) => [String(row._id), Number(row.count) || 0]));
@@ -124,6 +124,21 @@ export async function chooseOnShiftHhdPicker(orderHub?: string | null): Promise<
 export async function isHhdUserOnShift(hhdUserId: string): Promise<boolean> {
   const pickers = await loadOnShiftPickers();
   return pickers.some((picker) => picker.hhdUserId === String(hhdUserId));
+}
+
+/**
+ * Yesterday's unstarted assignments are not live work. Put them back in the
+ * pool; the pool only offers the current business day, so they stay off the device.
+ */
+export async function releaseStaleAssignedTickets(): Promise<void> {
+  await HHDOrder.updateMany(
+    {
+      status: { $in: ['pending', 'received'] },
+      userId: { $ne: null },
+      createdAt: { $lt: hsdBusinessDayStart() },
+    },
+    { $set: { userId: null, status: 'pending', assignedAt: null } },
+  );
 }
 
 /** Pending or just-received tickets held by someone who is not on shift go back to the pool. */
@@ -206,6 +221,13 @@ export function isHsdBusinessDayTicket(ticket: { createdAt?: Date | string | nul
   return new Date(ticket.createdAt).getTime() >= hsdBusinessDayStart(now).getTime();
 }
 
+/** Customer-order statuses where the picker is finished. The handheld must not keep the ticket live. */
+export const HSD_CUSTOMER_OFF_LIVE = ['cancelled', 'on-the-way', 'arrived', 'delivered'] as const;
+
+export function isCustomerOrderOffHsdLive(status?: string | null): boolean {
+  return (HSD_CUSTOMER_OFF_LIVE as readonly string[]).includes(String(status || ''));
+}
+
 // ─── Assignability (single source of truth for dashboard + HSD) ─────────────
 
 /**
@@ -251,7 +273,7 @@ export async function listAssignablePickers(
   const [hhdUsers, counts] = await Promise.all([
     HHDUser.find({ _id: { $in: ids } }).select('name mobile role').lean(),
     HHDOrder.aggregate([
-      { $match: { userId: { $in: ids }, status: { $in: ACTIVE_ASSIGNED } } },
+      { $match: { userId: { $in: ids }, status: { $in: ACTIVE_ASSIGNED }, ...hsdBusinessDayClause() } },
       { $group: { _id: '$userId', count: { $sum: 1 } } },
     ]),
   ]);

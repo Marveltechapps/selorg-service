@@ -11,6 +11,7 @@ import { eventBus } from '../../events/eventBus';
 import { EVENT_TYPES } from '../../events/eventTypes';
 import { recordAuditLog } from '../../services/audit.service';
 import { emitOpsUpdate, emitToPicker } from '../../services/realtime.service';
+import { orderRealtime } from '../../realtime/orderRealtime';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 import * as fulfillment from '../orders/fulfillment.service';
 import { Order } from '../orders/order.model';
@@ -251,6 +252,12 @@ export async function completePicking(orderId: string, input: z.infer<typeof com
   );
   eventBus.emit(EVENT_TYPES.ORDER_PICKED, { orderId, userId: String(ticket.userId), status: ORDER_STATUS.COMPLETED, completedAt });
   void syncHsdStatusToOrder(orderId, ORDER_STATUS.COMPLETED);
+  if (typeof orderRealtime.notifyHhdUser === 'function') {
+    orderRealtime.notifyHhdUser(String(ticket.userId), 'assignment:completed', {
+      orderId,
+      status: ORDER_STATUS.COMPLETED,
+    });
+  }
 
   const units = items.reduce((n, it) => n + (Number(it.quantity) || 0), 0);
   await audit('pick_complete_admin', orderId, actor, {

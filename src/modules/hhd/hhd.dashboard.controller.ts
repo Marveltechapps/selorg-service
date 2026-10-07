@@ -5,6 +5,7 @@ import { ResponseFormatter } from '../../utils/response';
 import { HHDUser, HHDOrder, HHDCompletedOrder, IHHDCompletedOrder, HHDNotification } from './hhd.models';
 import { mapNotificationView } from './hhd.notification.service';
 import { ORDER_STATUS } from './hhd.constants';
+import { hsdBusinessDayClause } from './hhd.shift-assign';
 
 const ACTIVE_STATUSES = [
   ORDER_STATUS.RECEIVED,
@@ -126,6 +127,7 @@ export async function getDashboard(
     const activeOrder = await HHDOrder.findOne({
       userId: new mongoose.Types.ObjectId(userId),
       status: { $in: ACTIVE_STATUSES },
+      ...hsdBusinessDayClause(),
     })
       .sort({ updatedAt: -1 })
       .lean();

@@ -204,16 +204,24 @@ export async function notifyDispatchRiderAssigned(
   }
 }
 
-/** Every rider who is online and not on break. They can all be offered the same order. */
-export async function listOnlineRiderIds(): Promise<string[]> {
+/** Online riders whose vehicle matches the order: auto is bulk, bike / scooty / cycle are single orders. */
+export async function listOnlineRiderIds(orderKind: 'standard' | 'bulk' = 'standard'): Promise<string[]> {
+  const { deriveDeliveryMode } = await import('../modules/picker/picker.models');
   const rows = (await PickerUser.find({
     isOnline: true,
     onBreak: { $ne: true },
     $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
   })
-    .select('_id')
-    .lean()) as Array<{ _id: unknown }>;
-  return rows.map((row) => String(row._id));
+    .select('_id vehicleType deliveryMode')
+    .lean()) as Array<{ _id: unknown; vehicleType?: string | null; deliveryMode?: string | null }>;
+  return rows
+    .filter((row) => {
+      const mode = row.vehicleType
+        ? deriveDeliveryMode(row.vehicleType)
+        : row.deliveryMode === 'bulk' ? 'bulk' : 'standard';
+      return mode === orderKind;
+    })
+    .map((row) => String(row._id));
 }
 
 /**

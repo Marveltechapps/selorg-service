@@ -1,9 +1,16 @@
 import dns from 'dns';
+import net from 'net';
 import mongoose, { ConnectOptions } from 'mongoose';
 import { logger } from '../utils/logger';
 
 // Fail fast when DB is down instead of buffering queries for 10s (e.g. login lookups).
 mongoose.set('bufferCommands', false);
+
+/** Last good A/AAAA result, used when both public and OS resolvers blip. */
+const DNS_CACHE_MS = 5 * 60 * 1000;
+const dnsCache = new Map<string, { address: string; family: number; at: number }>();
+let lastDnsCacheLog = 0;
+let useResilientLookup = false;
 
 function configureDnsResolvers() {
   const fromEnv = (process.env.DNS_SERVERS || process.env.MONGO_DNS_SERVERS || '')
@@ -15,9 +22,84 @@ function configureDnsResolvers() {
     (process.env.MONGO_USE_PUBLIC_DNS !== 'false' && process.platform === 'win32' && fromEnv.length === 0);
   const defaults = usePublicDns ? ['8.8.8.8', '1.1.1.1'] : [];
   const servers = fromEnv.length > 0 ? fromEnv : defaults;
+  useResilientLookup = servers.length > 0 || process.platform === 'win32';
   if (servers.length === 0) return;
   dns.setServers(servers);
   logger.info('DNS resolvers configured for MongoDB', { servers });
+}
+
+type LookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address: string | dns.LookupAddress[],
+  family?: number,
+) => void;
+
+/**
+ * MongoDB sockets resolve hosts with getaddrinfo. `dns.setServers` does not
+ * affect that path, so Windows can throw `getaddrinfo ENOTFOUND` on Atlas
+ * shard hosts after the process has already connected. Resolve through the
+ * configured DNS servers first, then the OS resolver, then a short cache.
+ */
+function mongoLookup(
+  hostname: string,
+  options: dns.LookupOptions | LookupCallback,
+  callback?: LookupCallback,
+): void {
+  const opts: dns.LookupOptions = typeof options === 'function' ? {} : options || {};
+  const cb = (typeof options === 'function' ? options : callback) as LookupCallback;
+  const family: 4 | 6 = opts.family === 6 ? 6 : 4;
+  const host = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
+
+  const finish = (err: NodeJS.ErrnoException | null, address: string, fam: number) => {
+    if (opts.all) {
+      cb(err, err || !address ? [] : [{ address, family: fam }]);
+      return;
+    }
+    cb(err, address, fam);
+  };
+
+  const ipFamily = net.isIP(host);
+  if (ipFamily !== 0) {
+    finish(null, host, ipFamily);
+    return;
+  }
+
+  const remember = (address: string, fam: number) => {
+    dnsCache.set(`${family}:${host}`, { address, family: fam, at: Date.now() });
+  };
+
+  const resolve = family === 6 ? dns.resolve6 : dns.resolve4;
+  resolve(host, (err, addresses) => {
+    if (!err && addresses && addresses.length > 0) {
+      remember(addresses[0], family);
+      finish(null, addresses[0], family);
+      return;
+    }
+
+    dns.lookup(host, { family, hints: opts.hints, all: false }, (lookupErr, address, fam) => {
+      if (!lookupErr && address) {
+        remember(address, fam);
+        finish(null, address, fam);
+        return;
+      }
+
+      const hit = dnsCache.get(`${family}:${host}`);
+      if (hit && Date.now() - hit.at < DNS_CACHE_MS) {
+        const now = Date.now();
+        if (now - lastDnsCacheLog > 30_000) {
+          lastDnsCacheLog = now;
+          logger.warn('MongoDB DNS lookup failed; using recent address', {
+            hostname: host,
+            error: (lookupErr || err)?.message,
+          });
+        }
+        finish(null, hit.address, hit.family);
+        return;
+      }
+
+      finish((lookupErr || err) as NodeJS.ErrnoException, '', family);
+    });
+  });
 }
 
 async function resolveSrvMongoUri(srvUri: string): Promise<string> {
@@ -79,6 +161,7 @@ function buildConnectOptions(uri: string): ConnectOptions {
     w: 'majority',
     connectTimeoutMS: 10000,
     heartbeatFrequencyMS: 30000,
+    ...(useResilientLookup ? { lookup: mongoLookup } : {}),
   };
   // authSource: admin breaks local/no-auth URIs; only set when credentials are present.
   if (/@/.test(uri)) {

@@ -1,4 +1,4 @@
-import { hsdBusinessDayStart, isHsdBusinessDayTicket } from './hhd.shift-assign';
+import { hsdBusinessDayStart, isCustomerOrderOffHsdLive, isHsdBusinessDayTicket } from './hhd.shift-assign';
 
 describe('HSD business-day eligibility', () => {
   const prev = process.env.HSD_ORDER_CARRYOVER_MINUTES;
@@ -27,5 +27,14 @@ describe('HSD business-day eligibility', () => {
     expect(isHsdBusinessDayTicket({ createdAt: new Date('2026-10-06T17:00:00Z') }, now)).toBe(true); // 22:30 IST yesterday
     expect(isHsdBusinessDayTicket({ createdAt: new Date('2026-10-06T10:00:00Z') }, now)).toBe(false); // 15:30 IST yesterday
     expect(isHsdBusinessDayTicket({ createdAt: null }, now)).toBe(true);
+  });
+
+  it('treats a dashboard-completed order as off the HSD live list', () => {
+    expect(isCustomerOrderOffHsdLive('delivered')).toBe(true);
+    expect(isCustomerOrderOffHsdLive('on-the-way')).toBe(true);
+    expect(isCustomerOrderOffHsdLive('arrived')).toBe(true);
+    expect(isCustomerOrderOffHsdLive('cancelled')).toBe(true);
+    expect(isCustomerOrderOffHsdLive('getting-packed')).toBe(false);
+    expect(isCustomerOrderOffHsdLive('confirmed')).toBe(false);
   });
 });

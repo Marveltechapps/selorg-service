@@ -30,7 +30,7 @@ import * as fulfillment from '../orders/fulfillment.service';
 import { alignHhdOrderId, claimHhdOrder, findHhdOrderByRef, listAvailableHhdOrders } from './hhd.claim';
 import { hydrateHhdItemsForOrder } from './hhd.catalog';
 import { notifyHhdOrderAssignment } from './hhd.notification.service';
-import { assertHhdPickerAssignable, assignOpenTicketsToShiftPickers, isHhdUserOnShift, releaseOffShiftPending } from './hhd.shift-assign';
+import { assertHhdPickerAssignable, assignOpenTicketsToShiftPickers, hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket, releaseOffShiftPending, releaseStaleAssignedTickets } from './hhd.shift-assign';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 
 const ACTIVE_CURRENT_STATUSES: OrderStatus[] = [
@@ -221,6 +221,13 @@ export async function getOrder(req: Request, res: Response, next: NextFunction):
     }
     if (!found.userId || String(found.userId) !== userId) {
       return next(new AppError('Access denied for this order', 403, 'ACCESS_DENIED'));
+    }
+    const offLive = (await fulfillment.findOrdersOffHsdLive([found.orderId])).has(found.orderId);
+    if (offLive) {
+      await fulfillment.closeHhdTicketsOffLive([found.orderId]);
+    }
+    if (offLive || !isHsdBusinessDayTicket(found) || !(QUEUE_STATUSES as string[]).includes(String(found.status))) {
+      return next(new AppError('This order is no longer on your live list', 409, 'ORDER_NOT_LIVE'));
     }
     const owned = await alignHhdOrderId(found);
 
@@ -444,6 +451,7 @@ export async function getOrderQueue(
 ): Promise<void> {
   try {
     const userId = requireUserId(req);
+    await releaseStaleAssignedTickets();
     await releaseOffShiftPending();
     const onShift = await isHhdUserOnShift(userId);
     if (onShift) {
@@ -453,15 +461,17 @@ export async function getOrderQueue(
       ? await HHDOrder.find({
           userId,
           status: { $in: QUEUE_STATUSES },
+          ...hsdBusinessDayClause(),
         }).sort({ assignedAt: 1, createdAt: 1 })
       : [];
 
     const aligned = await Promise.all(owned.map((order) => alignHhdOrderId(order)));
     const numbers = aligned.map((o) => o.orderId);
-    const cancelled = numbers.length
-      ? await fulfillment.findCancelledOrderNumbers(numbers)
-      : new Set<string>();
-    const open = aligned.filter((o) => !cancelled.has(o.orderId));
+    const offLive = numbers.length ? await fulfillment.findOrdersOffHsdLive(numbers) : new Set<string>();
+    if (offLive.size) {
+      await fulfillment.closeHhdTicketsOffLive([...offLive]);
+    }
+    const open = aligned.filter((o) => !offLive.has(o.orderId) && isHsdBusinessDayTicket(o));
 
     const bagIds = open.map((o) => o.bagId).filter(Boolean) as string[];
     const bags = bagIds.length ? await HHDBag.find({ bagId: { $in: bagIds } }) : [];
@@ -527,11 +537,15 @@ export async function getCurrentOrder(
       (await HHDOrder.findOne({
         userId,
         status: { $in: ACTIVE_CURRENT_STATUSES },
+        ...hsdBusinessDayClause(),
       }).sort({ assignedAt: 1, createdAt: 1 })) || null;
 
-    if (order && (await fulfillment.isCustomerOrderCancelled(order.orderId))) {
-      await HHDOrder.deleteOne({ _id: order._id });
-      await HHDItem.deleteMany({ orderId: order.orderId });
+    if (order && !isHsdBusinessDayTicket(order)) {
+      order = null;
+    }
+
+    if (order && (await fulfillment.findOrdersOffHsdLive([order.orderId])).has(order.orderId)) {
+      await fulfillment.closeHhdTicketsOffLive([order.orderId]);
       order = null;
     }
 

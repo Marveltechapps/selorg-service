@@ -667,7 +667,7 @@ export async function getWalletBalance(req: Request, res: Response, next: NextFu
 
 export async function getEarningsBreakdown(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const q = req.query as { period?: 'week' | 'month' | 'custom'; dateFrom?: string; dateTo?: string };
+    const q = req.query as { period?: 'today' | 'week' | 'month' | 'custom'; dateFrom?: string; dateTo?: string };
     res.json(ResponseFormatter.success(await dashboardService.getEarningsSummary(requirePickerId(req), {
       period: q.period || 'week',
       dateFrom: q.dateFrom,
@@ -678,7 +678,7 @@ export async function getEarningsBreakdown(req: Request, res: Response, next: Ne
 
 export async function getWalletHistory(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const q = req.query as { period?: 'week' | 'month'; dateFrom?: string; dateTo?: string; limit?: number };
+    const q = req.query as { period?: 'today' | 'week' | 'month'; dateFrom?: string; dateTo?: string; limit?: number };
     res.json(ResponseFormatter.success(await dashboardService.getDailyEarnings(requirePickerId(req), {
       period: q.period || 'week',
       dateFrom: q.dateFrom,

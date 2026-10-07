@@ -927,6 +927,9 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   if (newStatus === 'cancelled') {
     await fulfillment.onCustomerOrderCancelled(order);
   } else {
+    if (['on-the-way', 'arrived', 'delivered'].includes(newStatus)) {
+      await fulfillment.closeHhdTicketsOffLive([String(order.orderNumber || '')]);
+    }
     notifyOrderStatus(order, newStatus, { actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
   }
   emitOrderStatus(String(order._id), { status: newStatus, orderNumber: order.orderNumber, note: note || '' });

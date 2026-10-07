@@ -30,9 +30,9 @@ const BATCH_LIMIT = 50;
 let timer: NodeJS.Timeout | null = null;
 let running = false;
 
-/** Every online rider, matching the set `tryAutoAssignRiderForOrder` notifies. */
-async function onlineRidersAtHub(_hubKey: string): Promise<string[]> {
-  return listOnlineRiderIds();
+/** Online riders whose vehicle matches this order. */
+async function onlineRidersAtHub(_hubKey: string, orderKind: 'standard' | 'bulk'): Promise<string[]> {
+  return listOnlineRiderIds(orderKind);
 }
 
 async function sweepOnce(): Promise<void> {
@@ -42,7 +42,7 @@ async function sweepOnce(): Promise<void> {
     riderStage: 'offered',
     offerExpiresAt: { $ne: null, $lte: now },
   })
-    .select('_id orderNumber offerHubKey deliveryAddress deliveryFee etaMinutes items offerRounds')
+    .select('_id orderNumber offerHubKey deliveryAddress deliveryFee etaMinutes items offerRounds deliveryType')
     .limit(BATCH_LIMIT)
     .lean()) as any[];
 
@@ -68,7 +68,8 @@ async function sweepOnce(): Promise<void> {
       continue;
     }
 
-    const riderIds = await onlineRidersAtHub(hubKey);
+    const orderKind = order.deliveryType === 'bulk' ? 'bulk' : 'standard';
+    const riderIds = await onlineRidersAtHub(hubKey, orderKind);
     if (riderIds.length === 0) {
       // Nobody online: extend the window and try again next tick rather than
       // burning a round.

@@ -400,7 +400,12 @@ export async function sendChatMessage(
   const user = (await PickerUser.findById(pickerId).select('name phone phoneIsPlaceholder workforceRole').lean()) as any;
   const conversation = await getOrCreatePickerConversation(pickerId, user, appRole);
   if (conversation.status === 'resolved') {
-    throw new AppError('This conversation is closed. Please raise a ticket.', 409, 'CONVERSATION_CLOSED');
+    const { SupportConversation } = await import('../support-chat/support-conversation.model');
+    await SupportConversation.updateOne(
+      { conversationId: conversation.conversationId },
+      { $set: { status: 'open', resolvedAt: null, resolvedBy: null } },
+    );
+    conversation.status = 'open';
   }
 
   const result = await chatService.sendMessage({

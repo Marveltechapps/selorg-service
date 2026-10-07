@@ -51,6 +51,7 @@ import homeRoutes, { adminRouter as homeAdminRoutes } from './modules/home/home.
 import sectionsRoutes from './modules/home/sections.routes';
 import staffRoutes from './modules/staff/staff.routes';
 import { riderRouter as supportChatRiderRoutes, adminRouter as supportChatAdminRoutes } from './modules/support-chat/support-chat.routes';
+import orderChatAdminRoutes from './modules/delivery-chat/delivery-chat.admin.routes';
 import hhdRoutes from './modules/hhd/hhd.routes';
 import logisticsRoutes from './modules/logistics/logistics.routes';
 import bootstrapRoutes from './modules/bootstrap/bootstrap.routes';
@@ -229,6 +230,7 @@ export function createApp() {
   app.use('/api/v1/admin/staff', staffRoutes);
   app.use('/api/v1/rider/support-chat', supportChatRiderRoutes);
   app.use('/api/v1/admin/support-chat', supportChatAdminRoutes);
+  app.use('/api/v1/admin/order-chat', orderChatAdminRoutes);
   app.use('/api/v1/hhd', hhdRoutes);
   if (!appConfig.isProduction) {
     // Temporary local diagnostics for order → rider handoff debugging.

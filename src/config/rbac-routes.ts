@@ -105,6 +105,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/support\/(tickets|agents)(\/|$)/, modules: SUPPORT_QUEUES, read: ['customers'], networkWide: true },
   { pattern: /^\/admin\/support(\/|$)/, modules: ['support'], read: ['customers'], networkWide: true },
   { pattern: /^\/admin\/support-chat(\/|$)/, modules: ['rider-support', 'picker-support', 'support'] },
+  { pattern: /^\/admin\/order-chat(\/|$)/, modules: ['rider-support', 'support', 'orders'] },
 
   // Orders
   { pattern: /^\/admin\/orders\/[^/]+\/(notes|update-status|contact)$/, modules: ['orders', 'ds-orders'], action: 'edit' },

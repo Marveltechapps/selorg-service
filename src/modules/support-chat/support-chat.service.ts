@@ -6,6 +6,7 @@ import { SupportMessage } from './support-message.model';
 import { Rider } from '../rider/rider.models';
 import { Order } from '../orders/order.model';
 import { logger } from '../../utils/logger';
+import { getIO } from '../../services/realtime.service';
 
 // ─── DTOs ────────────────────────────────────────────────────────────────────
 
@@ -333,13 +334,31 @@ export async function sendMessage(params: SendMessageParams): Promise<SendMessag
     { new: true },
   ).lean();
 
-  // TODO: emit via Socket.IO when available
+  const conversationDto = toConversationDto(conversation as unknown as Record<string, unknown> | null);
+  const messageDto = toMessageDto(message.toObject() as unknown as Record<string, unknown>);
+  notifySupportChat(conversationDto, messageDto);
 
   return {
-    conversation: toConversationDto(conversation as unknown as Record<string, unknown> | null),
-    message: toMessageDto(message.toObject() as unknown as Record<string, unknown>),
+    conversation: conversationDto,
+    message: messageDto,
     duplicate: false,
   };
+}
+
+/** Push a saved support message to the dashboard and the worker's open app. */
+function notifySupportChat(conversation: ConversationDto | null, message: MessageDto): void {
+  const io = getIO();
+  if (!io || !conversation) return;
+  const payload = {
+    conversationId: conversation.conversationId,
+    riderId: conversation.riderId,
+    workforceRole: conversation.workforceRole,
+    message,
+  };
+  io.to('admin').emit('support:chat', payload);
+  if (conversation.riderId) {
+    io.to(`rider:${conversation.riderId}`).emit('support:chat', payload);
+  }
 }
 
 export async function markRead(

@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import { Order, type IOrder, type RiderCancelReason } from '../orders/order.model';
-import { PickerUser, PickerWorkLocation, PickerActionLog, PickerShiftAssignment } from './picker.models';
+import { PickerUser, PickerWorkLocation, PickerActionLog, deriveDeliveryMode } from './picker.models';
 import { PickerPodPhoto, PickerLocationPing } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
@@ -297,6 +297,12 @@ function riderHubClause(hubKey: string): Record<string, unknown> {
  * one of them claims it. Hub key and offer expiry are not gates — those used
  * to hide the same order from riders who were online and ready.
  */
+/** Bike, scooty and cycle take single orders. Auto takes bulk orders. The vehicle wins over a stored mode. */
+function riderOrderKind(user: { vehicleType?: string | null; deliveryMode?: string | null } | null): 'standard' | 'bulk' {
+  if (user?.vehicleType) return deriveDeliveryMode(user.vehicleType);
+  return user?.deliveryMode === 'bulk' ? 'bulk' : 'standard';
+}
+
 export function availableOrdersFilter(
   _riderHubKey: string,
   deliveryMode: string | null | undefined,
@@ -314,7 +320,7 @@ export async function listAvailableOrders(
   params: { scope: 'available' | 'mine' | 'all'; page: number; limit: number },
 ): Promise<{ orders: AvailableOrderDto[]; total: number; page: number; limit: number; totalPages: number }> {
   const userId = new mongoose.Types.ObjectId(pickerId);
-  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode vehicleType').lean()) as any;
   if (!user) throw AppError.notFound('Picker');
 
   // ObjectId / orphan hub refs must resolve to the same warehouseKey CustomerOrder.offerHubKey uses.
@@ -334,7 +340,7 @@ export async function listAvailableOrders(
   }
 
   const mineFilter = { pickerId: userId, riderStage: { $in: ['offered', 'accepted', 'at_store', 'picked_up'] } };
-  const availableFilter = availableOrdersFilter(riderHubKey, user.deliveryMode);
+  const availableFilter = availableOrdersFilter(riderHubKey, riderOrderKind(user));
 
   let query: Record<string, unknown>;
   if (params.scope === 'mine') query = mineFilter;
@@ -667,7 +673,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
     );
   }
 
-  const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey distanceKm deliveryAddress').lean();
+  const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey distanceKm deliveryAddress deliveryType').lean();
   if (!existing) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   if ((existing as any).status === 'cancelled') {
     throw new AppError('This order has been cancelled', 409, 'ORDER_CANCELLED');
@@ -677,6 +683,16 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
     // Idempotent replay of the Accept tap.
     const order = await Order.findById(orderId);
     return { id: orderId, riderStage: order!.riderStage || 'accepted', status: order!.status, updatedAt: new Date(order!.updatedAt).toISOString() };
+  }
+  const riderAccount = (await PickerUser.findById(pickerId).select('vehicleType deliveryMode').lean()) as { vehicleType?: string | null; deliveryMode?: string | null } | null;
+  const orderKind = (existing as { deliveryType?: string }).deliveryType === 'bulk' ? 'bulk' : 'standard';
+  if (riderOrderKind(riderAccount) !== orderKind) {
+    throw AppError.conflict(
+      orderKind === 'bulk'
+        ? 'Bulk orders are for auto accounts.'
+        : 'Single orders are for bike, scooty and cycle accounts.',
+      'ORDER_MODE_MISMATCH',
+    );
   }
   if ((existing as any).pickerId) throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
   if ((existing as any).riderStage !== 'offered') {
@@ -758,11 +774,9 @@ export type AssignableRider = {
   availability: 'available';
 };
 
-/** Riders whose account, session and shift say they can take work now. */
+/** Riders who can take work now: active account, online, and not on a break. */
 async function availableRiderFilter(): Promise<Record<string, unknown>> {
-  const started = (await PickerShiftAssignment.find({ status: 'STARTED' }).select('userId').lean()) as Array<{ userId: unknown }>;
   return {
-    _id: { $in: started.map((row) => row.userId) },
     workforceRole: 'rider',
     status: 'ACTIVE',
     isOnline: true,
@@ -780,7 +794,7 @@ async function liveOrderIds(ids: string[]): Promise<Set<string>> {
 
 /**
  * Riders who can be given an order right now: active account, online,
- * checked in on a started shift, not on break and not on a live delivery.
+ * not on break and not on a live delivery.
  * The rider who currently holds the order is excluded.
  */
 export async function listAssignableRiders(excludeRiderId?: string | null): Promise<AssignableRider[]> {
@@ -817,9 +831,9 @@ export async function listAssignableRiders(excludeRiderId?: string | null): Prom
 /** Rejects a manual rider assignment that the availability rule would not allow. */
 async function assertRiderAssignable(riderId: string, name: string): Promise<void> {
   const filter = await availableRiderFilter();
-  const ok = await PickerUser.exists({ ...filter, _id: { ...(filter._id as Record<string, unknown>), $eq: new mongoose.Types.ObjectId(riderId) } });
+  const ok = await PickerUser.exists({ ...filter, _id: new mongoose.Types.ObjectId(riderId) });
   if (!ok) {
-    throw new AppError(`${name} is not available: the rider must be checked in on an active shift, online and not on a break.`, 409, 'RIDER_NOT_AVAILABLE');
+    throw new AppError(`${name} is not available: the rider must be online and not on a break.`, 409, 'RIDER_NOT_AVAILABLE');
   }
   const self = (await PickerUser.findById(riderId).select('activeOrderId').lean()) as { activeOrderId?: string | null } | null;
   if (self?.activeOrderId && (await liveOrderIds([String(self.activeOrderId)])).size) {
@@ -1116,7 +1130,7 @@ export interface CompleteDeliveryDto {
 }
 
 /**
- * Rider delivery completion. Proof is the delivery photo; a customer OTP is optional and verified when sent.
+ * Rider delivery completion. Proof is the delivery photo. A customer code is not required.
  */
 export async function completeDelivery(
   pickerId: string,
@@ -1143,23 +1157,8 @@ export async function completeDelivery(
     throw new AppError('Cash on delivery orders cannot be left at the door. Collect the cash or report the customer unavailable.', 409, 'NO_CONTACT_COD_NOT_ALLOWED', { codAmount: orderCod });
   }
 
-  let otpVerified = false;
-  const otp = input.otp?.trim();
-  if (otp) {
-    if (!order.deliveryOtp) {
-      throw new AppError('This order has no delivery code. Confirm with a photo instead.', 400, 'OTP_NOT_AVAILABLE');
-    }
-    order.otpAttempts = (order.otpAttempts || 0) + 1;
-    if (order.otpAttempts > 5) {
-      await order.save();
-      throw new AppError('Too many incorrect delivery codes. Confirm with a photo instead.', 429, 'OTP_ATTEMPTS_EXCEEDED');
-    }
-    if (order.deliveryOtp !== otp) {
-      await order.save();
-      throw new AppError('Incorrect delivery code.', 400, 'INVALID_OTP', { attemptsRemaining: 5 - order.otpAttempts });
-    }
-    otpVerified = true;
-  }
+  // Delivery is confirmed with the proof photo. The customer code is not required.
+  const otpVerified = false;
 
   const expectedCod = orderCod;
   if (expectedCod != null && expectedCod > 0) {

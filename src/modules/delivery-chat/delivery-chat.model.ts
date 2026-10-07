@@ -4,7 +4,7 @@ import { randomUUID } from 'crypto';
 export interface IDeliveryMessage extends Document {
   messageId: string;
   orderId: string;
-  senderType: 'rider' | 'customer';
+  senderType: 'rider' | 'customer' | 'admin';
   senderId: string;
   body: string;
   clientMessageId: string | null;
@@ -21,7 +21,7 @@ const DeliveryMessageSchema = new Schema<IDeliveryMessage>(
       default: () => `dm-${randomUUID()}`,
     },
     orderId: { type: String, required: true, index: true },
-    senderType: { type: String, enum: ['rider', 'customer'], required: true },
+    senderType: { type: String, enum: ['rider', 'customer', 'admin'], required: true },
     senderId: { type: String, required: true },
     body: { type: String, required: true },
     clientMessageId: { type: String, default: null, index: true, sparse: true },
