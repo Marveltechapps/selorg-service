@@ -1,7 +1,16 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
-import { PickerUser, PickerOtp, pickerDisplayRole, parseWorkforceRole, type WorkforceRole } from './picker.models';
+import {
+  PickerUser,
+  PickerOtp,
+  PickerShiftAssignment,
+  PickerAttendance,
+  PickerActionLog,
+  pickerDisplayRole,
+  parseWorkforceRole,
+  type WorkforceRole,
+} from './picker.models';
 import { PickerOnboardingApplication } from './picker.rider.models';
 import { generateOtp } from '../../utils/auth';
 import {
@@ -198,14 +207,42 @@ function signToken(userId: string, sessionToken: string, workforceRole?: string 
 }
 
 /** Rotates the rider's session and returns a token bound to it. */
+// ─── Work session vs app session ────────────────────────────────────────────
+// The backend is the source of truth for check-in: a STARTED shift booking or
+// an open attendance record is the work session. Logging out, a restart, a
+// dropped network or an expired token only end the *app* session; they must
+// never close or hide the work session. Only an explicit checkout or the
+// backend auto-checkout (shift-end rules) does that.
+
+/** The picker's open work session, if any, with the time it began. */
+export async function activeWorkSession(pickerId: string): Promise<{ since: Date } | null> {
+  if (!mongoose.isValidObjectId(pickerId)) return null;
+  const userId = new mongoose.Types.ObjectId(pickerId);
+  const [assignment, attendance] = await Promise.all([
+    PickerShiftAssignment.findOne({ userId, status: 'STARTED' }).select('startedAt').lean() as Promise<{ startedAt?: Date } | null>,
+    PickerAttendance.findOne({ userId, punchOut: null }).select('punchIn').lean() as Promise<{ punchIn?: Date } | null>,
+  ]);
+  if (!assignment && !attendance) return null;
+  return { since: assignment?.startedAt || attendance?.punchIn || new Date() };
+}
+
 async function issueSession(user: {
   _id: unknown;
   sessionToken?: string | null;
   workforceRole?: string | null;
+  isOnline?: boolean;
+  onlineSince?: Date | null;
   save: () => Promise<unknown>;
 }): Promise<{ token: string; expiresAt: string }> {
   const sessionToken = crypto.randomUUID();
   user.sessionToken = sessionToken;
+  // Re-login / refresh while a shift is still running: restore the on-duty
+  // state from the backend work session (repairs older logouts that cleared it).
+  const work = await activeWorkSession(String(user._id));
+  if (work && !user.isOnline) {
+    user.isOnline = true;
+    user.onlineSince = work.since;
+  }
   await user.save();
   return signToken(String(user._id), sessionToken, user.workforceRole);
 }
@@ -551,12 +588,26 @@ async function finalizeLogin(user: any, isNewUser: boolean): Promise<PickerAuthR
  * Clears `sessionToken`, which invalidates every outstanding JWT for the rider
  * because `authenticatePicker` compares the token's `sid` against it.
  */
-export async function logout(pickerId: string): Promise<{ loggedOut: boolean }> {
+export async function logout(pickerId: string): Promise<{ loggedOut: boolean; workSessionOpen: boolean }> {
+  const work = await activeWorkSession(pickerId);
+  if (work) {
+    // Logging out of the app is not a checkout: the shift, attendance and
+    // on-duty status stay exactly as they are until the picker checks out or
+    // the backend auto-checks them out at shift end.
+    await PickerUser.updateOne({ _id: pickerId }, { $set: { sessionToken: null, lastSeenAt: new Date() } });
+    PickerActionLog.create({
+      userId: new mongoose.Types.ObjectId(pickerId),
+      action: 'APP_LOGOUT_DURING_SHIFT',
+      entityType: 'session',
+      details: { workSessionSince: work.since },
+    }).catch(() => undefined);
+    return { loggedOut: true, workSessionOpen: true };
+  }
   await PickerUser.updateOne(
     { _id: pickerId },
     { $set: { sessionToken: null, isOnline: false, onlineSince: null } },
   );
-  return { loggedOut: true };
+  return { loggedOut: true, workSessionOpen: false };
 }
 
 export async function refreshSession(pickerId: string): Promise<PickerAuthResult> {

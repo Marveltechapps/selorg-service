@@ -12,12 +12,16 @@ import {
 } from '../picker/picker.models';
 import { hubDateKey, timeRangeDisplay } from '../picker/picker.format';
 import { DashboardLoginUser } from './admin-login.model';
-import { formatInr, loadPickerPayPolicy, otPayForMinutes } from '../picker/picker.pay';
+import { formatInr } from '../picker/picker.pay';
+import { computeForWorkers, currentMonthKey } from '../payroll/workforce-payroll.service';
 import { ensurePublicIds, workforcePublicPrefix } from '../../utils/publicUserId';
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 import { PickerOnboardingApplication } from '../picker/picker.rider.models';
 import { isRiderOnboarding } from './rider-master-data.controller';
-import { getAdminPickerActivity } from '../picker/picker.app.service';
+import { getAdminPickerActivity, punchOutApp } from '../picker/picker.app.service';
+import { HHDOrder } from '../hhd/hhd.models';
+import { auditAdminAction } from './admin-audit';
+import type { WorkforceStatusInput } from './admin-people.validation';
 import { allowanceSecondsOf } from '../picker/picker.break.service';
 import { AppError } from '../../utils/AppError';
 import { assertChecksPassed, DECISION_COPY, logApproval, notifyWorker, openApprovalChecks, parseOrThrow } from './worker-approval.service';
@@ -51,7 +55,7 @@ function toApprovalShape(p: any) {
     location: p.currentLocationId ? String(p.currentLocationId) : '—',
     verification: p.faceVerificationStatus || 'pending',
     detail: p.employment?.role || (p.workforceRole === 'rider' ? 'Rider' : 'Picker'),
-    reviewer: p.approvedBy ? String(p.approvedBy) : '—',
+    reviewer: p.assignedReviewer?.name ?? '—',
     status: { label: status, tone },
     notes: p.rejectedReason ? [p.rejectedReason] : [],
   };
@@ -407,33 +411,60 @@ export async function getPickerDocuments(req: Request, res: Response, next: Next
   }
 }
 
+const HHD_ACTIVE_PICK = ['received', 'bag_scanned', 'picking'];
+
+/** PATCH /admin/picker/pickers/:id/status — suspend (reason required) or reactivate a picker account. */
 export async function updatePickerStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const rawStatus = String(req.body?.status || req.body?.accountStatus || '').trim();
-    if (!rawStatus) {
-      res.status(400).json({ success: false, message: 'status is required' });
-      return;
-    }
-    const status = rawStatus.toUpperCase().replace(/\s+/g, '_');
-    const existing = await PickerUser.findById(req.params.id).select('currentLocationId status').lean() as { currentLocationId?: string; status?: string } | null;
-    if (!existing) {
-      res.status(404).json({ success: false, message: 'Picker not found' });
-      return;
-    }
+    const { id } = parseOrThrow(workerIdParamsSchema, req.params);
+    const { status, note } = req.body as WorkforceStatusInput;
+    const existing = await PickerUser.findOne({ _id: id, workforceRole: { $ne: 'rider' } })
+      .select('currentLocationId status isOnline hhdUserId rejectedReason')
+      .lean() as { currentLocationId?: string; status?: string; isOnline?: boolean; hhdUserId?: unknown; rejectedReason?: string } | null;
+    if (!existing) throw AppError.notFound('Picker', id);
     await assertDarkStoreAccess(req, existing.currentLocationId);
-    if (['PENDING', 'UNDER_REVIEW', 'DOCS_REQUIRED'].includes(String(existing.status)) && DECIDED_PICKER_STATUSES.includes(status)) {
+
+    const from = String(existing.status || 'PENDING');
+    if (['PENDING', 'UNDER_REVIEW', 'DOCS_REQUIRED', 'REJECTED'].includes(from)) {
       throw AppError.badRequest('Use Approve or Reject on Picker Approvals to decide an application');
     }
-    const { note } = req.body;
-    const update: Record<string, unknown> = { status };
-    if (status === 'SUSPENDED' && note) update.rejectedReason = note;
-    const picker = await PickerUser.findByIdAndUpdate(req.params.id, { $set: update }, { new: true }).lean();
-    if (!picker) {
-      res.status(404).json({ success: false, message: 'Picker not found' });
-      return;
+    if (from === status) {
+      throw AppError.conflict(`Picker is already ${status === 'ACTIVE' ? 'active' : 'suspended'}`, 'STATUS_UNCHANGED');
     }
-    logAdminAction(req.params.id, `STATUS_${status}`, { note: note || null }, req);
-    res.status(200).json({ success: true, data: toPickerShape(picker), message: 'Status updated' });
+
+    if (status === 'SUSPENDED' && existing.hhdUserId) {
+      const picking = await HHDOrder.exists({ userId: existing.hhdUserId, status: { $in: HHD_ACTIVE_PICK } });
+      if (picking) throw AppError.conflict('Picker has an order in picking. Reassign or finish it before suspending.', 'ACTIVE_PICK_IN_PROGRESS');
+    }
+
+    const $set: Record<string, unknown> = status === 'ACTIVE'
+      ? { status, rejectedReason: null }
+      : { status, rejectedReason: note, isOnline: false, onlineSince: null, onBreak: false };
+    const claimed = await PickerUser.findOneAndUpdate({ _id: id, status: from }, { $set }, { new: true }).lean();
+    if (!claimed) throw AppError.conflict('Picker status changed meanwhile. Refresh and try again.', 'STATUS_CHANGED');
+
+    let endedSession = false;
+    if (status === 'SUSPENDED' && (await PickerAttendance.exists({ userId: id, punchOut: null }))) {
+      await punchOutApp(id, {}).then(() => { endedSession = true; }).catch(() => { /* already closed */ });
+    }
+
+    logAdminAction(id, `STATUS_${status}`, { from, note: note ?? null }, req);
+    await auditAdminAction(req, {
+      module: 'picker-dir',
+      action: status === 'SUSPENDED' ? 'picker_suspend' : 'picker_reactivate',
+      entityType: 'Picker',
+      entityId: id,
+      severity: status === 'SUSPENDED' ? 'warning' : 'info',
+      details: {
+        changes: { status: { from, to: status } },
+        reason: note ?? null,
+        forcedOffline: status === 'SUSPENDED' && Boolean(existing.isOnline),
+        endedSession,
+      },
+    });
+
+    const fresh = await PickerUser.findById(id).lean();
+    res.status(200).json({ success: true, data: toPickerShape(fresh ?? claimed), message: status === 'ACTIVE' ? 'Picker reactivated' : 'Picker suspended' });
   } catch (error) {
     next(error);
   }
@@ -525,21 +556,27 @@ export async function getPickerAvailableReviewers(req: Request, res: Response, n
       res.status(404).json({ success: false, message: 'Picker not found' });
       return;
     }
-    const locationId = picker.currentLocationId;
-    const filter: Record<string, unknown> = locationId
-      ? { assignedStores: locationId }
-      : {};
-    const users = await DashboardLoginUser.find(filter)
-      .select('_id name email role')
-      .limit(100)
-      .lean();
-    const data = users.map((u: any) => ({
-      id: String(u._id),
-      name: u.name || u.email || String(u._id),
-      email: u.email,
-      role: u.role,
-    }));
+    // Only active dashboard users authorised to review picker documents for this store.
+    const { listAuthorizedReviewers } = await import('./document-reviewers.service');
+    const data = await listAuthorizedReviewers('picker-approvals', picker.currentLocationId);
     res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PATCH /admin/picker/pickers/:id/reviewer { reviewerId } — assigns the document reviewer. */
+export async function assignPickerReviewer(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { id, picker } = await loadOpenPicker(req);
+    const { resolveAssignedReviewer } = await import('./document-reviewers.service');
+    const reviewer = await resolveAssignedReviewer('picker-approvals', String(req.body?.reviewerId || ''), picker.currentLocationId, {
+      id: req.user?.userId,
+      name: req.user?.name || req.user?.email || null,
+    });
+    const updated = await PickerUser.findByIdAndUpdate(id, { $set: { assignedReviewer: reviewer } }, { new: true }).lean();
+    logAdminAction(id, 'REVIEWER_ASSIGNED', { reviewerId: reviewer.id, reviewerName: reviewer.name }, req);
+    res.status(200).json({ success: true, data: toApprovalShape(updated) });
   } catch (error) {
     next(error);
   }
@@ -625,25 +662,18 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
     }
 
     const pickerIds = pickers.map((p: any) => p._id);
-    const monthStart = new Date();
-    monthStart.setDate(1);
-    monthStart.setHours(0, 0, 0, 0);
 
-    // Get wallets, withdrawals, and this month's overtime in parallel
-    const [withdrawals, attendance, policy] = await Promise.all([
+    // "This month" rows come from the backend payroll engine (attendance-based
+    // salary, OT, deductions, approval/credit state) — one source of truth.
+    const month = currentMonthKey();
+    const asWorker = (p: any) => ({ _id: p._id, name: p.name, phone: p.phone, phoneIsPlaceholder: p.phoneIsPlaceholder, currentLocationId: p.currentLocationId, employment: p.employment });
+    const [withdrawals, pickerPay, riderPay] = await Promise.all([
       PickerWithdrawalRequest.find({ userId: { $in: pickerIds } })
         .sort({ createdAt: -1 }).lean() as any,
-      PickerAttendance.find({ userId: { $in: pickerIds }, punchIn: { $gte: monthStart } })
-        .select('userId overtimeMinutes')
-        .lean() as any,
-      loadPickerPayPolicy(),
+      computeForWorkers(pickers.filter((p: any) => p.workforceRole !== 'rider').map(asWorker), 'picker', month),
+      computeForWorkers(pickers.filter((p: any) => p.workforceRole === 'rider').map(asWorker), 'rider', month),
     ]);
-
-    const otMinutesByUser: Record<string, number> = {};
-    for (const row of attendance) {
-      const uid = String(row.userId);
-      otMinutesByUser[uid] = (otMinutesByUser[uid] ?? 0) + (row.overtimeMinutes || 0);
-    }
+    const payByUser = new Map([...pickerPay, ...riderPay].map((row) => [row.userId, row]));
 
     const withdrawalsByUser: Record<string, any[]> = {};
     for (const w of withdrawals) {
@@ -667,10 +697,7 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
       const userWithdrawals = withdrawalsByUser[uid] ?? [];
       const orders = p.totalTrips || 0;
       const store = p.currentLocationId ? String(p.currentLocationId) : '—';
-      const otMinutes = otMinutesByUser[uid] ?? 0;
-      const otHours = Math.round((otMinutes / 60) * 10) / 10;
-      const otPay = otPayForMinutes(policy, otMinutes);
-      const netPay = policy.salary + otPay;
+      const pay = payByUser.get(uid);
 
       // Build display name: use stored name, fall back to phone, then ID suffix
       const rawName = (p.name || '').trim();
@@ -679,23 +706,30 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
       // Secondary line: show phone when name is available so rows with same name are distinguishable
       const personLine = (rawName && phoneDisplay) ? phoneDisplay : null;
 
-      data.push({
-        id: `${uid}-month`,
-        kind: 'picker',
-        ref: `ERN-${uid.slice(-6).toUpperCase()}`,
-        person: displayName,
-        personLine,
-        metrics: [
-          { label: 'Salary', value: formatInr(policy.salary) },
-          { label: 'OT hours', value: `${otHours} h` },
-          { label: 'OT pay', value: formatInr(otPay) },
-          { label: 'Orders', value: String(orders) },
-          { label: 'Store', value: store },
-        ],
-        net: formatInr(netPay),
-        status: { label: otPay > 0 ? 'Salary + OT' : 'Salary', tone: 'green' },
-        tab: 'This month',
-      });
+      if (pay) {
+        const statusLabel = pay.status === 'credited' ? 'Credited' : pay.status === 'approved' ? (pay.needsReapproval ? 'Re-approve' : 'Approved') : 'Draft';
+        data.push({
+          id: `${uid}-month`,
+          kind: p.workforceRole === 'rider' ? 'rider' : 'picker',
+          ref: `ERN-${uid.slice(-6).toUpperCase()}`,
+          person: displayName,
+          personLine,
+          metrics: [
+            { label: 'Salary', value: formatInr(pay.salary) },
+            { label: 'Eligible days', value: `${pay.earnedDays}/${pay.eligibleDays}` },
+            { label: 'Base earned', value: formatInr(pay.baseEarned) },
+            { label: 'OT hours', value: `${pay.otHours} h` },
+            { label: 'OT pay', value: formatInr(pay.otEarned) },
+            { label: 'Deductions', value: formatInr(pay.deductions + pay.attendanceDeduction) },
+            { label: 'Payable', value: formatInr(pay.payable) },
+            { label: 'Orders', value: String(orders) },
+            { label: 'Store', value: store },
+          ],
+          net: formatInr(pay.earned),
+          status: { label: statusLabel, tone: pay.status === 'credited' ? 'green' : pay.status === 'approved' ? 'blue' : 'amber' },
+          tab: 'This month',
+        });
+      }
 
       // Withdrawal requests
       for (const wr of userWithdrawals) {

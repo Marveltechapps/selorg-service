@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
 import { DarkStore } from './dark-store.model';
+import { assertDarkStoreAccess, darkStoreCandidates } from '../admin/staff-scope';
 import { getPublishedValue } from '../../services/platformConfig.service';
 
 function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -134,15 +135,23 @@ export async function getStoreInventory(req: Request, res: Response, next: NextF
 /**
  * Admin merch: list stores
  */
-export async function listStoresAdmin(_req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function listStoresAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const data = await DarkStore.find().sort({ createdAt: -1 }).lean();
+    // Location scope: a store-scoped caller lists only its own dark stores.
+    const allowed = await darkStoreCandidates(req);
+    const filter = allowed === null
+      ? {}
+      : { $or: [{ code: { $in: allowed } }, { _id: { $in: allowed.filter((v) => /^[a-f0-9]{24}$/i.test(v)) } }] };
+    const data = await DarkStore.find(filter).sort({ createdAt: -1 }).lean();
     res.status(200).json({ success: true, data });
   } catch (error) { next(error); }
 }
 
 export async function createStoreAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    if ((await darkStoreCandidates(req)) !== null) {
+      throw AppError.forbidden('Only network-wide roles can create a dark store.', 'SCOPE_VIOLATION');
+    }
     const item = await DarkStore.create(req.body);
     res.status(201).json({ success: true, data: item });
   } catch (error) { next(error); }
@@ -152,6 +161,14 @@ export async function updateStoreAdmin(req: Request, res: Response, next: NextFu
   try {
     const body = { ...req.body };
     delete body._id;
+    const current = await DarkStore.findById(req.params.id).select('code').lean();
+    if (!current) { res.status(404).json({ success: false, message: 'Store not found' }); return; }
+    await assertDarkStoreAccess(req, String(current._id), current.code);
+    // A scoped manager cannot re-point its store to another code or warehouse.
+    if ((await darkStoreCandidates(req)) !== null) {
+      delete body.code;
+      delete body.warehouseId;
+    }
     const item = await DarkStore.findByIdAndUpdate(req.params.id, { $set: body }, { new: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Store not found' }); return; }
     res.status(200).json({ success: true, data: item });
@@ -160,6 +177,9 @@ export async function updateStoreAdmin(req: Request, res: Response, next: NextFu
 
 export async function deleteStoreAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    if ((await darkStoreCandidates(req)) !== null) {
+      throw AppError.forbidden('Only network-wide roles can delete a dark store.', 'SCOPE_VIOLATION');
+    }
     await DarkStore.findByIdAndDelete(req.params.id);
     res.status(200).json({ success: true, message: 'Store deleted' });
   } catch (error) { next(error); }

@@ -143,6 +143,8 @@ const appConfigSchema = new Schema<IAppConfig>(
       forceUpdate: { type: Boolean, default: false },
       updateMessage: { type: String, default: 'A new version is available. Please update to continue.' },
       updateUrl: { type: String, default: '' },
+      playStoreUrl: { type: String, default: 'https://play.google.com/store/apps/details?id=com.selorg.com' },
+      appStoreUrl: { type: String, default: 'https://apps.apple.com/in/search?term=Selorg' },
     },
 
     maintenance: {

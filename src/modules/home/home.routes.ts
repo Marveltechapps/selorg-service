@@ -20,6 +20,9 @@ adminRouter.use(authenticateAdmin);
 // Home page builder — one layout for the customer app and the web home
 adminRouter.get('/builder', homeController.listBuilder);
 adminRouter.get('/builder/collections', homeController.listBuilderCollections);
+adminRouter.get('/builder/publish-state', homeController.getBuilderPublishState);
+adminRouter.post('/builder/publish', homeController.publishBuilder);
+adminRouter.post('/builder/revert', homeController.revertBuilder);
 adminRouter.post('/builder/upload-image', bannerUpload.single('image'), homeController.uploadBuilderImage);
 adminRouter.post('/builder', homeController.createBuilderComponent);
 adminRouter.post('/builder/reorder', homeController.reorderBuilder);

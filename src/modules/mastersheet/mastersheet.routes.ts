@@ -15,7 +15,7 @@ router.post('/finalize', ctrl.finalizeImport);
 router.get('/active', ctrl.getActiveVersion);
 
 /* ── Upload history ──────────────────────────────────────────────────── */
-router.post('/history', ctrl.saveHistory);
 router.get('/history', ctrl.getHistory);
+router.get('/history/:id/failed-rows', ctrl.downloadFailedRows);
 
 export default router;

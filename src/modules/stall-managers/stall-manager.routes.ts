@@ -3,6 +3,7 @@ import { requireRole } from '../../middleware/auth.middleware';
 import { validate } from '../../middleware/validate.middleware';
 import * as ctrl from './stall-manager.controller';
 import {
+  assignStallsSchema,
   createManagerSchema,
   createStallSchema,
   recordSchema,
@@ -16,6 +17,7 @@ containerStallAdminRouter.get('/dark-stores', ctrl.listDarkStores);
 containerStallAdminRouter.get('/managers', ctrl.listManagers);
 containerStallAdminRouter.post('/managers', validate(createManagerSchema), ctrl.createManager);
 containerStallAdminRouter.patch('/managers/:managerId', validate(updateManagerSchema), ctrl.updateManager);
+containerStallAdminRouter.put('/managers/:managerId/stalls', validate(assignStallsSchema), ctrl.assignStalls);
 containerStallAdminRouter.delete('/managers/:managerId', ctrl.deleteManager);
 containerStallAdminRouter.get('/records', ctrl.listRecords);
 containerStallAdminRouter.delete('/records/:recordId', ctrl.deleteRecord);

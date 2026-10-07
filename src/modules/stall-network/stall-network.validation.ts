@@ -1,5 +1,15 @@
 import { z } from 'zod';
-import { AD_SCOPES, AD_TYPES, AREA_STATUSES, EMPLOYEE_STATUSES } from './stall-network.models';
+import {
+  AD_SCOPES,
+  AD_TYPES,
+  AREA_STATUSES,
+  EMPLOYEE_STATUSES,
+  INCENTIVE_METRICS,
+  INCENTIVE_PERIODS,
+  INCENTIVE_TYPES,
+  PAYMENT_METHODS,
+  SAMPLE_SOURCES,
+} from './stall-network.models';
 import { STALL_DAYS } from '../stall-managers/stall.model';
 
 const objectId = (what: string) => z.string({ required_error: `Choose ${what}` }).trim().regex(/^[a-f\d]{24}$/i, `Choose ${what}`);
@@ -220,6 +230,158 @@ export const adQuerySchema = z.object({
   tab: z.enum(['all', 'running', 'scheduled', 'draft', 'ended']).default('all'),
   q: z.string().trim().max(80).optional(),
 });
+
+// ─── Samples ─────────────────────────────────────────────────────────────────
+
+const qty = (what: string, max = 1000) =>
+  z.coerce
+    .number({ invalid_type_error: `${what} must be a number` })
+    .int(`${what} must be a whole number`)
+    .min(1, `${what} must be at least 1`)
+    .max(max, `${what} must be at most ${max}`);
+const count = (what: string) => z.coerce.number({ invalid_type_error: `${what} must be a number` }).int(`${what} must be a whole number`).min(0, `${what} can’t be negative`).max(100_000);
+
+export const issueSamplesSchema = z
+  .object({
+    productId: objectId('a product'),
+    stallId: objectId('a stall'),
+    qty: qty('Quantity'),
+    source: z.enum(SAMPLE_SOURCES, { errorMap: () => ({ message: 'Choose where the stock comes from' }) }),
+    note,
+  })
+  .strict();
+
+export const recordDistributionSchema = z
+  .object({
+    qty: qty('Units handed out'),
+    date: isoDate,
+    interactions: count('Customers reached').default(0),
+    note,
+  })
+  .strict();
+
+export const reconcileSamplesSchema = z
+  .object({
+    returned: count('Returned units').default(0),
+    wastage: count('Wasted units').default(0),
+    note: z.string({ required_error: 'Add a note' }).trim().min(5, 'Add a note (at least 5 characters)').max(300),
+  })
+  .strict();
+
+export const sampleQuerySchema = z.object({
+  tab: z.enum(['all', 'active', 'exhausted', 'reconciled']).default('all'),
+  q: z.string().trim().max(80).optional(),
+  areaId: z.string().trim().regex(/^[a-f\d]{24}$/i).optional(),
+});
+
+export const productOptionsQuerySchema = z.object({ q: z.string().trim().max(80).optional() });
+
+// ─── Incentive rules ─────────────────────────────────────────────────────────
+
+const ruleCore = {
+  name: name('Rule name', 80),
+  metric: z.enum(INCENTIVE_METRICS, { errorMap: () => ({ message: 'Choose what the rule pays for' }) }),
+  type: z.enum(INCENTIVE_TYPES, { errorMap: () => ({ message: 'Choose per-unit or threshold bonus' }) }),
+  threshold: z.coerce.number({ invalid_type_error: 'Threshold must be a number' }).int('Threshold must be a whole number').min(1, 'Threshold must be at least 1').max(10_000),
+  amount: z.coerce
+    .number({ invalid_type_error: 'Reward must be a number' })
+    .int('Reward must be whole rupees')
+    .min(1, 'Reward must be at least ₹1')
+    .max(50_000, 'Reward must be at most ₹50,000'),
+  period: z.enum(INCENTIVE_PERIODS, { errorMap: () => ({ message: 'Choose daily or monthly' }) }),
+  areaId: z.union([objectId('an area'), z.null()]),
+  effectiveFrom: isoDate,
+  effectiveTo: z.union([isoDate, z.null()]),
+};
+const ruleWindowOk = (v: { effectiveFrom?: string; effectiveTo?: string | null }) => !v.effectiveFrom || !v.effectiveTo || v.effectiveFrom <= v.effectiveTo;
+const ruleWindowMsg = { message: 'End date must be on or after the start date', path: ['effectiveTo'] };
+
+export const createRuleSchema = z
+  .object({
+    ...ruleCore,
+    threshold: ruleCore.threshold.default(1),
+    period: ruleCore.period.default('monthly'),
+    areaId: ruleCore.areaId.default(null),
+    effectiveTo: ruleCore.effectiveTo.default(null),
+  })
+  .strict()
+  .refine(ruleWindowOk, ruleWindowMsg);
+
+export const updateRuleSchema = z
+  .object({
+    name: ruleCore.name.optional(),
+    metric: ruleCore.metric.optional(),
+    type: ruleCore.type.optional(),
+    threshold: ruleCore.threshold.optional(),
+    amount: ruleCore.amount.optional(),
+    period: ruleCore.period.optional(),
+    areaId: ruleCore.areaId.optional(),
+    effectiveFrom: ruleCore.effectiveFrom.optional(),
+    effectiveTo: ruleCore.effectiveTo.optional(),
+    changeNote: z.string().trim().max(300).optional(),
+    updatedAt: z.string().optional(),
+  })
+  .strict()
+  .refine(ruleWindowOk, ruleWindowMsg)
+  .refine((v) => Object.keys(v).some((k) => k !== 'updatedAt' && k !== 'changeNote'), 'Change at least one field');
+
+export const expireRuleSchema = z
+  .object({ note: z.string({ required_error: 'Add a note' }).trim().min(5, 'Add a note (at least 5 characters)').max(300) })
+  .strict();
+
+export const ruleQuerySchema = z.object({
+  tab: z.enum(['all', 'active', 'draft', 'expired']).default('all'),
+  q: z.string().trim().max(80).optional(),
+});
+
+// ─── Earnings ────────────────────────────────────────────────────────────────
+
+const period = z
+  .string({ required_error: 'Choose a month' })
+  .trim()
+  .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Use a month like 2026-10');
+const reason = (what: string) => z.string({ required_error: `Add ${what}` }).trim().min(5, `Add ${what} (at least 5 characters)`).max(300);
+
+export const EARNING_TABS = ['all', 'pending', 'approved', 'on_hold', 'paid'] as const;
+export const EARNING_SORTS = ['code', 'employeeName', 'fixedSalary', 'incentiveTotal', 'total', 'status'] as const;
+
+export const earningQuerySchema = z.object({
+  period: period.optional(),
+  tab: z.enum(EARNING_TABS).default('all'),
+  q: z.string().trim().max(80).optional(),
+  areaId: z.string().trim().regex(/^[a-f\d]{24}$/i).optional(),
+  sort: z.enum(EARNING_SORTS).default('code'),
+  dir: z.enum(['asc', 'desc']).default('asc'),
+  page: z.coerce.number().int().min(1).max(10_000).default(1),
+  limit: z.coerce.number().int().min(5).max(100).default(25),
+});
+
+export const calculateEarningsSchema = z.object({ period }).strict();
+
+export const adjustEarningSchema = z
+  .object({
+    deduction: z.coerce
+      .number({ invalid_type_error: 'Deduction must be a number' })
+      .int('Deduction must be whole rupees')
+      .min(0, 'Deduction can’t be negative')
+      .max(100_000),
+    note: reason('a reason for the deduction'),
+    updatedAt: z.string().optional(),
+  })
+  .strict();
+
+export const approveEarningSchema = z.object({ updatedAt: z.string().optional() }).strict();
+export const holdEarningSchema = z.object({ reason: reason('a reason for the hold'), updatedAt: z.string().optional() }).strict();
+
+export const payEarningSchema = z
+  .object({
+    paidOn: isoDate,
+    method: z.enum(PAYMENT_METHODS, { errorMap: () => ({ message: 'Choose how it was paid' }) }),
+    reference: z.string().trim().max(60, 'Reference must be 60 characters or fewer').default(''),
+    updatedAt: z.string().optional(),
+  })
+  .strict()
+  .refine((v) => v.method === 'cash' || v.reference.length >= 4, { message: 'Enter the UTR / transaction reference', path: ['reference'] });
 
 export const listQuerySchema = z.object({
   q: z.string().trim().max(80).optional(),

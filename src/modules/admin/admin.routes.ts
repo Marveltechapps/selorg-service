@@ -1,10 +1,13 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { validate } from '../../middleware/validate.middleware';
 import { authenticateAdmin, requirePermission } from '../../middleware/auth.middleware';
 import { requireAccess } from '../../middleware/rbac.middleware';
 import * as rbacCtrl from './rbac.controller';
 import { PERMISSIONS } from '../../config/permissions';
 import * as authController from './admin-auth.controller';
+import { globalSearch } from './admin-search.service';
+import { ResponseFormatter } from '../../utils/response';
 import * as usersController from './admin-users.controller';
 import * as rolesController from './roles.controller';
 import * as permissionsController from './permissions.controller';
@@ -20,6 +23,19 @@ import * as pickerConfigCtrl from './admin-picker-config.controller';
 import * as pickerActionLogsCtrl from './admin-picker-action-logs.controller';
 import * as workforceConfigCtrl from './admin-workforce-config.controller';
 import * as adminOrdersCtrl from './admin-orders.controller';
+import * as payoutRunsCtrl from './payout-runs.controller';
+import * as payrollCtrl from '../payroll/workforce-payroll.controller';
+import * as dispatchCtrl from './admin-dispatch.controller';
+import {
+  updateCustomerSchema,
+  customerWalletCreditSchema,
+  customerNoteSchema,
+  listQuerySchema,
+  workforceStatusSchema,
+  updateRiderProfileSchema,
+  adjustEarningsSchema,
+  generatePayoutRunSchema,
+} from './admin-people.validation';
 import masterDataRoutes from './master-data.routes';
 import storeWarehouseRoutes from './store-warehouse.routes';
 import storeWarehouseSubRoutes from './store-warehouse-sub.routes';
@@ -33,11 +49,16 @@ import notificationCampaignRoutes from './notification-campaign.routes';
 import analyticsRoutes from './analytics.routes';
 import deliveryStallsRoutes from '../delivery-stalls/ops.routes';
 import stallNetworkRoutes from '../stall-network/stall-network.routes';
+import deliveryFleetRoutes from '../bulk-delivery/bulk-delivery.routes';
 import { containerStallAdminRouter } from '../stall-managers/stall-manager.routes';
 import deliveryAdminRoutes from '../delivery/delivery-admin.routes';
 import { sessionsRouter, accessLogsRouter, auditLogsRouter } from './activity-logs.routes';
 import {
   adminLoginSchema,
+  updateProfileSchema,
+  changePasswordSchema,
+  searchQuerySchema,
+  type SearchQuery,
   createUserSchema,
   updateUserSchema,
   assignRoleSchema,
@@ -57,10 +78,23 @@ import {
 // --- Auth (login/logout) — no JWT required, matches legacy admin/routes/index.js -------
 const authRouter = Router();
 authRouter.post('/login', validate(adminLoginSchema), authController.login);
+const otpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: { code: 'RATE_LIMITED', message: 'Too many code requests. Try again in a few minutes.' } },
+});
+authRouter.post('/otp/send', otpLimiter, authController.sendOtp);
+authRouter.post('/otp/resend', otpLimiter, authController.resendOtp);
+authRouter.post('/otp/verify', otpLimiter, authController.verifyOtp);
 authRouter.post('/logout', authController.logout);
 // Authenticated but deliberately not behind `protectedRouter`'s admin-only role gate: every
 // signed-in role needs to read its own identity, permissions and location scope.
 authRouter.get('/me', authenticateAdmin, authController.me);
+authRouter.get('/profile', authenticateAdmin, authController.getProfile);
+authRouter.patch('/profile', authenticateAdmin, validate(updateProfileSchema), authController.updateProfile);
+authRouter.post('/change-password', authenticateAdmin, validate(changePasswordSchema), authController.changePassword);
 
 // --- Users -------------------------------------------------------------------------------
 const usersRouter = Router();
@@ -129,9 +163,18 @@ protectedRouter.use(authenticateAdmin, (req, res, next) => {
 const rbacRouter = Router();
 rbacRouter.get('/catalog', rbacCtrl.getCatalog);
 rbacRouter.get('/roles', requireAccess('roles', 'view'), rbacCtrl.listRoles);
+rbacRouter.post('/roles', requireAccess('roles', 'create'), rbacCtrl.createRole);
 rbacRouter.put('/roles/:key', requireAccess('roles', 'edit'), rbacCtrl.updateRole);
+rbacRouter.delete('/roles/:key', requireAccess('roles', 'delete'), rbacCtrl.deleteRole);
 rbacRouter.post('/roles/:key/reset', requireAccess('roles', 'edit'), rbacCtrl.resetRole);
 protectedRouter.use('/rbac', rbacRouter);
+protectedRouter.get('/search', validate(searchQuerySchema, 'query'), async (req, res, next) => {
+  try {
+    res.json(ResponseFormatter.success(await globalSearch(req, req.query as unknown as SearchQuery)));
+  } catch (err) {
+    next(err);
+  }
+});
 
 protectedRouter.use('/users', usersRouter);
 protectedRouter.use('/roles', rolesRouter);
@@ -155,6 +198,7 @@ protectedRouter.use('/notifications', notificationCampaignRoutes);
 protectedRouter.use('/analytics', analyticsRoutes);
 protectedRouter.use('/', deliveryAdminRoutes);
 protectedRouter.use('/stall-network', stallNetworkRoutes);
+protectedRouter.use('/delivery-fleet', deliveryFleetRoutes);
 protectedRouter.use('/', deliveryStallsRoutes);
 protectedRouter.use('/container-stalls', containerStallAdminRouter);
 
@@ -166,9 +210,32 @@ riderMasterDataRouter.get('/:id',        riderCtrl.getRiderById);
 riderMasterDataRouter.get('/:id/history', riderDetailCtrl.getRiderHistory);
 riderMasterDataRouter.patch('/:id',      riderCtrl.updateRider);
 riderMasterDataRouter.patch('/:id/status', riderDetailCtrl.updateRiderAccountStatus);
+riderMasterDataRouter.patch('/:id/profile', validate(updateRiderProfileSchema), riderDetailCtrl.updateRiderProfile);
+riderMasterDataRouter.post('/:id/earnings/adjust', validate(adjustEarningsSchema), riderDetailCtrl.adjustRiderEarnings);
 riderMasterDataRouter.patch('/:id/documents/:docId/review', riderDetailCtrl.reviewRiderAccountDocument);
 riderMasterDataRouter.post('/:id/notes', riderDetailCtrl.addRiderNote);
 protectedRouter.use('/riders', riderMasterDataRouter);
+
+// ─── Weekly payout runs (riders + pickers) ────────────────────────────────────
+const payoutRunsRouter = Router();
+payoutRunsRouter.get('/', payoutRunsCtrl.listPayoutRuns);
+payoutRunsRouter.post('/', validate(generatePayoutRunSchema), payoutRunsCtrl.createPayoutRun);
+payoutRunsRouter.get('/:id', payoutRunsCtrl.getPayoutRun);
+payoutRunsRouter.post('/:id/approve', payoutRunsCtrl.approveRun);
+protectedRouter.use('/workforce/payout-runs', payoutRunsRouter);
+
+// ─── Monthly payroll (picker salary + OT, rider base + deliveries) ──────────
+const payrollRouter = Router();
+payrollRouter.get('/:workforce', payrollCtrl.listPayroll);
+payrollRouter.get('/:workforce/:userId', payrollCtrl.getPayroll);
+payrollRouter.post('/:workforce/:userId/adjustments', payrollCtrl.addAdjustment);
+payrollRouter.post('/:workforce/:userId/approve', payrollCtrl.approvePayroll);
+payrollRouter.post('/:workforce/:userId/credit', payrollCtrl.creditPayroll);
+protectedRouter.use('/workforce/payroll', payrollRouter);
+
+// ─── Live dispatch (Riders & Live) ────────────────────────────────────────────
+protectedRouter.get('/dispatch/assignable-orders', validate(dispatchCtrl.assignableOrdersQuerySchema, 'query'), dispatchCtrl.listAssignableOrders);
+protectedRouter.post('/dispatch/assign', validate(dispatchCtrl.dispatchAssignSchema), dispatchCtrl.assignOrderToRider);
 
 // ─── Rider Applications (onboarding / approval) ───────────────────────────────
 const riderAppRouter = Router();
@@ -219,13 +286,16 @@ customersRouter.post('/', customersCtrl.createCustomer);
 customersRouter.get('/', customersCtrl.listCustomers);
 customersRouter.get('/stats', customersCtrl.getCustomerStats);
 customersRouter.get('/:id', customersCtrl.getCustomerById);
-customersRouter.patch('/:id', customersCtrl.updateCustomer);
+customersRouter.patch('/:id', validate(updateCustomerSchema), customersCtrl.updateCustomer);
+customersRouter.get('/:id/notes', validate(listQuerySchema, 'query'), customersCtrl.listCustomerNotes);
+customersRouter.post('/:id/notes', validate(customerNoteSchema), customersCtrl.addCustomerNote);
+customersRouter.get('/:id/wallet/transactions', validate(listQuerySchema, 'query'), customersCtrl.getCustomerWalletTransactions);
 customersRouter.get('/:id/orders', customersCtrl.getCustomerOrders);
 customersRouter.get('/:id/refunds', customersCtrl.getCustomerRefunds);
 customersRouter.get('/:id/tickets', customersCtrl.getCustomerTickets);
 customersRouter.get('/:id/risk', customersCtrl.getCustomerRisk);
 customersRouter.get('/:id/wallet', customersCtrl.getCustomerWallet);
-customersRouter.post('/:id/wallet/credit', customersCtrl.creditCustomerWallet);
+customersRouter.post('/:id/wallet/credit', validate(customerWalletCreditSchema), customersCtrl.creditCustomerWallet);
 customersRouter.get('/:id/addresses', customersCtrl.getCustomerAddresses);
 customersRouter.get('/:id/payment-methods', customersCtrl.getCustomerPaymentMethods);
 customersRouter.get('/:id/password-info', customersCtrl.getCustomerPasswordInfo);
@@ -240,6 +310,8 @@ adminOrdersRouter.get('/:id/logs', adminOrdersCtrl.getAdminOrderLogs);
 adminOrdersRouter.get('/:id', adminOrdersCtrl.getAdminOrder);
 adminOrdersRouter.post('/', adminOrdersCtrl.placeOrderOnBehalf);
 adminOrdersRouter.post('/:id/assign-rider', adminOrdersCtrl.assignRiderToAdminOrder);
+adminOrdersRouter.get('/:id/assignable-riders', adminOrdersCtrl.listAssignableRidersForOrder);
+adminOrdersRouter.get('/:id/assignable-pickers', adminOrdersCtrl.listAssignablePickersForOrder);
 adminOrdersRouter.post('/:id/refund', adminOrdersCtrl.createAdminOrderRefundHandler);
 protectedRouter.use('/orders', adminOrdersRouter);
 
@@ -253,6 +325,7 @@ pickerOpsRouter.get('/pickers/:id/face-verification', pickerOpsCtrl.getPickerFac
 pickerOpsRouter.get('/pickers/:id/documents', pickerOpsCtrl.getPickerDocuments);
 pickerOpsRouter.get('/pickers/:id/activity', pickerOpsCtrl.getPickerActivity);
 pickerOpsRouter.get('/pickers/:id/available-reviewers', pickerOpsCtrl.getPickerAvailableReviewers);
+pickerOpsRouter.patch('/pickers/:id/reviewer', pickerOpsCtrl.assignPickerReviewer);
 pickerOpsRouter.post('/pickers/:id/request-info', pickerOpsCtrl.requestPickerInformation);
 pickerOpsRouter.post('/pickers/:id/resubmit', pickerOpsCtrl.resubmitForReview);
 pickerOpsRouter.post('/pickers/:id/link-hhd', pickerOpsCtrl.linkPickerHhd);
@@ -263,7 +336,7 @@ pickerOpsRouter.patch('/pickers/:id/face-verification/override', pickerOpsCtrl.o
 pickerOpsRouter.put('/pickers/:id/approve', pickerOpsCtrl.approvePickerApplication);
 pickerOpsRouter.put('/pickers/:id/reject', pickerOpsCtrl.rejectPickerApplication);
 pickerOpsRouter.get('/pickers/:id', pickerOpsCtrl.getPickerById);
-pickerOpsRouter.patch('/pickers/:id/status', pickerOpsCtrl.updatePickerStatus);
+pickerOpsRouter.patch('/pickers/:id/status', validate(workforceStatusSchema), pickerOpsCtrl.updatePickerStatus);
 pickerOpsRouter.get('/pickers', pickerOpsCtrl.listPickers);
 pickerOpsRouter.patch('/pickers/:pickerId/assignment', pickerOpsCtrl.updatePickerAssignment);
 pickerOpsRouter.post('/pickers/:pickerId/push', pickerOpsCtrl.pushPickerNotification);
@@ -291,7 +364,7 @@ protectedRouter.use('/picker', pickerOpsRouter);
 const pickerApprovalsAlias = Router();
 pickerApprovalsAlias.get('/', pickerOpsCtrl.listPickers);
 pickerApprovalsAlias.get('/:id', pickerOpsCtrl.getPickerById);
-pickerApprovalsAlias.patch('/:id', pickerOpsCtrl.updatePickerStatus);
+pickerApprovalsAlias.patch('/:id', validate(workforceStatusSchema), pickerOpsCtrl.updatePickerStatus);
 pickerApprovalsAlias.get('/:id/action-logs', pickerOpsCtrl.getPickerActionLogs);
 pickerApprovalsAlias.get('/:id/training-progress', pickerOpsCtrl.getPickerTrainingProgress);
 pickerApprovalsAlias.get('/:id/face-verification', pickerOpsCtrl.getPickerFaceVerification);

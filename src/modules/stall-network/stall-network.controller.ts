@@ -3,7 +3,24 @@ import { emitOpsUpdate, type OpsScope } from '../../services/realtime.service';
 import { parseOrThrow } from '../admin/worker-approval.service';
 import * as svc from './stall-network.service';
 import * as campaigns from './stall-campaigns.service';
+import * as programs from './stall-programs.service';
+import * as earnings from './stall-earnings.service';
 import {
+  adjustEarningSchema,
+  approveEarningSchema,
+  calculateEarningsSchema,
+  earningQuerySchema,
+  holdEarningSchema,
+  payEarningSchema,
+  createRuleSchema,
+  expireRuleSchema,
+  issueSamplesSchema,
+  productOptionsQuerySchema,
+  reconcileSamplesSchema,
+  recordDistributionSchema,
+  ruleQuerySchema,
+  sampleQuerySchema,
+  updateRuleSchema,
   adQuerySchema,
   conversionQuerySchema,
   createAdSchema,
@@ -76,6 +93,31 @@ export const updateAd = handler((req) => campaigns.updateAd(idOf(req), parseOrTh
 export const publishAd = handler((req) => campaigns.publishAd(idOf(req), actor(req)), write);
 export const endAd = handler((req) => campaigns.endAd(idOf(req), parseOrThrow(endAdSchema, req.body), actor(req)), write);
 export const deleteAd = handler((req) => campaigns.deleteAd(idOf(req), actor(req)), write);
+
+export const productOptions = handler((req) => programs.productOptions(parseOrThrow(productOptionsQuerySchema, req.query).q));
+export const listSamples = handler((req) => programs.listSamples(parseOrThrow(sampleQuerySchema, req.query)));
+export const issueSamples = handler((req) => programs.issueSamples(parseOrThrow(issueSamplesSchema, req.body), actor(req)), created);
+export const recordDistribution = handler(
+  (req) => programs.recordDistribution(idOf(req), parseOrThrow(recordDistributionSchema, req.body), actor(req)),
+  created,
+);
+export const reconcileSamples = handler((req) => programs.reconcileSamples(idOf(req), parseOrThrow(reconcileSamplesSchema, req.body), actor(req)), write);
+
+export const listRules = handler((req) => programs.listRules(parseOrThrow(ruleQuerySchema, req.query)));
+export const createRule = handler((req) => programs.createRule(parseOrThrow(createRuleSchema, req.body), actor(req)), created);
+export const updateRule = handler((req) => programs.updateRule(idOf(req), parseOrThrow(updateRuleSchema, req.body), actor(req)), write);
+export const activateRule = handler((req) => programs.activateRule(idOf(req), actor(req)), write);
+export const expireRule = handler((req) => programs.expireRule(idOf(req), parseOrThrow(expireRuleSchema, req.body), actor(req)), write);
+export const deleteRule = handler((req) => programs.deleteRule(idOf(req), actor(req)), write);
+
+export const listEarnings = handler((req) => earnings.listEarnings(parseOrThrow(earningQuerySchema, req.query)));
+export const exportEarnings = handler((req) => earnings.exportEarnings(parseOrThrow(earningQuerySchema, req.query)));
+export const calculateEarnings = handler((req) => earnings.calculateEarnings(parseOrThrow(calculateEarningsSchema, req.body), actor(req)), write);
+export const adjustEarning = handler((req) => earnings.adjustEarning(idOf(req), parseOrThrow(adjustEarningSchema, req.body), actor(req)), write);
+export const approveEarning = handler((req) => earnings.approveEarning(idOf(req), parseOrThrow(approveEarningSchema, req.body), actor(req)), write);
+export const holdEarning = handler((req) => earnings.holdEarning(idOf(req), parseOrThrow(holdEarningSchema, req.body), actor(req)), write);
+export const releaseEarning = handler((req) => earnings.releaseHold(idOf(req), parseOrThrow(approveEarningSchema, req.body), actor(req)), write);
+export const payEarning = handler((req) => earnings.payEarning(idOf(req), parseOrThrow(payEarningSchema, req.body), actor(req)), write);
 
 export const listEmployees = handler((req) => svc.listEmployees(parseOrThrow(listQuerySchema, req.query)));
 export const createEmployee = handler((req) => svc.createEmployee(parseOrThrow(createEmployeeSchema, req.body), actor(req)), created);

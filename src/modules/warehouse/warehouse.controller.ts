@@ -44,6 +44,7 @@ import {
 import { WarehouseInventory } from '../products/store-inventory.model';
 import { Product as CustomerProduct } from '../products/products.model';
 import { AppError } from '../../utils/AppError';
+import { assertWarehouseAccess, ownWarehouseCandidates } from '../admin/staff-scope';
 import { recordAuditLog } from '../../services/audit.service';
 import type {
   AcceptWDTransferInput,
@@ -1764,7 +1765,15 @@ export async function getWDTransferRequests(req: Request, res: Response, next: N
   try {
     const { status, warehouseId } = req.query;
     const filter: Record<string, unknown> = {};
-    if (warehouseId) filter.warehouse_id = warehouseId;
+    // Location scope: a warehouse only sees goods requests addressed to it.
+    const allowed = await ownWarehouseCandidates(req);
+    if (warehouseId) {
+      if (allowed !== null) await assertWarehouseAccess(req, 'write', String(warehouseId));
+      filter.warehouse_id = warehouseId;
+    } else if (allowed !== null) {
+      const ids = allowed.filter((v) => mongoose.Types.ObjectId.isValid(v) && /^[a-f0-9]{24}$/i.test(v));
+      filter.warehouse_id = { $in: [...ids, ...ids.map((id) => new mongoose.Types.ObjectId(id))] };
+    }
     if (status) filter.status = status;
     const requests = await WDTransferRequest.find(filter).sort({ createdAt: -1 }).lean();
     res.json({ success: true, data: requests });
@@ -1775,12 +1784,16 @@ export async function getWDTransferRequestById(req: Request, res: Response, next
   try {
     const request = await WDTransferRequest.findOne({ transfer_id: req.params.id }).lean();
     if (!request) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
+    await assertWarehouseAccess(req, 'write', String(request.warehouse_id));
     res.json({ success: true, data: request });
   } catch (err) { next(err); }
 }
 
 export async function getWDTransferLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const owner = await WDTransferRequest.findOne({ transfer_id: req.params.id }).select('warehouse_id').lean();
+    if (!owner) { res.status(404).json({ success: false, message: 'Transfer request not found' }); return; }
+    await assertWarehouseAccess(req, 'write', String(owner.warehouse_id));
     const logs = await WDTransferLog.find({ transfer_id: req.params.id }).sort({ createdAt: 1 }).lean();
     res.json({ success: true, data: logs });
   } catch (err) { next(err); }
@@ -1801,9 +1814,11 @@ function wdActor(req: Request): string {
   return req.user?.userId || req.user?.email || 'system';
 }
 
-async function loadWDRequest(id: string, expected: WDRequestDoc['status'], verb: string): Promise<WDRequestDoc> {
+async function loadWDRequest(req: Request, id: string, expected: WDRequestDoc['status'], verb: string): Promise<WDRequestDoc> {
   const request = await WDTransferRequest.findOne({ transfer_id: id });
   if (!request) throw AppError.notFound('Transfer request not found');
+  // Only the warehouse the request is addressed to may act on it.
+  await assertWarehouseAccess(req, 'write', String(request.warehouse_id));
   if (request.status !== expected) throw AppError.conflict(`Cannot ${verb} a request that is ${request.status}`);
   return request;
 }
@@ -1880,7 +1895,7 @@ const sumBy = (items: WDItem[], key: 'requested_qty' | 'approved_qty' | 'packed_
 export async function acceptWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { items, note } = req.body as AcceptWDTransferInput;
-    const request = await loadWDRequest(String(req.params.id), 'pending', 'approve');
+    const request = await loadWDRequest(req, String(req.params.id), 'pending', 'approve');
     const current = wdItems(request);
 
     const approvedBySku = new Map((items ?? []).map((i) => [i.sku, i.approved_qty]));
@@ -1936,7 +1951,7 @@ export async function acceptWDTransferRequest(req: Request, res: Response, next:
 export async function rejectWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { reason } = req.body as { reason: string };
-    const request = await loadWDRequest(String(req.params.id), 'pending', 'reject');
+    const request = await loadWDRequest(req, String(req.params.id), 'pending', 'reject');
     const actor = wdActor(req);
     const updated = await WDTransferRequest.findOneAndUpdate(
       { _id: request._id, status: 'pending' },
@@ -1953,7 +1968,7 @@ export async function rejectWDTransferRequest(req: Request, res: Response, next:
 export async function packWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { items } = req.body as PackWDTransferInput;
-    const request = await loadWDRequest(String(req.params.id), 'accepted', 'pack');
+    const request = await loadWDRequest(req, String(req.params.id), 'accepted', 'pack');
     const current = wdItems(request);
 
     const packedBySku = new Map((items ?? []).map((i) => [i.sku, i.packed_qty]));
@@ -1987,7 +2002,7 @@ export async function packWDTransferRequest(req: Request, res: Response, next: N
 export async function dispatchWDTransferRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { driver_name, driver_phone, vehicle_no, notes } = req.body as DispatchWDTransferInput;
-    const request = await loadWDRequest(String(req.params.id), 'packed', 'dispatch');
+    const request = await loadWDRequest(req, String(req.params.id), 'packed', 'dispatch');
     const items = await withProductIds(wdItems(request));
     const toShip = items.filter((i) => i.packed_qty > 0);
     const unlinked = toShip.find((i) => !i.product_id);

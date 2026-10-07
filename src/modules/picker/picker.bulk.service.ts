@@ -362,6 +362,15 @@ export async function startBatch(
     { _id: { $in: batch.stops.map((s) => s.orderId) } },
     { $set: { status: 'on-the-way', riderStage: 'picked_up', pickedUpAt: startedAt } },
   );
+  if (batch.source === 'admin') {
+    await Order.updateMany(
+      { _id: { $in: batch.stops.map((s) => s.orderId) }, 'adminFulfillment.stage': { $lt: 7 } },
+      {
+        $set: { 'adminFulfillment.stage': 7 },
+        $push: { timeline: { status: 'on-the-way', timestamp: startedAt, actor: 'rider', note: `Out for delivery on ${batch.batchId}` } },
+      },
+    );
+  }
   await Promise.all(batchOrders.map((order) => fulfillment.releaseDispatchRack(order)));
   await PickerUser.updateOne({ _id: pickerId }, { $set: { activeBatchId: batch.batchId, lastSeenAt: startedAt } });
 
@@ -458,7 +467,7 @@ export async function uploadStopPhoto(
   };
 }
 
-async function maybeCompleteBatch(batch: IPickerBulkBatch): Promise<{ completed: boolean; summary?: ReturnType<typeof toBatchSummary> }> {
+export async function maybeCompleteBatch(batch: IPickerBulkBatch): Promise<{ completed: boolean; summary?: ReturnType<typeof toBatchSummary> }> {
   const pending = batch.stops.some((s) => s.status === 'pending');
   if (pending) {
     const next = nextPendingStop(batch.stops);
@@ -567,6 +576,7 @@ export async function deliverStop(
     order.paymentStatus = 'paid';
   }
   order.timeline.push({ status: 'delivered', timestamp: deliveredAt, actor: 'rider', note: `Bulk stop ${stop.stopId} delivered` });
+  if (order.adminFulfillment) order.set('adminFulfillment.stage', 8);
   await order.save();
 
   if (expectedCod != null && expectedCod > 0) {
@@ -643,6 +653,10 @@ export async function failStop(
       $push: { timeline: { status: 'getting-packed', timestamp: failedAt, actor: 'rider', note: `Bulk stop failed: ${input.reason}` } },
     },
   );
+  if (batch.source === 'admin') {
+    const { openStopException } = await import('../bulk-delivery/exception.service');
+    await openStopException(batch, stop, 'driver');
+  }
 
   const completion = await maybeCompleteBatch(batch);
   const totals = stopTotals(batch.stops);

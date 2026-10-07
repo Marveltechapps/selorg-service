@@ -293,6 +293,27 @@ export async function adminAddNote(req: Request, res: Response, next: NextFuncti
   }
 }
 
+const CONTACT_CHANNELS = ['Call', 'SMS', 'WhatsApp', 'Push notification'];
+
+export async function adminContactCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const channel = String(req.body?.channel || '');
+    const template = String(req.body?.template || '').trim();
+    if (!CONTACT_CHANNELS.includes(channel)) throw AppError.badRequest('Choose a contact channel');
+    if (!template) throw AppError.badRequest('template is required');
+    await assertOrderInScope(req, req.params.id!);
+    const result = await ordersService.adminContactCustomer(
+      req.params.id,
+      { channel, template, message: String(req.body?.message || '').slice(0, 1000) },
+      req.user?.name || req.user?.email || 'admin',
+    );
+    if (!result) throw AppError.notFound('Order');
+    res.status(200).json(ResponseFormatter.success(result));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function adminGetLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     await assertOrderInScope(req, req.params.id!);

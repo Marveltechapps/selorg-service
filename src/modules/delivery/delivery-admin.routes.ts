@@ -39,9 +39,11 @@ for (const mount of RESOURCE_MOUNTS.filter((item) => item.module === 'delivery')
 
 const bulkOrders = Router();
 bulkOrders.get('/products', bulk.products);
+bulkOrders.get('/options', bulk.options);
 bulkOrders.get('/', bulk.list);
 bulkOrders.post('/', bulk.create);
 bulkOrders.get('/:id', bulk.get);
+bulkOrders.patch('/:id', bulk.update);
 bulkOrders.post('/:id/status', bulk.setStatus);
 bulkOrders.post('/:id/payment-status', bulk.setPayment);
 bulkOrders.post('/:id/assign-picker', bulk.assignPicker);

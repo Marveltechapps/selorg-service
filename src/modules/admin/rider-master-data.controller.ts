@@ -186,7 +186,10 @@ async function getKycStatus(pickerId: mongoose.Types.ObjectId | string): Promise
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function pickerAppToApprovalShape(app: any, user: any, kycStatus?: string): ReturnType<typeof toApprovalShape> {
-  const rawStatus = String(app.status || 'pending');
+  // The account is the source of truth: a rider activated or rejected elsewhere
+  // must never show as still awaiting approval.
+  const accountStatus = String(user?.status || '').toUpperCase();
+  const rawStatus = accountStatus === 'ACTIVE' ? 'approved' : accountStatus === 'REJECTED' ? 'rejected' : String(app.status || 'pending');
   const effectiveStatus =
     isSlaBreached(app.createdAt, rawStatus) && rawStatus !== 'approved' && rawStatus !== 'rejected'
       ? 'sla_breached'
@@ -214,7 +217,7 @@ function pickerAppToApprovalShape(app: any, user: any, kycStatus?: string): Retu
                       ? `${user.vehicleType ?? 'bike'} · ${user.vehicleRegistrationNumber}`
                       : 'Pending'
                   ),
-    reviewer:     '—',
+    reviewer:     app.assignedReviewer?.name ?? '—',
     status:       statusMap[effectiveStatus] ?? { label: effectiveStatus, tone: 'grey' },
     notes:        [],
   };
@@ -521,9 +524,20 @@ export async function updateRider(req: Request, res: Response, next: NextFunctio
   try {
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) throw AppError.badRequest('Invalid rider id');
-    const body = req.body as { reviewer?: string; zone?: string; kycStatus?: string; vehicleStatus?: string };
+    const body = req.body as { reviewer?: string; reviewerId?: string; zone?: string; kycStatus?: string; vehicleStatus?: string };
     const $set: Record<string, unknown> = {};
-    if (body.reviewer   !== undefined) $set['reviewer']    = body.reviewer;
+    if (body.reviewerId) {
+      // Only an authorised, active reviewer can be assigned, and only while the application is open.
+      const app = (await PickerOnboardingApplication.findById(id).select('status hubKey').lean()) as any;
+      if (app && ['approved', 'rejected'].includes(String(app.status))) throw AppError.conflict('This application is already decided');
+      const { resolveAssignedReviewer } = await import('./document-reviewers.service');
+      const assigned = await resolveAssignedReviewer('rider-approvals', body.reviewerId, app?.hubKey ?? null, {
+        id: req.user?.userId,
+        name: req.user?.name || req.user?.email || null,
+      });
+      $set['assignedReviewer'] = assigned;
+      $set['reviewer'] = assigned.name;
+    } else if (body.reviewer !== undefined) $set['reviewer'] = body.reviewer;
     if (body.zone       !== undefined) $set['zone']        = body.zone;
     if (body.kycStatus  !== undefined) $set['kycStatus']   = body.kycStatus;
     if (body.vehicleStatus !== undefined) $set['vehicleStatus'] = body.vehicleStatus;
@@ -772,12 +786,14 @@ export async function getRiderActionLogs(req: Request, res: Response, next: Next
 }
 
 /** GET /api/v1/admin/riders/:id/available-reviewers */
-export async function getRiderAvailableReviewers(_req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function getRiderAvailableReviewers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const reviewers = [
-      { id: 'rev-1', name: 'Rider Ops · Arjun', email: 'arjun@selorg.in', role: 'Rider Ops' },
-      { id: 'rev-2', name: 'Rider Ops · Nisha',  email: 'nisha@selorg.in',  role: 'Rider Ops' },
-    ];
+    const id = String(req.params.id);
+    if (!mongoose.isValidObjectId(id)) throw AppError.badRequest('Invalid rider id');
+    const app = (await PickerOnboardingApplication.findById(id).select('hubKey pickerId').lean()) as any;
+    const user = (await PickerUser.findById(app?.pickerId ?? id).select('currentLocationId').lean()) as any;
+    const { listAuthorizedReviewers } = await import('./document-reviewers.service');
+    const reviewers = await listAuthorizedReviewers('rider-approvals', app?.hubKey ?? user?.currentLocationId ?? null);
     res.status(200).json(ResponseFormatter.success(reviewers));
   } catch (error) {
     next(error);

@@ -5,6 +5,7 @@ import { AppError } from '../../utils/AppError';
 import { Banner } from '../banners/banners.model';
 import { Product } from '../products/products.model';
 import { Category } from '../categories/categories.model';
+import { recordAuditLog } from '../../services/audit.service';
 
 const labelSchema = new mongoose.Schema(
   {
@@ -42,11 +43,6 @@ function uploadsDir(): string {
 async function homeModels() {
   const { LifestyleItem, PromoBlock } = await import('../home/home.models');
   return { LifestyleItem, PromoBlock };
-}
-
-function clearMatching(current: string | undefined, target: string | undefined): string {
-  if (!target) return '';
-  return current === target ? '' : current || '';
 }
 
 export async function overlayMediaLabels<T extends { id: string; filename: string }>(rows: T[]): Promise<T[]> {
@@ -155,46 +151,144 @@ async function replaceImage(
   if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
 }
 
-export async function deleteMediaItem(id: string, currentUrl?: string): Promise<{ id: string }> {
-  const asset = parseAssetId(id);
-  const target = currentUrl?.trim();
+const UPLOAD_SEGMENT = '/uploads/home-banners/';
 
+/** Dedupe key for a media URL: local uploads match by file name regardless of host. */
+export function mediaKey(url: string): string {
+  const clean = url.trim();
+  const at = clean.indexOf(UPLOAD_SEGMENT);
+  if (at >= 0) {
+    const name = clean.slice(at + UPLOAD_SEGMENT.length).split(/[?#]/)[0] || '';
+    if (name) return `upload:${decodeURIComponent(name)}`;
+  }
+  return clean;
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Mongo matcher for every stored form of the asset URL. */
+function urlMatcher(url: string): string | RegExp {
+  const key = mediaKey(url);
+  if (!key.startsWith('upload:')) return url.trim();
+  const name = key.slice('upload:'.length);
+  return new RegExp(`${escapeRegex(UPLOAD_SEGMENT)}(${escapeRegex(name)}|${escapeRegex(encodeURIComponent(name))})([?#].*)?$`);
+}
+
+function uniqueUrls(values: Array<string | null | undefined>): string[] {
+  return [...new Set(values.map((value) => String(value || '').trim()).filter(Boolean))];
+}
+
+/** URLs the asset's source record exposes, in the order the media list uses. */
+async function sourceUrls(asset: { kind: Kind; ref: string }): Promise<string[]> {
   if (asset.kind === 'banner') {
-    const banner = await Banner.findById(asset.ref);
-    if (!banner) throw new AppError('Banner not found', 404, 'NOT_FOUND');
-    banner.imageUrl = clearMatching(banner.imageUrl, target || banner.imageUrl);
-    banner.bannerImageUrl = clearMatching(banner.bannerImageUrl, target || banner.bannerImageUrl);
-    banner.thumbnailUrl = clearMatching(banner.thumbnailUrl, target || banner.thumbnailUrl);
-    await banner.save();
-  } else if (asset.kind === 'product') {
-    const product = await Product.findById(asset.ref);
-    if (!product) throw new AppError('Product not found', 404, 'NOT_FOUND');
-    const images = (product.images || []).map((url) => String(url));
-    const removeUrl = target || images[asset.index] || product.imageUrl;
-    product.images = images.filter((url) => url !== removeUrl);
-    if (product.imageUrl === removeUrl) product.imageUrl = product.images[0] || '';
+    const doc = await Banner.findById(asset.ref).select('imageUrl bannerImageUrl thumbnailUrl').lean();
+    return doc ? uniqueUrls([doc.imageUrl, doc.bannerImageUrl, doc.thumbnailUrl]) : [];
+  }
+  if (asset.kind === 'product') {
+    const doc = await Product.findById(asset.ref).select('imageUrl images').lean();
+    return doc ? uniqueUrls([doc.imageUrl, ...((doc.images as string[] | undefined) || [])]) : [];
+  }
+  if (asset.kind === 'category') {
+    const doc = await Category.findById(asset.ref).select('imageUrl cardImageUrl').lean();
+    return doc ? uniqueUrls([doc.imageUrl, doc.cardImageUrl]) : [];
+  }
+  if (asset.kind === 'promo' || asset.kind === 'lifestyle') {
+    const { LifestyleItem, PromoBlock } = await homeModels();
+    const Model = (asset.kind === 'promo' ? PromoBlock : LifestyleItem) as unknown as mongoose.Model<{ imageUrl?: string }>;
+    const doc = await Model.findById(asset.ref).select('imageUrl').lean();
+    return doc ? uniqueUrls([doc.imageUrl]) : [];
+  }
+  return fs.existsSync(path.join(uploadsDir(), asset.ref)) ? [`${UPLOAD_SEGMENT}${asset.ref}`] : [];
+}
+
+export type MediaDeleteResult = {
+  id: string;
+  url: string;
+  references: { banners: number; products: number; categories: number; promoBlocks: number; lifestyleItems: number };
+  fileRemoved: boolean;
+};
+
+/**
+ * Deletes an asset everywhere it is referenced so no record is left pointing at a removed image.
+ * Promo blocks require an image, so blocks that only exist to show this asset are removed with it.
+ */
+export async function deleteMediaItem(
+  id: string,
+  currentUrl?: string,
+  actorId?: string,
+): Promise<MediaDeleteResult> {
+  const asset = parseAssetId(id);
+  if (asset.kind !== 'file' && !mongoose.isValidObjectId(asset.ref)) {
+    throw new AppError('Invalid media item', 400, 'INVALID_MEDIA');
+  }
+  const candidates = await sourceUrls(asset);
+  if (!candidates.length) throw new AppError('This asset no longer exists', 404, 'NOT_FOUND');
+
+  const requested = currentUrl?.trim();
+  const url = requested
+    ? candidates.find((candidate) => mediaKey(candidate) === mediaKey(requested))
+    : asset.kind === 'product' ? candidates[asset.index] : candidates[0];
+  if (!url) throw new AppError('That image is not attached to this asset any more — refresh and try again', 409, 'MEDIA_STALE');
+
+  const match = urlMatcher(url);
+  const matches = (value: unknown) =>
+    typeof value === 'string' && (match instanceof RegExp ? match.test(value) : value.trim() === match);
+  const { LifestyleItem, PromoBlock } = await homeModels();
+
+  const [banners, categories] = await Promise.all([
+    Banner.countDocuments({ $or: [{ imageUrl: match }, { bannerImageUrl: match }, { thumbnailUrl: match }] }),
+    Category.countDocuments({ $or: [{ imageUrl: match }, { cardImageUrl: match }] }),
+  ]);
+  await Promise.all([
+    Banner.updateMany({ imageUrl: match }, { $set: { imageUrl: '' } }),
+    Banner.updateMany({ bannerImageUrl: match }, { $set: { bannerImageUrl: '' } }),
+    Banner.updateMany({ thumbnailUrl: match }, { $set: { thumbnailUrl: '' } }),
+    Category.updateMany({ imageUrl: match }, { $set: { imageUrl: '' } }),
+    Category.updateMany({ cardImageUrl: match }, { $set: { cardImageUrl: '' } }),
+  ]);
+  const [lifestyle, promos] = await Promise.all([
+    LifestyleItem.updateMany({ imageUrl: match }, { $set: { imageUrl: '' } }).then((r) => r.modifiedCount),
+    PromoBlock.deleteMany({ imageUrl: match }).then((r) => r.deletedCount),
+  ]);
+
+  const products = await Product.find({ $or: [{ imageUrl: match }, { images: match }] }).select('imageUrl images');
+  for (const product of products) {
+    product.images = (product.images || []).map(String).filter((value) => !matches(value));
+    if (matches(product.imageUrl)) product.imageUrl = product.images[0] || '';
     await product.save();
-  } else if (asset.kind === 'category') {
-    const category = await Category.findById(asset.ref);
-    if (!category) throw new AppError('Category not found', 404, 'NOT_FOUND');
-    if (!target || category.imageUrl === target) category.imageUrl = '';
-    if (!target || category.cardImageUrl === target) category.cardImageUrl = '';
-    await category.save();
-  } else if (asset.kind === 'promo') {
-    const { PromoBlock } = await homeModels();
-    const doc = await PromoBlock.findByIdAndDelete(asset.ref);
-    if (!doc) throw new AppError('Media source not found', 404, 'NOT_FOUND');
-  } else if (asset.kind === 'lifestyle') {
-    const { LifestyleItem } = await homeModels();
-    const doc = await LifestyleItem.findById(asset.ref);
-    if (!doc) throw new AppError('Media source not found', 404, 'NOT_FOUND');
-    doc.imageUrl = '';
-    await doc.save();
-  } else {
-    const filePath = path.join(uploadsDir(), asset.ref);
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
   }
 
-  await MediaLabel.deleteOne({ assetId: id });
-  return { id };
+  let fileRemoved = false;
+  const key = mediaKey(url);
+  if (key.startsWith('upload:')) {
+    const name = key.slice('upload:'.length);
+    if (name && !name.includes('..') && !name.includes('/') && !name.includes('\\')) {
+      const filePath = path.join(uploadsDir(), name);
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+        fileRemoved = true;
+      }
+    }
+  }
+
+  await MediaLabel.deleteMany({ assetId: id });
+
+  const result: MediaDeleteResult = {
+    id,
+    url,
+    references: { banners, products: products.length, categories, promoBlocks: promos, lifestyleItems: lifestyle },
+    fileRemoved,
+  };
+  await recordAuditLog({
+    module: 'cms-media',
+    action: 'delete',
+    entityType: 'media_asset',
+    entityId: id,
+    userId: actorId,
+    severity: 'warning',
+    details: { old: { url }, new: null, referencesCleared: result.references, fileRemoved },
+  });
+  return result;
 }

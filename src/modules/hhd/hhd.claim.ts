@@ -14,7 +14,7 @@ import { ORDER_STATUS, OrderStatus } from './hhd.constants';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import * as fulfillment from '../orders/fulfillment.service';
 import { Order } from '../orders/order.model';
-import { isHhdUserOnShift } from './hhd.shift-assign';
+import { hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket } from './hhd.shift-assign';
 
 export function effectiveHubKey(raw?: string | null): string {
   const v = String(raw || '').trim();
@@ -37,6 +37,8 @@ function unassignedPendingFilter(hubKey: string): Record<string, unknown> {
   }
   return {
     status: ORDER_STATUS.PENDING,
+    // Pickers only see tickets for the current business day.
+    ...hsdBusinessDayClause(),
     $and: [
       { $or: [{ userId: null }, { userId: { $exists: false } }] },
       { $or: hubClause },
@@ -154,6 +156,9 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
   }
   if (owner) {
     throw new AppError('Another operator has already accepted this order.', 409, 'ORDER_ALREADY_ASSIGNED');
+  }
+  if (!isHsdBusinessDayTicket(existing)) {
+    throw new AppError('This order is from a previous business day and cannot be picked up here.', 409, 'ORDER_NOT_ELIGIBLE');
   }
 
   if (!hubEligible(existing.hubKey, operatorHub)) {

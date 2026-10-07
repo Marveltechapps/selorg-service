@@ -300,9 +300,13 @@ export async function listSupportTickets(
   return { tickets, total, page: params.page, limit: params.limit, totalPages: Math.max(1, Math.ceil(total / params.limit)) };
 }
 
+/** The app a request came from wins over the account's role tag (untagged accounts read as picker). */
+export type SupportAppRole = 'picker' | 'rider';
+
 export async function createSupportTicket(
   pickerId: string,
   input: { subject: string; message: string; category?: string; orderId?: string; batchId?: string },
+  appRole?: SupportAppRole,
 ) {
   const user = (await PickerUser.findById(pickerId).select('name email phone phoneIsPlaceholder workforceRole').lean()) as any;
   if (!user) throw AppError.notFound('Picker');
@@ -331,12 +335,13 @@ export async function createSupportTicket(
       category: TICKET_CATEGORY_MAP[input.category || 'other'] || 'feedback',
       channel: 'rider_app',
       customerId: String(pickerId),
-      customerName: user.name || 'Rider',
+      customerName: user.name || ((appRole ?? workforceRoleOf(user)) === 'rider' ? 'Rider' : 'Picker'),
       customerEmail: user.email || 'rider@selorg.in',
       customerPhone: user.phoneIsPlaceholder ? '' : user.phone || '',
       orderNumber: input.orderId,
       tags: input.batchId ? [`batch:${input.batchId}`] : [],
-      workforceRole: workforceRoleOf(user),
+      // Picker-app tickets → Picker Support, rider-app tickets → Rider Support.
+      workforceRole: appRole ?? workforceRoleOf(user),
     },
     undefined,
     undefined,
@@ -362,9 +367,10 @@ function workforceRoleOf(user: { workforceRole?: string | null } | null): 'picke
 export async function getChatMessages(
   pickerId: string,
   params: { since?: Date; limit: number },
+  appRole?: SupportAppRole,
 ) {
   const user = (await PickerUser.findById(pickerId).select('name phone phoneIsPlaceholder workforceRole').lean()) as any;
-  const conversation = await getOrCreatePickerConversation(pickerId, user);
+  const conversation = await getOrCreatePickerConversation(pickerId, user, appRole);
   const messages = await chatService.listMessages(conversation.conversationId as string, { limit: params.limit });
   const filtered = params.since
     ? messages.filter((m) => new Date(m.createdAt).getTime() >= params.since!.getTime())
@@ -389,9 +395,10 @@ export async function getChatMessages(
 export async function sendChatMessage(
   pickerId: string,
   input: { text: string; orderId?: string; batchId?: string; clientMessageId?: string },
+  appRole?: SupportAppRole,
 ) {
   const user = (await PickerUser.findById(pickerId).select('name phone phoneIsPlaceholder workforceRole').lean()) as any;
-  const conversation = await getOrCreatePickerConversation(pickerId, user);
+  const conversation = await getOrCreatePickerConversation(pickerId, user, appRole);
   if (conversation.status === 'resolved') {
     throw new AppError('This conversation is closed. Please raise a ticket.', 409, 'CONVERSATION_CLOSED');
   }
@@ -400,7 +407,7 @@ export async function sendChatMessage(
     conversationId: conversation.conversationId as string,
     senderType: 'rider',
     senderId: pickerId,
-    senderName: user?.name || 'Rider',
+    senderName: user?.name || ((appRole ?? workforceRoleOf(user)) === 'rider' ? 'Rider' : 'Picker'),
     body: input.text,
     clientMessageId: input.clientMessageId,
   });
@@ -418,9 +425,10 @@ export async function sendChatMessage(
 async function getOrCreatePickerConversation(
   pickerId: string,
   user: { name?: string; phone?: string; phoneIsPlaceholder?: boolean; workforceRole?: string | null } | null,
+  appRole?: SupportAppRole,
 ) {
   const { SupportConversation } = await import('../support-chat/support-conversation.model');
-  const workforceRole = workforceRoleOf(user);
+  const workforceRole = appRole ?? workforceRoleOf(user);
   const existing = await SupportConversation.findOne({ riderId: pickerId }).lean();
   if (existing) {
     if (existing.workforceRole !== workforceRole) {

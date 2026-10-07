@@ -19,7 +19,14 @@ export interface IDashboardLoginUser extends Document {
   assignedStores: string[];
   primaryStoreId?: string;
   hubKey?: string;
+  /** Custom `Role` this login's grants come from; `role` then holds the base role's login role. */
+  customRoleId?: mongoose.Types.ObjectId | null;
   metadata?: Record<string, unknown>;
+  /**
+   * Operations Admin / Rider Manager only: when true the user is confined to the assigned
+   * stores / warehouses instead of seeing every location. Ignored for other roles.
+   */
+  restrictToAssignment?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -33,7 +40,9 @@ const DashboardLoginUserSchema = new Schema<IDashboardLoginUser>(
     assignedStores: [{ type: String }],
     primaryStoreId: { type: String },
     hubKey: { type: String, trim: true },
+    customRoleId: { type: Schema.Types.ObjectId, ref: 'Role', default: null, index: true },
     metadata: Schema.Types.Mixed,
+    restrictToAssignment: { type: Boolean, default: false },
   },
   { timestamps: true },
 );

@@ -296,11 +296,21 @@ export const Contract = mongoose.models.Contract || mongoose.model<IContract>('C
 export interface IVehicle extends Document {
   id: string;
   vehicleId: string;
-  type: 'Electric Scooter' | 'Motorbike (Gas)' | 'Bicycle' | 'Car' | 'Van';
+  type: 'Electric Scooter' | 'Motorbike (Gas)' | 'Bicycle' | 'Car' | 'Van' | 'E-Auto';
   fuelType: 'EV' | 'Petrol' | 'Diesel' | 'Other';
   assignedRiderId?: string;
   assignedRiderName?: string;
-  status: 'active' | 'maintenance' | 'inactive';
+  status: 'active' | 'maintenance' | 'inactive' | 'retired';
+  /** bulk = multi-stop batches (e-auto / van / car); single = one order at a time. */
+  mode?: 'bulk' | 'single';
+  homeStoreId?: string;
+  homeStoreCode?: string;
+  homeStoreName?: string;
+  capacityBags?: number;
+  capacityKg?: number;
+  retiredAt?: Date;
+  retiredReason?: string;
+  retiredBy?: string;
   conditionScore: number;
   conditionLabel: 'New' | 'Excellent' | 'Good' | 'Fair' | 'Needs Service';
   lastServiceDate: Date;
@@ -319,11 +329,20 @@ const VehicleSchema = new Schema<IVehicle>(
   {
     id: { type: String, required: true, unique: true, index: true },
     vehicleId: { type: String, required: true, unique: true, trim: true, index: true },
-    type: { type: String, required: true, enum: ['Electric Scooter', 'Motorbike (Gas)', 'Bicycle', 'Car', 'Van'] },
+    type: { type: String, required: true, enum: ['Electric Scooter', 'Motorbike (Gas)', 'Bicycle', 'Car', 'Van', 'E-Auto'] },
     fuelType: { type: String, required: true, enum: ['EV', 'Petrol', 'Diesel', 'Other'] },
     assignedRiderId: { type: String, default: null },
     assignedRiderName: { type: String, default: null, trim: true },
-    status: { type: String, required: true, enum: ['active', 'maintenance', 'inactive'], default: 'active', index: true },
+    status: { type: String, required: true, enum: ['active', 'maintenance', 'inactive', 'retired'], default: 'active', index: true },
+    mode: { type: String, enum: ['bulk', 'single'], default: 'single' },
+    homeStoreId: { type: String, default: null, index: true },
+    homeStoreCode: { type: String, default: null },
+    homeStoreName: { type: String, default: null },
+    capacityBags: { type: Number, min: 0, default: null },
+    capacityKg: { type: Number, min: 0, default: null },
+    retiredAt: { type: Date, default: null },
+    retiredReason: { type: String, default: null, trim: true },
+    retiredBy: { type: String, default: null },
     conditionScore: { type: Number, required: true, min: 0, max: 100, default: 100 },
     conditionLabel: { type: String, required: true, enum: ['New', 'Excellent', 'Good', 'Fair', 'Needs Service'], default: 'New' },
     lastServiceDate: { type: Date, required: true, default: Date.now },
@@ -331,8 +350,8 @@ const VehicleSchema = new Schema<IVehicle>(
     currentOdometerKm: { type: Number, required: true, min: 0, default: 0 },
     utilizationPercent: { type: Number, required: true, min: 0, max: 100, default: 0 },
     documents: {
-      rcValidTill: { type: Date, required: true },
-      insuranceValidTill: { type: Date, required: true },
+      rcValidTill: { type: Date, default: null },
+      insuranceValidTill: { type: Date, default: null },
       pucValidTill: { type: Date, default: null },
     },
     pool: { type: String, required: true, enum: ['Hub', 'Dedicated', 'Spare'], default: 'Spare', index: true },

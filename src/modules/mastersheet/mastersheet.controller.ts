@@ -1,7 +1,11 @@
 import { randomUUID } from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
+import mongoose from 'mongoose';
+import { z } from 'zod';
 import { AppError } from '../../utils/AppError';
+import { recordAuditLog } from '../../services/audit.service';
+import { parseOrThrow } from '../admin/worker-approval.service';
 import { isMetaRow, normalizeRow } from '../products/products.admin.controller';
 import { applyBarcodeOnUpdate, insertProductWithBarcode } from '../products/products.barcode';
 import {
@@ -1824,19 +1828,59 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
    FINALIZE / ACTIVATE — only successful imports become active master data
 ══════════════════════════════════════════════════════════════════════ */
 
-interface FinalizeBody {
-  jobId: string;
-  fileName?: string;
-  sheets?: {
-    sheetKey: SheetKey;
-    totalRows: number;
-    created: number;
-    updated: number;
-    skipped: number;
-    errorCount: number;
-    status?: 'done' | 'error' | 'missing';
-    error?: string;
-  }[];
+const finalizeSchema = z.object({
+  jobId: z.string().trim().uuid('Invalid jobId'),
+  fileName: z.string().trim().min(1).max(255).optional(),
+});
+
+type SheetSummary = {
+  sheetKey: SheetKey;
+  totalRows: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  errorCount: number;
+  status: 'done' | 'error' | 'missing';
+  error?: string;
+};
+
+type FailedRow = { sheetKey: SheetKey; row: number; ref: string; type: 'error' | 'skipped'; reason: string };
+
+const MAX_STORED_FAILED_ROWS = 5000;
+
+/** Per-sheet summary and failed rows built from the server's own processing results. */
+function summariseJob(job: Job): { summaries: SheetSummary[]; failedRows: FailedRow[]; failedRowCount: number } {
+  const failedRows: FailedRow[] = [];
+  let failedRowCount = 0;
+  const summaries = PROCESS_SHEET_ORDER.map((sheetKey): SheetSummary => {
+    const outcome = job.sheetOutcomes[sheetKey];
+    const result = outcome?.result;
+    if (result) {
+      for (const e of result.errors) {
+        failedRowCount += 1;
+        if (failedRows.length < MAX_STORED_FAILED_ROWS) {
+          failedRows.push({ sheetKey, row: e.row, ref: String(e.ref ?? ''), type: 'error', reason: String(e.error ?? '') });
+        }
+      }
+      for (const s of result.skippedRows) {
+        failedRowCount += 1;
+        if (failedRows.length < MAX_STORED_FAILED_ROWS) {
+          failedRows.push({ sheetKey, row: s.row, ref: String(s.ref ?? ''), type: 'skipped', reason: String(s.reason ?? '') });
+        }
+      }
+    }
+    return {
+      sheetKey,
+      totalRows: result?.totalRows ?? 0,
+      created: result?.created ?? 0,
+      updated: result?.updated ?? 0,
+      skipped: result?.skipped ?? 0,
+      errorCount: result?.errors.length ?? 0,
+      status: !outcome || outcome.missing ? 'missing' : outcome.ok ? 'done' : 'error',
+      error: outcome?.error,
+    };
+  });
+  return { summaries, failedRows, failedRowCount };
 }
 
 /**
@@ -1846,9 +1890,8 @@ interface FinalizeBody {
  */
 export async function finalizeImport(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const body = req.body as FinalizeBody;
+    const body = parseOrThrow(finalizeSchema, req.body);
     const jobId = body.jobId;
-    if (!jobId) throw AppError.badRequest('Missing jobId');
 
     const job = await loadJob(jobId);
     const { MastersheetVersion } = await import('./mastersheet-version.model');
@@ -1875,27 +1918,11 @@ export async function finalizeImport(req: Request, res: Response, next: NextFunc
       return;
     }
 
-    const sheetSummaries = body.sheets ?? [];
-    const criticalKeys: SheetKey[] = [
-      'sku-master',
-      'categories',
-      'banner-details',
-      'home-page-content',
-      'subcategories',
-      'category-display-image',
-    ];
+    const { summaries: sheetSummaries, failedRows, failedRowCount } = summariseJob(job);
 
-    const failedSheets: string[] = [];
-    for (const key of criticalKeys) {
-      const fromClient = sheetSummaries.find((s) => s.sheetKey === key);
-      const fromJob = job.sheetOutcomes[key];
-      const clientFailed = fromClient?.status === 'error' || fromClient?.status === 'missing';
-      const jobFailed = fromJob && fromJob.ok === false;
-      const neverProcessed = !fromJob && (!fromClient || fromClient.status !== 'done');
-      if (clientFailed || jobFailed || neverProcessed) {
-        failedSheets.push(SHEET_LABELS[key]);
-      }
-    }
+    const failedSheets: string[] = sheetSummaries
+      .filter((s) => s.status !== 'done')
+      .map((s) => SHEET_LABELS[s.sheetKey]);
 
     // Catastrophic: a processed sheet with rows but every row errored and nothing written.
     for (const s of sheetSummaries) {
@@ -2004,7 +2031,7 @@ export async function finalizeImport(req: Request, res: Response, next: NextFunc
       job.status = 'failed';
     }
 
-    await MastersheetHistory.create({
+    const history = await MastersheetHistory.create({
       versionId,
       uploadedAt: new Date(),
       uploadedById: req.user?.userId ?? '',
@@ -2031,6 +2058,8 @@ export async function finalizeImport(req: Request, res: Response, next: NextFunc
         errorCount: s.errorCount,
         errorMessage: s.error ?? '',
       })),
+      failedRowCount,
+      failedRows,
     });
 
     if (activate) {
@@ -2044,14 +2073,34 @@ export async function finalizeImport(req: Request, res: Response, next: NextFunc
     jobStore.delete(jobId);
     await MastersheetJob.deleteOne({ jobId }).catch(() => {});
 
+    await recordAuditLog({
+      module: 'mastersheet',
+      action: activate ? 'import' : 'import_failed',
+      entityType: 'mastersheet_version',
+      entityId: versionId,
+      userId: req.user?.userId,
+      severity: activate ? 'info' : 'warning',
+      details: {
+        fileName: body.fileName || job.fileName || version.fileName,
+        historyId: String(history._id),
+        old: { status: version.status },
+        new: { status: activate ? 'active' : 'failed' },
+        totals,
+        failedRowCount,
+        failedSheets: uniqueFailed,
+      },
+    });
+
     res.status(activate ? 200 : 422).json({
       success: activate,
       data: {
         versionId,
+        historyId: String(history._id),
         status: activate ? 'active' : 'failed',
         activated: activate,
         contentRevision: contentRevisionAfter,
         totals,
+        failedRowCount,
         failedSheets: uniqueFailed,
         message: activate
           ? 'Master sheet import activated — Web App will serve this database data.'
@@ -2093,48 +2142,37 @@ export async function getActiveVersion(_req: Request, res: Response, next: NextF
    HISTORY — save after all sheets done, fetch for the history panel
 ══════════════════════════════════════════════════════════════════════ */
 
-interface SaveHistoryBody {
-  fileName: string;
-  sheets: {
-    sheetKey: SheetKey;
-    totalRows: number;
-    created: number;
-    updated: number;
-    skipped: number;
-    errorCount: number;
-  }[];
+/** Quotes a CSV cell and neutralises spreadsheet formula injection. */
+export function csvCell(value: unknown): string {
+  let text = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
 }
 
-export async function saveHistory(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function downloadFailedRows(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const { id } = parseOrThrow(
+      z.object({ id: z.string().refine((value) => mongoose.isValidObjectId(value), 'Invalid history id') }),
+      req.params,
+    );
     const { MastersheetHistory } = await import('./mastersheet-history.model');
-    const body = req.body as SaveHistoryBody;
+    const record = await MastersheetHistory.findById(id).select('+failedRows fileName uploadedAt').lean();
+    if (!record) throw AppError.notFound('Upload history', id);
 
-    const totalCreated  = body.sheets.reduce((s, r) => s + (r.created  ?? 0), 0);
-    const totalUpdated  = body.sheets.reduce((s, r) => s + (r.updated  ?? 0), 0);
-    const totalSkipped  = body.sheets.reduce((s, r) => s + (r.skipped  ?? 0), 0);
-    const totalErrors   = body.sheets.reduce((s, r) => s + (r.errorCount ?? 0), 0);
-
-    await MastersheetHistory.create({
-      uploadedAt: new Date(),
-      uploadedById:    req.user?.userId   ?? '',
-      uploadedByName:  req.user?.name     ?? 'Admin',
-      uploadedByEmail: req.user?.email    ?? '',
-      fileName: body.fileName ?? 'mastersheet.xlsx',
-      sheetsProcessed: body.sheets.length,
-      totalCreated, totalUpdated, totalSkipped, totalErrors,
-      sheets: body.sheets.map((s) => ({
-        sheetKey:   s.sheetKey,
-        label:      SHEET_LABELS[s.sheetKey] ?? s.sheetKey,
-        totalRows:  s.totalRows,
-        created:    s.created,
-        updated:    s.updated,
-        skipped:    s.skipped,
-        errorCount: s.errorCount,
-      })),
-    });
-
-    res.status(201).json({ success: true, data: { saved: true } });
+    const rows = (record.failedRows ?? []) as Array<{ sheetKey: string; row: number; ref: string; type: string; reason: string }>;
+    const lines = [
+      ['Sheet', 'Row', 'Reference', 'Result', 'Reason'].map(csvCell).join(','),
+      ...rows.map((r) =>
+        [SHEET_LABELS[r.sheetKey as SheetKey] ?? r.sheetKey, r.row, r.ref, r.type === 'error' ? 'Failed' : 'Skipped', r.reason]
+          .map(csvCell)
+          .join(','),
+      ),
+    ];
+    const base = String(record.fileName || 'mastersheet').replace(/\.[^.]+$/, '').replace(/[^\w.-]+/g, '_').slice(0, 80);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${base}_failed_rows.csv"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).send(`\uFEFF${lines.join('\r\n')}\r\n`);
   } catch (err) { next(err); }
 }
 

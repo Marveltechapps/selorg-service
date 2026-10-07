@@ -3,14 +3,18 @@ import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import { CustomerUser } from '../auth/auth.model';
 import { AppError } from '../../utils/AppError';
-import { creditWallet } from '../wallet/wallet.service';
+import { creditWallet, roundInr } from '../wallet/wallet.service';
 import { CustomerWallet } from '../wallet/wallet.model';
+import { WalletTransaction } from '../wallet/wallet-transaction.model';
 import { Order } from '../orders/order.model';
 import { RefundRequest } from '../orders/refund-request.model';
 import { CustomerAddress } from '../addresses/addresses.model';
 import { SupportTicket } from '../support/support-ticket.model';
 import { PaymentMethod } from '../payments/payment-method.model';
 import { claimPublicId, ensurePublicIds } from '../../utils/publicUserId';
+import { CustomerNote } from './customer-note.model';
+import { auditAdminAction, diffFields } from './admin-audit';
+import type { CustomerNoteInput, CustomerWalletCreditInput, UpdateCustomerInput } from './admin-people.validation';
 
 type CustomerDoc = {
   _id: mongoose.Types.ObjectId;
@@ -36,17 +40,6 @@ function formatWhen(value?: Date | string | null): string {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return '—';
   return d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
-}
-
-function statusFromBody(body: { status?: unknown }): 'active' | 'inactive' | 'blocked' | undefined {
-  const raw = body?.status;
-  const label = typeof raw === 'string' ? raw : (raw as { label?: string } | undefined)?.label;
-  if (!label) return undefined;
-  const n = label.toLowerCase();
-  if (n.includes('block')) return 'blocked';
-  if (n.includes('inactive')) return 'inactive';
-  if (n.includes('active')) return 'active';
-  return undefined;
 }
 
 async function enrichCustomers(customers: CustomerDoc[]) {
@@ -189,16 +182,52 @@ export async function getCustomerById(req: Request, res: Response, next: NextFun
   }
 }
 
+/** PATCH /admin/customers/:id — edit profile fields and/or block, unblock, deactivate. */
 export async function updateCustomer(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const customer = await requireCustomer(String(req.params.id));
-    const status = statusFromBody((req.body ?? {}) as { status?: unknown });
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : undefined;
+    const input = req.body as UpdateCustomerInput;
     const patch: Record<string, unknown> = {};
-    if (status) patch.status = status;
-    if (name) patch.name = name;
-    if (!Object.keys(patch).length) throw AppError.badRequest('Nothing to update');
-    await CustomerUser.updateOne({ _id: customer._id }, { $set: patch });
+    const unset: Record<string, 1> = {};
+    if (input.name !== undefined) patch.name = input.name;
+    if (input.status !== undefined) patch.status = input.status;
+    if (input.email !== undefined) {
+      if (input.email) {
+        const taken = await CustomerUser.exists({ email: input.email, _id: { $ne: customer._id } });
+        if (taken) throw AppError.conflict('Another customer already uses this email', 'EMAIL_EXISTS');
+        patch.email = input.email;
+      } else {
+        unset.email = 1;
+      }
+    }
+    if (input.phoneNumber !== undefined) {
+      const taken = await CustomerUser.exists({ phoneNumber: input.phoneNumber, _id: { $ne: customer._id } });
+      if (taken) throw AppError.conflict('Another customer already uses this phone number', 'PHONE_EXISTS');
+      patch.phoneNumber = input.phoneNumber;
+    }
+
+    const changes = diffFields(
+      { name: customer.name ?? null, email: customer.email ?? null, phoneNumber: customer.phoneNumber ?? null, status: customer.status ?? 'active' },
+      { ...(input.name !== undefined ? { name: input.name } : {}), ...(input.email !== undefined ? { email: input.email || null } : {}),
+        ...(input.phoneNumber !== undefined ? { phoneNumber: input.phoneNumber } : {}), ...(input.status !== undefined ? { status: input.status } : {}) },
+    );
+    if (!Object.keys(changes).length) throw new AppError('No changes to save', 400, 'NO_CHANGES');
+
+    await CustomerUser.updateOne({ _id: customer._id }, { $set: patch, ...(Object.keys(unset).length ? { $unset: unset } : {}) });
+
+    const statusChange = changes.status;
+    const action = statusChange
+      ? statusChange.to === 'blocked' ? 'customer_block' : statusChange.from === 'blocked' ? 'customer_unblock' : 'customer_status_change'
+      : 'customer_update';
+    await auditAdminAction(req, {
+      module: 'customers',
+      action,
+      entityType: 'Customer',
+      entityId: String(customer._id),
+      severity: statusChange?.to === 'blocked' ? 'warning' : 'info',
+      details: { changes, reason: input.reason ?? null },
+    });
+
     const fresh = await CustomerUser.findById(customer._id).lean();
     await ensurePublicIds(CustomerUser, [fresh as unknown as CustomerDoc], () => 'CUS');
     const [shaped] = await enrichCustomers([fresh as unknown as CustomerDoc]);
@@ -311,46 +340,106 @@ export async function getCustomerWallet(req: Request, res: Response, next: NextF
   }
 }
 
+/** POST /admin/customers/:id/wallet/credit — goodwill / manual credit with a recorded reason. */
 export async function creditCustomerWallet(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const customerId = String(req.params.id || '');
-    if (!mongoose.Types.ObjectId.isValid(customerId)) {
-      throw AppError.badRequest('Invalid customer id');
-    }
-
-    const amountRaw = (req.body as { amount?: unknown } | undefined)?.amount;
-    const amount = typeof amountRaw === 'number' ? amountRaw : Number(amountRaw);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      throw AppError.badRequest('amount must be a positive number');
-    }
-
-    const customer = await CustomerUser.findById(customerId).select('_id').lean();
-    if (!customer) {
-      throw AppError.notFound('Customer', customerId);
-    }
+    const customer = await requireCustomer(String(req.params.id));
+    const customerId = String(customer._id);
+    if (customer.status === 'blocked') throw AppError.conflict('Unblock the customer before crediting their wallet', 'CUSTOMER_BLOCKED');
+    const { amount, reason } = req.body as CustomerWalletCreditInput;
 
     const result = await creditWallet(customerId, amount, {
       source: 'manual_credit',
-      description: 'Admin wallet credit',
+      description: reason,
       referenceType: 'manual',
     });
+    if ('error' in result) throw AppError.badRequest(result.error);
 
-    if ('error' in result) {
-      throw AppError.badRequest(result.error);
-    }
+    await auditAdminAction(req, {
+      module: 'customers',
+      action: 'customer_wallet_credit',
+      entityType: 'Customer',
+      entityId: customerId,
+      details: { amount: result.credited, reason, changes: { balance: { from: roundInr(result.balance - result.credited), to: result.balance } } },
+    });
 
     res.status(200).json({
       success: true,
-      data: {
-        customerId,
-        balance: result.balance,
-        credited: result.credited,
-      },
+      data: { customerId, balance: result.balance, credited: result.credited },
       message: 'Wallet credited',
     });
   } catch (error) {
     next(error);
   }
+}
+
+/** GET /admin/customers/:id/wallet/transactions — latest wallet ledger entries. */
+export async function getCustomerWalletTransactions(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const customer = await requireCustomer(String(req.params.id));
+    const { limit } = req.query as unknown as { limit: number };
+    const rows = await WalletTransaction.find({ customerId: customer._id })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .select('type amount balanceAfter source description referenceId createdAt')
+      .lean();
+    const data = rows.map((t) => ({
+      id: String(t._id),
+      type: t.type,
+      amount: t.amount,
+      balanceAfter: t.balanceAfter,
+      source: t.source,
+      description: t.description ?? '',
+      createdAt: t.createdAt,
+    }));
+    res.status(200).json({ success: true, data, total: data.length });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** GET /admin/customers/:id/notes */
+export async function listCustomerNotes(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const customer = await requireCustomer(String(req.params.id));
+    const { limit } = req.query as unknown as { limit: number };
+    const [rows, total] = await Promise.all([
+      CustomerNote.find({ customerId: customer._id }).sort({ createdAt: -1 }).limit(limit).lean(),
+      CustomerNote.countDocuments({ customerId: customer._id }),
+    ]);
+    res.status(200).json({ success: true, data: rows.map(toNoteShape), total });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /admin/customers/:id/notes — internal note visible to dashboard staff only. */
+export async function addCustomerNote(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const customer = await requireCustomer(String(req.params.id));
+    const { note } = req.body as CustomerNoteInput;
+    const authorId = req.user?.userId;
+    const created = await CustomerNote.create({
+      customerId: customer._id,
+      note,
+      ...(authorId && mongoose.isValidObjectId(authorId) ? { authorId } : {}),
+      authorName: req.user?.name || req.user?.email || undefined,
+    });
+    await auditAdminAction(req, {
+      module: 'customers',
+      action: 'customer_note_add',
+      entityType: 'Customer',
+      entityId: String(customer._id),
+      details: { noteId: String(created._id), length: note.length },
+    });
+    res.status(201).json({ success: true, data: toNoteShape(created.toObject()), message: 'Note added' });
+  } catch (error) {
+    next(error);
+  }
+}
+
+function toNoteShape(n: { _id: unknown; note: string; authorName?: string; createdAt: Date }) {
+  return { id: String(n._id), note: n.note, author: n.authorName || 'Admin', createdAt: n.createdAt };
 }
 
 export async function getCustomerAddresses(req: Request, res: Response, next: NextFunction): Promise<void> {

@@ -5,13 +5,16 @@ import request from 'supertest';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret-that-is-at-least-32-characters-long';
 
 /** What the database says about a login, keyed by token userId. Unset = not checkable (as in tests without a DB). */
-const mockLiveAccounts = new Map<string, { role: string; active: boolean } | null>();
+const mockLiveAccounts = new Map<string, { role: string; active: boolean; customRoleId?: string; scopeFp?: string } | null>();
+/** Live grants of custom roles, keyed by Role id. */
+const mockCustomGrants = new Map<string, string[]>();
 
 jest.mock('../modules/admin/rbac.service', () => {
   const rbac = jest.requireActual('../config/rbac');
   const norm = (r: string | null | undefined) => rbac.canonicalRoleKey(r) ?? String(r ?? '').toLowerCase().trim();
   return {
-    resolvePermissionsForRole: (role: string, tokenPermissions: string[]) => {
+    resolvePermissionsForRole: (role: string, tokenPermissions: string[], customRoleId?: string | null) => {
+      if (customRoleId) return mockCustomGrants.get(customRoleId) ?? [];
       const key = rbac.canonicalRoleKey(role);
       if (!key) return tokenPermissions;
       return rbac.defaultPermissionsFor(key);
@@ -78,11 +81,60 @@ describe('rbacGuard — authentication', () => {
 describe('rbacGuard — live account state', () => {
   afterEach(() => mockLiveAccounts.clear());
 
+  it('ends the session when the manager was moved to another location after sign-in', async () => {
+    mockLiveAccounts.set('u-darkstore', { role: 'darkstore', active: true, scopeFp: 'store-b-fingerprint' });
+    const stale = jwt.sign(
+      { id: 'u-darkstore', userId: 'u-darkstore', email: 'ds@selorg.test', role: 'darkstore', name: 'ds', scope: STORE_SCOPE, scopeFp: 'store-a-fingerprint' },
+      process.env.JWT_SECRET!,
+      { expiresIn: '1h' },
+    );
+    const res = await request(app).get('/api/v1/admin/orders').set('Authorization', `Bearer ${stale}`);
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('AUTH_SCOPE_CHANGED');
+
+    const fresh = jwt.sign(
+      { id: 'u-darkstore', userId: 'u-darkstore', email: 'ds@selorg.test', role: 'darkstore', name: 'ds', scope: STORE_SCOPE, scopeFp: 'store-b-fingerprint' },
+      process.env.JWT_SECRET!,
+      { expiresIn: '1h' },
+    );
+    expect((await request(app).get('/api/v1/admin/orders').set('Authorization', `Bearer ${fresh}`)).status).toBe(200);
+  });
+
   it('ends the session when the account was given another role after sign-in', async () => {
     mockLiveAccounts.set('u-admin', { role: 'finance', active: true });
     const res = await request(app).get('/api/v1/admin/orders').set('Authorization', `Bearer ${token('admin', GLOBAL_SCOPE)}`);
     expect(res.status).toBe(401);
     expect(res.body.error.code).toBe('AUTH_ROLE_CHANGED');
+  });
+
+  it('custom roles use their own live grants and end the session when moved off the role', async () => {
+    const customId = '64b0000000000000000000c1';
+    mockCustomGrants.set(customId, ['roles.view', 'roles.edit', 'orders.view']);
+    const auth = `Bearer ${jwt.sign(
+      { id: 'u-custom', userId: 'u-custom', email: 'custom@selorg.test', role: 'admin', customRoleId: customId, name: 'c', scope: GLOBAL_SCOPE },
+      process.env.JWT_SECRET!,
+      { expiresIn: '1h' },
+    )}`;
+    mockLiveAccounts.set('u-custom', { role: 'admin', customRoleId: customId, active: true });
+    const cases: Array<[method: 'get' | 'post' | 'delete' | 'put', path: string, status: number]> = [
+      ['get', '/api/v1/admin/orders', 200],
+      ['get', '/api/v1/admin/finance/customer-payments', 403],
+      ['get', '/api/v1/admin/rbac/roles', 200],
+      ['put', `/api/v1/admin/rbac/roles/${customId}`, 200],
+      ['post', `/api/v1/admin/rbac/roles/${customId}/reset`, 200],
+      ['post', '/api/v1/admin/rbac/roles', 403],
+      ['delete', `/api/v1/admin/rbac/roles/${customId}`, 403],
+    ];
+    for (const [method, path, status] of cases) {
+      const res = await request(app)[method](path).set('Authorization', auth).send({});
+      expect(`${method} ${path} ${res.status}`).toBe(`${method} ${path} ${status}`);
+    }
+
+    mockLiveAccounts.set('u-custom', { role: 'admin', active: true });
+    const moved = await request(app).get('/api/v1/admin/orders').set('Authorization', auth);
+    expect(moved.status).toBe(401);
+    expect(moved.body.error.code).toBe('AUTH_ROLE_CHANGED');
+    mockCustomGrants.clear();
   });
 
   it('treats role aliases as the same role', async () => {
@@ -325,6 +377,8 @@ describe('rbacGuard — per role', () => {
       ['post', '/api/v1/admin/products/bulk-upload', 200],
       ['post', '/api/v1/customer/admin/categories', 200],
       ['post', '/api/v1/admin/mastersheet/process', 200],
+      ['post', '/api/v1/admin/mastersheet/finalize', 200],
+      ['get', '/api/v1/admin/mastersheet/history/abc/failed-rows', 200],
       ['get', '/api/v1/admin/ops-routes/stall-ads', 200],
       ['get', '/api/v1/admin/ops-routes/bd-queue', 403],
       ['get', '/api/v1/admin/orders', 403],
@@ -353,6 +407,40 @@ describe('rbacGuard — per role', () => {
     ]);
   });
 
+  it('stall samples and incentive rules follow their own module grants', async () => {
+    await expectCases('merch', NO_LOCATION, [
+      ['get', '/api/v1/admin/stall-network/samples/product-options', 200],
+      ['post', '/api/v1/admin/stall-network/samples', 200],
+      ['post', '/api/v1/admin/stall-network/samples/abc/distributions', 200],
+      ['post', '/api/v1/admin/stall-network/samples/abc/reconcile', 200],
+      ['get', '/api/v1/admin/stall-network/incentive-rules', 403],
+    ]);
+    await expectCases('finance', GLOBAL_SCOPE, [
+      ['post', '/api/v1/admin/stall-network/incentive-rules', 200],
+      ['patch', '/api/v1/admin/stall-network/incentive-rules/abc', 200],
+      ['post', '/api/v1/admin/stall-network/incentive-rules/abc/activate', 200],
+      ['post', '/api/v1/admin/stall-network/incentive-rules/abc/expire', 200],
+      ['delete', '/api/v1/admin/stall-network/incentive-rules/abc', 403],
+      ['post', '/api/v1/admin/stall-network/samples', 403],
+    ]);
+  });
+
+  it('stall earnings follow the stall-earnings grants', async () => {
+    await expectCases('finance', GLOBAL_SCOPE, [
+      ['get', '/api/v1/admin/stall-network/earnings', 200],
+      ['get', '/api/v1/admin/stall-network/earnings/export', 200],
+      ['post', '/api/v1/admin/stall-network/earnings/calculate', 200],
+      ['patch', '/api/v1/admin/stall-network/earnings/abc', 200],
+      ['post', '/api/v1/admin/stall-network/earnings/abc/approve', 200],
+      ['post', '/api/v1/admin/stall-network/earnings/abc/hold', 200],
+      ['post', '/api/v1/admin/stall-network/earnings/abc/pay', 200],
+    ]);
+    await expectCases('merch', NO_LOCATION, [
+      ['get', '/api/v1/admin/stall-network/earnings', 403],
+      ['post', '/api/v1/admin/stall-network/earnings/abc/approve', 403],
+    ]);
+  });
+
   it('stall ads and conversions follow their own module grants', async () => {
     await expectCases('merch', NO_LOCATION, [
       ['post', '/api/v1/admin/stall-network/ads', 200],
@@ -372,8 +460,19 @@ describe('rbacGuard — per role', () => {
     await expectCases('stall_manager', STORE_SCOPE, [
       ['get', '/api/v1/stall-manager/me', 200],
       ['post', '/api/v1/stall-manager/records', 200],
+      ['delete', '/api/v1/stall-manager/records/abc', 200],
+      ['delete', '/api/v1/admin/container-stalls/records/abc', 403],
       ['get', '/api/v1/admin/orders', 403],
       ['get', '/api/v1/admin/container-stalls', 403],
+      ['get', '/api/v1/admin/stall-network/areas', 403],
+      ['get', '/api/v1/admin/stall-network/stalls', 403],
+      ['get', '/api/v1/admin/stall-network/employees', 403],
+      ['get', '/api/v1/admin/stall-network/records', 403],
+      ['get', '/api/v1/admin/stall-network/earnings', 403],
+      ['post', '/api/v1/admin/stall-network/earnings/calculate', 403],
+      ['get', '/api/v1/admin/container-stalls/managers', 403],
+      ['put', '/api/v1/admin/container-stalls/managers/m1/stalls', 403],
+      ['get', '/api/v1/admin/container-stalls/records', 403],
     ]);
   });
 
@@ -465,5 +564,113 @@ describe('rbacGuard — per role', () => {
   it('marks authorized requests so legacy role gates defer to the central decision', async () => {
     const res = await request(app).get('/api/v1/admin/orders').set('Authorization', `Bearer ${token('darkstore', STORE_SCOPE)}`);
     expect(res.body.rbac).toEqual({ authorized: true, modules: ['orders', 'ds-orders'], action: 'view' });
+  });
+
+  it('global search is open to every signed-in role; each result type checks its own grant', async () => {
+    for (const role of ['super_admin', 'finance', 'merch', 'stall_manager']) {
+      await expectCases(role, GLOBAL_SCOPE, [['get', '/api/v1/admin/search?q=ab', 200]]);
+    }
+  });
+});
+
+describe('rbacGuard — custom roles with explicit grants', () => {
+  async function asCustom(permissions: string[], cases: Case[]): Promise<void> {
+    const auth = `Bearer ${jwt.sign(
+      { id: 'u-custom', userId: 'u-custom', email: 'custom@selorg.test', role: 'qa_custom_role', name: 'Custom', scope: GLOBAL_SCOPE, permissions },
+      process.env.JWT_SECRET!,
+      { expiresIn: '1h' },
+    )}`;
+    for (const [method, path, status] of cases) {
+      const res = await request(app)[method](path).set('Authorization', auth).send({});
+      if (res.status !== status) throw new Error(`custom ${method.toUpperCase()} ${path}: expected ${status}, got ${res.status}`);
+    }
+  }
+
+  it('view-only Catalog can list but every write is refused', async () => {
+    await asCustom(['catalog.view'], [
+      ['get', '/api/v1/admin/products', 200],
+      ['post', '/api/v1/admin/products', 403],
+      ['put', '/api/v1/admin/products/p1', 403],
+      ['delete', '/api/v1/admin/products/p1', 403],
+      ['post', '/api/v1/admin/products/bulk-upload', 403],
+    ]);
+  });
+
+  it('Workforce view without approve cannot decide or review applications', async () => {
+    await asCustom(['rider-approvals.view', 'picker-approvals.view'], [
+      ['get', '/api/v1/admin/rider-applications', 200],
+      ['post', '/api/v1/admin/rider-applications/r1/approve', 403],
+      ['post', '/api/v1/admin/rider-applications/r1/reject', 403],
+      ['post', '/api/v1/admin/rider-applications/r1/request-info', 403],
+      ['put', '/api/v1/admin/pickers/p1/approve', 403],
+      ['put', '/api/v1/admin/pickers/p1/reject', 403],
+    ]);
+  });
+
+  it('customer, rider and payout-run writes follow their own grants', async () => {
+    await asCustom(['customers.view', 'rider-dir.view', 'picker-dir.view', 'rider-earn.view'], [
+      ['get', '/api/v1/admin/customers/c1/notes', 200],
+      ['get', '/api/v1/admin/customers/c1/wallet/transactions', 200],
+      ['patch', '/api/v1/admin/customers/c1', 403],
+      ['post', '/api/v1/admin/customers/c1/notes', 403],
+      ['post', '/api/v1/admin/customers/c1/wallet/credit', 403],
+      ['patch', '/api/v1/admin/riders/r1/status', 403],
+      ['patch', '/api/v1/admin/riders/r1/profile', 403],
+      ['post', '/api/v1/admin/riders/r1/earnings/adjust', 403],
+      ['patch', '/api/v1/admin/picker/pickers/p1/status', 403],
+      ['get', '/api/v1/admin/workforce/payout-runs', 200],
+      ['post', '/api/v1/admin/workforce/payout-runs', 403],
+      ['post', '/api/v1/admin/workforce/payout-runs/x1/approve', 403],
+    ]);
+    await asCustom(['customers.view', 'customers.edit', 'customers.create', 'rider-dir.edit', 'picker-dir.edit', 'rider-earn.edit', 'rider-earn.create', 'rider-earn.approve'], [
+      ['patch', '/api/v1/admin/customers/c1', 200],
+      ['post', '/api/v1/admin/customers/c1/notes', 200],
+      ['post', '/api/v1/admin/customers/c1/wallet/credit', 200],
+      ['patch', '/api/v1/admin/riders/r1/profile', 200],
+      ['post', '/api/v1/admin/riders/r1/earnings/adjust', 200],
+      ['patch', '/api/v1/admin/picker/pickers/p1/status', 200],
+      ['post', '/api/v1/admin/workforce/payout-runs', 200],
+      ['post', '/api/v1/admin/workforce/payout-runs/x1/approve', 200],
+    ]);
+  });
+
+  it('rider directory edit alone cannot adjust earnings', async () => {
+    await asCustom(['rider-dir.view', 'rider-dir.edit'], [
+      ['patch', '/api/v1/admin/riders/r1/profile', 200],
+      ['post', '/api/v1/admin/riders/r1/earnings/adjust', 403],
+    ]);
+  });
+});
+
+describe('rbacGuard — network-wide data for location-scoped callers', () => {
+  const RESTRICTED_OPS = { mode: 'location', types: ['warehouse', 'darkstore'], warehouseKeys: ['chennai-hub'], storeIds: ['DS-ADYAR-01'], primary: { type: 'darkstore', key: 'DS-ADYAR-01' } };
+  const paths = [
+    '/api/v1/admin/customers',
+    '/api/v1/admin/support/tickets',
+    '/api/v1/admin/bulk-orders',
+    '/api/v1/admin/workforce/payroll/picker',
+  ];
+
+  it('lets an unrestricted Operations Admin read data that has no location link', async () => {
+    const auth = `Bearer ${token('admin', GLOBAL_SCOPE)}`;
+    for (const p of ['/api/v1/admin/customers', '/api/v1/admin/support/tickets', '/api/v1/admin/bulk-orders']) {
+      expect((await request(app).get(p).set('Authorization', auth)).status).toBe(200);
+    }
+  });
+
+  it('refuses the same paths to an Operations Admin restricted to a store group', async () => {
+    const auth = `Bearer ${token('admin', RESTRICTED_OPS)}`;
+    for (const p of paths) {
+      const res = await request(app).get(p).set('Authorization', auth);
+      expect([p, res.status]).toEqual([p, 403]);
+      // Either the module is not granted at all, or it is but the data is network-wide.
+      expect(['SCOPE_VIOLATION', 'PERMISSION_DENIED']).toContain(res.body.error.code);
+    }
+    expect((await request(app).get('/api/v1/admin/customers').set('Authorization', auth)).body.error.code).toBe('SCOPE_VIOLATION');
+  });
+
+  it('still lets the restricted Operations Admin reach location-scoped orders', async () => {
+    const res = await request(app).get('/api/v1/admin/orders').set('Authorization', `Bearer ${token('admin', RESTRICTED_OPS)}`);
+    expect(res.status).toBe(200);
   });
 });

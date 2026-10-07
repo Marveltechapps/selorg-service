@@ -469,14 +469,22 @@ export async function updateItem(
   const uid = tryObjectId(userId);
   if (!uid) return { error: 'Invalid user id' };
 
+  const currentCart = await cartRepo.findByUserLean(uid);
+  const currentLine =
+    itemId && mongoose.Types.ObjectId.isValid(itemId)
+      ? currentCart?.items?.find((it) => String(it._id) === String(itemId))
+      : productId
+        ? await locateCartLine(currentCart as unknown as ICart | null, productId, variantId)
+        : null;
+  const isDecrease = currentLine != null && quantity <= (Number(currentLine.quantity) || 0);
+
+  // Decreasing never needs a stock check — customers must be able to reduce or clear unavailable lines.
   let productForStock: Record<string, unknown> | null = null;
-  if (productId && mongoose.Types.ObjectId.isValid(String(productId))) {
+  if (!isDecrease && productId && mongoose.Types.ObjectId.isValid(String(productId))) {
     const snapshot = await resolveLineSnapshot(productId, variantId);
     if (!('error' in snapshot)) productForStock = snapshot.catalogProduct;
-  } else if (itemId && mongoose.Types.ObjectId.isValid(itemId)) {
-    const existingCart = await cartRepo.findByUserLean(uid);
-    const line = existingCart?.items?.find((it) => String(it._id) === String(itemId));
-    if (line?.productId) productForStock = await Product.findById(line.productId).lean<Record<string, unknown>>();
+  } else if (!isDecrease && currentLine?.productId) {
+    productForStock = await Product.findById(currentLine.productId).lean<Record<string, unknown>>();
   }
   if (productForStock) {
     const stockCheck = await assertStockAllowsAsync(productForStock, quantity, 0, 'set');

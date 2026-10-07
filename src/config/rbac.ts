@@ -286,7 +286,6 @@ const ROLE_DEFINITION_LIST: RoleDefinition[] = [
     loginRole: 'warehouse',
     aliases: ['warehouse', 'warehouse_ops', 'warehouse_manager', 'warehouse manager'],
     grants: {
-      dashboard: ['view'],
       'wh-create': ['view'],
       'wh-products': ['view', 'edit', 'export'],
       wh: ['view', 'create', 'edit'],
@@ -300,10 +299,6 @@ const ROLE_DEFINITION_LIST: RoleDefinition[] = [
       'wh-audit': ['view', 'create', 'edit', 'approve'],
       'wh-users': ['view', 'create', 'edit'],
       vendors: ['view', 'create', 'edit', 'export'],
-      barcodes: ['view'],
-      scanner: ['view'],
-      notifications: ['view'],
-      'rpt-ops': ['view'],
     },
   },
   {
@@ -448,7 +443,7 @@ const ROLE_DEFINITION_LIST: RoleDefinition[] = [
     aliases: ['stall_manager', 'stall manager', 'container_stall_manager'],
     grants: {
       'stall-home': ['view'],
-      'stall-my-records': ['view', 'create', 'edit'],
+      'stall-my-records': ['view', 'create', 'edit', 'delete'],
     },
   },
 ];
@@ -497,6 +492,43 @@ export function grantsToPermissions(grants: Grants | '*'): string[] {
 
 export function defaultPermissionsFor(key: RoleKey): string[] {
   return grantsToPermissions(roleDefinition(key).grants);
+}
+
+/**
+ * Earlier registry defaults. A stored role whose grants still equal one of these was never
+ * customised, so it is moved to the current defaults on startup; edited roles are left alone.
+ */
+export const SUPERSEDED_DEFAULTS: Partial<Record<RoleKey, string[][]>> = {
+  warehouse_manager: [
+    [
+      'dashboard.view',
+      'wh-create.view',
+      'wh-products.view', 'wh-products.edit', 'wh-products.export',
+      'wh.view', 'wh.create', 'wh.edit',
+      'wh-inv.view', 'wh-inv.edit', 'wh-inv.export',
+      'inbound.view', 'inbound.create', 'inbound.edit', 'inbound.approve', 'inbound.reject',
+      'inbound-asn.view', 'inbound-asn.create', 'inbound-asn.edit',
+      'wh-approvals.view', 'wh-approvals.approve', 'wh-approvals.reject', 'wh-approvals.assign',
+      'transfers.view', 'transfers.create', 'transfers.edit', 'transfers.approve', 'transfers.reject', 'transfers.assign', 'transfers.cancel',
+      'wh-transfer.view', 'wh-transfer.create', 'wh-transfer.edit', 'wh-transfer.cancel',
+      'wh-transfer-approve.view', 'wh-transfer-approve.approve', 'wh-transfer-approve.reject',
+      'wh-audit.view', 'wh-audit.create', 'wh-audit.edit', 'wh-audit.approve',
+      'wh-users.view', 'wh-users.create', 'wh-users.edit',
+      'vendors.view', 'vendors.create', 'vendors.edit', 'vendors.export',
+      'barcodes.view',
+      'scanner.view',
+      'notifications.view',
+      'rpt-ops.view',
+    ],
+  ],
+  stall_manager: [['stall-home.view', 'stall-my-records.view', 'stall-my-records.create', 'stall-my-records.edit']],
+};
+
+export function isSupersededDefault(key: RoleKey, permissions: readonly string[]): boolean {
+  const stored = new Set(permissions);
+  return (SUPERSEDED_DEFAULTS[key] ?? []).some(
+    (legacy) => legacy.length === stored.size && legacy.every((p) => stored.has(p)),
+  );
 }
 
 /** True for a `<module>.<action>` or `<module>.*` string over a known module and action. */

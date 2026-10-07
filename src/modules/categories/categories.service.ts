@@ -350,7 +350,11 @@ export async function getCategoryProductsBySlug(
   };
   const dbSort = sortMap[sort] || sortMap.sortOrder;
   const skip = (page - 1) * limit;
-  const [rawProducts, total] = await Promise.all([categoriesRepo.findProductsPaged(query, dbSort, skip, limit), categoriesRepo.countProducts(query)]);
+  const [rawProducts, total, filterCounts] = await Promise.all([
+    categoriesRepo.findProductsPaged(query, dbSort, skip, limit),
+    categoriesRepo.countProducts(query),
+    categoriesRepo.countListingFacets(query),
+  ]);
   const products = await enrichProductsWithVariants(rawProducts, { dedupeProductLines: false });
   const productsWithStock = await attachLiveSellableStock(products, { storeId: storeId || null });
 
@@ -444,9 +448,12 @@ export async function getCategoryProductsBySlug(
         subcategoryId: subcategoryId || undefined,
         subcategoryName: subcategoryName || undefined,
         cleanFood: p.cleanFood,
+        rating: typeof p.rating === 'number' && p.rating > 0 ? Math.round(p.rating * 10) / 10 : undefined,
+        ratingCount: typeof p.ratingCount === 'number' ? p.ratingCount : 0,
       };
     }),
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    filterCounts,
   };
 }
 

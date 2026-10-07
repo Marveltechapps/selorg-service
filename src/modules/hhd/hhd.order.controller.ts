@@ -11,6 +11,7 @@ import {
   HHDBag,
   HHDCompletedOrder,
   HHDAssignOrder,
+  HHDUser,
   IHHDOrder,
   IHHDItem,
   IHHDBag,
@@ -29,7 +30,7 @@ import * as fulfillment from '../orders/fulfillment.service';
 import { alignHhdOrderId, claimHhdOrder, findHhdOrderByRef, listAvailableHhdOrders } from './hhd.claim';
 import { hydrateHhdItemsForOrder } from './hhd.catalog';
 import { notifyHhdOrderAssignment } from './hhd.notification.service';
-import { assignOpenTicketsToShiftPickers, isHhdUserOnShift, releaseOffShiftPending } from './hhd.shift-assign';
+import { assertHhdPickerAssignable, assignOpenTicketsToShiftPickers, isHhdUserOnShift, releaseOffShiftPending } from './hhd.shift-assign';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 
 const ACTIVE_CURRENT_STATUSES: OrderStatus[] = [
@@ -1004,6 +1005,9 @@ export async function assignOrder(
     if (!order) {
       return next(new AppError(`Order not found with id of ${orderId}`, 404, 'NOT_FOUND'));
     }
+    // Supervisors follow the same rule as auto-assign: only checked-in, working pickers.
+    const assignee = await HHDUser.findById(assigneeId).select('name').lean();
+    await assertHhdPickerAssignable(assigneeId, (assignee as { name?: string } | null)?.name);
 
     const now = new Date();
     const previousUserId = order.userId ? String(order.userId) : null;

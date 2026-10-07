@@ -20,6 +20,12 @@ export interface RoutePolicy {
   anyAuthenticated?: boolean;
   /** Not enforced here — the route authenticates itself (login, device and rider APIs). */
   skip?: boolean;
+  /**
+   * The records behind this path carry no store / warehouse link (customers, support, finance,
+   * workforce pay, bulk orders), so they cannot be filtered to a location. A location-scoped caller
+   * is refused (403 SCOPE_VIOLATION) instead of being shown network-wide data.
+   */
+  networkWide?: boolean;
 }
 
 const DELIVERY = ['riders', 'deliveries', 'bd-overview', 'bd-queue', 'bulk-orders', 'bd-batches', 'bulk-dispatch', 'bd-stops', 'bd-route', 'bd-track', 'bd-ops', 'bd-exceptions', 'vehicles', 'zones'];
@@ -65,12 +71,15 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   // Identity & self-service
   { pattern: /^\/admin\/auth(\/|$)/, skip: true },
   { pattern: /^\/admin\/rbac\/catalog$/, anyAuthenticated: true },
+  { pattern: /^\/admin\/rbac\/roles\/[^/]+\/reset$/, modules: ['roles'], action: 'edit' },
   { pattern: /^\/admin\/rbac(\/|$)/, modules: ['roles'] },
   { pattern: /^\/admin\/platform-config\/admin\.notification-prefs$/, anyAuthenticated: true },
   { pattern: /^\/admin\/platform-config\/workspace\.([a-z0-9-]+)$/, modules: (m) => [m[1]!] },
 
   // System
   { pattern: /^\/admin\/users\/me$/, anyAuthenticated: true },
+  // Global search checks each result type's own `view` grant and location scope.
+  { pattern: /^\/admin\/search$/, anyAuthenticated: true, action: 'view' },
   { pattern: /^\/admin\/users\/managers$/, modules: ['users'], read: ['wh-users', 'ds-users', 'stall-managers'] },
   { pattern: /^\/admin\/users$/, modules: ['users'], read: ['wh-users'] },
   { pattern: /^\/admin\/users(\/|$)/, modules: ['users'] },
@@ -89,28 +98,45 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/analytics(\/|$)/, modules: [...REPORTS, 'dashboard'], action: 'view' },
 
   // Customers & support
-  { pattern: /^\/admin\/customers\/[^/]+\/(wallet\/credit|reset-password|set-password)$/, modules: ['customers'], action: 'edit' },
-  { pattern: /^\/admin\/customers(\/|$)/, modules: ['customers'], read: ['support', 'returns', 'payments'] },
+  { pattern: /^\/admin\/customers\/[^/]+\/(wallet\/credit|reset-password|set-password)$/, modules: ['customers'], action: 'edit', networkWide: true },
+  { pattern: /^\/admin\/customers(\/|$)/, modules: ['customers'], read: ['support', 'returns', 'payments'], networkWide: true },
   // Tickets are shared by the customer, rider and picker queues; the controller enforces the ticket's own queue.
-  { pattern: /^\/admin\/support\/tickets\/[^/]+\/(notes|close|escalate|redelivery)$/, modules: SUPPORT_QUEUES, action: 'edit' },
-  { pattern: /^\/admin\/support\/(tickets|agents)(\/|$)/, modules: SUPPORT_QUEUES, read: ['customers'] },
-  { pattern: /^\/admin\/support(\/|$)/, modules: ['support'], read: ['customers'] },
+  { pattern: /^\/admin\/support\/tickets\/[^/]+\/(notes|close|escalate|redelivery)$/, modules: SUPPORT_QUEUES, action: 'edit', networkWide: true },
+  { pattern: /^\/admin\/support\/(tickets|agents)(\/|$)/, modules: SUPPORT_QUEUES, read: ['customers'], networkWide: true },
+  { pattern: /^\/admin\/support(\/|$)/, modules: ['support'], read: ['customers'], networkWide: true },
   { pattern: /^\/admin\/support-chat(\/|$)/, modules: ['rider-support', 'picker-support', 'support'] },
 
   // Orders
-  { pattern: /^\/admin\/orders\/[^/]+\/(notes|update-status)$/, modules: ['orders', 'ds-orders'], action: 'edit' },
+  { pattern: /^\/admin\/orders\/[^/]+\/(notes|update-status|contact)$/, modules: ['orders', 'ds-orders'], action: 'edit' },
   { pattern: /^\/customer\/orders\/[^/]+\/update-status$/, modules: ['orders', 'ds-orders'], action: 'edit' },
   { pattern: /^\/admin\/orders(\/|$)/, modules: ['orders', 'ds-orders'], read: ORDER_READERS },
+  { pattern: /^\/admin\/dispatch\/(assignable-orders|assign)$/, modules: ['riders', 'deliveries', 'orders'] },
+  { pattern: /^\/admin\/delivery-fleet\/vehicles\/[^/]+\/retire$/, modules: ['vehicles'], action: 'delete' },
+  { pattern: /^\/admin\/delivery-fleet\/vehicles\/assignable$/, modules: ['vehicles'], read: ['bd-batches', 'bulk-dispatch', 'bd-ops'] },
+  { pattern: /^\/admin\/delivery-fleet\/queue\/[^/]+\/(hold|release)$/, modules: ['bd-queue'], action: 'edit' },
+  { pattern: /^\/admin\/delivery-fleet\/queue$/, modules: ['bd-queue'], read: ['bd-batches'] },
+  { pattern: /^\/admin\/delivery-fleet\/batches\/options$/, modules: ['bd-batches'], read: ['bulk-dispatch'] },
+  { pattern: /^\/admin\/delivery-fleet\/batches(\/|$)/, modules: ['bd-batches'], read: ['bulk-dispatch', 'bd-route', 'bd-stops'] },
+  { pattern: /^\/admin\/delivery-fleet\/load-plans\/[^/]+\/confirm$/, modules: ['bulk-dispatch'], action: 'edit' },
+  { pattern: /^\/admin\/delivery-fleet\/load-plans$/, modules: ['bulk-dispatch'] },
+  { pattern: /^\/admin\/delivery-fleet\/routes\/[^/]+\/publish$/, modules: ['bd-route'], action: 'edit' },
+  { pattern: /^\/admin\/delivery-fleet\/routes(\/|$)/, modules: ['bd-route'] },
+  { pattern: /^\/admin\/delivery-fleet\/stops\/[^/]+\/[^/]+\/(deliver|fail)$/, modules: ['bd-stops'], action: 'edit' },
+  { pattern: /^\/admin\/delivery-fleet\/stops$/, modules: ['bd-stops'] },
+  { pattern: /^\/admin\/delivery-fleet\/exceptions\/[^/]+\/(resolve|reschedule)$/, modules: ['bd-exceptions'], action: 'edit' },
+  { pattern: /^\/admin\/delivery-fleet\/exceptions$/, modules: ['bd-exceptions'] },
+  { pattern: /^\/admin\/delivery-fleet\/operators(\/|$)/, modules: ['bd-ops'], read: ['bd-batches'] },
+  { pattern: /^\/admin\/delivery-fleet(\/|$)/, modules: ['vehicles'] },
 
   // Finance
-  { pattern: /^\/admin\/finance\/refunds\/[^/]+\/(initiate|mark-completed|complete)$/, modules: ['returns', 'payments'], action: 'refund' },
-  { pattern: /^\/admin\/finance\/refunds(\/|$)/, modules: ['returns', 'payments'], read: ['customers', 'support'] },
-  { pattern: /^\/admin\/finance\/(approvals|picker-withdrawals|picker-earnings|picker-transactions|picker-attendance)(\/|$)/, modules: ['rider-earn', 'picker-earn'] },
-  { pattern: /^\/admin\/finance\/vendor-payments(\/|$)/, modules: ['rider-earn', 'picker-earn', 'payments'] },
-  { pattern: /^\/admin\/finance\/rider-cash(\/|$)/, modules: ['payments', 'rider-earn'], read: ['riders'] },
-  { pattern: /^\/admin\/finance\/[^/]+\/export$/, modules: ['payments'], action: 'export' },
-  { pattern: /^\/admin\/finance\/customer-payments\/[^/]+\/reconcile-cod$/, modules: ['payments'], action: 'approve' },
-  { pattern: /^\/admin\/finance(\/|$)/, modules: ['payments'] },
+  { pattern: /^\/admin\/finance\/refunds\/[^/]+\/(initiate|mark-completed|complete)$/, modules: ['returns', 'payments'], action: 'refund', networkWide: true },
+  { pattern: /^\/admin\/finance\/refunds(\/|$)/, modules: ['returns', 'payments'], read: ['customers', 'support'], networkWide: true },
+  { pattern: /^\/admin\/finance\/(approvals|picker-withdrawals|picker-earnings|picker-transactions|picker-attendance)(\/|$)/, modules: ['rider-earn', 'picker-earn'], networkWide: true },
+  { pattern: /^\/admin\/finance\/vendor-payments(\/|$)/, modules: ['rider-earn', 'picker-earn', 'payments'], networkWide: true },
+  { pattern: /^\/admin\/finance\/rider-cash(\/|$)/, modules: ['payments', 'rider-earn'], read: ['riders'], networkWide: true },
+  { pattern: /^\/admin\/finance\/[^/]+\/export$/, modules: ['payments'], action: 'export', networkWide: true },
+  { pattern: /^\/admin\/finance\/customer-payments\/[^/]+\/reconcile-cod$/, modules: ['payments'], action: 'approve', networkWide: true },
+  { pattern: /^\/admin\/finance(\/|$)/, modules: ['payments'], networkWide: true },
 
   // Workforce
   { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(approve|reject)$/, modules: ['picker-approvals'] },
@@ -119,14 +145,25 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(assignment|push|link-hhd|status)$/, modules: PICKER_PEOPLE, action: 'edit' },
   { pattern: /^\/admin\/(picker\/)?pickers(\/|$)/, modules: PICKER_PEOPLE, read: PICKER_READERS },
   { pattern: /^\/admin\/picker\/approvals(\/|$)/, modules: ['picker-approvals'] },
-  { pattern: /^\/admin\/picker\/earnings(\/|$)/, modules: ['picker-earn'], read: ['riders', 'rider-earn'] },
+  { pattern: /^\/admin\/picker\/earnings(\/|$)/, modules: ['picker-earn'], read: ['riders', 'rider-earn'], networkWide: true },
   { pattern: /^\/admin\/picker\/(withdrawals|payout-verifications)(\/|$)/, modules: ['picker-earn', 'rider-earn'] },
   { pattern: /^\/admin\/picker\/(ot-requests|shift-change-requests)\/[^/]+\/decision$/, modules: ['roster'], action: 'approve' },
   { pattern: /^\/admin\/picker\/(roster|shifts|ot-requests|shift-change-requests|stores|attendance|devices)(\/|$)/, modules: ['roster', 'shifts'], read: ['picker-dir'] },
   { pattern: /^\/admin\/picker\/agencies(\/|$)/, modules: PICKER_PEOPLE },
   { pattern: /^\/admin\/picker(\/|$)/, modules: PICKER_PEOPLE },
   { pattern: /^\/admin\/(training-videos|picker-config|picker-action-logs)(\/|$)/, modules: PICKER_PEOPLE, read: ['picker-support'] },
-  { pattern: /^\/admin\/riders\/earnings(\/|$)/, modules: ['rider-earn'], read: ['riders'] },
+  { pattern: /^\/admin\/riders\/earnings(\/|$)/, modules: ['rider-earn'], read: ['riders'], networkWide: true },
+  { pattern: /^\/admin\/riders\/[^/]+\/earnings\/adjust$/, modules: ['rider-earn'], action: 'edit', networkWide: true },
+  { pattern: /^\/admin\/riders\/[^/]+\/profile$/, modules: RIDER_PEOPLE, action: 'edit' },
+  // Each handler also checks the grant for the run's own workforce (rider-earn / picker-earn).
+  { pattern: /^\/admin\/workforce\/payout-runs(\/|$)/, modules: ['rider-earn', 'picker-earn'], networkWide: true },
+  // Monthly payroll: the controller re-checks the exact module (picker-earn / rider-earn) per action.
+  { pattern: /^\/admin\/workforce\/payroll\/picker\/[^/]+\/(approve|credit)$/, modules: ['picker-earn'], action: 'approve', networkWide: true },
+  { pattern: /^\/admin\/workforce\/payroll\/rider\/[^/]+\/(approve|credit)$/, modules: ['rider-earn'], action: 'approve', networkWide: true },
+  { pattern: /^\/admin\/workforce\/payroll\/picker\/[^/]+\/adjustments$/, modules: ['picker-earn'], action: 'edit', networkWide: true },
+  { pattern: /^\/admin\/workforce\/payroll\/rider\/[^/]+\/adjustments$/, modules: ['rider-earn'], action: 'edit', networkWide: true },
+  { pattern: /^\/admin\/workforce\/payroll\/picker(\/|$)/, modules: ['picker-earn'], networkWide: true },
+  { pattern: /^\/admin\/workforce\/payroll\/rider(\/|$)/, modules: ['rider-earn'], networkWide: true },
   { pattern: /^\/admin\/riders(\/|$)/, modules: RIDER_PEOPLE, read: RIDER_READERS },
   { pattern: /^\/admin\/rider-applications\/[^/]+\/request-info$/, modules: ['rider-approvals'], action: 'edit' },
   { pattern: /^\/admin\/rider-applications(\/|$)/, modules: ['rider-approvals'], read: ['rider-dir'] },
@@ -157,8 +194,17 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/stall-network\/ads\/[^/]+\/end$/, modules: ['stall-ads'], action: 'edit' },
   { pattern: /^\/admin\/stall-network\/ads(\/|$)/, modules: ['stall-ads'] },
   { pattern: /^\/admin\/stall-network\/conversions(\/|$)/, modules: ['stall-conv'] },
-  { pattern: /^\/admin\/stall-network\/areas(\/|$)/, modules: ['stall-areas'], read: ['stalls', 'stall-staff', 'stall-overview', 'stall-conv', 'stall-ads'] },
-  { pattern: /^\/admin\/stall-network\/stalls(\/|$)/, modules: ['stalls'], read: ['stall-staff', 'stall-areas', 'stall-overview', 'stall-conv', 'stall-ads'] },
+  { pattern: /^\/admin\/stall-network\/samples\/[^/]+\/reconcile$/, modules: ['stall-samples'], action: 'edit' },
+  { pattern: /^\/admin\/stall-network\/samples(\/|$)/, modules: ['stall-samples'] },
+  { pattern: /^\/admin\/stall-network\/incentive-rules\/[^/]+\/activate$/, modules: ['stall-incentives'], action: 'approve' },
+  { pattern: /^\/admin\/stall-network\/incentive-rules\/[^/]+\/expire$/, modules: ['stall-incentives'], action: 'edit' },
+  { pattern: /^\/admin\/stall-network\/incentive-rules(\/|$)/, modules: ['stall-incentives'] },
+  { pattern: /^\/admin\/stall-network\/earnings\/[^/]+\/approve$/, modules: ['stall-earnings'], action: 'approve' },
+  { pattern: /^\/admin\/stall-network\/earnings\/(calculate|[^/]+\/(hold|release|pay))$/, modules: ['stall-earnings'], action: 'edit' },
+  { pattern: /^\/admin\/stall-network\/earnings\/export$/, modules: ['stall-earnings'], action: 'export' },
+  { pattern: /^\/admin\/stall-network\/earnings(\/|$)/, modules: ['stall-earnings'] },
+  { pattern: /^\/admin\/stall-network\/areas(\/|$)/, modules: ['stall-areas'], read: ['stalls', 'stall-staff', 'stall-overview', 'stall-conv', 'stall-ads', 'stall-samples', 'stall-incentives', 'stall-earnings'] },
+  { pattern: /^\/admin\/stall-network\/stalls(\/|$)/, modules: ['stalls'], read: ['stall-staff', 'stall-areas', 'stall-overview', 'stall-conv', 'stall-ads', 'stall-samples'] },
   { pattern: /^\/admin\/stall-network\/employees(\/|$)/, modules: ['stall-staff'], read: ['stall-overview'] },
   { pattern: /^\/admin\/ops-routes\/([a-z0-9-]+)\/records\/[^/]+$/, modules: (m) => [m[1]!] },
   { pattern: /^\/admin\/ops-routes\/([a-z0-9-]+)\/(actions|records|records\/[^/]+\/advance)$/, modules: (m) => [m[1]!], action: 'edit' },
@@ -168,8 +214,8 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/stall-incentive-rules\/preview$/, modules: ['stall-incentives'], action: 'view' },
   { pattern: /^\/admin\/stall-earnings\/release$/, modules: ['stall-earnings'], action: 'approve' },
   ...OPS_RESOURCES.map(([pattern, moduleId]): RoutePolicy => ({ pattern, modules: [moduleId] })),
-  { pattern: /^\/admin\/bulk-orders\/[^/]+\/(status|payment-status)$/, modules: ['bulk-orders'], action: 'edit' },
-  { pattern: /^\/admin\/bulk-orders(\/|$)/, modules: ['bulk-orders'], read: ['bd-queue', 'bulk-dispatch', 'bd-batches'] },
+  { pattern: /^\/admin\/bulk-orders\/[^/]+\/(status|payment-status)$/, modules: ['bulk-orders'], action: 'edit', networkWide: true },
+  { pattern: /^\/admin\/bulk-orders(\/|$)/, modules: ['bulk-orders'], read: ['bd-queue', 'bulk-dispatch', 'bd-batches'], networkWide: true },
   { pattern: /^\/admin\/container-stalls\/records(\/|$)/, modules: ['stall-records'] },
   { pattern: /^\/admin\/container-stalls(\/|$)/, modules: ['stall-managers'], read: ['stall-records'] },
 
@@ -192,6 +238,10 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/goods-receipts\/[^/]+\/reject$/, modules: ['inbound'], action: 'reject' },
   { pattern: /^\/admin\/goods-receipts\/[^/]+\/(start|lines)$/, modules: ['inbound'], action: 'edit' },
   { pattern: /^\/admin\/goods-receipts(\/|$)/, modules: ['inbound'], read: ['inbound-asn', 'wh-inv'] },
+  { pattern: /^\/admin\/hhd\/picking\/[^/]+\/pickers$/, modules: ['picking'], action: 'view' },
+  { pattern: /^\/admin\/hhd\/picking\/[^/]+\/start$/, modules: ['picking'], action: 'assign' },
+  { pattern: /^\/admin\/hhd\/picking\/[^/]+\/complete$/, modules: ['picking'], action: 'edit' },
+  { pattern: /^\/admin\/hhd\/bags\/[^/]+\/handover$/, modules: ['bags'], action: 'edit' },
   { pattern: /^\/admin\/hhd(\/|$)/, modules: ['bags', 'picking', 'racks'], read: ['scanner'] },
 
   // Catalog
@@ -199,7 +249,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/products\/bulk-upload(\/|$)/, modules: ['catalog'], action: 'import' },
   { pattern: /^\/admin\/products\/upload-image$/, modules: ['catalog'], action: 'edit' },
   { pattern: /^\/admin\/products(\/|$)/, modules: ['catalog'], read: PRODUCT_READERS },
-  { pattern: /^\/admin\/mastersheet\/(prepare|process)(\/|$)/, modules: ['mastersheet'], action: 'import' },
+  { pattern: /^\/admin\/mastersheet\/(prepare|process|finalize)(\/|$)/, modules: ['mastersheet'], action: 'import' },
   { pattern: /^\/admin\/mastersheet(\/|$)/, modules: ['mastersheet'] },
   { pattern: /^\/admin\/vendor\/vendors\/[^/]+\/approve$/, modules: ['vendors'], action: 'approve' },
   { pattern: /^\/admin\/vendor\/vendors\/[^/]+\/status$/, modules: ['vendors'], action: 'edit' },
@@ -242,6 +292,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/customer\/admin\/categories(\/|$)/, modules: ['categories'], read: ['catalog', 'promotions', 'cms-home', 'mastersheet'] },
   { pattern: /^\/customer\/admin\/cms(\/|$)/, modules: ['cms-home', 'cms-media'] },
   { pattern: /^\/customer\/admin\/coupons(\/|$)/, modules: ['promotions'] },
+  { pattern: /^\/customer\/admin\/home\/builder\/revert$/, modules: ['cms-home'], action: 'publish' },
   { pattern: /^\/customer\/admin\/(home|collections|pages)(\/|$)/, modules: ['cms-home'] },
   { pattern: /^\/customer\/admin\/banners(\/|$)/, modules: ['promotions', 'cms-home'] },
   { pattern: /^\/customer\/admin\/merch(\/|$)/, modules: ['catalog', 'promotions'] },

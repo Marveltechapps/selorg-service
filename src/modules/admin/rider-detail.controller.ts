@@ -19,17 +19,19 @@ import { ResponseFormatter } from '../../utils/response';
 import { ensurePublicIds } from '../../utils/publicUserId';
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 import { updateRiderStatus } from './rider-master-data.controller';
+import { deriveDeliveryMode } from '../picker/picker.models';
+import { parseOrThrow } from './worker-approval.service';
+import { auditAdminAction, diffFields } from './admin-audit';
+import { workforceStatusSchema, type AdjustEarningsInput, type UpdateRiderProfileInput } from './admin-people.validation';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 const HUB_OFFSET_MS = 330 * 60000;
 const ACTIVE_STAGES = ['accepted', 'at_store', 'picked_up'];
+const ACTIVE_BATCH_STATUSES = ['assigned', 'loading', 'ready', 'dispatched', 'in_transit'];
+const ADJUSTMENT_REF = /^ADJ-/;
 
 const monthSchema = z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional() });
-const accountStatusSchema = z.object({
-  status: z.string().trim().min(1),
-  note: z.string().trim().max(500).optional(),
-});
 const docReviewSchema = z.object({
   action: z.enum(['approve', 'reject']),
   rejectionReason: z.string().trim().max(300).optional(),
@@ -327,6 +329,9 @@ export async function getRiderHistory(req: Request, res: Response, next: NextFun
     const deposited = ledger.filter((c) => c.type === 'deposit').reduce((s, c) => s + c.amount, 0);
     const bulkEarnings = bulk.filter((b) => b.status === 'completed').reduce((s, b) => s + b.earnings, 0);
     const orderEarnings = delivered.filter((o) => o.deliveryType !== 'bulk').reduce((s, o) => s + o.payout, 0);
+    const adjustments = (transactions as any[])
+      .filter((t) => t.status === 'completed' && ADJUSTMENT_REF.test(String(t.referenceId || '')))
+      .reduce((s, t) => s + (t.type === 'debit' ? -t.amount : t.amount), 0);
     const onlineMinutes = sessions.reduce((s, x) => s + x.minutes, 0);
 
     const days = new Map<string, { date: string; deliveries: number; cancelled: number; failed: number; earnings: number; cod: number; distanceKm: number; onlineMinutes: number }>();
@@ -415,7 +420,8 @@ export async function getRiderHistory(req: Request, res: Response, next: NextFun
         avgDeliveryMinutes: deliveryMinutes.length ? Math.round(deliveryMinutes.reduce((s, m) => s + m, 0) / deliveryMinutes.length) : null,
         avgRating: ratings.length ? Math.round((ratings.reduce((s, r) => s + r, 0) / ratings.length) * 10) / 10 : null,
         distanceKm: Math.round(delivered.reduce((s, o) => s + (o.distanceKm || 0), 0) * 10) / 10,
-        earnings: orderEarnings + bulkEarnings,
+        earnings: Math.round((orderEarnings + bulkEarnings + adjustments) * 100) / 100,
+        adjustments: Math.round(adjustments * 100) / 100,
         codCollected: codIn,
         cashDeposited: deposited,
         onlineMinutes,
@@ -569,7 +575,7 @@ export async function listRiderEarnings(req: Request, res: Response, next: NextF
     const riderIds = riders.map((r) => r._id);
     const riderIdStrings = riderIds.map(String);
     const since = hubWeekStart();
-    const [orders, batches, withdrawals] = await Promise.all([
+    const [orders, batches, withdrawals, adjustmentTxns] = await Promise.all([
       Order.find({
         $or: [{ pickerId: { $in: riderIds } }, { riderId: { $in: riderIdStrings } }],
         riderStage: 'delivered',
@@ -580,13 +586,19 @@ export async function listRiderEarnings(req: Request, res: Response, next: NextF
         .select('pickerId earnings').lean() as any,
       PickerWithdrawalRequest.find({ userId: { $in: riderIds }, status: { $ne: 'REJECTED' } })
         .sort({ createdAt: -1 }).lean() as any,
+      PickerTransaction.find({ userId: { $in: riderIds }, referenceId: ADJUSTMENT_REF, status: 'completed', createdAt: { $gte: since } })
+        .select('userId type amount').lean() as any,
     ]);
 
-    const week = new Map<string, { deliveries: number; base: number; incentive: number; net: number }>();
+    const week = new Map<string, { deliveries: number; base: number; incentive: number; adjustment: number; deduction: number; net: number }>();
     const bucket = (uid: string) => {
-      if (!week.has(uid)) week.set(uid, { deliveries: 0, base: 0, incentive: 0, net: 0 });
+      if (!week.has(uid)) week.set(uid, { deliveries: 0, base: 0, incentive: 0, adjustment: 0, deduction: 0, net: 0 });
       return week.get(uid)!;
     };
+    for (const t of adjustmentTxns) {
+      const b = bucket(String(t.userId));
+      if (t.type === 'debit') { b.deduction += t.amount; b.net -= t.amount; } else { b.adjustment += t.amount; b.net += t.amount; }
+    }
     for (const o of orders) {
       const b = bucket(String(o.pickerId || o.riderId));
       const payout = Number(o.riderPayout) || 0;
@@ -611,7 +623,7 @@ export async function listRiderEarnings(req: Request, res: Response, next: NextF
       const person = name || phone || `Rider ···${uid.slice(-4).toUpperCase()}`;
       const personLine = name && phone ? phone : null;
       const store = r.currentLocationId ? String(r.currentLocationId) : '—';
-      const w = week.get(uid) ?? { deliveries: 0, base: 0, incentive: 0, net: 0 };
+      const w = week.get(uid) ?? { deliveries: 0, base: 0, incentive: 0, adjustment: 0, deduction: 0, net: 0 };
       const onHold = r.status === 'SUSPENDED';
 
       data.push({
@@ -623,8 +635,8 @@ export async function listRiderEarnings(req: Request, res: Response, next: NextF
         metrics: [
           { label: 'Deliveries', value: String(w.deliveries) },
           { label: 'Base', value: inr(w.base) },
-          { label: 'Incentive', value: inr(w.incentive) },
-          { label: 'Deduction', value: inr(0) },
+          { label: 'Incentive', value: inr(w.incentive + w.adjustment) },
+          { label: 'Deduction', value: inr(w.deduction) },
           { label: 'Store', value: store },
         ],
         net: inr(w.net),
@@ -667,29 +679,42 @@ export async function updateRiderAccountStatus(req: Request, res: Response, next
     // Directory rows backed only by an approved application keep the application flow.
     if (!exists) return updateRiderStatus(req, res, next);
 
-    const body = accountStatusSchema.safeParse(req.body);
-    if (!body.success) throw AppError.badRequest('status is required');
-    const status = body.data.status.toUpperCase().replace(/[\s-]+/g, '_');
-    if (!ACCOUNT_STATUSES.has(status)) throw AppError.badRequest('status must be ACTIVE, SUSPENDED, BLOCKED or INACTIVE');
+    const { status, note } = parseOrThrow(workforceStatusSchema, req.body ?? {});
 
     const rider = await loadRider(req, '_id currentLocationId status activeOrderId isOnline');
+    const from = String(rider.status || 'PENDING');
+    if (!ACCOUNT_STATUSES.has(from)) {
+      throw AppError.badRequest('Use Approve or Reject on Rider Approvals to decide an application');
+    }
+    if (from === status) {
+      throw AppError.conflict(`Rider is already ${status === 'ACTIVE' ? 'active' : 'suspended'}`, 'STATUS_UNCHANGED');
+    }
     if (status !== 'ACTIVE' && rider.activeOrderId) {
       const live = await Order.exists({ _id: rider.activeOrderId, pickerId: rider._id, riderStage: { $in: ACTIVE_STAGES } });
       if (live) throw AppError.conflict('Rider has an active delivery. Reassign it before suspending.', 'ACTIVE_ORDER_IN_PROGRESS');
     }
-
-    const $set: Record<string, unknown> = { status };
-    if (status === 'ACTIVE') {
-      $set.rejectedReason = null;
-    } else {
-      Object.assign($set, { isOnline: false, onlineSince: null, onBreak: false, rejectedReason: body.data.note || null });
+    if (status !== 'ACTIVE' && (await PickerBulkBatch.exists({ pickerId: rider._id, status: { $in: ACTIVE_BATCH_STATUSES } }))) {
+      throw AppError.conflict('Rider is running a bulk batch. Close or reassign it before suspending.', 'ACTIVE_BATCH_IN_PROGRESS');
     }
-    const updated = await PickerUser.findByIdAndUpdate(id, { $set }, { new: true }).lean() as any;
-    logAdminAction(id, `STATUS_${status}`, { from: rider.status, note: body.data.note || null }, req);
+
+    const $set: Record<string, unknown> = status === 'ACTIVE'
+      ? { status, rejectedReason: null }
+      : { status, isOnline: false, onlineSince: null, onBreak: false, rejectedReason: note };
+    const updated = await PickerUser.findOneAndUpdate({ _id: id, status: from }, { $set }, { new: true }).lean() as any;
+    if (!updated) throw AppError.conflict('Rider status changed meanwhile. Refresh and try again.', 'STATUS_CHANGED');
+    logAdminAction(id, `STATUS_${status}`, { from, note: note ?? null }, req);
     if (status !== 'ACTIVE' && rider.isOnline) {
       PickerActionLog.create({ userId: rider._id, action: 'WENT_OFFLINE', entityType: 'presence', details: { forcedBy: 'admin', status } })
         .catch(() => { /* non-blocking */ });
     }
+    await auditAdminAction(req, {
+      module: 'rider-dir',
+      action: status === 'ACTIVE' ? 'rider_reactivate' : 'rider_suspend',
+      entityType: 'Rider',
+      entityId: id,
+      severity: status === 'ACTIVE' ? 'info' : 'warning',
+      details: { changes: { status: { from, to: status } }, reason: note ?? null, forcedOffline: status !== 'ACTIVE' && Boolean(rider.isOnline) },
+    });
 
     res.status(200).json(ResponseFormatter.success({
       id: String(updated._id),
@@ -763,6 +788,138 @@ export async function addRiderNote(req: Request, res: Response, next: NextFuncti
     res.status(201).json(ResponseFormatter.success({
       id: String(log._id), action: log.action, details: log.details, createdAt: iso(log.createdAt),
     }, 'Note added'));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PATCH /api/v1/admin/riders/:id/profile — admin edit of name, email, vehicle and emergency contact. */
+export async function updateRiderProfile(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rider = await loadRider(req, '_id currentLocationId name email vehicleType vehicleRegistrationNumber deliveryMode emergencyContact activeOrderId');
+    const input = req.body as UpdateRiderProfileInput;
+    const id = String(rider._id);
+
+    const before: Record<string, unknown> = {
+      name: rider.name ?? null,
+      email: rider.email ?? null,
+      vehicleType: rider.vehicleType ?? null,
+      vehicleRegistrationNumber: rider.vehicleRegistrationNumber ?? null,
+      emergencyContact: rider.emergencyContact?.name
+        ? { name: rider.emergencyContact.name, phone: rider.emergencyContact.phone ?? null, relation: rider.emergencyContact.relation ?? null }
+        : null,
+    };
+    const after: Record<string, unknown> = {};
+    if (input.name !== undefined) after.name = input.name;
+    if (input.email !== undefined) after.email = input.email || null;
+    if (input.vehicleType !== undefined) after.vehicleType = input.vehicleType;
+    if (input.vehicleRegistrationNumber !== undefined) after.vehicleRegistrationNumber = input.vehicleRegistrationNumber.replace(/[\s-]+/g, '') || null;
+    if (input.emergencyContact !== undefined) {
+      after.emergencyContact = { name: input.emergencyContact.name, phone: input.emergencyContact.phone, relation: input.emergencyContact.relation ?? null };
+    }
+    const changes = diffFields(before, after);
+    if (!Object.keys(changes).length) throw new AppError('No changes to save', 400, 'NO_CHANGES');
+
+    if (changes.email && after.email) {
+      const taken = await PickerUser.exists({ email: after.email, _id: { $ne: rider._id } });
+      if (taken) throw AppError.conflict('Another rider or picker already uses this email', 'EMAIL_EXISTS');
+    }
+    const nextMode = changes.vehicleType ? deriveDeliveryMode(String(after.vehicleType)) : rider.deliveryMode;
+    if (nextMode !== (rider.deliveryMode || 'standard')) {
+      const [liveOrder, liveBatch] = await Promise.all([
+        rider.activeOrderId ? Order.exists({ _id: rider.activeOrderId, pickerId: rider._id, riderStage: { $in: ACTIVE_STAGES } }) : null,
+        PickerBulkBatch.exists({ pickerId: rider._id, status: { $in: ACTIVE_BATCH_STATUSES } }),
+      ]);
+      if (liveOrder || liveBatch) {
+        throw AppError.conflict('Vehicle change switches the delivery mode. Finish the active job first.', 'ACTIVE_JOB_IN_PROGRESS');
+      }
+    }
+
+    const $set: Record<string, unknown> = {};
+    const $unset: Record<string, 1> = {};
+    for (const key of Object.keys(changes)) {
+      if (after[key] === null) $unset[key] = 1;
+      else $set[key] = after[key];
+    }
+    if (changes.vehicleType) $set.deliveryMode = nextMode;
+    await PickerUser.updateOne({ _id: rider._id }, { ...(Object.keys($set).length ? { $set } : {}), ...(Object.keys($unset).length ? { $unset } : {}) });
+
+    logAdminAction(id, 'PROFILE_UPDATED', { fields: Object.keys(changes) }, req);
+    await auditAdminAction(req, {
+      module: 'rider-dir',
+      action: 'rider_profile_update',
+      entityType: 'Rider',
+      entityId: id,
+      details: { changes },
+    });
+    res.status(200).json(ResponseFormatter.success({ id, changes }, 'Rider profile updated'));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /api/v1/admin/riders/:id/earnings/adjust — manual credit or debit on the rider's payout wallet. */
+export async function adjustRiderEarnings(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rider = await loadRider(req, '_id currentLocationId');
+    const { type, amount, reason } = req.body as AdjustEarningsInput;
+    const uid = rider._id as mongoose.Types.ObjectId;
+    const delta = type === 'credit' ? amount : -amount;
+
+    const wallet = type === 'credit'
+      ? await PickerWallet.findOneAndUpdate(
+        { userId: uid },
+        { $inc: { availableBalance: delta, totalEarnings: delta }, $setOnInsert: { userId: uid, currency: 'INR' } },
+        { upsert: true, new: true },
+      ).lean() as any
+      : await PickerWallet.findOneAndUpdate(
+        { userId: uid, availableBalance: { $gte: amount } },
+        { $inc: { availableBalance: delta, totalEarnings: delta } },
+        { new: true },
+      ).lean() as any;
+    if (!wallet) {
+      throw AppError.conflict('Debit is more than the rider\'s available wallet balance', 'INSUFFICIENT_BALANCE');
+    }
+
+    const referenceId = `ADJ-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    let txn: any;
+    try {
+      txn = await PickerTransaction.create({
+        userId: uid,
+        type,
+        amount,
+        description: `Admin adjustment — ${reason}`,
+        referenceId,
+        status: 'completed',
+        currency: 'INR',
+      });
+    } catch (err) {
+      await PickerWallet.updateOne({ userId: uid }, { $inc: { availableBalance: -delta, totalEarnings: -delta } });
+      throw err;
+    }
+
+    const balanceAfter = Math.round(wallet.availableBalance * 100) / 100;
+    const balanceBefore = Math.round((balanceAfter - delta) * 100) / 100;
+    logAdminAction(String(uid), 'EARNINGS_ADJUSTED', { type, amount, reason, referenceId }, req);
+    await auditAdminAction(req, {
+      module: 'rider-earn',
+      action: type === 'credit' ? 'rider_earnings_credit' : 'rider_earnings_debit',
+      entityType: 'Rider',
+      entityId: String(uid),
+      severity: type === 'debit' ? 'warning' : 'info',
+      details: { amount, reason, referenceId, changes: { availableBalance: { from: balanceBefore, to: balanceAfter } } },
+    });
+    PickerNotification.create({
+      userId: uid,
+      type: 'earnings_adjustment',
+      title: type === 'credit' ? 'Earnings credited' : 'Earnings adjusted',
+      body: `${type === 'credit' ? '+' : '−'}${inr(amount)} — ${reason}`,
+      data: { referenceId },
+    }).catch(() => { /* non-blocking */ });
+
+    res.status(201).json(ResponseFormatter.success({
+      id: String(txn._id), referenceId, type, amount, balanceBefore, balanceAfter,
+    }, type === 'credit' ? 'Earnings credited' : 'Earnings debited'));
   } catch (error) {
     next(error);
   }

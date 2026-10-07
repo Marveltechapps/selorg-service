@@ -87,13 +87,13 @@ function agentModuleFor(ticket: { channel?: string; workforceRole?: string }): A
 
 /** Active dashboard users whose role can work tickets in `moduleId` (`<module>.edit`). */
 async function supportAgents(moduleId: AgentModule = 'support'): Promise<Array<{ id: string; name: string; email: string }>> {
-  const users = await DashboardLoginUser.find().select('name email role').lean();
+  const users = await DashboardLoginUser.find().select('name email role customRoleId').lean();
   const inactive = new Set(
     (await AdminDirectoryUser.find({ status: { $ne: 'active' } }).select('email').lean()).map((u) => String(u.email).toLowerCase()),
   );
   return users
     .filter((u) => !inactive.has(String(u.email).toLowerCase()))
-    .filter((u) => hasGrant(resolvePermissionsForRole(u.role, []), moduleId, 'edit'))
+    .filter((u) => hasGrant(resolvePermissionsForRole(u.role, [], u.customRoleId ? String(u.customRoleId) : null), moduleId, 'edit'))
     .map((u) => ({ id: String(u._id), name: String(u.name || u.email), email: String(u.email) }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }

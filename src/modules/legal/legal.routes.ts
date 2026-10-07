@@ -16,6 +16,7 @@ const router = Router();
 router.get('/config', legalController.getConfig);
 router.get('/terms', legalController.getTerms);
 router.get('/privacy', legalController.getPrivacy);
+router.get('/policies', legalController.getPolicies);
 router.get('/license', legalController.getLicense);
 router.post('/accept', authenticateCustomer, validate(acceptLegalSchema), legalController.accept);
 

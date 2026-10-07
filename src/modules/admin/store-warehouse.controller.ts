@@ -2,7 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
 import * as storeWarehouseService from './store-warehouse.service';
 import { AppError } from '../../utils/AppError';
-import { assertDarkStoreAccess, darkStoreCandidates } from './staff-scope';
+import { assertDarkStoreAccess, assertWarehouseAccess, darkStoreCandidates, ownWarehouseCandidates, warehouseCandidates } from './staff-scope';
 import type { CreateDarkStoreUserInput, UpdateDarkStoreUserInput } from './darkstore-users.validation';
 import { recordAuditLog } from '../../services/audit.service';
 import {
@@ -174,7 +174,18 @@ export async function listWarehouseUsers(req: Request, res: Response, next: Next
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(100, parseInt(req.query.limit as string, 10) || 50);
     const filter: Record<string, unknown> = {};
-    if (req.query.warehouseId) filter.warehouseId = req.query.warehouseId;
+    // Location scope: a warehouse manager only sees staff of their own warehouse(s).
+    const allowed = await ownWarehouseCandidates(req);
+    const allowedIds = allowed === null ? null : allowed.filter((v) => /^[a-f0-9]{24}$/i.test(v));
+    if (req.query.warehouseId) {
+      const requested = String(req.query.warehouseId);
+      if (allowedIds !== null && !allowedIds.includes(requested)) {
+        throw AppError.forbidden('You do not have access to this warehouse.', 'SCOPE_VIOLATION');
+      }
+      filter.warehouseId = requested;
+    } else if (allowedIds !== null) {
+      filter.warehouseId = { $in: allowedIds };
+    }
     const [items, total] = await Promise.all([
       WarehouseStaffMapping.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       WarehouseStaffMapping.countDocuments(filter),
@@ -196,6 +207,7 @@ export async function getWarehouseUser(req: Request, res: Response, next: NextFu
     const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
     const item = await WarehouseStaffMapping.findById(req.params.id).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Warehouse user mapping not found' }); return; }
+    await assertWarehouseAccess(req, 'write', String(item.warehouseId));
     res.json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }
@@ -250,6 +262,7 @@ export async function createWarehouseUser(req: Request, res: Response, next: Nex
   try {
     const { WarehouseStaffMapping, WarehouseLocation } = await import('../warehouse/warehouse.models');
     const input = req.body as CreateWarehouseUserInput;
+    await assertWarehouseAccess(req, 'write', String(input.warehouseId));
     const warehouse = await WarehouseLocation.findById(input.warehouseId).select('code type').lean();
     if (!warehouse || warehouse.type !== 'warehouse') throw AppError.notFound('Warehouse');
     await assertWarehouseStaffUnique(input.warehouseId, input.email, input.role);
@@ -273,6 +286,11 @@ export async function updateWarehouseUser(req: Request, res: Response, next: Nex
     const existing = await WarehouseStaffMapping.findById(req.params.id).lean();
     if (!existing) throw AppError.notFound('Warehouse staff member');
     const warehouseId = String(existing.warehouseId);
+    await assertWarehouseAccess(req, 'write', warehouseId);
+    // Moving staff to another warehouse needs access to the destination too.
+    if ((input as { warehouseId?: string }).warehouseId) {
+      await assertWarehouseAccess(req, 'write', String((input as { warehouseId?: string }).warehouseId));
+    }
     const emailChanged = input.email !== undefined && input.email !== existing.email;
     const becomesManager = input.role === 'manager' && existing.role !== 'manager';
     if (emailChanged || becomesManager) {
@@ -290,6 +308,10 @@ export async function updateWarehouseUser(req: Request, res: Response, next: Nex
 export async function deleteWarehouseUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { WarehouseStaffMapping } = await import('../warehouse/warehouse.models');
+    // Check scope before deleting — never remove a record the caller may not see.
+    const found = await WarehouseStaffMapping.findById(req.params.id).select('warehouseId').lean();
+    if (!found) throw AppError.notFound('Warehouse staff member');
+    await assertWarehouseAccess(req, 'write', String(found.warehouseId));
     const existing = await WarehouseStaffMapping.findByIdAndDelete(req.params.id).lean();
     if (!existing) throw AppError.notFound('Warehouse staff member');
     await auditWarehouse(req, 'wh-users', 'staff_delete', 'WarehouseStaffMapping', String(existing._id), {
@@ -397,6 +419,9 @@ export async function listWarehouseLocations(req: Request, res: Response, next: 
     if (req.query.status !== undefined) filter.status = req.query.status === 'true';
     if (req.query.type) filter.type = req.query.type;
     if (req.query.city) filter.city = { $regex: String(req.query.city), $options: 'i' };
+    // Location scope: own warehouses (and, for store-scoped callers, the ones supplying their stores).
+    const allowed = await warehouseCandidates(req);
+    if (allowed !== null) filter._id = { $in: allowed.filter((v) => /^[a-f0-9]{24}$/i.test(v)) };
     const [items, total] = await Promise.all([
       WarehouseLocation.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       WarehouseLocation.countDocuments(filter),
@@ -410,6 +435,7 @@ export async function getWarehouseLocation(req: Request, res: Response, next: Ne
     const { WarehouseLocation } = await import('../warehouse/warehouse.models');
     const item = await WarehouseLocation.findById(req.params.id).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Warehouse not found' }); return; }
+    await assertWarehouseAccess(req, 'read', String(item._id), item.code);
     res.json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }
@@ -418,6 +444,10 @@ export async function createWarehouseLocation(req: Request, res: Response, next:
   try {
     const { WarehouseLocation } = await import('../warehouse/warehouse.models');
     const input = req.body as CreateWarehouseLocationInput;
+    // Opening a new location is a network-level action, not one for a location-scoped manager.
+    if ((await warehouseCandidates(req)) !== null) {
+      throw AppError.forbidden('Only network-wide roles can create a warehouse.', 'SCOPE_VIOLATION');
+    }
     if (await WarehouseLocation.exists({ code: input.code })) throw AppError.conflict(`Warehouse code ${input.code} already exists`);
     const item = await WarehouseLocation.create(input);
     await auditWarehouse(req, 'wh-create', 'warehouse_create', 'WarehouseLocation', String(item._id), {
@@ -436,6 +466,7 @@ export async function updateWarehouseLocation(req: Request, res: Response, next:
     const input = req.body as UpdateWarehouseLocationInput;
     const existing = await WarehouseLocation.findById(req.params.id).lean();
     if (!existing) throw AppError.notFound('Warehouse');
+    await assertWarehouseAccess(req, 'write', String(existing._id), existing.code);
     const issue = warehouseRuleIssues({ ...existing, ...input })[0];
     if (issue) throw AppError.badRequest(issue.message);
     if (input.code && input.code !== existing.code && (await WarehouseLocation.exists({ code: input.code, _id: { $ne: existing._id } }))) {
@@ -459,6 +490,9 @@ export async function deleteWarehouseLocation(req: Request, res: Response, next:
     const { WarehouseInventory } = await import('../products/store-inventory.model');
     const existing = await WarehouseLocation.findById(req.params.id).lean();
     if (!existing) throw AppError.notFound('Warehouse');
+    if ((await warehouseCandidates(req)) !== null) {
+      throw AppError.forbidden('Only network-wide roles can delete a warehouse.', 'SCOPE_VIOLATION');
+    }
     const [stocked, staff, openRequests] = await Promise.all([
       WarehouseInventory.countDocuments({ warehouseId: existing._id, quantity: { $gt: 0 } }),
       WarehouseStaffMapping.countDocuments({ warehouseId: existing._id }),

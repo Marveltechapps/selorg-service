@@ -4,6 +4,7 @@ import { enrichBanner, enrichCategory } from '../../utils/mediaEnrichment';
 import { filterCatalogLabels } from '../../utils/catalogHygiene';
 import { dedupeTopCategoriesByFingerprint } from '../categories/categories.taxonomy';
 import { HomeConfig, HomeSectionDefinition, HomeSection, LifestyleItem, PromoBlock } from './home.models';
+import { getPublishedHomeSource, type PublishedHomeSource } from './home.publish.service';
 
 // ── Home payload ──────────────────────────────────────────────────────────────
 
@@ -67,8 +68,32 @@ function definitionFromHomeSection(section: any, order: number) {
  * `customer_home_section_definitions`. Merge any active HomeSection rows that
  * are missing from definitions so imported banners/products actually surface.
  */
-async function mergeHomeSectionsIntoDefinitions(definitions: any[]): Promise<any[]> {
-  const homeSections = await HomeSection.find({ isActive: true }).sort({ order: 1, createdAt: 1 }).lean();
+async function activeHomeSections(published: PublishedHomeSource | null): Promise<any[]> {
+  const live = await HomeSection.find({ isActive: true }).sort({ order: 1, createdAt: 1 }).lean();
+  if (!published) return live;
+  const owned = [...published.ownedSections.values()].filter((s) => s.isActive !== false);
+  return [...live.filter((s) => !published.ownedKeys.has(String(s.sectionKey))), ...owned].sort(
+    (a: any, b: any) =>
+      (a.order ?? 0) - (b.order ?? 0) || new Date(a.createdAt ?? 0).getTime() - new Date(b.createdAt ?? 0).getTime(),
+  );
+}
+
+/** Active banners by id; published builder banners come from the snapshot, anything else stays live. */
+async function activeBannersById(ids: unknown[], published: PublishedHomeSource | null): Promise<any[]> {
+  if (!published) return Banner.find({ _id: { $in: ids }, isActive: true }).lean();
+  const found: any[] = [];
+  const missing: unknown[] = [];
+  for (const id of ids) {
+    const snap = published.banners.get(String(id));
+    if (!snap) missing.push(id);
+    else if (snap.isActive !== false) found.push(snap);
+  }
+  if (missing.length) found.push(...(await Banner.find({ _id: { $in: missing }, isActive: true }).lean()));
+  return found;
+}
+
+async function mergeHomeSectionsIntoDefinitions(definitions: any[], published: PublishedHomeSource | null = null): Promise<any[]> {
+  const homeSections = await activeHomeSections(published);
   if (!homeSections.length) return definitions;
 
   const merged = [...definitions];
@@ -124,7 +149,10 @@ async function buildSharedHomePayload() {
     config = { key: 'main', searchPlaceholder: 'Search for products', deliveryTypeLabel: 'Delivery', categorySectionTitle: 'Shop by Category' };
   }
 
-  const storedDefinitions: any[] = await HomeSectionDefinition.find().sort({ order: 1 }).lean();
+  const published = await getPublishedHomeSource();
+  const storedDefinitions: any[] = published
+    ? published.definitions.map((d) => ({ ...d, bannerIds: [...((d.bannerIds as unknown[]) || [])] }))
+    : await HomeSectionDefinition.find().sort({ order: 1 }).lean();
   const inactiveKeys = new Set(
     storedDefinitions.filter((d) => d.isActive === false).map((d) => String(d.key)),
   );
@@ -142,7 +170,7 @@ async function buildSharedHomePayload() {
   }
 
   // Bridge mastersheet HomeSection rows → live layout definitions.
-  definitions = (await mergeHomeSectionsIntoDefinitions(definitions)).filter(
+  definitions = (await mergeHomeSectionsIntoDefinitions(definitions, published)).filter(
     (d) => !inactiveKeys.has(String(d.key)),
   );
 
@@ -154,6 +182,7 @@ async function buildSharedHomePayload() {
     ) as any[],
   ).map((c: any) => enrichCategory(c));
   const heroBanners = (await Banner.find({ slot: 'hero', isActive: true }).sort({ order: 1 }).lean())
+    .filter((b) => !published || b.bannerType !== 'home_builder' || published.banners.has(String(b._id)))
     .map((b) => enrichBanner(b as any));
   const lifestyleItems = await LifestyleItem.find({ isActive: true }).sort({ order: 1 }).lean();
   const promoBlocks = await PromoBlock.find({ isActive: true }).sort({ order: 1 }).lean();
@@ -167,7 +196,7 @@ async function buildSharedHomePayload() {
       // Prefer curated bannerIds from the definition / mastersheet merge; fall back to slot=hero.
       const ids = Array.isArray(d.bannerIds) && d.bannerIds.length > 0 ? d.bannerIds : [];
       if (ids.length > 0) {
-        const curated = await Banner.find({ _id: { $in: ids }, isActive: true }).lean();
+        const curated = await activeBannersById(ids, published);
         const byId = new Map(curated.map((b) => [String(b._id), b]));
         const ordered = ids.map((id: any) => byId.get(String(id))).filter(Boolean);
         sections[d.key] = (ordered.length > 0 ? ordered : heroBanners).map((b: any) => enrichBanner(b));
@@ -179,7 +208,7 @@ async function buildSharedHomePayload() {
     } else if (d.type === 'banner_sub' || d.type === 'banner') {
       const ids = Array.isArray(d.bannerIds) && d.bannerIds.length > 0 ? d.bannerIds : (d.bannerId ? [d.bannerId] : []);
       if (ids.length > 0) {
-        const found = await Banner.find({ _id: { $in: ids }, isActive: true }).lean();
+        const found = await activeBannersById(ids, published);
         const byId = new Map(found.map((b) => [String(b._id), b]));
         sections[d.key] = ids.map((id: any) => byId.get(String(id))).filter(Boolean).map((b: any) => enrichBanner(b));
       }

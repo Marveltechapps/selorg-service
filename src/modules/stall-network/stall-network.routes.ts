@@ -26,6 +26,28 @@ router.post('/ads/:id/publish', c.publishAd);
 router.post('/ads/:id/end', c.endAd);
 router.delete('/ads/:id', c.deleteAd);
 
+router.get('/samples', c.listSamples);
+router.get('/samples/product-options', c.productOptions);
+router.post('/samples', c.issueSamples);
+router.post('/samples/:id/distributions', c.recordDistribution);
+router.post('/samples/:id/reconcile', c.reconcileSamples);
+
+router.get('/incentive-rules', c.listRules);
+router.post('/incentive-rules', c.createRule);
+router.patch('/incentive-rules/:id', c.updateRule);
+router.post('/incentive-rules/:id/activate', c.activateRule);
+router.post('/incentive-rules/:id/expire', c.expireRule);
+router.delete('/incentive-rules/:id', c.deleteRule);
+
+router.get('/earnings', c.listEarnings);
+router.get('/earnings/export', c.exportEarnings);
+router.post('/earnings/calculate', c.calculateEarnings);
+router.patch('/earnings/:id', c.adjustEarning);
+router.post('/earnings/:id/approve', c.approveEarning);
+router.post('/earnings/:id/hold', c.holdEarning);
+router.post('/earnings/:id/release', c.releaseEarning);
+router.post('/earnings/:id/pay', c.payEarning);
+
 router.get('/employees', c.listEmployees);
 router.post('/employees', c.createEmployee);
 router.patch('/employees/:id', c.updateEmployee);

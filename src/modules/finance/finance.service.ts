@@ -14,6 +14,7 @@ import { Order } from '../orders/order.model';
 import { RefundRequest as CustomerRefund } from '../orders/refund-request.model';
 import { creditWallet } from '../wallet/wallet.service';
 import { refundWorldlinePayment } from '../payments/worldline-refund.service';
+import { WorldlinePayment } from '../payments/worldline-payment.model';
 import { CustomerUser } from '../auth/auth.model';
 import { Notification } from '../notifications/notifications.model';
 import { CATEGORIES } from '../notifications/notifications.constants';
@@ -423,8 +424,14 @@ export async function initiateRefund(id: string, actorName: string) {
     return mapRefundForDashboard(refund.toObject());
   }
 
-  if (refund.refundMethod === 'bank_transfer') {
-    if (!refund.bankDetails?.accountNumber) throw AppError.badRequest('Bank account details are missing');
+  const orderKey = String(refund.orderId || '');
+  const gatewayPaid =
+    refund.refundMethod === 'original_payment' &&
+    mongoose.Types.ObjectId.isValid(orderKey) &&
+    Boolean(await WorldlinePayment.exists({ orderId: new mongoose.Types.ObjectId(orderKey), status: 'success', purpose: { $ne: 'wallet_topup' } }));
+
+  if (refund.refundMethod === 'bank_transfer' || gatewayPaid) {
+    if (refund.refundMethod === 'bank_transfer' && !refund.bankDetails?.accountNumber) throw AppError.badRequest('Bank account details are missing');
     if (refund.providerReference) return mapRefundForDashboard(refund.toObject());
     const sent = await refundWorldlinePayment({
       orderId: String(refund.orderId || ''),

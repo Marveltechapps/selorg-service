@@ -19,6 +19,17 @@ const sheetSummarySchema = new mongoose.Schema(
   { _id: false },
 );
 
+const failedRowSchema = new mongoose.Schema(
+  {
+    sheetKey: { type: String, required: true },
+    row: { type: Number, default: 0 },
+    ref: { type: String, default: '' },
+    type: { type: String, enum: ['error', 'skipped'], required: true },
+    reason: { type: String, default: '' },
+  },
+  { _id: false },
+);
+
 /**
  * Audit log of mastersheet uploads. Does not store catalog data —
  * catalogs live in customer_* collections. Links to MastersheetVersion.
@@ -47,6 +58,9 @@ const mastersheetHistorySchema = new mongoose.Schema(
     totalRecords: { type: Number, default: 0 },
     failureReason: { type: String, default: '' },
     sheets: { type: [sheetSummarySchema], default: [] },
+    failedRowCount: { type: Number, default: 0 },
+    /** Error + skipped rows with reasons, served as CSV; excluded from list queries. */
+    failedRows: { type: [failedRowSchema], default: [], select: false },
   },
   { timestamps: false, collection: 'mastersheet_upload_history' },
 );

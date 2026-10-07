@@ -38,6 +38,28 @@ function toUpper(value: unknown, fallback = ''): string {
   return v ? v.toUpperCase() : fallback;
 }
 
+/**
+ * The dashboard date picker sends `YYYY-MM-DD`, which Mongo stores as UTC midnight —
+ * 05:30 IST. Read those as the whole Indian calendar day so a code ending "today"
+ * still applies after the morning.
+ */
+function couponBound(value: unknown, edge: 'start' | 'end'): Date | null {
+  if (!value) return null;
+  const date = new Date(value as string);
+  if (Number.isNaN(date.getTime())) return null;
+  const midnightUtc =
+    date.getUTCHours() === 0 && date.getUTCMinutes() === 0 && date.getUTCSeconds() === 0 && date.getUTCMilliseconds() === 0;
+  if (!midnightUtc) return date;
+  const day = date.toISOString().slice(0, 10);
+  return new Date(edge === 'start' ? `${day}T00:00:00+05:30` : `${day}T23:59:59.999+05:30`);
+}
+
+function istNowParts(now: Date): { day: string; minutes: number } {
+  const shifted = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+  const days = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+  return { day: days[shifted.getUTCDay()], minutes: shifted.getUTCHours() * 60 + shifted.getUTCMinutes() };
+}
+
 /** Same single delivery-fee rule the pricing engine bills with. */
 export async function deriveDeliveryFee(cartValue = 0): Promise<number> {
   const config = await getDeliveryPricingConfig();
@@ -99,20 +121,19 @@ export async function validateCoupon(
     return { valid: false, error_code: 'COUPON_INACTIVE' };
   }
 
-  const start = coupon.startDate || coupon.validFrom;
-  const end = coupon.endDate || coupon.validTo;
+  const start = couponBound(coupon.startDate || coupon.validFrom, 'start');
+  const end = couponBound(coupon.endDate || coupon.validTo, 'end');
 
-  if (start && now < new Date(start)) return { valid: false, error_code: 'COUPON_NOT_VALID_NOW' };
-  if (end && now > new Date(end)) return { valid: false, error_code: 'COUPON_NOT_VALID_NOW' };
+  if (start && now < start) return { valid: false, error_code: 'COUPON_NOT_VALID_NOW' };
+  if (end && now > end) return { valid: false, error_code: 'COUPON_NOT_VALID_NOW' };
 
+  const ist = istNowParts(now);
   if (coupon.validDays && coupon.validDays.length > 0) {
-    const days = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
-    const today = days[now.getDay()];
-    if (!coupon.validDays.includes(today)) return { valid: false, error_code: 'COUPON_NOT_VALID_NOW' };
+    if (!coupon.validDays.includes(ist.day)) return { valid: false, error_code: 'COUPON_NOT_VALID_NOW' };
   }
 
   if (coupon.validTimeSlots && coupon.validTimeSlots.length > 0) {
-    const hhmm = now.getHours() * 60 + now.getMinutes();
+    const hhmm = ist.minutes;
     const inSlot = coupon.validTimeSlots.some((slot) => {
       const [fh, fm] = slot.from.split(':').map(Number);
       const [th, tm] = slot.to.split(':').map(Number);
@@ -121,21 +142,26 @@ export async function validateCoupon(
     if (!inSlot) return { valid: false, error_code: 'COUPON_NOT_VALID_NOW' };
   }
 
+  const customerId = mongoose.Types.ObjectId.isValid(String(userId || '')) ? String(userId) : '';
+  if ((coupon.isFirstOrderOnly || (coupon.targetSegment && coupon.targetSegment !== 'ALL_USERS')) && !customerId) {
+    return { valid: false, error_code: 'NOT_ELIGIBLE' };
+  }
+
   if (coupon.isFirstOrderOnly) {
     const priorOrdersCount = await Order.countDocuments({
-      userId: new mongoose.Types.ObjectId(String(userId)),
+      userId: new mongoose.Types.ObjectId(customerId),
       status: 'delivered',
     });
     if (priorOrdersCount > 0) return { valid: false, error_code: 'NOT_ELIGIBLE' };
   }
 
   if (coupon.targetSegment === 'NEW_USERS') {
-    const totalOrders = await Order.countDocuments({ userId: new mongoose.Types.ObjectId(String(userId)) });
+    const totalOrders = await Order.countDocuments({ userId: new mongoose.Types.ObjectId(customerId) });
     if (totalOrders > 0) return { valid: false, error_code: 'NOT_ELIGIBLE' };
   }
 
   if (coupon.targetSegment === 'LAPSED_30D') {
-    const lastOrder = await Order.findOne({ userId: new mongoose.Types.ObjectId(String(userId)) })
+    const lastOrder = await Order.findOne({ userId: new mongoose.Types.ObjectId(customerId) })
       .sort({ createdAt: -1 })
       .lean();
     if (lastOrder) {
@@ -363,6 +389,11 @@ export async function adminGetCoupon(id: string) {
   return couponsRepository.findById(id);
 }
 
+function storedCouponDate(value: string | Date | undefined, edge: 'start' | 'end', fallback: Date): Date {
+  if (value === undefined || value === null || value === '') return fallback;
+  return couponBound(value, edge) || fallback;
+}
+
 export async function adminCreateCoupon(input: AdminCreateCouponInput) {
   const code = input.code.toUpperCase();
   const existing = await couponsRepository.findByCode(code);
@@ -381,10 +412,10 @@ export async function adminCreateCoupon(input: AdminCreateCouponInput) {
     minOrderAmount: input.minOrderAmount || 0,
     maxDiscount: input.maxDiscountAmount ?? null,
     maxDiscountAmount: input.maxDiscountAmount ?? null,
-    startDate: input.validFrom || new Date(),
-    endDate: input.validTo || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-    validFrom: input.validFrom || null,
-    validTo: input.validTo || null,
+    startDate: storedCouponDate(input.validFrom, 'start', new Date()),
+    endDate: storedCouponDate(input.validTo, 'end', new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)),
+    validFrom: input.validFrom ? storedCouponDate(input.validFrom, 'start', new Date()) : null,
+    validTo: input.validTo ? storedCouponDate(input.validTo, 'end', new Date()) : null,
     isActive: input.isActive !== false,
     status: input.isActive === false ? 'paused' : 'active',
     usageLimit: input.usageLimit || null,
@@ -397,8 +428,10 @@ export async function adminUpdateCoupon(id: string, body: Record<string, unknown
   if (typeof payload.code === 'string') payload.code = payload.code.toUpperCase();
   if (payload.minOrderAmount !== undefined && payload.minOrderValue === undefined) payload.minOrderValue = payload.minOrderAmount;
   if (payload.maxDiscountAmount !== undefined && payload.maxDiscount === undefined) payload.maxDiscount = payload.maxDiscountAmount;
-  if (payload.validFrom !== undefined && payload.startDate === undefined) payload.startDate = payload.validFrom;
-  if (payload.validTo !== undefined && payload.endDate === undefined) payload.endDate = payload.validTo;
+  if (payload.validFrom !== undefined && payload.startDate === undefined) payload.startDate = couponBound(payload.validFrom, 'start') || payload.validFrom;
+  if (payload.validTo !== undefined && payload.endDate === undefined) payload.endDate = couponBound(payload.validTo, 'end') || payload.validTo;
+  if (typeof payload.validFrom === 'string') payload.validFrom = couponBound(payload.validFrom, 'start') || payload.validFrom;
+  if (typeof payload.validTo === 'string') payload.validTo = couponBound(payload.validTo, 'end') || payload.validTo;
   if (payload.status === 'active') payload.isActive = true;
   if (payload.status === 'paused' || payload.status === 'expired') payload.isActive = false;
   if (payload.isActive !== undefined && payload.status === undefined) payload.status = payload.isActive ? 'active' : 'paused';

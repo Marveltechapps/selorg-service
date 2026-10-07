@@ -4,6 +4,7 @@ import { AppError } from '../../utils/AppError';
 import { eventBus } from '../../events/eventBus';
 import { EVENT_TYPES } from '../../events/eventTypes';
 import { sendWebPush } from '../../services/webpush.service';
+import { sendToTokens } from '../../services/fcm.service';
 import { Order, IOrder } from './order.model';
 import { Product } from '../products/products.model';
 import { StoreInventory, WarehouseInventory } from '../products/store-inventory.model';
@@ -861,6 +862,7 @@ export async function notifyCustomerOrderLifecycle(
   const attempted: string[] = [];
   try {
     const tokens = await PushToken.find({ userId, active: true }).lean();
+    const fcmTokens: string[] = [];
     for (const token of tokens) {
       if (token.platform === 'web' && token.webSubscription?.endpoint && token.webSubscription.keys?.p256dh && token.webSubscription.keys?.auth) {
         attempted.push('web-push');
@@ -881,20 +883,26 @@ export async function notifyCustomerOrderLifecycle(
             );
           }
         }
+      } else if (token.platform !== 'web' && token.tokenType !== 'expo' && token.token) {
+        attempted.push('fcm');
+        fcmTokens.push(token.token);
       } else {
-        attempted.push(token.tokenType || 'fcm');
-        logger.info('[fulfillment] push token stored but FCM dispatch is not configured', {
-          platform: token.platform,
-          orderId,
-        });
+        attempted.push(token.tokenType || 'unknown');
       }
+    }
+    if (fcmTokens.length) {
+      delivered += await sendToTokens(fcmTokens, {
+        title: copy.title,
+        body: copy.body,
+        data: { orderId, orderNumber, status, type: copy.type },
+      });
     }
     await Notification.updateOne(
       { dedupeKey },
       {
         $set: {
           deliveryStatus:
-            delivered > 0 && delivered === attempted.filter((channel) => channel === 'web-push').length
+            delivered > 0 && delivered === attempted.length
               ? 'delivered'
               : delivered > 0
                 ? 'partial'
@@ -902,7 +910,7 @@ export async function notifyCustomerOrderLifecycle(
                   ? 'failed'
                   : 'skipped',
           channelsAttempted: attempted,
-          failureReason: delivered > 0 ? null : attempted.includes('fcm') ? 'fcm_not_configured' : null,
+          failureReason: delivered > 0 ? null : attempted.includes('fcm') ? 'fcm_send_failed' : null,
         },
       },
     );
@@ -921,9 +929,9 @@ export async function notifyCustomerOrderLifecycle(
           title: copy.title,
           body: copy.body,
           category: CATEGORIES.ORDER,
-          channel: delivered > 0 ? 'web-push' : 'in-app',
+          channel: delivered > 0 ? (attempted.includes('fcm') ? 'push' : 'web-push') : 'in-app',
           status: historyStatus,
-          failureReason: delivered > 0 ? null : attempted.includes('fcm') ? 'fcm_not_configured' : null,
+          failureReason: delivered > 0 ? null : attempted.includes('fcm') ? 'fcm_send_failed' : null,
           sentAt: new Date(),
         },
         $setOnInsert: { retryCount: 0, dedupeKey },
@@ -934,6 +942,44 @@ export async function notifyCustomerOrderLifecycle(
   } catch (err) {
     logger.warn('[fulfillment] alert history failed', { error: (err as Error)?.message });
   }
+}
+
+/** Ad-hoc message from ops to the customer of an order: inbox entry + device push. Returns devices reached. */
+export async function sendCustomerOrderMessage(
+  order: IOrder,
+  title: string,
+  body: string,
+  dedupeKey: string,
+): Promise<number> {
+  const userId = String(order.userId || '');
+  if (!userId || !mongoose.isValidObjectId(userId)) return 0;
+  const orderId = String(order._id);
+  const data = { orderId, orderNumber: String(order.orderNumber || ''), type: 'ops_message' };
+  const created = await Notification.create({
+    userId: new mongoose.Types.ObjectId(userId),
+    title,
+    body,
+    read: false,
+    category: CATEGORIES.ORDER,
+    data,
+    dedupeKey,
+    deliveryStatus: 'pending',
+  });
+  orderRealtime.publishInboxNotification(userId, created);
+
+  const tokens = await PushToken.find({ userId, active: true, platform: { $ne: 'web' }, tokenType: { $ne: 'expo' } }).select('token').lean();
+  const delivered = await sendToTokens(tokens.map((t) => t.token).filter(Boolean), { title, body, data });
+  await Notification.updateOne(
+    { _id: created._id },
+    {
+      $set: {
+        deliveryStatus: delivered > 0 ? 'delivered' : tokens.length ? 'failed' : 'skipped',
+        channelsAttempted: tokens.length ? ['fcm'] : [],
+        failureReason: delivered > 0 || !tokens.length ? null : 'fcm_send_failed',
+      },
+    },
+  );
+  return delivered;
 }
 
 export async function notifyPaymentOutcome(
@@ -1031,18 +1077,24 @@ export async function attachTrackingDetails(
   formatted.offerHubKey = order.offerHubKey || null;
   formatted.dispatchBay = order.dispatchBay || null;
 
-  const pickerId = order.pickerId ? String(order.pickerId) : '';
+  const pickerId = order.pickerId
+    ? String(order.pickerId)
+    : order.riderId && mongoose.isValidObjectId(String(order.riderId))
+      ? String(order.riderId)
+      : '';
   if (pickerId && mongoose.isValidObjectId(pickerId)) {
     const rider = (await PickerUser.findById(pickerId)
-      .select('name phone phoneIsPlaceholder photoUri ratingSum ratingCount vehicleType')
+      .select('name phone phoneIsPlaceholder altPhone photoUri ratingSum ratingCount vehicleType vehicleRegistrationNumber')
       .lean()) as {
       name?: string;
       phone?: string;
       phoneIsPlaceholder?: boolean;
+      altPhone?: string;
       photoUri?: string;
       ratingSum?: number;
       ratingCount?: number;
       vehicleType?: string;
+      vehicleRegistrationNumber?: string;
     } | null;
 
     if (rider) {
@@ -1050,9 +1102,10 @@ export async function attachTrackingDetails(
       formatted.deliveryPartner = {
         id: pickerId,
         name: rider.name || 'Delivery partner',
-        phone: rider.phoneIsPlaceholder ? null : rider.phone || null,
+        phone: (rider.phoneIsPlaceholder ? null : rider.phone) || rider.altPhone || null,
         photoUri: rider.photoUri || null,
         vehicleType: rider.vehicleType || null,
+        vehicleNumber: rider.vehicleRegistrationNumber || null,
         rating: ratingCount > 0 ? Math.round((Number(rider.ratingSum || 0) / ratingCount) * 10) / 10 : null,
       };
     }

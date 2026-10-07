@@ -6,7 +6,9 @@ import { Banner } from '../banners/banners.model';
 import { HomeSection, HomeSectionDefinition } from '../home/home.models';
 import { Product } from '../products/products.model';
 import { Category } from '../categories/categories.model';
-import { deleteMediaItem, overlayMediaLabels, updateMediaItem } from './cms.media.actions';
+import { z } from 'zod';
+import { parseOrThrow } from '../admin/worker-approval.service';
+import { deleteMediaItem, mediaKey, overlayMediaLabels, updateMediaItem } from './cms.media.actions';
 
 // ─── Overview ─────────────────────────────────────────────────────────────────
 
@@ -403,10 +405,12 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
       imageUrl: string;
       status: { label: string; tone: 'green' | 'grey' | 'amber' };
       categories: string[];
+      usageCount?: number;
     };
+    type Usage = { name: string; active: boolean };
 
     const rows: MediaRow[] = [];
-    const seen = new Set<string>();
+    const byKey = new Map<string, { row: MediaRow; usages: Usage[] }>();
 
     function formatOf(url: string): string {
       const clean = url.split('?')[0]?.toLowerCase() || '';
@@ -432,11 +436,34 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
       return new Date(value).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
     }
 
-    function pushRow(row: MediaRow) {
-      const key = row.imageUrl.trim();
-      if (!key || seen.has(key)) return;
-      seen.add(key);
+    function pushRow(row: MediaRow, usage?: Usage) {
+      if (!row.imageUrl.trim()) return;
+      const key = mediaKey(row.imageUrl);
+      const existing = byKey.get(key);
+      if (existing) {
+        if (usage) existing.usages.push(usage);
+        for (const category of row.categories) {
+          if (!existing.row.categories.includes(category)) existing.row.categories.push(category);
+        }
+        if (row.size !== '—') existing.row.size = row.size;
+        return;
+      }
+      byKey.set(key, { row, usages: usage ? [usage] : [] });
       rows.push(row);
+    }
+
+    function finaliseUsage() {
+      for (const { row, usages } of byKey.values()) {
+        const names = [...new Set(usages.map((usage) => usage.name))];
+        row.usageCount = usages.length;
+        row.usedIn = names.length
+          ? names.slice(0, 3).join(', ') + (names.length > 3 ? ` +${names.length - 3} more` : '')
+          : 'Not used anywhere';
+        const active = usages.some((usage) => usage.active);
+        row.status = active ? { label: 'In use', tone: 'green' } : { label: 'Unused', tone: 'grey' };
+        row.categories = row.categories.filter((category) => category !== 'Unused');
+        if (!active) row.categories.push('Unused');
+      }
     }
 
     for (const banner of banners) {
@@ -454,12 +481,12 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
         status: banner.isActive === false
           ? { label: 'Unused', tone: 'grey' }
           : { label: 'In use', tone: 'green' },
-        categories: banner.isActive === false ? ['Banners', 'Unused'] : ['Banners'],
-      });
+        categories: ['Banners'],
+      }, { name: `Banner: ${banner.title || banner.bannerId || 'Home banner'}`, active: banner.isActive !== false });
     }
 
     for (const product of products as Array<{ _id: unknown; name?: string; sku?: string; imageUrl?: string; images?: string[]; isActive?: boolean; updatedAt?: Date }>) {
-      const urls = [product.imageUrl, ...(product.images || [])].map((url) => String(url || '').trim()).filter(Boolean);
+      const urls = [...new Set([product.imageUrl, ...(product.images || [])].map((url) => String(url || '').trim()).filter(Boolean))];
       urls.forEach((imageUrl, index) => {
         pushRow({
           id: `product-${product._id}-${index}`,
@@ -472,8 +499,8 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
           updated: stamp(product.updatedAt),
           imageUrl,
           status: product.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
-          categories: product.isActive === false ? ['Product & recipe', 'Unused'] : ['Product & recipe'],
-        });
+          categories: ['Product & recipe'],
+        }, { name: `Product: ${product.name || product.sku || 'Product'}`, active: product.isActive !== false });
       });
     }
 
@@ -491,7 +518,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
         imageUrl,
         status: block.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
         categories: ['Banners'],
-      });
+      }, { name: `Promo: ${block.blockKey || 'Promo block'}`, active: block.isActive !== false });
     }
 
     for (const item of lifestyle) {
@@ -508,7 +535,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
         imageUrl,
         status: item.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
         categories: ['Product & recipe'],
-      });
+      }, { name: `Lifestyle: ${item.title || item.name || 'Lifestyle'}`, active: item.isActive !== false });
     }
 
     for (const category of categories as Array<{ _id: unknown; name?: string; imageUrl?: string; cardImageUrl?: string; isActive?: boolean; updatedAt?: Date }>) {
@@ -525,7 +552,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
         imageUrl,
         status: category.isActive === false ? { label: 'Unused', tone: 'grey' } : { label: 'In use', tone: 'green' },
         categories: ['Product & recipe'],
-      });
+      }, { name: `Category: ${category.name || 'Category'}`, active: category.isActive !== false });
     }
 
     const folder = path.join(process.cwd(), 'uploads', 'home-banners');
@@ -550,6 +577,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
       }
     }
 
+    finaliseUsage();
     res.status(200).json({ success: true, data: await overlayMediaLabels(rows) });
   } catch (error) {
     next(error);
@@ -575,8 +603,9 @@ export async function updateMedia(req: Request, res: Response, next: NextFunctio
 
 export async function deleteMedia(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const currentUrl = typeof req.query.url === 'string' ? req.query.url : undefined;
-    const data = await deleteMediaItem(req.params.id, currentUrl);
+    const { id } = parseOrThrow(z.object({ id: z.string().trim().min(1).max(300) }), req.params);
+    const { url } = parseOrThrow(z.object({ url: z.string().trim().min(1).max(2048).optional() }), req.query);
+    const data = await deleteMediaItem(id, url, req.user?.userId);
     res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);

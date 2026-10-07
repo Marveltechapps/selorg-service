@@ -201,7 +201,7 @@ export function getIO(): IOServer | null {
   return io;
 }
 
-export type OpsScope = 'exceptions' | 'scanner' | 'alerts' | 'stall-network';
+export type OpsScope = 'exceptions' | 'scanner' | 'alerts' | 'stall-network' | 'bulk-delivery' | 'darkstore-floor';
 
 const opsTimers = new Map<OpsScope, ReturnType<typeof setTimeout>>();
 

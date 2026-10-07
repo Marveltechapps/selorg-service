@@ -3,6 +3,7 @@ import { DarkStore } from '../store/dark-store.model';
 import { PickerShiftAssignment, PickerUser, PickerWorkLocation } from '../picker/picker.models';
 import { HHDAssignmentLog, HHDOrder, HHDUser } from './hhd.models';
 import { notifyHhdOrderAssignment } from './hhd.notification.service';
+import { AppError } from '../../utils/AppError';
 
 const ACTIVE_ASSIGNED = ['received', 'bag_scanned', 'picking', 'photo_verified', 'rack_assigned'];
 
@@ -143,6 +144,8 @@ export async function assignOpenTicketsToShiftPickers(): Promise<void> {
   const open = await HHDOrder.find({
     status: { $in: ['pending', 'received'] },
     $or: [{ userId: null }, { userId: { $exists: false } }],
+    // Only tickets for the current business day are pushed to pickers.
+    ...hsdBusinessDayClause(),
   });
   for (const order of open) {
     const picker = await chooseOnShiftHhdPicker(order.hubKey);
@@ -173,4 +176,99 @@ export async function assignOpenTicketsToShiftPickers(): Promise<void> {
     });
     await notifyHhdOrderAssignment(updated.orderId, picker.hhdUserId);
   }
+}
+
+// ─── Business-day eligibility ───────────────────────────────────────────────
+// HSD pick tickets carry no delivery slot, so the business day is the IST
+// calendar day. Tickets created shortly before midnight (configurable
+// carry-over) still flow to the next day's pickers instead of being stranded.
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+function carryoverMinutes(): number {
+  const n = Number(process.env.HSD_ORDER_CARRYOVER_MINUTES);
+  return Number.isFinite(n) && n >= 0 ? n : 120;
+}
+
+/** Earliest ticket creation time that still belongs to today's HSD business day. */
+export function hsdBusinessDayStart(now: Date = new Date()): Date {
+  const ist = new Date(now.getTime() + IST_OFFSET_MS);
+  const istMidnightUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - IST_OFFSET_MS;
+  return new Date(istMidnightUtc - carryoverMinutes() * 60 * 1000);
+}
+
+/** Mongo clause limiting tickets to the current business day. */
+export function hsdBusinessDayClause(now: Date = new Date()): Record<string, unknown> {
+  return { createdAt: { $gte: hsdBusinessDayStart(now) } };
+}
+
+export function isHsdBusinessDayTicket(ticket: { createdAt?: Date | string | null }, now: Date = new Date()): boolean {
+  if (!ticket.createdAt) return true;
+  return new Date(ticket.createdAt).getTime() >= hsdBusinessDayStart(now).getTime();
+}
+
+// ─── Assignability (single source of truth for dashboard + HSD) ─────────────
+
+/**
+ * Rejects a manual assignment to a picker who is not checked in on an active
+ * shift (online, not on break, HSD-linked). Same rule the HSD auto-assign uses.
+ */
+export async function assertHhdPickerAssignable(hhdUserId: string, name?: string): Promise<void> {
+  if (await isHhdUserOnShift(hhdUserId)) return;
+  throw new AppError(
+    `${name || 'This picker'} is not available: they must be checked in on an active shift, online and not on a break.`,
+    409,
+    'PICKER_NOT_AVAILABLE',
+  );
+}
+
+export type AssignablePicker = {
+  _id: string;
+  name: string;
+  mobile: string;
+  role: string;
+  activeOrders: number;
+  availability: 'on_shift';
+};
+
+/**
+ * Pickers who can take an order at this hub right now: checked in on a
+ * started shift, online, not on break, linked to a handheld — minus the
+ * picker who already owns the order.
+ */
+export async function listAssignablePickers(
+  hub: string | null | undefined,
+  excludeHhdUserId?: string | null,
+): Promise<AssignablePicker[]> {
+  const onShift = await loadOnShiftPickers();
+  const aliases = await hubAliasSet(hub);
+  const exclude = excludeHhdUserId ? String(excludeHhdUserId) : null;
+  const pool = onShift.filter(
+    (p) => p.hhdUserId !== exclude && (!aliases.size || hubsOverlap(p.hubKeys, aliases)),
+  );
+  if (!pool.length) return [];
+
+  const ids = pool.map((p) => new mongoose.Types.ObjectId(p.hhdUserId));
+  const [hhdUsers, counts] = await Promise.all([
+    HHDUser.find({ _id: { $in: ids } }).select('name mobile role').lean(),
+    HHDOrder.aggregate([
+      { $match: { userId: { $in: ids }, status: { $in: ACTIVE_ASSIGNED } } },
+      { $group: { _id: '$userId', count: { $sum: 1 } } },
+    ]),
+  ]);
+  const userMap = new Map(hhdUsers.map((u) => [String(u._id), u as { name?: string; mobile?: string; role?: string }]));
+  const countMap = new Map(counts.map((row) => [String(row._id), Number(row.count) || 0]));
+
+  return pool
+    .map((p) => {
+      const u = userMap.get(p.hhdUserId);
+      return {
+        _id: p.hhdUserId,
+        name: u?.name || p.name,
+        mobile: u?.mobile || '',
+        role: u?.role || 'picker',
+        activeOrders: countMap.get(p.hhdUserId) ?? 0,
+        availability: 'on_shift' as const,
+      };
+    })
+    .sort((a, b) => a.activeOrders - b.activeOrders || a.name.localeCompare(b.name));
 }

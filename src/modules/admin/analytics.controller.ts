@@ -3,6 +3,7 @@ import * as service from './analytics.service';
 import { buildAnalyticsExport, renderCsv, renderPdf, renderXlsx, serializeBundle, type ExportReportId } from './analytics.export';
 import type { RangeQuery, ExportQuery, CustomReportInput, PickerDrilldownQuery } from './analytics.validation';
 import { applyStoreScope } from './admin-orders.controller';
+import { darkStoreCandidates } from './staff-scope';
 
 function rangeOf(req: Request): RangeQuery['range'] {
   return (req.query as unknown as RangeQuery).range;
@@ -206,9 +207,19 @@ export async function getLiveExceptions(req: Request, res: Response, next: NextF
   }
 }
 
-export async function getScannerLive(_req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function getScannerLive(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json({ success: true, data: await service.getScannerLive() });
+    const data = await service.getScannerLive();
+    // Location scope: a store-scoped caller sees only devices and activity attributed to their
+    // own stores. Rows with no store attribution cannot be proven theirs, so they are withheld.
+    const allowed = await darkStoreCandidates(req);
+    if (allowed !== null) {
+      const own = new Set(allowed.map((v) => v.toLowerCase()));
+      const mine = (store: unknown) => own.has(String(store ?? '').trim().toLowerCase());
+      data.devices = data.devices.filter((d) => mine(d.store));
+      data.logs = data.logs.filter((l) => mine(l.store));
+    }
+    res.json({ success: true, data });
   } catch (err) {
     next(err);
   }

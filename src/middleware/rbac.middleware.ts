@@ -52,6 +52,22 @@ export function rbacGuard(req: Request, res: Response, next: NextFunction): void
     }
     if (!allowed) return deny(req, res, owners, action);
 
+    // Data with no location link cannot be narrowed to a scope, so a location-scoped caller
+    // (e.g. an Operations Admin restricted to a store group) is refused rather than shown it all.
+    if (policy.networkWide && req.user?.scope?.mode === 'location') {
+      logger.warn('RBAC scope denied', { userId: req.user?.userId, role: req.user?.role, method: req.method, path: req.originalUrl });
+      res.status(403).json({
+        success: false,
+        error: {
+          code: 'SCOPE_VIOLATION',
+          message: 'This data covers every location and is only available to network-wide roles.',
+          details: { modules: owners, action },
+        },
+        meta: { requestId: req.id, timestamp: new Date().toISOString() },
+      });
+      return;
+    }
+
     req.rbac = { authorized: true, modules: owners, action };
     next();
   });

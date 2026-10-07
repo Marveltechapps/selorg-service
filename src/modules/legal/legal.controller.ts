@@ -40,6 +40,14 @@ export async function getPrivacy(req: Request, res: Response, next: NextFunction
   }
 }
 
+export async function getPolicies(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.status(200).json(ResponseFormatter.success(await legalService.getPolicySections()));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function getLicense(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     res.status(200).json(ResponseFormatter.success(await legalService.getLicense(versionFromQuery(req))));

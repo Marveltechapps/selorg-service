@@ -166,6 +166,10 @@ export interface IOrder extends Document {
   slaDeadline?: Date | null;
   deliveryType: 'standard' | 'bulk';
   bulkBatchId?: string | null;
+  /** Bulk orders hold their units in StoreInventory.reservedQty from creation until cancel or pick. */
+  bulkStockReserved?: boolean;
+  /** B2B bulk orders held back from batching and assignment. */
+  bulkHold?: { reason: string; note: string; by: string; at: Date } | null;
   /** Admin B2C bulk-order workflow. Present only when deliveryType is bulk. */
   adminFulfillment?: {
     stage?: number;
@@ -281,6 +285,11 @@ const orderSchema = new Schema<IOrder>(
     isPriority: { type: Boolean, default: false },
     slaDeadline: { type: Date, default: null },
     deliveryType: { type: String, enum: ['standard', 'bulk'], default: 'standard', index: true },
+    bulkStockReserved: { type: Boolean, default: false },
+    bulkHold: {
+      type: new Schema({ reason: String, note: String, by: String, at: Date }, { _id: false }),
+      default: null,
+    },
     bulkBatchId: { type: String, default: null, index: true },
     adminFulfillment: {
       stage: { type: Number, default: 0 },

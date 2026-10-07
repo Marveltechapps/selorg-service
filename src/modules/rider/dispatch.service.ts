@@ -1,7 +1,9 @@
 import mongoose from 'mongoose';
 import { Rider, AutoAssignRule, Cluster } from './rider.models';
 import { PickerUser, PickerWorkLocation } from '../picker/picker.models';
+import { Order } from '../orders/order.model';
 import { logger } from '../../utils/logger';
+import { AppError } from '../../utils/AppError';
 import { notifyDispatchRiderAssigned } from '../../services/riderAssignment.notifier';
 
 // Shared Order model (warehouse orders)
@@ -129,14 +131,20 @@ const DELIVERY_STATUS_MAP: Record<string, string> = {
   failed: 'Exception', exception: 'Exception', cancelled: 'Exception',
 };
 
-export async function listLiveOrders(filters: { tab?: string; search?: string; page?: number; limit?: number } = {}) {
+/** Location scope for dispatch: an order filter (`storeId`) and the caller's hub identifiers. `null` = global. */
+export interface DispatchScope {
+  orders: Record<string, unknown>;
+  hubs: Set<string>;
+}
+
+export async function listLiveOrders(filters: { tab?: string; search?: string; page?: number; limit?: number } = {}, scope: DispatchScope | null = null) {
   const { tab = 'All', search, page = 1, limit = 100 } = filters;
 
   const LIVE_STATUSES = ['pending', 'new', 'processing', 'assigned', 'picking', 'picked', 'packed',
     'ready_for_dispatch', 'out_for_delivery', 'in_transit', 'delivered', 'completed', 'failed', 'exception',
     'ASSIGNED', 'PICKED', 'cancelled'];
 
-  const query: Record<string, unknown> = { status: { $in: LIVE_STATUSES } };
+  const query: Record<string, unknown> = { status: { $in: LIVE_STATUSES }, ...(scope?.orders ?? {}) };
   if (search) {
     query.$or = [
       { id: { $regex: search, $options: 'i' } },
@@ -188,12 +196,13 @@ export async function listLiveOrders(filters: { tab?: string; search?: string; p
   return { orders: orders.slice(skip, skip + limit), total, counts, page, limit };
 }
 
-export async function listUnassignedOrders(filters: { priority?: string; zone?: string; search?: string; sortBy?: string; sortOrder?: string; page?: number; limit?: number } = {}) {
+export async function listUnassignedOrders(filters: { priority?: string; zone?: string; search?: string; sortBy?: string; sortOrder?: string; page?: number; limit?: number } = {}, scope: DispatchScope | null = null) {
   const { priority = 'all', zone, search, sortBy = 'priority', sortOrder = 'asc', page = 1, limit = 50 } = filters;
 
   const query: Record<string, unknown> = {
     status: { $in: ['pending', 'new', 'processing', 'ready', 'picking', 'picked', 'packed', 'ready_for_dispatch'] },
     $and: [{ $or: [{ riderId: null }, { riderId: { $exists: false } }, { riderId: '' }] }],
+    ...(scope?.orders ?? {}),
   };
   if (zone) query.zone = zone;
   if (search) query.$or = [{ id: { $regex: search, $options: 'i' } }, { order_id: { $regex: search, $options: 'i' } }, { customerName: { $regex: search, $options: 'i' } }];
@@ -226,8 +235,8 @@ export async function listUnassignedOrders(filters: { priority?: string; zone?: 
   return { orders: orders.slice(skip, skip + limit), total, page, limit, totalPages: Math.ceil(total / limit) };
 }
 
-export async function getUnassignedOrdersCount(priority = 'all') {
-  const orders = (await WarehouseOrderModel.find({ status: 'pending' }).lean()) as Record<string, unknown>[];
+export async function getUnassignedOrdersCount(priority = 'all', scope: DispatchScope | null = null) {
+  const orders = (await WarehouseOrderModel.find({ status: 'pending', ...(scope?.orders ?? {}) }).lean()) as Record<string, unknown>[];
   const withPriority = orders.map((o) => ({ ...o, priority: calculatePriority(o.slaDeadline) }));
   const breakdown = { high: 0, medium: 0, low: 0 } as Record<string, number>;
   withPriority.forEach((o) => { breakdown[o.priority as string] = (breakdown[o.priority as string] || 0) + 1; });
@@ -269,19 +278,21 @@ export async function getMapData(filters: { hubId?: string; showRiders?: boolean
   return result;
 }
 
-export async function getMapRiders(filters: { status?: string; zone?: string } = {}) {
+export async function getMapRiders(filters: { status?: string; zone?: string } = {}, scope: DispatchScope | null = null) {
   const query: Record<string, unknown> = {};
   if (filters.status) query.status = filters.status;
   if (filters.zone) query.zone = filters.zone;
+  const inScope = (value: unknown) => !scope || scope.hubs.has(String(value ?? '').trim().toLowerCase());
 
-  // Legacy Rider model
-  const legacyRiders = (await Rider.find(query).lean()) as Record<string, unknown>[];
+  // Legacy Rider model (hub recorded as `zone`)
+  const legacyRiders = ((await Rider.find(query).lean()) as Record<string, unknown>[]).filter((r) => inScope(r.zone));
   const counts: Record<string, number> = {};
   legacyRiders.forEach((r) => { counts[r.status as string] = (counts[r.status as string] || 0) + 1; });
 
   // Picker-flow riders (PickerUser with isOnline: true)
   const pickerQuery: Record<string, unknown> = { workforceRole: 'rider', isOnline: true };
   if (filters.zone) pickerQuery.zone = filters.zone;
+  if (scope) pickerQuery.currentLocationId = { $in: [...scope.hubs] };
   const pickerRiders = (await PickerUser.find(pickerQuery)
     .select('_id name phone vehicleType vehicleRegistrationNumber gpsLocation isOnline onlineSince currentLocationId activeOrderId zone ratingSum ratingCount')
     .lean()) as Record<string, unknown>[];
@@ -295,18 +306,26 @@ export async function getMapRiders(filters: { status?: string; zone?: string } =
     (hubDocs as any[]).map((h) => [h.warehouseKey, h.name])
   );
 
+  const activeIds = pickerRiders.map((p: any) => p.activeOrderId).filter((id: unknown) => id && mongoose.isValidObjectId(String(id)));
+  const liveOrders = activeIds.length
+    ? await Order.find({ _id: { $in: activeIds }, status: { $nin: ['delivered', 'cancelled'] } }).select('orderNumber etaMinutes').lean()
+    : [];
+  const liveOrderMap = new Map(liveOrders.map((o) => [String(o._id), o]));
+
   const pickerMapped = pickerRiders.map((p: any) => {
     const hubName = p.currentLocationId ? (hubNameMap[p.currentLocationId] ?? p.currentLocationId) : '—';
+    const live = p.activeOrderId ? liveOrderMap.get(String(p.activeOrderId)) : undefined;
     return {
       id: String(p._id),
       name: p.name ?? 'Rider',
-      status: 'online',
+      status: live ? 'On delivery' : 'online',
+      source: 'app',
       location: p.gpsLocation ? { lat: p.gpsLocation.lat, lng: p.gpsLocation.lng } : null,
       zone: hubName,
-      capacity: { currentLoad: 0, maxLoad: 3 },
+      capacity: { currentLoad: live ? 1 : 0, maxLoad: 1 },
       hub: hubName,
-      currentOrder: p.activeOrderId ? String(p.activeOrderId) : '—',
-      eta: '—',
+      currentOrder: live ? live.orderNumber : '—',
+      eta: live?.etaMinutes != null ? `${live.etaMinutes} min` : '—',
       vehicle: p.vehicleType
         ? (p.vehicleRegistrationNumber ? `${p.vehicleType} · ${p.vehicleRegistrationNumber}` : p.vehicleType)
         : '—',
@@ -329,8 +348,8 @@ export async function getMapRiders(filters: { status?: string; zone?: string } =
   };
 }
 
-export async function getMapOrders(filters: { status?: string; zone?: string } = {}) {
-  const query: Record<string, unknown> = {};
+export async function getMapOrders(filters: { status?: string; zone?: string } = {}, scope: DispatchScope | null = null) {
+  const query: Record<string, unknown> = { ...(scope?.orders ?? {}) };
   if (filters.status) query.status = filters.status;
   if (filters.zone) query.zone = filters.zone;
   const orders = (await WarehouseOrderModel.find(query).lean()) as Record<string, unknown>[];
@@ -372,8 +391,9 @@ export async function getOrderAssignmentDetails(orderId: string) {
   return { id: order.id, pickup: order.pickupLocation, drop: order.dropLocation, distance: calcOrderDistance(order), priority: calculatePriority(order.slaDeadline), zone: order.zone, slaDeadline: order.slaDeadline, customerName: order.customerName, items: order.items };
 }
 
-export async function assignOrder(orderId: string, riderId: string, overrideSla = false) {
-  const orderDoc = await WarehouseOrderModel.findOne({ id: orderId }) as Record<string, unknown> & { save: () => Promise<void>; timeline?: Array<unknown> };
+export async function assignOrder(orderId: string, riderId: string, overrideSla = false, scope: DispatchScope | null = null) {
+  // A scoped caller can only touch orders of its own stores; others read as "not found".
+  const orderDoc = await WarehouseOrderModel.findOne({ id: orderId, ...(scope?.orders ?? {}) }) as Record<string, unknown> & { save: () => Promise<void>; timeline?: Array<unknown> };
   if (!orderDoc) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
 
   const assignable = ['pending', 'assigned', 'delayed', 'picked_up', 'in_transit', 'new', 'processing', 'ready', 'picking', 'picked', 'packed', 'ready_for_dispatch'];
@@ -381,6 +401,9 @@ export async function assignOrder(orderId: string, riderId: string, overrideSla 
 
   const rider = await Rider.findOne({ id: riderId });
   if (!rider) throw Object.assign(new Error('Rider not found'), { statusCode: 404 });
+  if (scope && !scope.hubs.has(String((rider as { zone?: string }).zone ?? '').trim().toLowerCase())) {
+    throw AppError.forbidden('You do not have access to this rider.', 'SCOPE_VIOLATION');
+  }
 
   const cap = rider.capacity;
   if (cap.currentLoad >= cap.maxLoad) throw Object.assign(new Error('Rider is at capacity'), { statusCode: 400 });

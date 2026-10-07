@@ -56,12 +56,95 @@ export function findProductsPaged(query: Record<string, unknown>, sort: Record<s
     .sort(sort)
     .skip(skip)
     .limit(limit)
-    .select('_id sku name size tag price mrp taxPercent imageUrl thumbnailUrl cardImageUrl images isSaleable isActive status stock stockQuantity fixedStock categoryId subcategoryId maxOrderLimit cleanFood')
+    .select('_id sku name size tag price mrp taxPercent imageUrl thumbnailUrl cardImageUrl images isSaleable isActive status stock stockQuantity fixedStock categoryId subcategoryId maxOrderLimit cleanFood rating ratingCount')
     .lean();
 }
 
 export function countProducts(query: Record<string, unknown>) {
   return Product.countDocuments(query);
+}
+
+/** Full-catalog filter counts for the current category query (not the loaded page). */
+export async function countListingFacets(query: Record<string, unknown>): Promise<{
+  price: Record<string, number>;
+  inStock: number;
+  onOffer: number;
+  rating: Record<string, number>;
+}> {
+  const price = () => ({ $ifNull: ['$price', 0] });
+  const [row] = await Product.aggregate<{
+    under50: number;
+    band50to150: number;
+    band150to300: number;
+    above300: number;
+    inStock: number;
+    onOffer: number;
+    rating4: number;
+    rating3: number;
+    rating2: number;
+  }>([
+    { $match: query },
+    {
+      $group: {
+        _id: null,
+        under50: { $sum: { $cond: [{ $lt: [price(), 50] }, 1, 0] } },
+        band50to150: {
+          $sum: { $cond: [{ $and: [{ $gte: [price(), 50] }, { $lte: [price(), 150] }] }, 1, 0] },
+        },
+        band150to300: {
+          $sum: { $cond: [{ $and: [{ $gt: [price(), 150] }, { $lte: [price(), 300] }] }, 1, 0] },
+        },
+        above300: { $sum: { $cond: [{ $gt: [price(), 300] }, 1, 0] } },
+        inStock: {
+          $sum: {
+            $cond: [
+              {
+                $or: [
+                  { $gt: [{ $ifNull: ['$stock', 0] }, 0] },
+                  { $gt: [{ $ifNull: ['$stockQuantity', 0] }, 0] },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+        onOffer: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $gt: [{ $ifNull: ['$mrp', 0] }, 0] },
+                  { $gt: ['$mrp', price()] },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+        rating4: { $sum: { $cond: [{ $gte: [{ $ifNull: ['$rating', 0] }, 4] }, 1, 0] } },
+        rating3: { $sum: { $cond: [{ $gte: [{ $ifNull: ['$rating', 0] }, 3] }, 1, 0] } },
+        rating2: { $sum: { $cond: [{ $gte: [{ $ifNull: ['$rating', 0] }, 2] }, 1, 0] } },
+      },
+    },
+  ]);
+
+  return {
+    price: {
+      under50: row?.under50 ?? 0,
+      '50to150': row?.band50to150 ?? 0,
+      '150to300': row?.band150to300 ?? 0,
+      above300: row?.above300 ?? 0,
+    },
+    inStock: row?.inStock ?? 0,
+    onOffer: row?.onOffer ?? 0,
+    rating: {
+      '4': row?.rating4 ?? 0,
+      '3': row?.rating3 ?? 0,
+      '2': row?.rating2 ?? 0,
+    },
+  };
 }
 
 export function findAvailableStoreProductIds(storeId: string) {

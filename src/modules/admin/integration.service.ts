@@ -101,13 +101,13 @@ export async function list() {
         : Date.now() - new Date(i.lastSync).getTime() < 86400000
           ? 'degraded'
           : 'down'
-      : 'healthy';
+      : 'unknown';
     const metrics: IntegrationMetrics = {
       requestsToday: agg.total || 0,
       successRate: agg.total ? ((agg.success || 0) / agg.total) * 100 : 0,
       avgResponseTime: Math.round(agg.avgTime || 0),
       errorCount: (agg.total || 0) - (agg.success || 0),
-      uptime: 99,
+      uptime: agg.total ? Math.round(((agg.success || 0) / agg.total) * 1000) / 10 : 0,
       rateLimit: 100000,
       rateLimitUsed: agg.total || 0,
     };

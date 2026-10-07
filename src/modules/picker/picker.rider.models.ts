@@ -55,6 +55,9 @@ export interface IBulkBatchStop {
   codCollected?: number;
   requiresOtp: boolean;
   payout: number;
+  /** Admin-planned B2B stops: bags this order fills on the vehicle. */
+  bags?: number;
+  deliveryNote?: string;
 }
 
 const bulkBatchStopSchema = new Schema<IBulkBatchStop>(
@@ -91,9 +94,34 @@ const bulkBatchStopSchema = new Schema<IBulkBatchStop>(
     codCollected: { type: Number, default: null },
     requiresOtp: { type: Boolean, default: false },
     payout: { type: Number, default: 0 },
+    bags: { type: Number },
+    deliveryNote: { type: String },
   },
   { _id: false },
 );
+
+export interface IBulkBatchRoute {
+  routeId: string;
+  /** Version being edited; equals `publishedVersion` until a published route is revised. */
+  version: number;
+  status: 'draft' | 'published';
+  plannedStartAt: Date;
+  /** Draft stop order (order numbers); applied to the stops when published. */
+  sequence: string[];
+  optimised: boolean;
+  publishedVersion?: number | null;
+  publishedAt?: Date | null;
+  publishedBy?: string | null;
+  createdBy?: string;
+  createdAt?: Date;
+}
+
+export interface IBulkBatchLoad {
+  confirmedAt: Date;
+  confirmedBy: string;
+  bags: number;
+  units: number;
+}
 
 export interface IPickerBulkBatch extends Document {
   batchId: string;
@@ -115,9 +143,47 @@ export interface IPickerBulkBatch extends Document {
   startedAt?: Date;
   completedAt?: Date;
   clusterId?: string;
+  /** Set on batches planned from the admin console (B2B bulk orders). */
+  source?: 'cluster' | 'admin';
+  storeId?: string;
+  storeCode?: string;
+  storeName?: string;
+  vehicleId?: string;
+  operatorName?: string;
+  notes?: string;
+  createdBy?: string;
+  route?: IBulkBatchRoute | null;
+  load?: IBulkBatchLoad | null;
   createdAt: Date;
   updatedAt: Date;
 }
+
+const bulkBatchRouteSchema = new Schema<IBulkBatchRoute>(
+  {
+    routeId: { type: String, required: true },
+    version: { type: Number, default: 1 },
+    status: { type: String, enum: ['draft', 'published'], default: 'draft' },
+    plannedStartAt: { type: Date, required: true },
+    sequence: { type: [String], default: [] },
+    optimised: { type: Boolean, default: false },
+    publishedVersion: { type: Number, default: null },
+    publishedAt: { type: Date, default: null },
+    publishedBy: { type: String, default: null },
+    createdBy: { type: String },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: false },
+);
+
+const bulkBatchLoadSchema = new Schema<IBulkBatchLoad>(
+  {
+    confirmedAt: { type: Date, required: true },
+    confirmedBy: { type: String, required: true },
+    bags: { type: Number, default: 0 },
+    units: { type: Number, default: 0 },
+  },
+  { _id: false },
+);
 
 const PickerBulkBatchSchema = new Schema<IPickerBulkBatch>(
   {
@@ -146,9 +212,21 @@ const PickerBulkBatchSchema = new Schema<IPickerBulkBatch>(
     startedAt: { type: Date },
     completedAt: { type: Date },
     clusterId: { type: String },
+    source: { type: String, enum: ['cluster', 'admin'], default: 'cluster' },
+    storeId: { type: String, index: true },
+    storeCode: { type: String },
+    storeName: { type: String },
+    vehicleId: { type: String, index: true },
+    operatorName: { type: String },
+    notes: { type: String },
+    createdBy: { type: String },
+    route: { type: bulkBatchRouteSchema, default: null },
+    load: { type: bulkBatchLoadSchema, default: null },
   },
   { timestamps: true, collection: 'picker_bulk_batches' },
 );
+PickerBulkBatchSchema.index({ 'route.routeId': 1 }, { unique: true, partialFilterExpression: { 'route.routeId': { $type: 'string' } } });
+PickerBulkBatchSchema.index({ source: 1, status: 1, assignedAt: -1 });
 PickerBulkBatchSchema.index({ pickerId: 1, status: 1 });
 PickerBulkBatchSchema.index({ pickerId: 1, completedAt: -1 });
 
@@ -239,6 +317,8 @@ export interface IPickerOnboardingApplication extends Document {
   pickerId: mongoose.Types.ObjectId;
   status: 'draft' | 'under_review' | 'docs_required' | 'approved' | 'rejected';
   hubKey?: string;
+  /** Dashboard user responsible for reviewing the submitted documents. */
+  assignedReviewer?: { id: string; name: string; email: string; assignedAt: Date; assignedBy: string | null; assignedByName: string | null } | null;
   submittedAt?: Date;
   reviewedAt?: Date;
   reviewedBy?: mongoose.Types.ObjectId;
@@ -261,6 +341,7 @@ const PickerOnboardingApplicationSchema = new Schema<IPickerOnboardingApplicatio
     pickerId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, unique: true, index: true },
     status: { type: String, enum: ['draft', 'under_review', 'docs_required', 'approved', 'rejected'], default: 'draft', index: true },
     hubKey: { type: String },
+    assignedReviewer: { type: Schema.Types.Mixed, default: null },
     submittedAt: { type: Date },
     reviewedAt: { type: Date },
     reviewedBy: { type: Schema.Types.ObjectId },

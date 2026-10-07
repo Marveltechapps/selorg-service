@@ -107,6 +107,73 @@ export async function searchSuggestions(query: string) {
   return productsRepo.searchSuggestions(query, 5);
 }
 
+export async function listProductReviews(productId: string) {
+  if (!mongoose.Types.ObjectId.isValid(productId)) throw AppError.badRequest('Invalid product id');
+  const { ProductReview } = await import('./product-review.model');
+  const rows = await ProductReview.find({ productId }).sort({ createdAt: -1 }).limit(40).lean();
+  const product = await productsRepo.findProductDetailById(productId);
+  return {
+    rating: typeof (product as { rating?: number } | null)?.rating === 'number'
+      ? (product as { rating?: number }).rating
+      : null,
+    ratingCount: Number((product as { ratingCount?: number } | null)?.ratingCount || rows.length),
+    reviews: rows.map((row) => ({
+      id: String(row._id),
+      authorName: row.authorName || 'Customer',
+      rating: row.rating,
+      comment: row.comment || '',
+      createdAt: row.createdAt,
+    })),
+  };
+}
+
+export async function createProductReview(
+  productId: string,
+  customer: { _id: string; profile?: Record<string, unknown> },
+  input: { rating: number; comment?: string },
+) {
+  if (!mongoose.Types.ObjectId.isValid(productId)) throw AppError.badRequest('Invalid product id');
+  const product = await productsRepo.findProductDetailById(productId);
+  if (!product) throw AppError.notFound('Product', productId);
+
+  const { Order } = await import('../orders/order.model');
+  const delivered = await Order.findOne({
+    userId: customer._id,
+    status: 'delivered',
+    'items.productId': productId,
+  }).select('_id').lean();
+  if (!delivered) {
+    throw AppError.badRequest('You can review a product after it is delivered');
+  }
+
+  const { ProductReview } = await import('./product-review.model');
+  const profile = customer.profile || {};
+  const authorName = String(profile.name || profile.fullName || 'Customer').trim().slice(0, 80) || 'Customer';
+  await ProductReview.findOneAndUpdate(
+    { productId, userId: customer._id },
+    {
+      $set: {
+        orderId: delivered._id,
+        authorName,
+        rating: input.rating,
+        comment: String(input.comment || '').trim().slice(0, 1000),
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
+
+  const [stats] = await ProductReview.aggregate<{ avg: number; count: number }>([
+    { $match: { productId: new mongoose.Types.ObjectId(productId) } },
+    { $group: { _id: null, avg: { $avg: '$rating' }, count: { $sum: 1 } } },
+  ]);
+  const rating = stats ? Math.round(stats.avg * 10) / 10 : undefined;
+  const ratingCount = stats?.count ?? 0;
+  const { Product } = await import('./products.model');
+  await Product.updateOne({ _id: productId }, { $set: { rating, ratingCount } });
+
+  return listProductReviews(productId);
+}
+
 export async function getTrendingSearches(): Promise<string[]> {
   try {
     const { HomeConfig } = await import('../home/home.models');

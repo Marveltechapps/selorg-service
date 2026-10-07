@@ -10,6 +10,37 @@ import {
   deliverOtpToPhone,
 } from '../../services/otpDelivery.service';
 import { HHDUser, HHDRefreshToken } from './hhd.models';
+import { PickerUser } from '../picker/picker.models';
+
+/**
+ * Links the picker-app account of the same person (same mobile, or same email)
+ * to this handheld login. Without the link the picker's device status could
+ * not see the HSD session and HSD auto-assignment skipped the picker, so it is
+ * done automatically on every HSD sign-in instead of relying on an admin.
+ */
+async function linkPickerAccountOnHsdLogin(user: { _id: unknown; mobile?: string | null; email?: string | null; name?: string | null; save?: () => Promise<unknown> }): Promise<void> {
+  try {
+    const last10 = String(user.mobile || '').replace(/D/g, '').slice(-10);
+    const email = String(user.email || '').trim().toLowerCase();
+    const or: Record<string, unknown>[] = [];
+    if (/^d{10}$/.test(last10)) or.push({ phone: { $regex: `${last10}$` } });
+    if (email) or.push({ email });
+    if (!or.length) return;
+    const picker = (await PickerUser.findOne({ $or: or, workforceRole: { $ne: 'rider' } })
+      .select('_id name hhdUserId')
+      .lean()) as { _id: unknown; name?: string; hhdUserId?: unknown } | null;
+    if (!picker) return;
+    if (String(picker.hhdUserId || '') !== String(user._id)) {
+      await PickerUser.updateOne({ _id: picker._id }, { $set: { hhdUserId: user._id } });
+    }
+    if (!user.name && picker.name && user.save) {
+      user.name = picker.name;
+      await user.save();
+    }
+  } catch (err) {
+    logger.warn('[HHD auth] picker account link failed', { error: (err as Error).message });
+  }
+}
 import {
   createOTP,
   ensureCanSendOtp,
@@ -323,6 +354,7 @@ export async function verifyOTPHandler(
     if (deviceId) user.deviceId = deviceId;
     user.sessionToken = randomUUID();
     await user.save();
+    await linkPickerAccountOnHsdLogin(user as never);
 
     const tokens = await issueTokens(user, deviceId);
 

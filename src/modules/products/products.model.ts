@@ -72,6 +72,9 @@ export interface IProduct extends Document {
   deliveryInfo: string;
   storeLinks: string;
   sortOrder: number;
+  /** Average of customer reviews. Absent until the first review is saved. */
+  rating?: number;
+  ratingCount?: number;
   udf: Record<string, string>;
   budf8: string;
   attributes: { weight?: string; dimensions?: string; color?: string; size?: string; material?: string; expiryDays?: number };
@@ -207,6 +210,8 @@ const productSchema = new Schema<IProduct>(
     deliveryInfo: { type: String, default: '' },
     storeLinks: { type: String, default: '' },
     sortOrder: { type: Number, default: 0 },
+    rating: { type: Number, min: 1, max: 5 },
+    ratingCount: { type: Number, default: 0 },
     udf: {
       type: new Schema(
         { udf1: { type: String, default: '' }, udf2: { type: String, default: '' }, udf3: { type: String, default: '' }, udf4: { type: String, default: '' }, udf5: { type: String, default: '' }, udf6: { type: String, default: '' }, udf7: { type: String, default: '' }, udf8: { type: String, default: '' }, udf9: { type: String, default: '' }, udf10: { type: String, default: '' } },

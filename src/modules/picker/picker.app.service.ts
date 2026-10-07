@@ -38,6 +38,7 @@ import {
   titleCase, hubDayStart, hubDayEnd, hubDateKey, hubMonthBounds, durationDisplay, relativeDateTimeDisplay,
   parseHubDate,
 } from './picker.format';
+import { isHhdUserOnShift } from '../hhd/hhd.shift-assign';
 
 /**
  * Workforce picker-app contract layer. Shapes responses for Selorg PickerApp V1.3
@@ -900,7 +901,7 @@ export type HsdTone = 'online' | 'idle' | 'offline';
 
 async function findLinkedHsdUser(user: { hhdUserId?: unknown; phone?: string } | null) {
   if (!user) return null;
-  const select = 'deviceId lastLogin sessionToken mobile';
+  const select = '_id deviceId lastLogin sessionToken mobile';
   if (user.hhdUserId) return HHDUser.findById(user.hhdUserId).select(select).lean() as Promise<any>;
   const mobile = String(user.phone || '').replace(/\D/g, '').slice(-10);
   if (!/^\d{10}$/.test(mobile)) return null;
@@ -923,7 +924,29 @@ export async function getAssignedDeviceView(pickerId: string) {
   }).lean() as any;
 
   const loggedIn = Boolean(hsdUser?.sessionToken);
-  if (!device && !hsdUser?.lastLogin) return { device: null, rows: [] };
+  // Link the picker account the first time the HSD session is found by mobile,
+  // so shift-based order assignment can see this picker too.
+  if (hsdUser && user && !user.hhdUserId) {
+    await PickerUser.updateOne({ _id: user._id, hhdUserId: null }, { $set: { hhdUserId: hsdUser._id } }).catch(() => undefined);
+  }
+  const receivingOrders = hsdUser ? await isHhdUserOnShift(String(hsdUser._id)).catch(() => false) : false;
+  if (!device && !hsdUser?.lastLogin) {
+    // Status states (shared with HSD + dashboard): Not assigned → Offline → Idle → Online.
+    return {
+      device: {
+        id: 'Not assigned',
+        model: 'Handheld (HSD)',
+        status: 'Not assigned',
+        tone: 'offline',
+        assigned: false,
+        battery: null,
+        lastSynced: null,
+        receivingOrders: false,
+        hsd: { linked: false, loggedIn: false, online: false, lastActiveAt: null },
+      },
+      rows: [{ k: 'HSD login', v: 'Not signed in on a handheld yet' }],
+    };
+  }
 
   const lastActiveAt: Date | null = hsdUser?.lastLogin ? new Date(hsdUser.lastLogin) : null;
   const online = loggedIn && !!lastActiveAt && Date.now() - lastActiveAt.getTime() <= HSD_ONLINE_WINDOW_MS;
@@ -943,19 +966,24 @@ export async function getAssignedDeviceView(pickerId: string) {
   const assignedOn = device ? device.assignedAt || device.updatedAt || device.createdAt : null;
   const deviceId: string = device?.deviceId || hsdDeviceId || 'HSD';
   const model: string = device?.deviceModel || 'Handheld (HSD)';
+  // Online  = signed in on the HSD and a heartbeat within the last 2 minutes
+  // Idle    = signed in, but the handheld has not checked in recently
+  // Offline = signed out of the HSD (or never signed in on an assigned device)
+  // Not assigned = no handheld linked or assigned (handled above)
   const status = hsdUser
-    ? online ? 'Online' : loggedIn ? 'Idle' : 'Logged out'
-    : assigned ? 'Active' : 'Inactive';
+    ? online ? 'Online' : loggedIn ? 'Idle' : 'Offline'
+    : assigned ? 'Offline' : 'Not assigned';
 
   return {
     device: {
       id: deviceId,
       model,
       status,
-      tone: hsdUser ? tone : assigned ? 'online' : 'offline',
+      tone: hsdUser ? tone : 'offline',
       assigned,
       battery,
       lastSynced: lastSyncedAt ? relativeTimeAgo(lastSyncedAt) : null,
+      receivingOrders,
       hsd: {
         linked: Boolean(hsdUser),
         loggedIn,
@@ -965,6 +993,7 @@ export async function getAssignedDeviceView(pickerId: string) {
     },
     rows: [
       { k: 'HSD login', v: hsdUser ? (loggedIn ? 'Logged in' : 'Logged out') : 'Not signed in' },
+      { k: 'Receiving orders', v: receivingOrders ? 'Yes — checked in and online' : 'No — check in on a shift to receive orders' },
       { k: 'Model', v: model },
       { k: 'Serial', v: deviceId },
       ...(assignedOn ? [{ k: 'Assigned on', v: dateDisplay(new Date(assignedOn)) }] : []),
@@ -973,7 +1002,11 @@ export async function getAssignedDeviceView(pickerId: string) {
   };
 }
 
-export async function reportIssue(pickerId: string, body: Record<string, unknown>) {
+export async function reportIssue(
+  pickerId: string,
+  body: Record<string, unknown>,
+  appRole?: supportService.SupportAppRole,
+) {
   const reason = String(body.reason || body.description || '').trim();
   const type = String(body.type || 'device').toLowerCase();
   if (!reason) throw AppError.badRequest('Select an issue to report.');
@@ -984,7 +1017,7 @@ export async function reportIssue(pickerId: string, body: Record<string, unknown
   const deviceId = String(body.deviceId || assigned?.deviceId || '');
 
   const ticket = await supportService.createSupportTicket(pickerId, {
-    subject: `Picker ${issueType} issue: ${reason.slice(0, 80)}`,
+    subject: `${appRole === 'rider' ? 'Rider' : 'Picker'} ${issueType} issue: ${reason.slice(0, 80)}`,
     message: String(body.description || reason),
     category: issueType === 'payout' ? 'payment' : issueType === 'app' ? 'app' : 'other',
   });
@@ -1719,6 +1752,82 @@ type CalendarStatus = 'present' | 'present_ot' | 'half' | 'absent' | 'off' | 'on
  * Dashboard picker-details view for one month: live duty/break state, a day-by-day
  * work calendar, attendance sessions with their breaks, and HSD pick history.
  */
+const ACTIVE_PICK_STATUSES = ['received', 'bag_scanned', 'picking', 'photo_verified', 'rack_assigned'];
+
+/**
+ * Live operational snapshot for the admin picker detail page — all from
+ * persistent state: presence, HSD device, today's shift, current pick and
+ * order counts.
+ */
+export async function getPickerOperationalSnapshot(pickerId: string, now: Date = new Date()) {
+  const user = (await PickerUser.findById(pickerId)
+    .select('isOnline onlineSince onBreak lastSeenAt hhdUserId currentLocationId')
+    .lean()) as any;
+  if (!user) return null;
+  const hhdId = user.hhdUserId && mongoose.isValidObjectId(String(user.hhdUserId)) ? oid(String(user.hhdUserId)) : null;
+  const dayStart = hubDayStart(now);
+  const dayEnd = hubDayEnd(now);
+
+  const [device, receivingOrders, activeOrders, completedToday, currentOrder, assignments, hub] = await Promise.all([
+    getAssignedDeviceView(pickerId).catch(() => null),
+    hhdId ? isHhdUserOnShift(String(hhdId)).catch(() => false) : Promise.resolve(false),
+    hhdId ? HHDOrder.countDocuments({ userId: hhdId, status: { $in: ACTIVE_PICK_STATUSES } }) : Promise.resolve(0),
+    hhdId ? HHDCompletedOrder.countDocuments({ userId: hhdId, completedAt: { $gte: dayStart, $lte: dayEnd } }) : Promise.resolve(0),
+    hhdId
+      ? (HHDOrder.findOne({ userId: hhdId, status: { $in: ACTIVE_PICK_STATUSES } })
+          .sort({ startedAt: -1, assignedAt: -1 })
+          .select('orderId status assignedAt startedAt')
+          .lean() as Promise<any>)
+      : Promise.resolve(null),
+    PickerShiftAssignment.find({ userId: oid(pickerId), status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED'] } })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .populate('shiftId')
+      .lean() as Promise<any[]>,
+    resolveHub(user.currentLocationId).catch(() => null),
+  ]);
+
+  const today = assignments.find((a) => {
+    const d = a.shiftId?.date ? new Date(a.shiftId.date) : null;
+    return a.status === 'STARTED' || (d && d.getTime() >= dayStart.getTime() && d.getTime() <= dayEnd.getTime());
+  });
+  const shift = today?.shiftId || null;
+
+  return {
+    online: Boolean(user.isOnline),
+    onlineSince: user.isOnline && user.onlineSince ? new Date(user.onlineSince).toISOString() : null,
+    onBreak: Boolean(user.onBreak),
+    lastSeenAt: user.lastSeenAt ? new Date(user.lastSeenAt).toISOString() : null,
+    /** Checked in on a started shift, online, not on break and HSD-linked — the assignment rule. */
+    receivingOrders,
+    store: hub?.name || user.currentLocationId || null,
+    device: device?.device
+      ? { status: device.device.status, tone: device.device.tone, id: device.device.id, lastSynced: device.device.lastSynced ?? null }
+      : null,
+    todayShift: today
+      ? {
+          name: shift?.name || null,
+          window: timeRangeDisplay(shift?.startTime, shift?.endTime, shift?.time) || null,
+          status: today.status === 'STARTED' ? 'Checked in' : today.status === 'COMPLETED' ? 'Completed' : 'Booked',
+          startedAt: today.startedAt ? new Date(today.startedAt).toISOString() : null,
+          completedAt: today.completedAt ? new Date(today.completedAt).toISOString() : null,
+        }
+      : null,
+    orders: {
+      active: activeOrders,
+      completedToday,
+      current: currentOrder
+        ? {
+            orderId: currentOrder.orderId,
+            status: currentOrder.status,
+            assignedAt: currentOrder.assignedAt ? new Date(currentOrder.assignedAt).toISOString() : null,
+            startedAt: currentOrder.startedAt ? new Date(currentOrder.startedAt).toISOString() : null,
+          }
+        : null,
+    },
+  };
+}
+
 export async function getAdminPickerActivity(pickerId: string, month?: string) {
   const { from, to, label } = monthWindow(month);
   const { records, user, days, bookedDays, now } = await loadMonthAttendance(pickerId, from, to);
@@ -1847,12 +1956,14 @@ export async function getAdminPickerActivity(pickerId: string, month?: string) {
     : { onDuty: false, checkInAt: null, shiftSeconds: 0, workedSeconds: 0, shiftWindow: null, break: null };
 
   const all = [...days.values()];
+  const operational = await getPickerOperationalSnapshot(pickerId, now);
   return {
     month: label,
     monthKey: hubDateKey(from).slice(0, 7),
     serverNow: now.toISOString(),
     hhdLinked: Boolean(user?.hhdUserId),
     live,
+    operational,
     summary: {
       daysPresent: all.filter((d) => d.tone !== 'absent').length,
       halfDays: all.filter((d) => d.tone === 'half' && !d.open).length,
@@ -2451,7 +2562,11 @@ export async function listFaqItems(category?: string, limit = 20) {
   return faqs.map((f: any) => ({ q: f.q, a: f.a, id: f.id, category: f.category, order: f.order }));
 }
 
-export async function createPickerTicket(pickerId: string, body: Record<string, unknown>) {
+export async function createPickerTicket(
+  pickerId: string,
+  body: Record<string, unknown>,
+  appRole?: supportService.SupportAppRole,
+) {
   const subject = String(body.subject || 'Support request').trim();
   const message = String(body.message || body.description || '').trim();
   if (!message) throw AppError.badRequest('description is required');
@@ -2459,7 +2574,7 @@ export async function createPickerTicket(pickerId: string, body: Record<string, 
     subject: subject.length >= 3 ? subject : message.slice(0, 80),
     message,
     category: String(body.category || 'other'),
-  });
+  }, appRole);
   return { ok: true, id: created.id, ticketNumber: created.ticketNumber, status: created.status };
 }
 

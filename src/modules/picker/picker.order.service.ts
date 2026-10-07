@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import { Order, type IOrder, type RiderCancelReason } from '../orders/order.model';
-import { PickerUser, PickerWorkLocation, PickerActionLog } from './picker.models';
+import { PickerUser, PickerWorkLocation, PickerActionLog, PickerShiftAssignment } from './picker.models';
 import { PickerPodPhoto, PickerLocationPing } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
@@ -748,6 +748,85 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
  * Unlike `acceptOrder` it does not require an open offer or an online rider, but it
  * refuses once the bag has left the store, and releases the previous rider's hold.
  */
+export type AssignableRider = {
+  id: string;
+  name: string;
+  phone: string;
+  kind: 'rider';
+  hub: string | null;
+  vehicle: string | null;
+  availability: 'available';
+};
+
+/** Riders whose account, session and shift say they can take work now. */
+async function availableRiderFilter(): Promise<Record<string, unknown>> {
+  const started = (await PickerShiftAssignment.find({ status: 'STARTED' }).select('userId').lean()) as Array<{ userId: unknown }>;
+  return {
+    _id: { $in: started.map((row) => row.userId) },
+    workforceRole: 'rider',
+    status: 'ACTIVE',
+    isOnline: true,
+    onBreak: { $ne: true },
+  };
+}
+
+/** True when the rider's current active order is still out for delivery. */
+async function liveOrderIds(ids: string[]): Promise<Set<string>> {
+  const valid = ids.filter((id) => mongoose.isValidObjectId(id));
+  if (!valid.length) return new Set();
+  const live = await Order.find({ _id: { $in: valid }, status: { $nin: ['delivered', 'cancelled'] } }).select('_id').lean();
+  return new Set(live.map((o) => String(o._id)));
+}
+
+/**
+ * Riders who can be given an order right now: active account, online,
+ * checked in on a started shift, not on break and not on a live delivery.
+ * The rider who currently holds the order is excluded.
+ */
+export async function listAssignableRiders(excludeRiderId?: string | null): Promise<AssignableRider[]> {
+  const filter = await availableRiderFilter();
+  if (excludeRiderId && mongoose.isValidObjectId(excludeRiderId)) {
+    filter._id = { ...(filter._id as Record<string, unknown>), $ne: new mongoose.Types.ObjectId(excludeRiderId) };
+  }
+  const riders = (await PickerUser.find(filter)
+    .select('_id name phone currentLocationId activeOrderId vehicleType vehicleRegistrationNumber')
+    .lean()) as Array<{
+    _id: mongoose.Types.ObjectId;
+    name?: string;
+    phone?: string;
+    currentLocationId?: string;
+    activeOrderId?: string | null;
+    vehicleType?: string;
+    vehicleRegistrationNumber?: string;
+  }>;
+  const busy = await liveOrderIds(riders.map((r) => String(r.activeOrderId || '')).filter(Boolean));
+  return riders
+    .filter((r) => !r.activeOrderId || !busy.has(String(r.activeOrderId)))
+    .map((r) => ({
+      id: String(r._id),
+      name: r.name || 'Rider',
+      phone: r.phone || '',
+      kind: 'rider' as const,
+      hub: r.currentLocationId || null,
+      vehicle: r.vehicleType ? [r.vehicleType, r.vehicleRegistrationNumber].filter(Boolean).join(' · ') : null,
+      availability: 'available' as const,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Rejects a manual rider assignment that the availability rule would not allow. */
+async function assertRiderAssignable(riderId: string, name: string): Promise<void> {
+  const filter = await availableRiderFilter();
+  const ok = await PickerUser.exists({ ...filter, _id: { ...(filter._id as Record<string, unknown>), $eq: new mongoose.Types.ObjectId(riderId) } });
+  if (!ok) {
+    throw new AppError(`${name} is not available: the rider must be checked in on an active shift, online and not on a break.`, 409, 'RIDER_NOT_AVAILABLE');
+  }
+  const self = (await PickerUser.findById(riderId).select('activeOrderId').lean()) as { activeOrderId?: string | null } | null;
+  if (self?.activeOrderId && (await liveOrderIds([String(self.activeOrderId)])).size) {
+    throw new AppError(`${name} is already on a delivery.`, 409, 'RIDER_BUSY');
+  }
+}
+
 export async function adminAssignRider(
   orderIdOrNumber: string,
   riderId: string,
@@ -775,6 +854,7 @@ export async function adminAssignRider(
   if (previousRiderId === String(rider._id)) {
     return { orderNumber: existing.orderNumber, riderId: previousRiderId, riderName, action: 'assigned' };
   }
+  await assertRiderAssignable(String(rider._id), rider.name || 'This rider');
   const wasOffered = existing.riderStage === 'offered';
 
   const hub = await resolveHubForOrder(existing);
@@ -825,6 +905,7 @@ export async function adminAssignRider(
     time: String(existing.etaMinutes ?? 30),
     items: Array.isArray(existing.items) ? existing.items.length : 0,
   });
+  void fulfillment.notifyRiderAccepted(existing);
 
   return { orderNumber: existing.orderNumber, riderId: String(rider._id), riderName, action };
 }

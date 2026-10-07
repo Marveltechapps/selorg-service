@@ -40,11 +40,45 @@ export function countAll() {
   return Order.countDocuments();
 }
 
+interface OrderCounterDoc {
+  _id: string;
+  seq: number;
+}
+
+function orderCounterModel(): mongoose.Model<OrderCounterDoc> {
+  const name = 'OrderNumberCounter';
+  const existing = mongoose.models[name] as mongoose.Model<OrderCounterDoc> | undefined;
+  if (existing) return existing;
+  const schema = new mongoose.Schema<OrderCounterDoc>(
+    { _id: { type: String }, seq: { type: Number, default: 0 } },
+    { collection: 'order_number_counters', versionKey: false },
+  );
+  return mongoose.model<OrderCounterDoc>(name, schema);
+}
+
+const seededOrderCounters = new Set<string>();
+
+async function seedOrderCounter(key: string): Promise<void> {
+  if (seededOrderCounters.has(key)) return;
+  const latest = await Order.findOne({ orderNumber: new RegExp(`^${key}-\\d+$`) })
+    .sort({ orderNumber: -1 })
+    .select('orderNumber')
+    .lean();
+  const max = Number(String(latest?.orderNumber || '').slice(key.length + 1)) || 0;
+  await orderCounterModel().updateOne({ _id: key }, { $max: { seq: max } }, { upsert: true });
+  seededOrderCounters.add(key);
+}
+
 export async function generateOrderNumber(): Promise<string> {
-  const count = await Order.countDocuments();
-  const prefix = 'ORD';
   const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  return `${prefix}-${date}-${String(count + 1).padStart(5, '0')}`;
+  const key = `ORD-${date}`;
+  await seedOrderCounter(key);
+  const doc = await orderCounterModel().findOneAndUpdate(
+    { _id: key },
+    { $inc: { seq: 1 } },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
+  return `${key}-${String(Number(doc?.seq || 1)).padStart(5, '0')}`;
 }
 
 export function create(payload: Record<string, unknown>[], session: mongoose.ClientSession) {

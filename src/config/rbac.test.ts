@@ -8,6 +8,8 @@ import {
   defaultPermissionsFor,
   hasGrant,
   isRbacPermission,
+  isSupersededDefault,
+  SUPERSEDED_DEFAULTS,
   visibleModules,
 } from './rbac';
 import { ROUTE_POLICIES } from './rbac-routes';
@@ -73,6 +75,23 @@ describe('rbac registry', () => {
     expect(ds).toContain('store-inv');
     expect(ds).toContain('orders');
     expect(ds).not.toContain('wh-inv');
+  });
+
+  it('shows a Warehouse Manager only Warehouse Management modules', () => {
+    const wh = visibleModules(defaultPermissionsFor('warehouse_manager'));
+    for (const m of ['dashboard', 'scanner', 'barcodes', 'notifications', 'rpt-ops']) expect(wh).not.toContain(m);
+    expect(wh.every((m) => m === 'vendors' || m === 'wh' || m === 'transfers' || m.startsWith('wh-') || m.startsWith('inbound'))).toBe(true);
+  });
+
+  it('recognises only the untouched previous Warehouse Manager defaults for upgrade', () => {
+    const legacy = SUPERSEDED_DEFAULTS.warehouse_manager![0]!;
+    expect(isSupersededDefault('warehouse_manager', [...legacy].reverse())).toBe(true);
+    expect(isSupersededDefault('warehouse_manager', legacy.filter((p) => p !== 'scanner.view'))).toBe(false);
+    expect(isSupersededDefault('warehouse_manager', [...legacy, 'orders.view'])).toBe(false);
+    expect(isSupersededDefault('warehouse_manager', defaultPermissionsFor('warehouse_manager'))).toBe(false);
+    expect(isSupersededDefault('dark_store_manager', legacy)).toBe(false);
+    expect(isSupersededDefault('stall_manager', ['stall-my-records.edit', 'stall-home.view', 'stall-my-records.create', 'stall-my-records.view'])).toBe(true);
+    expect(hasGrant(defaultPermissionsFor('stall_manager'), 'stall-my-records', 'delete')).toBe(true);
   });
 
   it('keeps Customer Support read-only on orders', () => {

@@ -20,6 +20,7 @@ import { CustomerUser } from '../auth/auth.model';
 import { executeCancellation, canCustomerCancel } from './cancellation.service';
 import { getOrCreateWallet, debitWalletForOrder, refundWalletForFailedOrderPayment, roundInr } from '../wallet/wallet.service';
 import { logger } from '../../utils/logger';
+import { AppError } from '../../utils/AppError';
 import * as fulfillment from './fulfillment.service';
 import {
   buildPricingLock,
@@ -240,6 +241,7 @@ function formatOrderForApp(o: Record<string, unknown> & { _worldlinePayment?: Re
     riderId: o.riderId ? String(o.riderId) : null,
     pickerId: o.pickerId ? String(o.pickerId) : null,
     riderStage: o.riderStage || null,
+    preparationStage: o.preparationStage || null,
     bagCode: o.bagCode || null,
     offerHubKey: o.offerHubKey || null,
     dispatchBay: o.dispatchBay || null,
@@ -1256,6 +1258,44 @@ export async function adminAddOrderNote(orderId: string, note: string, visibilit
   });
   await order.save();
   return adminGetOrderLogs(orderId);
+}
+
+const CONTACT_TEMPLATES: Record<string, (orderNumber: string) => { title: string; body: string }> = {
+  'Delay apology': (n) => ({ title: `Order ${n} is running late`, body: "Sorry for the delay — we're working to get your order to you as quickly as possible." }),
+  'Missing item': (n) => ({ title: `An item in order ${n} is unavailable`, body: 'One or more items could not be packed. Any amount for missing items will be refunded.' }),
+  'Substitution approval': (n) => ({ title: `Substitution for order ${n}`, body: 'An item is out of stock. Open the app to review the suggested substitute.' }),
+  'Delivery confirmation': (n) => ({ title: `Order ${n}`, body: 'Please confirm you are available to receive your delivery.' }),
+};
+
+export async function adminContactCustomer(
+  orderId: string,
+  input: { channel: string; template: string; message?: string },
+  actorName: string,
+): Promise<{ channel: string; phone: string; devicesReached: number; logs: Array<Record<string, unknown>> | null } | null> {
+  const order = await Order.findOne(orderRepo.orderFilter(orderId));
+  if (!order) return null;
+  const orderNumber = order.orderNumber || String(order._id);
+  const preset = CONTACT_TEMPLATES[input.template]?.(orderNumber);
+  const message = (input.message || '').trim();
+  const title = preset?.title || `Update on order ${orderNumber}`;
+  const body = message || preset?.body || '';
+  if (!body) throw AppError.badRequest('Enter a message for the customer');
+
+  let devicesReached = 0;
+  if (input.channel === 'Push notification') {
+    devicesReached = await fulfillment.sendCustomerOrderMessage(order, title, body, `order:${order._id}:ops-message:${Date.now()}`);
+  }
+
+  const customer = (await CustomerUser.findById(order.userId).select('phoneNumber').lean()) as { phoneNumber?: string } | null;
+  const phone = String(order.customerPhone || customer?.phoneNumber || '');
+  order.timeline.push({
+    status: order.status,
+    timestamp: new Date(),
+    note: `Customer contacted via ${input.channel} (${input.template})${message ? ` — ${message}` : ''}${input.channel === 'Push notification' ? ` · ${devicesReached} device(s) reached` : ''}`,
+    actor: actorName,
+  });
+  await order.save();
+  return { channel: input.channel, phone, devicesReached, logs: await adminGetOrderLogs(orderId) };
 }
 
 export async function adminGetOrderLogs(orderId: string): Promise<Array<Record<string, unknown>> | null> {

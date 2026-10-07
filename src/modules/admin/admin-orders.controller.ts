@@ -520,23 +520,18 @@ export async function listDarkstorePickersForStore(req: Request, res: Response, 
     const hubKey = await resolveHubKey(storeId);
     if (!hubKey) { res.status(200).json(ResponseFormatter.success([])); return; }
 
-    const pickers = await HHDUser.find({
-      darkstore: hubKey,
-      isActive: true,
-      role: { $in: ['picker', 'supervisor'] },
-    }).select('name mobile role deviceId shift lastLogin').lean();
-
-    const pickerIds = pickers.map((p) => p._id) as mongoose.Types.ObjectId[];
-    const { countMap } = await findLeastBusyPicker(pickerIds);
-
-    const enriched = pickers.map((p) => ({
-      ...p,
-      activeOrders: countMap.get(String(p._id)) ?? 0,
-    }));
-    // Sort: free pickers first, then by name
-    enriched.sort((a, b) => a.activeOrders - b.activeOrders || (a.name ?? '').localeCompare(b.name ?? ''));
-
-    res.status(200).json(ResponseFormatter.success(enriched));
+    // Only pickers who can actually take work: checked in on a started shift,
+    // online, not on break and HSD-linked — the same rule HSD auto-assign uses.
+    // With ?orderId= the picker who already owns that order is left out.
+    const orderId = typeof req.query.orderId === 'string' ? req.query.orderId : '';
+    let currentOwner: string | null = null;
+    if (orderId) {
+      const ticket = await HHDOrder.findOne({ orderId }).select('userId').lean();
+      currentOwner = ticket?.userId ? String(ticket.userId) : null;
+    }
+    const { listAssignablePickers } = await import('../hhd/hhd.shift-assign');
+    const pickers = await listAssignablePickers(hubKey, currentOwner);
+    res.status(200).json(ResponseFormatter.success(pickers));
   } catch (err) { next(err); }
 }
 
@@ -570,6 +565,10 @@ export async function assignPickerToOrder(req: Request, res: Response, next: Nex
     if (currentOrder.userId && String(currentOrder.userId) === String(picker._id)) {
       throw AppError.conflict(`${pickerName} is already assigned to ${orderId}`);
     }
+    // Same availability rule as the HSD auto-assign: no orders for pickers
+    // who are not checked in and working.
+    const { assertHhdPickerAssignable } = await import('../hhd/hhd.shift-assign');
+    await assertHhdPickerAssignable(String(picker._id), pickerName);
 
     const isReassign = !!currentOrder.userId;
     const prevPickerId = currentOrder.userId ?? null;
@@ -663,6 +662,36 @@ export async function getDarkstoreOrderAssignmentLogs(req: Request, res: Respons
     const { orderId } = req.params;
     const logs = await HHDAssignmentLog.find({ orderId }).sort({ createdAt: -1 }).lean();
     res.status(200).json(ResponseFormatter.success(logs));
+  } catch (err) { next(err); }
+}
+
+/**
+ * GET /admin/orders/:id/assignable-riders — riders who can take this order now:
+ * active, online, checked in on a started shift, not on break, not already on
+ * a live delivery, excluding the rider who currently holds the order.
+ */
+export async function listAssignableRidersForOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const order = await Order.findOne(orderFilter(req.params.id)).select('storeId pickerId').lean();
+    if (!order) throw AppError.notFound('Order');
+    await assertDarkStoreAccess(req, order.storeId);
+    const { listAssignableRiders } = await import('../picker/picker.order.service');
+    const riders = await listAssignableRiders(order.pickerId ? String(order.pickerId) : null);
+    res.status(200).json(ResponseFormatter.success(riders));
+  } catch (err) { next(err); }
+}
+
+/** GET /admin/orders/:id/assignable-pickers — on-shift pickers for the order's store, minus the current owner. */
+export async function listAssignablePickersForOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const order = await Order.findOne(orderFilter(req.params.id)).select('storeId orderNumber').lean();
+    if (!order) throw AppError.notFound('Order');
+    await assertDarkStoreAccess(req, order.storeId);
+    const ticket = await HHDOrder.findOne({ orderId: order.orderNumber }).select('userId hubKey').lean();
+    const hub = ticket?.hubKey || (order.storeId ? await resolveHubKey(String(order.storeId)) : null);
+    const { listAssignablePickers } = await import('../hhd/hhd.shift-assign');
+    const pickers = await listAssignablePickers(hub, ticket?.userId ? String(ticket.userId) : null);
+    res.status(200).json(ResponseFormatter.success(pickers));
   } catch (err) { next(err); }
 }
 

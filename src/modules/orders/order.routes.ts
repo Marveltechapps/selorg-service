@@ -58,6 +58,7 @@ adminOrderRouter.get('/', authenticateAdmin, orderController.adminList);
 adminOrderRouter.get('/:id', authenticateAdmin, orderController.adminGetDetail);
 adminOrderRouter.get('/:id/logs', authenticateAdmin, orderController.adminGetLogs);
 adminOrderRouter.post('/:id/notes', authenticateAdmin, orderController.adminAddNote);
+adminOrderRouter.post('/:id/contact', authenticateAdmin, orderController.adminContactCustomer);
 adminOrderRouter.put('/:id/update-status', authenticateAdmin, validate(updateOrderStatusSchema), orderController.updateStatus);
 
 export default router;

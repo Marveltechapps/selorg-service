@@ -31,13 +31,19 @@ function actor(req: Request) {
 
 /** Active dashboard users who can work the Exception Centre (`exceptions.edit`). */
 export async function exceptionOwners(): Promise<Array<{ id: string; name: string; email: string }>> {
-  const users = (await DashboardLoginUser.find().select('name email role').lean()) as Array<{ _id: unknown; name?: string; email?: string; role?: string }>;
+  const users = (await DashboardLoginUser.find().select('name email role customRoleId').lean()) as Array<{
+    _id: unknown;
+    name?: string;
+    email?: string;
+    role?: string;
+    customRoleId?: unknown;
+  }>;
   const inactive = new Set(
     (await AdminDirectoryUser.find({ status: { $ne: 'active' } }).select('email').lean()).map((u) => String(u.email).toLowerCase()),
   );
   return users
     .filter((u) => !inactive.has(String(u.email).toLowerCase()))
-    .filter((u) => hasGrant(resolvePermissionsForRole(String(u.role ?? ''), []), 'exceptions', 'edit'))
+    .filter((u) => hasGrant(resolvePermissionsForRole(String(u.role ?? ''), [], u.customRoleId ? String(u.customRoleId) : null), 'exceptions', 'edit'))
     .map((u) => ({ id: String(u._id), name: String(u.name || u.email), email: String(u.email ?? '') }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }

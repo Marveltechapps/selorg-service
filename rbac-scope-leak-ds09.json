@@ -1,0 +1,358 @@
+[
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/categories",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/customers",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/financial-summary",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/growth",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/live-exceptions",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/operational",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/payment-methods",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/peak-hours",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 24
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/pickers",
+    "status": 403,
+    "code": "SCOPE_VIOLATION",
+    "verdict": "blocked",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/products",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/realtime",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/regional",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/revenue",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/rider-performance",
+    "status": 403,
+    "code": "SCOPE_VIOLATION",
+    "verdict": "blocked",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/scanner-live",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/analytics/timeseries",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/cities",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/config/shift-templates",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 4
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/darkstore-users",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/darkstores",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/notifications/automation",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/notifications/channels",
+    "status": 200,
+    "verdict": "same-as-global",
+    "hits": [],
+    "records": 5
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/notifications/templates",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/orders",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/picker/pickers",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/picker/roster/available-pickers",
+    "status": 400,
+    "code": "BAD_REQUEST",
+    "verdict": "error",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/products",
+    "status": 200,
+    "verdict": "same-as-global",
+    "hits": [],
+    "records": 50
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/products/barcodes",
+    "status": 200,
+    "verdict": "same-as-global",
+    "hits": [],
+    "records": 1734
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/riders",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/store-warehouse/inventories",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/store-warehouse/warehouse-inventory",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 3
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/vehicle-types",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/warehouses",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 1
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/admin/zones",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/darkstore/inbound/putaway",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/darkstore/inventory/stock-levels",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/darkstore/transfer-requests",
+    "status": 200,
+    "verdict": "clean",
+    "hits": [],
+    "records": 3
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/darkstore/utilities/audit-logs",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/rider/compliance",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/rider/dispatch/live-orders",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/rider/dispatch/map/riders",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/rider/dispatch/unassigned",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/rider/live-positions",
+    "status": 200,
+    "verdict": "empty",
+    "hits": [],
+    "records": 0
+  },
+  {
+    "role": "dark_store_manager",
+    "path": "/api/v1/warehouse/darkstore-requests",
+    "status": 403,
+    "code": "SCOPE_WRONG_TYPE",
+    "verdict": "blocked",
+    "hits": [],
+    "records": 0
+  }
+]

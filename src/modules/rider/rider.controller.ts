@@ -7,6 +7,22 @@ import * as shiftService from './shift.service';
 import { Compliance, Contract, Training, Vehicle, MaintenanceTask, RiderDashboardNotification, RiderHR } from './rider.models';
 import { PickerUser } from '../picker/picker.models';
 import { listActiveRiderPositions } from '../../services/realtime.service';
+import { scopeKeys } from '../../middleware/scope.middleware';
+import { applyStoreScope } from '../admin/admin-orders.controller';
+import { darkStoreIdentity } from '../admin/staff-scope';
+
+/**
+ * Location scope for dispatch views. Store-scoped callers (dark store managers, and rider
+ * managers / operations admins with assigned stores) see only their stores' orders and the
+ * riders working from those hubs. `null` = network-wide caller.
+ */
+async function dispatchScope(req: Request): Promise<dispatchService.DispatchScope | null> {
+  if (scopeKeys(req, 'darkstore') === null) return null;
+  const orders: Record<string, unknown> = {};
+  await applyStoreScope(req, orders);
+  const hubs = (await darkStoreIdentity(req)) ?? new Set<string>();
+  return { orders, hubs };
+}
 
 const CACHE_TTL = 30; // seconds
 
@@ -95,7 +111,7 @@ export async function getRiderDistribution(req: Request, res: Response, next: Ne
 export async function listLiveOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { tab, search, page, limit } = req.query as Record<string, string>;
-    const result = await dispatchService.listLiveOrders({ tab, search, page: parseInt(page) || 1, limit: parseInt(limit) || 100 });
+    const result = await dispatchService.listLiveOrders({ tab, search, page: parseInt(page) || 1, limit: parseInt(limit) || 100 }, await dispatchScope(req));
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -103,14 +119,14 @@ export async function listLiveOrders(req: Request, res: Response, next: NextFunc
 export async function listUnassignedOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { priority, zone, search, sortBy, sortOrder, page, limit } = req.query as Record<string, string>;
-    const result = await dispatchService.listUnassignedOrders({ priority, zone, search, sortBy, sortOrder, page: parseInt(page) || 1, limit: parseInt(limit) || 50 });
+    const result = await dispatchService.listUnassignedOrders({ priority, zone, search, sortBy, sortOrder, page: parseInt(page) || 1, limit: parseInt(limit) || 50 }, await dispatchScope(req));
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
 
 export async function getUnassignedOrdersCount(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await dispatchService.getUnassignedOrdersCount(req.query.priority as string);
+    const result = await dispatchService.getUnassignedOrdersCount(req.query.priority as string, await dispatchScope(req));
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -125,14 +141,14 @@ export async function getMapData(req: Request, res: Response, next: NextFunction
 
 export async function getMapRiders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await dispatchService.getMapRiders({ status: req.query.status as string, zone: req.query.zone as string });
+    const result = await dispatchService.getMapRiders({ status: req.query.status as string, zone: req.query.zone as string }, await dispatchScope(req));
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
 
 export async function getMapOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await dispatchService.getMapOrders({ status: req.query.status as string, zone: req.query.zone as string });
+    const result = await dispatchService.getMapOrders({ status: req.query.status as string, zone: req.query.zone as string }, await dispatchScope(req));
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -163,7 +179,7 @@ export async function assignOrder(req: Request, res: Response, next: NextFunctio
   try {
     const { orderId, riderId, overrideSla } = req.body;
     if (!orderId || !riderId) { res.status(400).json(ResponseFormatter.error('orderId and riderId are required', 400)); return; }
-    const result = await dispatchService.assignOrder(orderId, riderId, overrideSla || false);
+    const result = await dispatchService.assignOrder(orderId, riderId, overrideSla || false, await dispatchScope(req));
     await cacheService.delPattern('riders:*');
     await cacheService.del(`rider:${riderId}`);
     await cacheService.del('distribution');
@@ -198,9 +214,17 @@ export async function batchAssignByStore(req: Request, res: Response, next: Next
   } catch (err) { next(err); }
 }
 
-export async function getLiveRiderPositions(_req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function getLiveRiderPositions(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const positions = await listActiveRiderPositions();
+    let positions = await listActiveRiderPositions();
+    const scope = await dispatchScope(req);
+    if (scope) {
+      // Only riders working from the caller's hubs.
+      const ids = positions.map((p) => p.riderId).filter((id) => /^[a-f0-9]{24}$/i.test(id));
+      const own = await PickerUser.find({ _id: { $in: ids }, currentLocationId: { $in: [...scope.hubs] } }).select('_id').lean();
+      const allowed = new Set(own.map((u) => String(u._id)));
+      positions = positions.filter((p) => allowed.has(p.riderId));
+    }
     res.json(ResponseFormatter.success({ riders: positions, count: positions.length }));
   } catch (err) { next(err); }
 }
@@ -471,6 +495,13 @@ export async function listCompliance(req: Request, res: Response, next: NextFunc
   try {
     const { isCompliant, suspended, page, limit } = req.query as Record<string, string>;
     const query: Record<string, unknown> = {};
+    const scope = await dispatchScope(req);
+    if (scope) {
+      // Compliance rows are keyed by legacy rider id; keep riders whose hub is in scope.
+      const { Rider } = await import('./rider.models');
+      const riders = (await Rider.find({}).select('id zone').lean()) as Array<{ id: string; zone?: string }>;
+      query.riderId = { $in: riders.filter((r) => scope.hubs.has(String(r.zone ?? '').trim().toLowerCase())).map((r) => r.id) };
+    }
     if (isCompliant !== undefined) query.isCompliant = isCompliant === 'true';
     if (suspended === 'true') query['suspension.isSuspended'] = true;
     const skip = ((parseInt(page) || 1) - 1) * (parseInt(limit) || 50);
@@ -1006,7 +1037,7 @@ export async function listRiderOrders(req: Request, res: Response, next: NextFun
 
 export async function assignRiderOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await dispatchService.assignOrder(req.params.orderId, req.body.riderId, false);
+    const result = await dispatchService.assignOrder(req.params.orderId, req.body.riderId, false, await dispatchScope(req));
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }

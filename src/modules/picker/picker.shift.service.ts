@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { PickerUser, PickerShift, PickerShiftAssignment, PickerWorkLocation, PickerActionLog } from './picker.models';
+import { PickerUser, PickerShift, PickerShiftAssignment, PickerWorkLocation, PickerActionLog, PickerNotification } from './picker.models';
 import { PickerOnboardingApplication } from './picker.rider.models';
 import { Order } from '../orders/order.model';
 import { PickerBulkBatch } from './picker.rider.models';
@@ -293,6 +293,84 @@ async function notifyBookedPickers(shifts: any[]): Promise<void> {
  * reported as `inProgress`. Already-cancelled slots in the filter only have
  * their leftover bookings released.
  */
+// ─── Shift change notifications ─────────────────────────────────────────────
+// Every admin create / edit / cancel reaches the picker as an in-app
+// notification (type 'shift', which the app watches to refresh shift views at
+// once) plus the realtime SHIFT_STATUS_EVENT.
+
+export type ShiftChangeKind = 'created' | 'updated' | 'cancelled';
+
+type ShiftLike = {
+  _id: unknown;
+  name?: string;
+  date?: Date | string | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  warehouseKey?: string | null;
+  workforceRole?: string | null;
+};
+
+function describeShift(shift: ShiftLike): string {
+  const when = shift.date ? dateDisplay(new Date(shift.date)) : 'Recurring';
+  return `${shift.name || 'Shift'} · ${when}, ${timeRangeDisplay(shift.startTime, shift.endTime, '')}`.replace(/, $/, '');
+}
+
+const SHIFT_COPY: Record<ShiftChangeKind, (desc: string, extra?: string) => { title: string; body: string }> = {
+  created: (d) => ({ title: 'New shift available', body: `${d} is open for booking.` }),
+  updated: (d, extra) => ({ title: 'Your shift was changed', body: `${d}${extra ? ` — ${extra}` : ''}. Check the new details.` }),
+  cancelled: (d) => ({ title: 'Your shift was cancelled', body: `${d} has been cancelled by your manager. Book another slot if you need one.` }),
+};
+
+export async function notifyPickersOfShiftChange(
+  userIds: Array<string | mongoose.Types.ObjectId>,
+  shift: ShiftLike,
+  kind: ShiftChangeKind,
+  extra?: string,
+): Promise<void> {
+  const unique = [...new Set(userIds.map(String))].filter((id) => mongoose.isValidObjectId(id));
+  if (!unique.length) return;
+  const { title, body } = SHIFT_COPY[kind](describeShift(shift), extra);
+  const shiftId = String(shift._id);
+  try {
+    await PickerNotification.insertMany(
+      unique.map((id) => ({
+        userId: new mongoose.Types.ObjectId(id),
+        type: 'shift',
+        title,
+        body,
+        data: { shiftId, change: kind },
+        read: false,
+      })),
+    );
+  } catch (err) {
+    logger.warn('[shift] change notification failed', { shiftId, kind, error: (err as Error).message });
+  }
+  for (const id of unique) {
+    emitToPicker(id, SHIFT_STATUS_EVENT, { shiftId, change: kind, ...(kind === 'cancelled' ? { shiftStatus: null, slotStatus: 'CANCELLED' } : {}) });
+  }
+}
+
+/** Pickers holding a booking (booked or working) on these shifts. */
+export async function shiftHolderIds(shiftIds: Array<string | mongoose.Types.ObjectId>): Promise<string[]> {
+  if (!shiftIds.length) return [];
+  const rows = (await PickerShiftAssignment.find({ shiftId: { $in: shiftIds }, status: { $in: ['ASSIGNED', 'STARTED'] } })
+    .select('userId')
+    .lean()) as Array<{ userId: mongoose.Types.ObjectId }>;
+  return rows.map((r) => String(r.userId));
+}
+
+/** A newly created slot is relevant to active workers of the same role at the same hub. */
+export async function announceNewShift(shift: ShiftLike): Promise<void> {
+  const role = shift.workforceRole === 'rider' ? 'rider' : 'picker';
+  const filter: Record<string, unknown> = {
+    status: { $in: ['ACTIVE', 'active'] },
+    ...(role === 'rider' ? { workforceRole: 'rider' } : { workforceRole: { $ne: 'rider' } }),
+  };
+  if (shift.warehouseKey) filter.currentLocationId = shift.warehouseKey;
+  const users = (await PickerUser.find(filter).select('_id').limit(1000).lean()) as Array<{ _id: mongoose.Types.ObjectId }>;
+  await notifyPickersOfShiftChange(users.map((u) => u._id), shift, 'created');
+}
+
 export async function withdrawShiftSlots(
   filter: Record<string, unknown>,
 ): Promise<{ withdrawn: string[]; inProgress: string[] }> {
@@ -310,6 +388,10 @@ export async function withdrawShiftSlots(
     const holders = (await PickerShiftAssignment.find({ shiftId: { $in: free }, status: 'ASSIGNED' })
       .select('userId shiftId')
       .lean()) as Array<{ userId: mongoose.Types.ObjectId; shiftId: mongoose.Types.ObjectId }>;
+    const freeShifts = (await PickerShift.find({ _id: { $in: free } })
+      .select('name date startTime endTime warehouseKey workforceRole')
+      .lean()) as ShiftLike[];
+    const shiftById = new Map(freeShifts.map((s) => [String(s._id), s]));
     await PickerShift.updateMany(
       { _id: { $in: free }, status: { $in: ['SCHEDULED', 'ACTIVE'] } },
       { $set: { status: 'CANCELLED' } },
@@ -320,7 +402,9 @@ export async function withdrawShiftSlots(
         { $set: { status: 'CANCELLED', cancelledAt: new Date() } },
       );
       for (const h of holders) {
-        emitToPicker(String(h.userId), SHIFT_STATUS_EVENT, { shiftId: String(h.shiftId), shiftStatus: null, slotStatus: 'CANCELLED' });
+        const shift = shiftById.get(String(h.shiftId));
+        if (shift) await notifyPickersOfShiftChange([h.userId], shift, 'cancelled');
+        else emitToPicker(String(h.userId), SHIFT_STATUS_EVENT, { shiftId: String(h.shiftId), shiftStatus: null, slotStatus: 'CANCELLED' });
       }
     }
   }

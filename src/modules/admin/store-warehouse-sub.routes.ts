@@ -2,7 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { ResponseFormatter } from '../../utils/response';
 import { AppError } from '../../utils/AppError';
 import { validate } from '../../middleware/validate.middleware';
-import { assertDarkStoreAccess, darkStoreCandidates } from './staff-scope';
+import { assertDarkStoreAccess, assertWarehouseAccess, darkStoreCandidates, warehouseCandidates } from './staff-scope';
 import {
   addStoreInventorySchema,
   inventoryIdParamsSchema,
@@ -28,9 +28,17 @@ router.get('/warehouse-inventory', async (req: Request, res: Response, next: Nex
     const limit = Math.min(200, parseInt(req.query.limit as string, 10) || 50);
     const { warehouseId } = req.query as Record<string, string>;
     const query: Record<string, unknown> = {};
+    // Location scope: a scoped caller only ever reads its own (or supplying) warehouses.
+    const allowed = await warehouseCandidates(req);
+    const allowedIds = allowed === null ? null : allowed.filter(isObjectId);
     if (warehouseId) {
       if (!isObjectId(warehouseId)) throw AppError.badRequest('Invalid warehouseId');
+      if (allowedIds !== null && !allowedIds.includes(warehouseId)) {
+        throw AppError.forbidden('You do not have access to this warehouse.', 'SCOPE_VIOLATION');
+      }
       query.warehouseId = warehouseId;
+    } else if (allowedIds !== null) {
+      query.warehouseId = { $in: allowedIds };
     }
     const [items, total] = await Promise.all([
       WarehouseInventory.find(query).sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
@@ -77,6 +85,7 @@ router.post('/warehouse-inventory', validate(addWarehouseInventorySchema), async
     const { Product } = await import('../products/products.model');
     const { WarehouseLocation } = await import('../warehouse/warehouse.models');
     const input = req.body as AddWarehouseInventoryInput;
+    await assertWarehouseAccess(req, 'write', String(input.warehouseId));
     const [warehouse, product] = await Promise.all([
       WarehouseLocation.findById(input.warehouseId).select('code type').lean(),
       Product.findById(input.productId).select('sku name').lean<{ sku?: string; name?: string }>(),
@@ -107,6 +116,7 @@ router.put(
       const input = req.body as UpdateWarehouseInventoryInput;
       const existing = await WarehouseInventory.findById(req.params.id).lean();
       if (!existing) throw AppError.notFound('Warehouse inventory record');
+      await assertWarehouseAccess(req, 'write', String(existing.warehouseId));
       const filter: Record<string, unknown> = { _id: existing._id };
       if (input.quantity !== undefined) filter.reservedQty = { $lte: input.quantity };
       const item = await WarehouseInventory.findOneAndUpdate(filter, { $set: input }, { new: true, runValidators: true }).lean();
@@ -130,6 +140,7 @@ router.delete('/warehouse-inventory/:id', validate(inventoryIdParamsSchema, 'par
     const { WDTransferRequest } = await import('../warehouse/warehouse.models');
     const existing = await WarehouseInventory.findById(req.params.id).lean();
     if (!existing) throw AppError.notFound('Warehouse inventory record');
+    await assertWarehouseAccess(req, 'write', String(existing.warehouseId));
     const openRequests = await WDTransferRequest.countDocuments({
       warehouse_id: existing.warehouseId,
       status: { $in: OPEN_WD_STATUSES },

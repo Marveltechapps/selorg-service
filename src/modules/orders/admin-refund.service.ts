@@ -32,7 +32,8 @@ export async function createAdminOrderRefund(orderIdOrNumber: string, input: Adm
   if (!Number.isFinite(amount) || amount <= 0) throw AppError.badRequest('Enter a refund amount greater than 0');
 
   const isCash = order.paymentMethod?.methodType === 'cash';
-  if (order.paymentStatus !== 'paid') {
+  const codCollectedByRider = isCash && order.paymentStatus === 'cod_pending' && order.status === 'delivered';
+  if (order.paymentStatus !== 'paid' && !codCollectedByRider) {
     throw AppError.conflict(
       isCash ? 'Cash has not been collected for this COD order, so there is nothing to refund' : 'This order has not been paid, so there is nothing to refund',
     );

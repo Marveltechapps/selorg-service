@@ -1094,7 +1094,7 @@ export async function uploadOrderProofPhoto(req: Request, res: Response, next: N
 
 export async function reportIssue(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await appService.reportIssue(requirePickerId(req), req.body || {});
+    const result = await appService.reportIssue(requirePickerId(req), req.body || {}, clientAppRole(req));
     res.status(201).json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -1138,9 +1138,15 @@ export async function listSupportTickets(req: Request, res: Response, next: Next
   } catch (err) { next(err); }
 }
 
+/** Which worker app sent the request (`X-Selorg-Client`), used to route support to the right queue. */
+function clientAppRole(req: Request): 'picker' | 'rider' | undefined {
+  const raw = String(req.headers['x-selorg-client'] || '').trim().toLowerCase();
+  return raw === 'picker' || raw === 'rider' ? raw : undefined;
+}
+
 export async function createSupportTicket(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await appService.createPickerTicket(requirePickerId(req), req.body || {});
+    const result = await appService.createPickerTicket(requirePickerId(req), req.body || {}, clientAppRole(req));
     res.status(201).json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -1167,13 +1173,13 @@ export async function getChatMessages(req: Request, res: Response, next: NextFun
     res.json(ResponseFormatter.success(await supportService.getChatMessages(requirePickerId(req), {
       since: q.since ? new Date(q.since) : undefined,
       limit: Number(q.limit) || 50,
-    })));
+    }, clientAppRole(req))));
   } catch (err) { next(err); }
 }
 
 export async function sendChatMessage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await supportService.sendChatMessage(requirePickerId(req), req.body);
+    const result = await supportService.sendChatMessage(requirePickerId(req), req.body, clientAppRole(req));
     res.status(201).json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -1710,6 +1716,8 @@ export async function adminCreatePickerShift(req: Request, res: Response, next: 
       status: 'SCHEDULED',
       breakDuration: 0,
     });
+    // Tell the hub's pickers a new slot is open (in-app notification + live event).
+    await shiftService.announceNewShift(shift.toObject()).catch(() => undefined);
     res.status(201).json(ResponseFormatter.success({
       id: String(shift._id),
       name: shift.name,
@@ -1744,9 +1752,27 @@ export async function adminUpdatePickerShift(req: Request, res: Response, next: 
       update.startAt = null;
       update.endAt = null;
     }
+    const before = await PickerShift.findById(req.params.shiftId).select('name date startTime endTime warehouseKey status').lean() as any;
     const shift = await PickerShift.findByIdAndUpdate(req.params.shiftId, { $set: update }, { new: true });
     if (!shift) { res.status(404).json(ResponseFormatter.error('Shift not found', 404)); return; }
     await shiftService.reconcileShiftLifecycle([shift.toObject()]);
+    if (update.status === 'CANCELLED' && before?.status !== 'CANCELLED') {
+      // Cancelling through edit releases bookings and notifies holders, same as delete.
+      await shiftService.withdrawShiftSlots({ _id: shift._id });
+    } else if (before) {
+      // Booked / working pickers hear about every change that affects them.
+      const changes: string[] = [];
+      if (before.startTime !== shift.startTime || before.endTime !== shift.endTime) {
+        changes.push(`now ${shift.startTime}–${shift.endTime} (was ${before.startTime}–${before.endTime})`);
+      }
+      if (String(before.date ?? '') !== String(shift.date ?? '')) changes.push('date changed');
+      if ((before.warehouseKey ?? '') !== (shift.warehouseKey ?? '')) changes.push('location changed');
+      if (before.name !== shift.name) changes.push(`renamed from "${before.name}"`);
+      if (changes.length) {
+        const holders = await shiftService.shiftHolderIds([shift._id]);
+        await shiftService.notifyPickersOfShiftChange(holders, shift.toObject(), 'updated', changes.join(', '));
+      }
+    }
     const fresh = await PickerShift.findById(shift._id).select('status capacity').lean() as any;
     res.json(ResponseFormatter.success({ id: String(shift._id), status: fresh?.status ?? shift.status, capacity: shift.capacity }));
   } catch (err) { next(err); }

@@ -7,6 +7,49 @@ export const adminLoginSchema = z.object({
 });
 export type AdminLoginInput = z.infer<typeof adminLoginSchema>;
 
+export const updateProfileSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(2, 'Name must be at least 2 characters')
+      .max(80, 'Name must be at most 80 characters')
+      .regex(/^[A-Za-z][A-Za-z .'-]*$/, 'Name can contain letters, spaces, dots, apostrophes and hyphens only'),
+    phone: z
+      .string()
+      .trim()
+      .regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit Indian mobile number')
+      .or(z.literal(''))
+      .optional(),
+  })
+  .strict();
+export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, 'Current password is required').max(128),
+    newPassword: z
+      .string()
+      .min(8, 'New password must be at least 8 characters')
+      .max(72, 'New password must be at most 72 characters')
+      .regex(/[A-Za-z]/, 'New password must contain a letter')
+      .regex(/\d/, 'New password must contain a number'),
+  })
+  .strict()
+  .refine((v) => v.newPassword !== v.currentPassword, {
+    message: 'New password must be different from the current password',
+    path: ['newPassword'],
+  });
+export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
+
+export const searchQuerySchema = z
+  .object({
+    q: z.string().trim().min(2, 'Type at least 2 characters').max(60, 'Search is limited to 60 characters'),
+    limit: z.coerce.number().int().min(1).max(10).default(5),
+  })
+  .strict();
+export type SearchQuery = z.infer<typeof searchQuerySchema>;
+
 /** 14 modules × 8 actions, matching the dashboard Roles & Permissions grid. */
 const accessMatrixSchema = z.array(z.string().regex(/^[01]{8}$/)).length(14);
 
@@ -98,6 +141,8 @@ export const createUserSchema = z.object({
   primaryStoreId: z.string().optional(),
   stallId: z.string().trim().optional(),
   emailVerifiedToken: z.string().optional(),
+  /** Operations Admin / Rider Manager: confine to the assigned locations. */
+  restrictToAssignment: z.boolean().optional(),
 });
 export type CreateUserInput = z.infer<typeof createUserSchema>;
 
@@ -111,6 +156,7 @@ export const updateUserSchema = z.object({
   notes: z.string().optional(),
   assignedStores: z.array(z.string()).optional(),
   primaryStoreId: z.string().optional(),
+  restrictToAssignment: z.boolean().optional(),
 });
 export type UpdateUserInput = z.infer<typeof updateUserSchema>;
 

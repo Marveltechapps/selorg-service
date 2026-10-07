@@ -118,8 +118,15 @@ export async function authenticateAdmin(req: Request, res: Response, next: NextF
       sendAuthError(res, req, 401, 'AUTH_ACCOUNT_INACTIVE', 'This account is inactive. Please contact an administrator.');
       return;
     }
-    if (account && !sameRole(account.role, decoded.role)) {
+    const tokenCustomRoleId = decoded.customRoleId ? String(decoded.customRoleId) : '';
+    if (account && (!sameRole(account.role, decoded.role) || (account.customRoleId ?? '') !== tokenCustomRoleId)) {
       sendAuthError(res, req, 401, 'AUTH_ROLE_CHANGED', 'Your role was changed. Please sign in again.');
+      return;
+    }
+    // The scope in the token must still match the stored assignment. Tokens from before the
+    // fingerprint existed carry none and run until they expire.
+    if (account?.scopeFp && typeof decoded.scopeFp === 'string' && decoded.scopeFp !== account.scopeFp) {
+      sendAuthError(res, req, 401, 'AUTH_SCOPE_CHANGED', 'Your location assignment was changed. Please sign in again.');
       return;
     }
 
@@ -151,13 +158,14 @@ export async function authenticateAdmin(req: Request, res: Response, next: NextF
     if (tokenPermissions.length === 0) {
       tokenPermissions = getDefaultPermissionsForRole(decoded.role || decoded.roleId);
     }
-    const permissions = resolvePermissionsForRole(decoded.role, tokenPermissions);
+    const permissions = resolvePermissionsForRole(decoded.role, tokenPermissions, tokenCustomRoleId || null);
 
     const user: AdminAuthUser = {
       userId: decoded.userId || decoded.id || '',
       email: decoded.email,
       roleId: decoded.roleId || decoded.role,
       role: decoded.role,
+      ...(tokenCustomRoleId ? { customRoleId: tokenCustomRoleId } : {}),
       name: decoded.name || '',
       permissions,
       assignedStores,

@@ -28,6 +28,8 @@ export interface IAdminDirectoryUser extends Document {
   notes?: string;
   assignedStores: string[];
   primaryStoreId?: string;
+  /** See DashboardLoginUser.restrictToAssignment. */
+  restrictToAssignment?: boolean;
   metadata?: Record<string, unknown>;
   createdAt: Date;
   updatedAt: Date;
@@ -53,6 +55,7 @@ const AdminDirectoryUserSchema = new Schema<IAdminDirectoryUser>(
     notes: { type: String },
     assignedStores: [{ type: String }],
     primaryStoreId: { type: String },
+    restrictToAssignment: { type: Boolean, default: false },
     metadata: Schema.Types.Mixed,
   },
   { timestamps: true },

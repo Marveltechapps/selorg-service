@@ -151,6 +151,8 @@ export interface IPickerUser extends Document {
   upiPayoutReviewedAt?: Date;
   upiPayoutReviewedBy?: mongoose.Types.ObjectId;
   hhdUserId?: mongoose.Types.ObjectId;
+  /** Dashboard user responsible for reviewing this worker's documents. */
+  assignedReviewer?: { id: string; name: string; email: string; assignedAt: Date; assignedBy: string | null; assignedByName: string | null } | null;
   agencyId?: mongoose.Types.ObjectId;
   storeId?: mongoose.Types.ObjectId;
   contractInfo?: { legalName?: string; contractStartDate?: Date; documentId?: string };
@@ -169,6 +171,10 @@ export interface IPickerUser extends Document {
   locationOtpAttempts?: number;
   deletionRequestedAt?: Date;
   deletionReason: string;
+  /** Bulk vehicle operators only. */
+  drivingLicence?: { number?: string; validTill?: Date };
+  /** Bulk vehicle operators only; HH:mm in IST. */
+  shiftWindow?: { start?: string; end?: string };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -254,6 +260,7 @@ const PickerUserSchema = new Schema<IPickerUser>(
     upiPayoutReviewedAt: { type: Date, default: null },
     upiPayoutReviewedBy: { type: Schema.Types.ObjectId, default: null },
     hhdUserId: { type: Schema.Types.ObjectId, default: null },
+    assignedReviewer: { type: Schema.Types.Mixed, default: null },
     agencyId: { type: Schema.Types.ObjectId, default: null, index: true },
     storeId: { type: Schema.Types.ObjectId, default: null, index: true },
     contractInfo: { legalName: String, contractStartDate: Date, documentId: String },
@@ -272,6 +279,11 @@ const PickerUserSchema = new Schema<IPickerUser>(
     locationOtpAttempts: { type: Number, default: 0 },
     deletionRequestedAt: { type: Date, default: null },
     deletionReason: { type: String, default: '' },
+    drivingLicence: {
+      number: { type: String, uppercase: true, trim: true },
+      validTill: { type: Date },
+    },
+    shiftWindow: { start: { type: String }, end: { type: String } },
   },
   { timestamps: true, collection: 'picker_users' },
 );

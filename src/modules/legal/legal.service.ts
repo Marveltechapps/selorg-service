@@ -1,7 +1,9 @@
 import { AppError } from '../../utils/AppError';
 import { CustomerUser } from '../auth/auth.model';
+import { Page } from '../pages/pages.model';
 import * as legalRepo from './legal.repository';
 import { ILegalDocument, LegalDocType, LegalDocument } from './legal.model';
+import { POLICY_DEFAULTS } from './policy-defaults';
 import type { CreateLegalDocInput, UpdateLegalDocInput, UpdateLegalConfigInput } from './legal.validation';
 
 function toLoginLegalDto(doc: Awaited<ReturnType<typeof legalRepo.getLoginLegalConfig>>) {
@@ -65,6 +67,52 @@ export function getPrivacy(version?: string) {
 
 export function getLicense(version?: string) {
   return getDocOrThrow('license', version, 'License');
+}
+
+const POLICY_PAGE_IDS = ['refund', 'cancellation', 'delivery', 'payments', 'wallet', 'quality', 'account', 'grievance'] as const;
+
+/** Published legal docs, plus CMS page bodies (`policy-{id}`) or the built-in policy text. */
+export async function getPolicySections() {
+  const sections: Array<{
+    id: string;
+    title: string;
+    updated: string;
+    content: string;
+    version?: string;
+    source: 'legal' | 'cms' | 'default';
+  }> = [];
+
+  for (const type of ['terms', 'privacy', 'license'] as const) {
+    try {
+      const doc = await getDocOrThrow(type, undefined, type);
+      if (!doc?.content) continue;
+      sections.push({
+        id: type,
+        title: doc.title || type,
+        updated: doc.lastUpdated ? String(doc.lastUpdated) : 'Published legal document',
+        content: doc.content,
+        version: doc.version,
+        source: 'legal',
+      });
+    } catch {
+      /* unpublished */
+    }
+  }
+
+  for (const id of POLICY_PAGE_IDS) {
+    const fallback = POLICY_DEFAULTS[id];
+    const page = await Page.findOne({ slug: `policy-${id}`, status: 'published' }).select('title body').lean();
+    const body = String(page?.body || '').trim();
+    sections.push({
+      id,
+      title: body && page?.title ? String(page.title) : fallback?.title || id,
+      updated: body ? 'Published page' : fallback?.updated || '',
+      content: body || fallback?.body || '',
+      source: body ? 'cms' : 'default',
+    });
+  }
+
+  return { sections };
 }
 
 export async function acceptLegal(customerId: string, input: { termsVersion?: string; privacyVersion?: string }) {

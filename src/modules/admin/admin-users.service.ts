@@ -16,16 +16,43 @@ import {
   sendAdminPasswordResetEmail,
 } from './admin-user-emails';
 import { getDefaultPermissionsForRole } from '../../config/permissions';
-import { canonicalRoleKey, roleDefinitionFor } from '../../config/rbac';
+import { canonicalRoleKey, roleDefinition, roleDefinitionFor } from '../../config/rbac';
 import { DashboardLoginUser } from './admin-login.model';
-import { invalidateLiveAccounts } from './rbac.service';
-import { sameLocationKey } from './admin-scope.service';
+import { CUSTOM_ROLE_BASES, invalidateLiveAccounts } from './rbac.service';
+import { isOptionallyScopedRole, sameLocationKey } from './admin-scope.service';
+
+/** A restriction with nothing to restrict to would lock the user out at sign-in. */
+function assertRestrictionHasLocation(role: string | null | undefined, restrict: boolean | undefined, refs: Array<string | undefined>): void {
+  if (!restrict || !isOptionallyScopedRole(role)) return;
+  if (refs.some((r) => String(r ?? '').trim())) return;
+  throw AppError.badRequest('Choose at least one store or warehouse to restrict this user to, or turn off "Restrict to assigned locations".');
+}
 import type { AdminScope } from '../../types/express';
 
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
 
 const DASHBOARD_ROLES = ['darkstore', 'production', 'merch', 'rider', 'finance', 'warehouse', 'admin', 'vendor', 'stall_manager'];
+
+type RoleLike = { _id?: unknown; name?: string; roleType?: string; metadata?: Record<string, unknown> | null } | null | undefined;
+
+/** Base system role of a custom role created on the Roles & Permissions page. */
+function customBaseOf(role: RoleLike) {
+  if (role?.roleType !== 'custom') return null;
+  const base = canonicalRoleKey(typeof role.metadata?.baseRole === 'string' ? role.metadata.baseRole : null);
+  return base && (CUSTOM_ROLE_BASES as readonly string[]).includes(base) ? base : null;
+}
+
+/** Login role for a Role document: custom roles sign in as their base role (scope, home page). */
+function loginRoleFor(role: RoleLike, roleName?: string | null): string | null {
+  const base = customBaseOf(role);
+  if (base) return roleDefinition(base).loginRole;
+  return getDashboardRole(roleName ?? role?.name);
+}
+
+function customRoleIdOf(role: RoleLike): mongoose.Types.ObjectId | null {
+  return customBaseOf(role) && role?._id ? new mongoose.Types.ObjectId(String(role._id)) : null;
+}
 
 function getDashboardRole(roleName?: string | null): string | null {
   if (!roleName) return null;
@@ -117,25 +144,38 @@ function lastSuperAdminError(): AppError {
  * Copies the directory user's role and location onto their dashboard login. A role change must
  * reach the login row — that is what the JWT and every request's permission check read.
  */
-async function syncDashboardLogin(user: { email: string; name?: string; role?: string; assignedStores?: string[]; primaryStoreId?: string }): Promise<void> {
-  const dashboardRole = getDashboardRole(user.role);
+async function syncDashboardLogin(user: {
+  email: string;
+  name?: string;
+  role?: string;
+  roleId?: unknown;
+  assignedStores?: string[];
+  primaryStoreId?: string;
+  restrictToAssignment?: boolean;
+}): Promise<void> {
+  const roleDoc = user.roleId ? await repo.findRoleByIdRaw(String(user.roleId)) : null;
+  const dashboardRole = loginRoleFor(roleDoc, user.role);
   if (!dashboardRole) return;
   await repo.upsertDashboardLogin(
     user.email,
     {
       name: user.name,
       role: dashboardRole,
+      customRoleId: customRoleIdOf(roleDoc),
       assignedStores: user.assignedStores || [],
       primaryStoreId: user.primaryStoreId || '',
       hubKey: user.primaryStoreId || user.assignedStores?.[0] || '',
+      restrictToAssignment: Boolean(user.restrictToAssignment),
     },
     { upsert: false },
   );
+  // Scope lives in the token; the next request of an open session sees the new fingerprint.
+  invalidateLiveAccounts();
 }
 
 /** A user with a dashboard login cannot be moved to a role that has no dashboard access. */
-async function assertRoleKeepsDashboardAccess(email: string, roleName?: string | null): Promise<void> {
-  if (getDashboardRole(roleName)) return;
+async function assertRoleKeepsDashboardAccess(email: string, roleName?: string | null, roleDoc?: RoleLike): Promise<void> {
+  if (loginRoleFor(roleDoc, roleName)) return;
   if (await repo.findDashboardLoginByEmail(email.toLowerCase())) {
     throw AppError.badRequest(`The role "${roleName || 'none'}" has no dashboard access. Choose a dashboard role or delete the user instead.`);
   }
@@ -251,6 +291,7 @@ export interface CreateUserInput {
   primaryStoreId?: string;
   stallId?: string;
   emailVerifiedToken?: string;
+  restrictToAssignment?: boolean;
 }
 
 function isRoleObjectId(id: string): boolean {
@@ -270,7 +311,7 @@ async function resolveAssignedRole(roleId?: string): Promise<{
   if (isRoleObjectId(raw)) {
     const role = await repo.findRoleByIdRaw(raw);
     if (!role) throw AppError.notFound('Role', raw);
-    const dashboardRole = getDashboardRole(role.name);
+    const dashboardRole = loginRoleFor(role, role.name);
     return {
       role,
       roleObjectId: raw,
@@ -315,6 +356,7 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
   assertMayTouchSuperAdmin(actor, assigned.dashboardRole, assigned.role?.name);
   const locationRoles = new Set(['darkstore', 'stall_manager', 'warehouse']);
   const locationKey = (input.primaryStoreId || input.assignedStores?.[0] || '').trim();
+  assertRestrictionHasLocation(assigned.dashboardRole, input.restrictToAssignment, [locationKey]);
   if (assigned.dashboardRole && locationRoles.has(assigned.dashboardRole) && !locationKey) {
     const place = assigned.dashboardRole === 'warehouse' ? 'warehouse' : 'dark store';
     throw AppError.badRequest(`Choose the ${place} this user will manage.`);
@@ -367,13 +409,14 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
     name: input.name,
     department: input.department || '',
     roleId: assigned.roleObjectId ? (assigned.roleObjectId as any) : null,
-    role: dashboardRole || role?.name || undefined,
+    role: (customRoleIdOf(role) ? role?.name : dashboardRole || role?.name) || undefined,
     permissions: role?.permissions?.length ? role.permissions : getDefaultPermissionsForRole(dashboardRole),
     reportingManagerId: input.reportingManagerId ? (input.reportingManagerId as any) : undefined,
     twoFactorEnabled: Boolean(input.twoFactorEnabled),
     startDate: input.startDate ? new Date(input.startDate) : new Date(),
     assignedStores: input.assignedStores || [],
     primaryStoreId: input.primaryStoreId || '',
+    restrictToAssignment: Boolean(input.restrictToAssignment && isOptionallyScopedRole(dashboardRole)),
     location: stallAssignment ? [stallAssignment.areaName] : input.location || [],
     notes: input.notes || (stallAssignment ? `Stall manager for ${stallAssignment.stallCode}` : ''),
     metadata: stallAssignment,
@@ -394,10 +437,12 @@ export async function createUser(input: CreateUserInput, createdByEmail?: string
           password: hashedPassword,
           name: created.name,
           role: dashboardRole,
+          customRoleId: customRoleIdOf(role),
           assignedStores: input.assignedStores || [],
           primaryStoreId: input.primaryStoreId || '',
           // The login row's own copy of the location, used to build the JWT scope at login.
           hubKey: input.primaryStoreId || input.assignedStores?.[0] || '',
+          restrictToAssignment: Boolean(input.restrictToAssignment && isOptionallyScopedRole(dashboardRole)),
           metadata: stallAssignment,
         },
         { upsert: true },
@@ -539,6 +584,7 @@ export interface UpdateUserInput {
   notes?: string;
   assignedStores?: string[];
   primaryStoreId?: string;
+  restrictToAssignment?: boolean;
 }
 
 export async function updateUser(id: string, input: UpdateUserInput, actor?: UserActor) {
@@ -558,7 +604,7 @@ export async function updateUser(id: string, input: UpdateUserInput, actor?: Use
   if (isSuperAdminRole(previousRole) && ((roleChanging && !isSuperAdminRole(role?.name)) || deactivating)) {
     await assertNotLastSuperAdmin(user.email);
   }
-  if (roleChanging) await assertRoleKeepsDashboardAccess(user.email, role?.name);
+  if (roleChanging) await assertRoleKeepsDashboardAccess(user.email, role?.name, role);
 
   const changes: Record<string, { from: unknown; to: unknown }> = {};
   const track = (field: string, from: unknown, to: unknown) => {
@@ -567,6 +613,9 @@ export async function updateUser(id: string, input: UpdateUserInput, actor?: Use
   track('name', user.name, input.name || undefined);
   track('department', user.department, input.department);
   track('status', user.status, input.status);
+  // Location changes alter what the user can see, so they are audited like role changes.
+  if (input.assignedStores !== undefined) track('assignedStores', (user.assignedStores ?? []).join(','), input.assignedStores.join(','));
+  if (input.primaryStoreId !== undefined) track('primaryStoreId', user.primaryStoreId ?? '', input.primaryStoreId);
 
   if (input.name) user.name = input.name;
   if (input.department !== undefined) user.department = input.department;
@@ -581,6 +630,13 @@ export async function updateUser(id: string, input: UpdateUserInput, actor?: Use
   if (input.notes !== undefined) user.notes = input.notes;
   if (input.assignedStores !== undefined) user.assignedStores = input.assignedStores;
   if (input.primaryStoreId !== undefined) user.primaryStoreId = input.primaryStoreId;
+  if (input.restrictToAssignment !== undefined) {
+    track('restrictToAssignment', Boolean(user.restrictToAssignment), input.restrictToAssignment);
+    user.restrictToAssignment = input.restrictToAssignment;
+  }
+  const effectiveRole = loginRoleFor(role ?? (user.roleId ? await repo.findRoleByIdRaw(String(user.roleId)) : null), user.role);
+  if (user.restrictToAssignment && !isOptionallyScopedRole(effectiveRole)) user.restrictToAssignment = false;
+  assertRestrictionHasLocation(effectiveRole, user.restrictToAssignment, [user.primaryStoreId, ...(user.assignedStores ?? [])]);
 
   await user.save();
   await syncDashboardLogin(user);
@@ -642,7 +698,7 @@ export async function assignRole(id: string, roleId: string, actor?: UserActor) 
   const previousRole = user.role;
   assertMayTouchSuperAdmin(actor, previousRole, role.name);
   if (isSuperAdminRole(previousRole) && !isSuperAdminRole(role.name)) await assertNotLastSuperAdmin(user.email);
-  await assertRoleKeepsDashboardAccess(user.email, role.name);
+  await assertRoleKeepsDashboardAccess(user.email, role.name, role);
 
   user.roleId = roleId as any;
   user.role = role.name;
@@ -730,7 +786,7 @@ export async function bulkUserAction(input: BulkUserActionInput, actor?: UserAct
       const demoting = input.action === 'assign_role' && !!role && !isSuperAdminRole(role.name);
       assertMayTouchSuperAdmin(actor, previousRole, role?.name);
       if (isSuperAdminRole(previousRole) && (deactivating || demoting)) await assertNotLastSuperAdmin(user.email);
-      if (input.action === 'assign_role' && role) await assertRoleKeepsDashboardAccess(user.email, role.name);
+      if (input.action === 'assign_role' && role) await assertRoleKeepsDashboardAccess(user.email, role.name, role);
 
       if (input.action === 'activate') {
         user.status = 'active';

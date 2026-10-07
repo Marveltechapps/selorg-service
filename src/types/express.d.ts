@@ -25,6 +25,8 @@ export interface AdminAuthUser {
   email?: string;
   roleId?: string;
   role?: string;
+  /** Custom role the grants come from (`role` is then its base system role). */
+  customRoleId?: string;
   name?: string;
   permissions: string[];
   assignedStores: string[];

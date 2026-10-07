@@ -5,13 +5,18 @@ import { AdminDirectoryUser } from '../admin/admin-directory.model';
 import { DashboardLoginUser } from '../admin/admin-login.model';
 import { ContainerStall, StallCustomerRecord } from './stall.model';
 import { StallEmployee } from '../stall-network/stall-network.models';
+import { setStallStatus, type Actor } from '../stall-network/stall-network.service';
 import { AppError } from '../../utils/AppError';
 import { claimPublicId } from '../../utils/publicUserId';
 import { getDefaultPermissionsForRole } from '../../config/permissions';
 import { recordAuditLog } from '../../services/audit.service';
-import type { CreateManagerInput, CreateStallInput, RecordInput, UpdateManagerInput } from './stall-manager.validation';
+import type { AssignStallsInput, CreateManagerInput, CreateStallInput, RecordInput, UpdateManagerInput } from './stall-manager.validation';
 
 const STALL_ROLE = 'stall_manager';
+const SYSTEM: Actor = { name: 'Admin' };
+
+type StallDoc = InstanceType<typeof ContainerStall>;
+type ManagerStall = { id: string; code: string; name: string; status: string; areaName: string };
 
 interface Assignment {
   stallId: string;
@@ -102,14 +107,22 @@ async function loadAreaContext(email: string) {
   ).sort({ name: 1 });
   const ownStall = meta?.stallId ? stalls.find((stall) => String(stall._id) === meta.stallId) ?? null : null;
   const areaName = stalls[0]?.areaName || (store ? areaNameOf(store) : darkStoreCode);
+  const assigned = stalls.filter((stall) => String(stall.managerUserId ?? '') === String(user._id));
   return {
     user,
     stalls,
+    recordable: assigned.length ? assigned : stalls,
     ownStall,
     darkStoreCode: store?.code || stalls[0]?.darkStoreCode || darkStoreCode,
     darkStoreName: store?.name || stalls[0]?.darkStoreName || meta?.darkStoreName || darkStoreCode,
     areaName,
   };
+}
+
+type AreaContext = Awaited<ReturnType<typeof loadAreaContext>>;
+
+function recordScope(area: AreaContext): Record<string, unknown> {
+  return { stallId: { $in: area.recordable.map((stall) => stall._id) } };
 }
 
 async function countStats(filter: Record<string, unknown>) {
@@ -214,59 +227,45 @@ export async function createStall(input: CreateStallInput) {
   };
 }
 
-export async function updateStallStatus(stallId: string, status: 'active' | 'inactive') {
+/** Legacy toggle: reactivation goes through the stall lifecycle rules; retiring a stall needs the Stall Directory flow. */
+export async function updateStallStatus(stallId: string, status: 'active' | 'inactive', by: Actor = SYSTEM) {
   const stall = await ContainerStall.findById(oid(stallId, 'stall'));
   if (!stall) throw AppError.notFound('Container stall', stallId);
-  stall.status = status;
-  await stall.save();
-  await recordAuditLog({
-    module: 'stalls',
-    action: 'stall_status',
-    entityType: 'ContainerStall',
-    entityId: String(stall._id),
-    details: { status },
-  });
-  return { id: String(stall._id), status: stall.status };
-}
-
-export async function listManagers() {
-  const users = await AdminDirectoryUser.find({ role: STALL_ROLE }).sort({ createdAt: -1 }).lean();
-  return users.map((user) => {
-    const meta = asAssignment(user.metadata);
-    return {
-      id: String(user._id),
-      name: user.name,
-      email: user.email,
-      phone: meta?.phone || '',
-      status: user.status === 'active' ? 'active' : 'inactive',
-      stallId: meta?.stallId || '',
-      stallCode: meta?.stallCode || '',
-      stallName: meta?.stallName || '',
-      darkStoreName: meta?.darkStoreName || '',
-      areaName: meta?.areaName || '',
-    };
-  });
-}
-
-export async function createManager(input: CreateManagerInput) {
-  const email = input.email.toLowerCase().trim();
-  const existingDir = await AdminDirectoryUser.findOne({ email });
-  if (existingDir) throw AppError.conflict('A user with this email already exists', 'USER_EXISTS');
-  const existingLogin = await DashboardLoginUser.findOne({ email });
-  if (existingLogin) throw AppError.conflict('A login with this email already exists', 'USER_EXISTS');
-
-  const stall = await ContainerStall.findById(oid(input.stallId, 'stall'));
-  if (!stall) throw AppError.notFound('Container stall', input.stallId);
-  if (stall.status !== 'active') throw AppError.badRequest('Activate the container stall before assigning a manager');
-
-  if (stall.managerUserId) {
-    const current = await AdminDirectoryUser.findById(stall.managerUserId).select('status name');
-    if (current && current.status === 'active') {
-      throw AppError.conflict(`${current.name} is already the active manager of this stall`, 'STALL_HAS_MANAGER');
-    }
+  if (status === 'inactive') {
+    throw AppError.conflict(
+      `Deactivate ${stall.code} from Container Stalls → Stall Directory so a reason is recorded and its employee is handled`,
+      'USE_STALL_DIRECTORY',
+    );
   }
+  const updated = await setStallStatus(String(stall._id), { status: 'active', reason: 'Activated from Stall Managers' }, by);
+  return { id: String(updated._id), status: updated.status };
+}
 
-  const assignment: Assignment = {
+const codes = (stalls: { code: string }[]) => stalls.map((s) => s.code).join(', ');
+
+/** Stalls a manager may take: all exist, none retired, one dark store, none run by another active manager. */
+async function loadAssignable(ids: string[], managerId?: Types.ObjectId): Promise<StallDoc[]> {
+  const wanted = ids.map((id) => id.toLowerCase());
+  const stalls = await ContainerStall.find({ _id: { $in: wanted.map((id) => oid(id, 'stall')) } });
+  if (stalls.length !== wanted.length) throw AppError.badRequest('One or more stalls no longer exist. Reload and pick again.');
+  const retired = stalls.filter((s) => s.status === 'inactive');
+  if (retired.length) throw AppError.badRequest(`${codes(retired)} ${retired.length > 1 ? 'are' : 'is'} deactivated`);
+  if (new Set(stalls.map((s) => String(s.darkStoreId))).size > 1) {
+    throw AppError.badRequest('Pick stalls from one dark store area — a manager signs in to a single area');
+  }
+  const otherIds = stalls.map((s) => s.managerUserId).filter((m): m is Types.ObjectId => !!m && String(m) !== String(managerId ?? ''));
+  if (otherIds.length) {
+    const active = await AdminDirectoryUser.find({ _id: { $in: otherIds }, status: 'active' }).select('name').lean();
+    const nameOf = new Map(active.map((m) => [String(m._id), m.name as string]));
+    const clash = stalls.find((s) => s.managerUserId && nameOf.has(String(s.managerUserId)));
+    if (clash) throw AppError.conflict(`${clash.code} is already run by ${nameOf.get(String(clash.managerUserId))}`, 'STALL_HAS_MANAGER');
+  }
+  const byId = new Map(stalls.map((s) => [String(s._id), s]));
+  return wanted.map((id) => byId.get(id) as StallDoc);
+}
+
+function assignmentFor(stall: StallDoc, phone: string): Assignment {
+  return {
     stallId: String(stall._id),
     stallCode: stall.code,
     stallName: stall.name,
@@ -274,8 +273,100 @@ export async function createManager(input: CreateManagerInput) {
     darkStoreCode: stall.darkStoreCode,
     darkStoreName: stall.darkStoreName,
     areaName: stall.areaName,
-    phone: input.phone,
+    phone,
   };
+}
+
+async function stallsByManager(managerIds: Types.ObjectId[]): Promise<Map<string, ManagerStall[]>> {
+  const rows = await ContainerStall.find({ managerUserId: { $in: managerIds } }).sort({ code: 1 }).select('code name status areaName managerUserId').lean();
+  const out = new Map<string, ManagerStall[]>();
+  for (const s of rows) {
+    const key = String(s.managerUserId);
+    out.set(key, [...(out.get(key) ?? []), { id: String(s._id), code: s.code, name: s.name, status: s.status, areaName: s.areaName }]);
+  }
+  return out;
+}
+
+function managerView(user: { _id: unknown; name: string; email: string; status?: string; metadata?: unknown; updatedAt?: Date }, stalls: ManagerStall[]) {
+  const meta = asAssignment(user.metadata);
+  return {
+    id: String(user._id),
+    name: user.name,
+    email: user.email,
+    phone: meta?.phone || '',
+    status: user.status === 'active' ? ('active' as const) : ('inactive' as const),
+    stallId: meta?.stallId || '',
+    stallCode: meta?.stallCode || '',
+    stallName: meta?.stallName || '',
+    darkStoreId: meta?.darkStoreId || '',
+    darkStoreName: meta?.darkStoreName || '',
+    areaName: meta?.areaName || '',
+    stalls,
+    updatedAt: user.updatedAt,
+  };
+}
+
+export async function listManagers() {
+  const users = await AdminDirectoryUser.find({ role: STALL_ROLE }).sort({ createdAt: -1 }).lean();
+  const stalls = await stallsByManager(users.map((u) => u._id as Types.ObjectId));
+  return users.map((user) => managerView(user, stalls.get(String(user._id)) ?? []));
+}
+
+export async function assignStalls(managerId: string, input: AssignStallsInput, by: Actor = SYSTEM) {
+  const user = await AdminDirectoryUser.findOne({ _id: oid(managerId, 'manager'), role: STALL_ROLE });
+  if (!user) throw AppError.notFound('Stall manager', managerId);
+  const stalls = await loadAssignable(input.stallIds, user._id as Types.ObjectId);
+  const current = await ContainerStall.find({ managerUserId: user._id }).select('code').lean();
+  const before = current.map((s) => s.code).sort();
+  const after = stalls.map((s) => s.code).sort();
+  if (before.join() === after.join()) throw AppError.badRequest('Nothing changed');
+
+  const keep = stalls.map((s) => s._id);
+  await ContainerStall.updateMany({ managerUserId: user._id, _id: { $nin: keep } }, { $unset: { managerUserId: 1 } });
+  await ContainerStall.updateMany({ _id: { $in: keep } }, { $set: { managerUserId: user._id } });
+
+  const meta = asAssignment(user.metadata);
+  const primary = stalls.find((s) => String(s._id) === meta?.stallId) ?? stalls[0];
+  const assignment = assignmentFor(primary, meta?.phone || '');
+  user.set({ metadata: assignment, location: [primary.areaName], assignedStores: [primary.darkStoreCode], primaryStoreId: primary.darkStoreCode });
+  await user.save();
+  await DashboardLoginUser.updateOne(
+    { email: user.email },
+    { $set: { metadata: assignment, assignedStores: [primary.darkStoreCode], primaryStoreId: primary.darkStoreCode, hubKey: primary.darkStoreCode } },
+  );
+  await recordAuditLog({
+    module: 'stalls',
+    action: 'manager_assign_stalls',
+    entityType: 'StallManager',
+    entityId: String(user._id),
+    userId: by.userId,
+    ipAddress: by.ip,
+    userAgent: by.userAgent,
+    details: {
+      by: by.name,
+      email: user.email,
+      note: input.note ?? null,
+      changes: [{ field: 'stalls', from: before, to: after }],
+      added: after.filter((c) => !before.includes(c)),
+      removed: before.filter((c) => !after.includes(c)),
+    },
+  });
+  const fresh = await stallsByManager([user._id as Types.ObjectId]);
+  return managerView(user.toObject(), fresh.get(String(user._id)) ?? []);
+}
+
+export async function createManager(input: CreateManagerInput, by: Actor = SYSTEM) {
+  const email = input.email.toLowerCase().trim();
+  const existingDir = await AdminDirectoryUser.findOne({ email });
+  if (existingDir) throw AppError.conflict('A user with this email already exists', 'USER_EXISTS');
+  const existingLogin = await DashboardLoginUser.findOne({ email });
+  if (existingLogin) throw AppError.conflict('A login with this email already exists', 'USER_EXISTS');
+  const samePhone = await AdminDirectoryUser.findOne({ role: STALL_ROLE, 'metadata.phone': input.phone }).select('name').lean();
+  if (samePhone) throw AppError.conflict(`${samePhone.name} already uses this mobile number`, 'PHONE_EXISTS');
+
+  const stalls = await loadAssignable(input.stallIds);
+  const stall = stalls[0];
+  const assignment = assignmentFor(stall, input.phone);
 
   const hashed = await bcrypt.hash(input.password, 10);
   const created = await AdminDirectoryUser.create({
@@ -310,41 +401,31 @@ export async function createManager(input: CreateManagerInput) {
     { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
   );
 
-  stall.managerUserId = created._id;
-  await stall.save();
+  await ContainerStall.updateMany({ _id: { $in: stalls.map((s) => s._id) } }, { $set: { managerUserId: created._id } });
 
   await recordAuditLog({
     module: 'stalls',
     action: 'manager_create',
     entityType: 'StallManager',
     entityId: String(created._id),
-    details: { email, stallCode: stall.code, darkStoreCode: stall.darkStoreCode },
+    userId: by.userId,
+    ipAddress: by.ip,
+    userAgent: by.userAgent,
+    details: { by: by.name, email, stalls: stalls.map((s) => s.code), darkStoreCode: stall.darkStoreCode },
   });
 
+  const owned = stalls.map((s) => ({ id: String(s._id), code: s.code, name: s.name, status: s.status, areaName: s.areaName }));
   return {
-    manager: {
-      id: String(created._id),
-      name: created.name,
-      email,
-      phone: input.phone,
-      status: 'active' as const,
-      stallId: assignment.stallId,
-      stallCode: assignment.stallCode,
-      stallName: assignment.stallName,
-      darkStoreName: assignment.darkStoreName,
-      areaName: assignment.areaName,
-    },
+    manager: managerView(created.toObject(), owned),
     credentials: { email, password: input.password },
   };
 }
 
-export async function deleteManager(managerId: string) {
+export async function deleteManager(managerId: string, by: Actor = SYSTEM) {
   const user = await AdminDirectoryUser.findOne({ _id: oid(managerId, 'manager'), role: STALL_ROLE });
   if (!user) throw AppError.notFound('Stall manager', managerId);
-  const meta = asAssignment(user.metadata);
-  if (meta?.stallId) {
-    await ContainerStall.updateOne({ _id: meta.stallId, managerUserId: user._id }, { $unset: { managerUserId: 1 } });
-  }
+  const owned = await ContainerStall.find({ managerUserId: user._id }).select('code').lean();
+  await ContainerStall.updateMany({ managerUserId: user._id }, { $unset: { managerUserId: 1 } });
   await DashboardLoginUser.deleteOne({ email: user.email });
   await user.deleteOne();
   await recordAuditLog({
@@ -352,7 +433,10 @@ export async function deleteManager(managerId: string) {
     action: 'manager_delete',
     entityType: 'StallManager',
     entityId: managerId,
-    details: { email: user.email, stallCode: meta?.stallCode || '' },
+    userId: by.userId,
+    ipAddress: by.ip,
+    severity: 'warning',
+    details: { by: by.name, email: user.email, releasedStalls: owned.map((s) => s.code) },
   });
   return { id: managerId };
 }
@@ -360,7 +444,13 @@ export async function deleteManager(managerId: string) {
 export async function deleteStall(stallId: string) {
   const stall = await ContainerStall.findById(oid(stallId, 'stall'));
   if (!stall) throw AppError.notFound('Container stall', stallId);
-  const removedRecords = await StallCustomerRecord.deleteMany({ stallId: stall._id });
+  const records = await StallCustomerRecord.countDocuments({ stallId: stall._id });
+  if (records || stall.employeeId) {
+    throw AppError.conflict(
+      `${stall.code} has ${records ? `${records} customer record(s)` : 'an employee'} — deactivate it from Stall Directory instead so its history and earnings stay intact`,
+      'STALL_IN_USE',
+    );
+  }
   if (stall.managerUserId) {
     const manager = await AdminDirectoryUser.findById(stall.managerUserId);
     const meta = asAssignment(manager?.metadata);
@@ -381,14 +471,19 @@ export async function deleteStall(stallId: string) {
     action: 'stall_delete',
     entityType: 'ContainerStall',
     entityId: stallId,
-    details: { stallCode: stall.code, recordsRemoved: removedRecords.deletedCount },
+    details: { stallCode: stall.code },
   });
   return { id: stallId };
 }
 
-export async function updateManager(managerId: string, input: UpdateManagerInput) {
+export async function updateManager(managerId: string, input: UpdateManagerInput, by: Actor = SYSTEM) {
   const user = await AdminDirectoryUser.findOne({ _id: oid(managerId, 'manager'), role: STALL_ROLE });
   if (!user) throw AppError.notFound('Stall manager', managerId);
+
+  const fromStatus = user.status === 'active' ? 'active' : 'inactive';
+  if (input.status && input.status === fromStatus && !input.password) {
+    throw AppError.conflict(`${user.name} is already ${fromStatus}`, 'NO_CHANGE');
+  }
 
   let issuedPassword: string | undefined;
   if (input.password) {
@@ -424,23 +519,18 @@ export async function updateManager(managerId: string, input: UpdateManagerInput
     action: 'manager_update',
     entityType: 'StallManager',
     entityId: String(user._id),
-    details: { status: user.status, passwordReset: Boolean(issuedPassword) },
+    userId: by.userId,
+    ipAddress: by.ip,
+    details: {
+      by: by.name,
+      ...(input.status ? { changes: [{ field: 'status', from: fromStatus, to: user.status }] } : {}),
+      passwordReset: Boolean(issuedPassword),
+    },
   });
 
-  const meta = asAssignment(user.metadata);
+  const owned = await stallsByManager([user._id as Types.ObjectId]);
   return {
-    manager: {
-      id: String(user._id),
-      name: user.name,
-      email: user.email,
-      phone: meta?.phone || '',
-      status: user.status === 'active' ? 'active' : 'inactive',
-      stallId: meta?.stallId || '',
-      stallCode: meta?.stallCode || '',
-      stallName: meta?.stallName || '',
-      darkStoreName: meta?.darkStoreName || '',
-      areaName: meta?.areaName || '',
-    },
+    manager: managerView(user.toObject(), owned.get(String(user._id)) ?? []),
     credentials: issuedPassword ? { email: user.email, password: issuedPassword } : undefined,
   };
 }
@@ -520,14 +610,13 @@ export async function deleteRecordAsAdmin(recordId: string) {
 
 export async function getMyDashboard(email: string) {
   const area = await loadAreaContext(email);
-  const stallIds = area.stalls.map((stall) => stall._id);
-  const areaFilter = stallIds.length ? { stallId: { $in: stallIds } } : { darkStoreCode: area.darkStoreCode };
-  const mineFilter = { ...areaFilter, managerUserId: area.user._id };
+  const scopeFilter = recordScope(area);
+  const mineFilter = { ...scopeFilter, managerUserId: area.user._id };
   const [stats, myStats, grouped] = await Promise.all([
-    countStats(areaFilter),
+    countStats(scopeFilter),
     countStats(mineFilter),
     StallCustomerRecord.aggregate([
-      { $match: stallIds.length ? { stallId: { $in: stallIds } } : { darkStoreCode: area.darkStoreCode } },
+      { $match: scopeFilter },
       {
         $group: {
           _id: '$stallId',
@@ -561,13 +650,14 @@ export async function getMyDashboard(email: string) {
           darkStoreCode: area.ownStall.darkStoreCode,
         }
       : null,
-    stalls: area.stalls.map((stall) => {
+    stalls: area.recordable.map((stall) => {
       const row = counts.get(String(stall._id));
       return {
         id: String(stall._id),
         code: stall.code,
         name: stall.name,
         status: stall.status,
+        canRecord: true,
         total: row?.total ?? 0,
         appDownloaded: row?.appDownloaded ?? 0,
         orderPlaced: row?.orderPlaced ?? 0,
@@ -580,10 +670,7 @@ export async function getMyDashboard(email: string) {
 
 export async function listMyRecords(email: string) {
   const area = await loadAreaContext(email);
-  const stallIds = area.stalls.map((stall) => stall._id);
-  const rows = await StallCustomerRecord.find(
-    stallIds.length ? { stallId: { $in: stallIds } } : { darkStoreCode: area.darkStoreCode },
-  )
+  const rows = await StallCustomerRecord.find(recordScope(area))
     .sort({ createdAt: -1 })
     .limit(500)
     .lean();
@@ -600,8 +687,12 @@ async function assertPhoneFree(stallId: Types.ObjectId, phone: string, exceptId?
 export async function createMyRecord(email: string, input: RecordInput) {
   const area = await loadAreaContext(email);
   const requested = input.stallId || (area.ownStall ? String(area.ownStall._id) : '');
-  const stall = area.stalls.find((item) => String(item._id) === requested) || (area.stalls.length === 1 ? area.stalls[0] : undefined);
-  if (!stall) throw AppError.badRequest('Choose a stall in your dark store area.');
+  if (input.stallId && area.stalls.some((item) => String(item._id) === input.stallId) && !area.recordable.some((item) => String(item._id) === input.stallId)) {
+    throw AppError.forbidden('You are not assigned to this stall. Ask an admin to assign it to you.');
+  }
+  const pool = area.recordable;
+  const stall = pool.find((item) => String(item._id) === requested) || (pool.length === 1 ? pool[0] : undefined);
+  if (!stall) throw AppError.badRequest('Choose one of your assigned stalls.');
   if (stall.status !== 'active') throw AppError.badRequest('This container stall is inactive. Ask a Super Admin to activate it.');
   await assertPhoneFree(stall._id, input.phone);
   const employee = stall.employeeId
@@ -636,11 +727,10 @@ export async function createMyRecord(email: string, input: RecordInput) {
 
 export async function updateMyRecord(email: string, recordId: string, input: RecordInput) {
   const area = await loadAreaContext(email);
-  const stallIds = area.stalls.map((stall) => stall._id);
   const record = await StallCustomerRecord.findOne({
+    ...recordScope(area),
     _id: oid(recordId, 'record'),
     managerUserId: area.user._id,
-    stallId: { $in: stallIds },
   });
   if (!record) throw AppError.notFound('Customer record', recordId);
   await assertPhoneFree(record.stallId, input.phone, String(record._id));
@@ -655,16 +745,44 @@ export async function updateMyRecord(email: string, recordId: string, input: Rec
   return formatRecord(record.toObject() as unknown as Record<string, unknown>);
 }
 
+function todayStartIst(): Date {
+  const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  return new Date(`${ymd}T00:00:00+05:30`);
+}
+
 export async function deleteMyRecord(email: string, recordId: string) {
   const area = await loadAreaContext(email);
-  const stallIds = area.stalls.map((stall) => stall._id);
   const removed = await StallCustomerRecord.findOne({
+    ...recordScope(area),
     _id: oid(recordId, 'record'),
     managerUserId: area.user._id,
-    stallId: { $in: stallIds },
   });
   if (!removed) throw AppError.notFound('Customer record', recordId);
+  if (removed.createdAt && removed.createdAt < todayStartIst()) {
+    throw AppError.conflict(
+      "Records from earlier days count towards stall earnings and can't be deleted here. Ask an admin to remove it.",
+      'RECORD_LOCKED',
+    );
+  }
   const id = String(removed._id);
   await removed.deleteOne();
+  await recordAuditLog({
+    module: 'stall-my-records',
+    action: 'record_delete_self',
+    entityType: 'StallCustomerRecord',
+    entityId: id,
+    userId: String(area.user._id),
+    severity: 'warning',
+    details: {
+      old: {
+        customerName: removed.customerName,
+        phone: removed.phone,
+        stallCode: removed.stallCode,
+        appDownloaded: removed.appDownloaded,
+        orderPlaced: removed.orderPlaced,
+      },
+      new: null,
+    },
+  });
   return { id };
 }

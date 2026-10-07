@@ -169,13 +169,8 @@ export async function executeCancellation(userId: string, orderId: string, reaso
   const order = await orderRepo.findOneForUser(orderId, userId);
   if (!order) return { error: 'Order not found' };
 
-  if (isPrepaidPaid(order)) {
-    if (choice?.method !== 'wallet' && choice?.method !== 'bank_transfer') {
-      return { error: 'Choose Selorg Wallet or a bank transfer for the refund' };
-    }
-    if (choice.method === 'bank_transfer' && !choice.bankAccount) {
-      return { error: 'Enter the bank account for the transfer' };
-    }
+  if (isPrepaidPaid(order) && choice?.method === 'bank_transfer' && !choice.bankAccount) {
+    return { error: 'Enter the bank account for the transfer' };
   }
 
   const prepaidRefund = isPrepaidPaid(order);
@@ -219,7 +214,7 @@ export async function executeCancellation(userId: string, orderId: string, reaso
       const refund = await createCancelRefundRequest(order, refundAmount, choice.method, reason, choice.bankAccount);
       order.refundId = refund._id as mongoose.Types.ObjectId;
     }
-  } else if (check.policy?.autoRefundOnCancel && order.paymentMethod?.methodType !== 'cash' && order.paymentStatus === 'paid') {
+  } else if ((check.policy?.autoRefundOnCancel || prepaidRefund) && order.paymentMethod?.methodType !== 'cash' && order.paymentStatus === 'paid') {
     refundAmount = Math.max(0, Number(order.totalBill || 0) - (check.cancellationFee || 0));
     if (refundAmount > 0) {
       order.refundAmount = refundAmount;

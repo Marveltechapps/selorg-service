@@ -371,6 +371,33 @@ export async function listBuilder(_req: Request, res: Response, next: NextFuncti
   } catch (err) { next(err); }
 }
 
+function publishActor(req: Request) {
+  return { userId: req.user?.userId, name: req.user?.name, ipAddress: req.ip, userAgent: req.get('user-agent') || undefined };
+}
+
+export async function getBuilderPublishState(_req: Request, res: Response, next: NextFunction) {
+  try {
+    const { getPublishState } = await import('./home.publish.service');
+    res.status(200).json({ success: true, data: await getPublishState() });
+  } catch (err) { next(err); }
+}
+
+export async function publishBuilder(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { publishHome } = await import('./home.publish.service');
+    const data = await publishHome(publishActor(req));
+    res.status(200).json({ success: true, data, message: `Home page published (version ${data.version})` });
+  } catch (err) { next(err); }
+}
+
+export async function revertBuilder(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { revertHomeToPublished } = await import('./home.publish.service');
+    const data = await revertHomeToPublished(publishActor(req));
+    res.status(200).json({ success: true, data, message: `Home page reverted to version ${data.version}` });
+  } catch (err) { next(err); }
+}
+
 export async function listBuilderCollections(_req: Request, res: Response, next: NextFunction) {
   try {
     const data = await homeBuilder.listBuilderCollections();
@@ -577,7 +604,13 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
 
-    const definition = await HomeSectionDefinition.findOne({ key }).lean();
+    const { getPublishedHomeSource } = await import('./home.publish.service');
+    const published = await getPublishedHomeSource();
+    const definition = (published
+      ? published.definitions.find((d) => d.key === key) ?? null
+      : await HomeSectionDefinition.findOne({ key }).lean()) as
+      | { type?: string | null; collectionId?: unknown; label?: string }
+      | null;
     if (definition?.type === 'collections' && definition.collectionId) {
       const { products, total } = await resolveCollectionProducts(
         definition.collectionId as import('mongoose').Types.ObjectId,
@@ -594,7 +627,14 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
       return;
     }
 
-    const section = await HomeSection.findOne({ sectionKey: key, isActive: true }).lean();
+    const owned = published?.ownedKeys.has(key) ? published.ownedSections.get(key) : undefined;
+    const section = (published?.ownedKeys.has(key)
+      ? owned && owned.isActive !== false
+        ? owned
+        : null
+      : await HomeSection.findOne({ sectionKey: key, isActive: true }).lean()) as
+      | { productIds?: unknown[]; title?: string }
+      | null;
     if (section) {
       const { enrichProduct } = await import('../../utils/mediaEnrichment');
       const { attachLiveSellableStock } = await import('../products/products.stock');

@@ -1,4 +1,14 @@
-import { createAdSchema, createConversionSchema, createEmployeeSchema, createStallSchema, deactivateStallSchema, updateStallSchema } from './stall-network.validation';
+import {
+  adjustEarningSchema,
+  calculateEarningsSchema,
+  payEarningSchema,
+  createAdSchema,
+  createConversionSchema,
+  createRuleSchema,
+  issueSamplesSchema,
+  updateRuleSchema,
+  createEmployeeSchema,
+  createStallSchema, deactivateStallSchema, updateStallSchema } from './stall-network.validation';
 
 const AREA = '6ac5225a0e0054b02ad3764b';
 
@@ -44,10 +54,32 @@ describe('stall network validation', () => {
     expect(createAdSchema.safeParse({ ...ad, budget: -1 }).success).toBe(false);
   });
 
+  it('validates sample quantities and incentive rule windows', () => {
+    expect(issueSamplesSchema.safeParse({ productId: AREA, stallId: AREA, qty: '25', source: 'vendor_supply' }).success).toBe(true);
+    expect(issueSamplesSchema.safeParse({ productId: AREA, stallId: AREA, qty: 1001, source: 'vendor_supply' }).success).toBe(false);
+    const rule = { name: 'First order bonus', metric: 'first_orders', type: 'per_unit', amount: 40, effectiveFrom: '2026-10-01' };
+    const parsed = createRuleSchema.parse(rule);
+    expect(parsed).toMatchObject({ period: 'monthly', threshold: 1, areaId: null, effectiveTo: null });
+    expect(createRuleSchema.safeParse({ ...rule, effectiveTo: '2026-09-30' }).success).toBe(false);
+    expect(updateRuleSchema.safeParse({ changeNote: 'only a note' }).success).toBe(false);
+  });
+
   it('needs a target stall when the employee is reassigned on deactivation', () => {
     const base = { reason: 'site_lost', staffAction: 'reassign', note: 'Lease ended' };
     expect(deactivateStallSchema.safeParse(base).success).toBe(false);
     expect(deactivateStallSchema.safeParse({ ...base, targetStallId: AREA }).success).toBe(true);
     expect(deactivateStallSchema.safeParse({ ...base, staffAction: 'unassign' }).success).toBe(true);
+  });
+
+  it('validates earnings month, adjustments and payment details', () => {
+    expect(calculateEarningsSchema.safeParse({ period: '2026-09' }).success).toBe(true);
+    expect(calculateEarningsSchema.safeParse({ period: '2026-13' }).success).toBe(false);
+    expect(adjustEarningSchema.safeParse({ deduction: 500, note: 'ok' }).success).toBe(false);
+    expect(adjustEarningSchema.safeParse({ deduction: -1, note: 'Late for 2 days' }).success).toBe(false);
+    const pay = { paidOn: '2026-10-05', method: 'bank_transfer', reference: 'UTR123456' };
+    expect(payEarningSchema.safeParse(pay).success).toBe(true);
+    expect(payEarningSchema.safeParse({ ...pay, reference: '' }).success).toBe(false);
+    expect(payEarningSchema.safeParse({ paidOn: '2026-10-05', method: 'cash' }).success).toBe(true);
+    expect(payEarningSchema.safeParse({ ...pay, method: 'cheque' }).success).toBe(false);
   });
 });
