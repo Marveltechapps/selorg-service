@@ -52,6 +52,7 @@ export const stockTransferIdParamsSchema = z.object({
 export const listStockTransfersQuerySchema = z.object({
   status: z.enum(['pending', 'approved', 'rejected', 'dispatched', 'received', 'cancelled']).optional(),
   warehouseId: objectId.optional(),
+  live: z.enum(['true', 'false', '1', '0']).optional(),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(25),
 });

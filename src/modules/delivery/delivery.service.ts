@@ -1,6 +1,15 @@
 import { DarkStore } from '../store/dark-store.model';
+import { DARKSTORE_SPACING_KM } from '../store/darkstore-network';
 import { getPublishedValue } from '../../services/platformConfig.service';
 import { computeDeliveryFee, getDeliveryPricingConfig } from '../../services/deliveryPricing.service';
+
+function assertStoreCovers(distanceKm: number, serviceRadius?: number): void {
+  const configured = serviceRadius && serviceRadius > 0 ? serviceRadius : DARKSTORE_SPACING_KM;
+  const radius = Math.min(configured, DARKSTORE_SPACING_KM);
+  if (distanceKm > radius) {
+    throw { status: 400, message: `This location is outside this dark store's ${radius} km area` };
+  }
+}
 
 function num(raw: unknown, fallback: number): number {
   const n = typeof raw === 'number' ? raw : Number(raw);
@@ -49,6 +58,7 @@ export async function calculateDeliveryEstimate(
 
   const cfg = await getEtaConfig();
   const distanceKm = getDistanceKm(latitude, longitude, store.location.coordinates[1], store.location.coordinates[0]);
+  assertStoreCovers(distanceKm, store.serviceRadius);
 
   const pickPackTime = store.avgPickPackTime || 5;
   const itemBonus = Math.min(3, Math.floor((cartItemCount || 1) / 5));
@@ -98,6 +108,7 @@ export async function calculateDeliveryFee(
   );
 
   const distanceKm = getDistanceKm(latitude, longitude, store.location.coordinates[1], store.location.coordinates[0]);
+  assertStoreCovers(distanceKm, store.serviceRadius);
   const now = new Date();
   const hour = now.getHours();
   const dayOfWeek = now.getDay();

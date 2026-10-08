@@ -46,9 +46,9 @@ export function isLocked(email?: string | null): { locked: boolean; retryAfterSe
   return { locked: false };
 }
 
-export function recordFailure(email?: string | null): void {
+export function recordFailure(email?: string | null): number {
   const key = normalizeEmail(email);
-  if (!key) return;
+  if (!key) return 0;
   const data = store.get(key) || { attempts: 0 };
   data.attempts += 1;
   const now = Math.floor(Date.now() / 1000);
@@ -62,6 +62,7 @@ export function recordFailure(email?: string | null): void {
   }
   store.set(key, data);
   startCleanInterval();
+  return data.attempts;
 }
 
 export function clearAttempts(email?: string | null): void {

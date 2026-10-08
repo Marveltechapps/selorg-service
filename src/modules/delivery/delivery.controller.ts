@@ -19,7 +19,7 @@ export async function getDeliveryEstimate(req: Request, res: Response, next: Nex
       Number(longitude),
       Number(cartItemCount) || 1,
     ).catch((err) => {
-      if (err?.status === 404) throw new AppError(err.message, 404, 'NOT_FOUND');
+      if (err?.status) throw new AppError(err.message, err.status, err.status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST');
       throw err;
     });
 
@@ -42,7 +42,7 @@ export async function getDeliveryFee(req: Request, res: Response, next: NextFunc
       Number(longitude),
       Number(orderTotal) || 0,
     ).catch((err) => {
-      if (err?.status === 404) throw new AppError(err.message, 404, 'NOT_FOUND');
+      if (err?.status) throw new AppError(err.message, err.status, err.status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST');
       throw err;
     });
 

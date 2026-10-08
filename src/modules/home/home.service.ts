@@ -5,6 +5,7 @@ import { filterCatalogLabels } from '../../utils/catalogHygiene';
 import { dedupeTopCategoriesByFingerprint } from '../categories/categories.taxonomy';
 import { HomeConfig, HomeSectionDefinition, HomeSection, LifestyleItem, PromoBlock } from './home.models';
 import { getPublishedHomeSource, type PublishedHomeSource } from './home.publish.service';
+import { bannerImageFingerprint, isTestBanner } from '../../utils/testBanner';
 
 // ── Home payload ──────────────────────────────────────────────────────────────
 
@@ -143,6 +144,45 @@ async function mergeHomeSectionsIntoDefinitions(definitions: any[], published: P
   });
 }
 
+function isBannerDefinition(def: { key?: string; type?: string | null }): boolean {
+  const key = String(def.key || '');
+  return def.type === 'banner_main' || def.type === 'banner_sub' || def.type === 'banner' || key === 'hero_banner';
+}
+
+/**
+ * A banner that is already on an earlier home section must not open a second module.
+ * Test and sample uploads are dropped entirely.
+ */
+function dropRepeatedBannerModules(definitions: any[], sections: Record<string, unknown>): any[] {
+  const seen = new Set<string>();
+  const kept: any[] = [];
+  for (const def of definitions) {
+    if (!isBannerDefinition(def)) {
+      kept.push(def);
+      continue;
+    }
+    const key = String(def.key);
+    const list = Array.isArray(sections[key]) ? (sections[key] as any[]) : [];
+    const unique: any[] = [];
+    for (const banner of list) {
+      if (isTestBanner(banner)) continue;
+      const image = bannerImageFingerprint(banner);
+      const id = banner?._id ? `id:${String(banner._id)}` : '';
+      if ((image && seen.has(image)) || (id && seen.has(id))) continue;
+      if (image) seen.add(image);
+      if (id) seen.add(id);
+      unique.push(banner);
+    }
+    if (!unique.length) {
+      delete sections[key];
+      continue;
+    }
+    sections[key] = unique;
+    kept.push(def);
+  }
+  return kept;
+}
+
 async function buildSharedHomePayload() {
   let config = (await HomeConfig.findOne({ key: 'main' }).lean()) as any;
   if (!config) {
@@ -230,6 +270,8 @@ async function buildSharedHomePayload() {
       { key: 'new_deals', label: 'New Arrivals', type: null, order: maxOrder + 2 },
     );
   }
+
+  definitions = dropRepeatedBannerModules(definitions, sections);
 
   return {
     config: {

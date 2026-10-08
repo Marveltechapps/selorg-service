@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
 import { ResponseFormatter } from '../../utils/response';
 import { AppError } from '../../utils/AppError';
 import * as authService from './admin-auth.service';
@@ -10,9 +11,29 @@ import { canonicalRoleKey, roleDefinition, visibleModules } from '../../config/r
 import { customRoleName } from './rbac.service';
 import * as otpLogin from './admin-otp-login.service';
 import { parseOrThrow } from './worker-approval.service';
+import { safeNotify } from '../admin-inbox/admin-inbox.service';
 
 function requesterIp(req: Request): string | undefined {
   return req.ip || req.socket?.remoteAddress || String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
+}
+
+function notifyAuth(eventType: string, email: string, userId?: string): void {
+  const masked = `${email.slice(0, 3)}***`;
+  safeNotify({
+    eventType,
+    sourceService: 'admin-auth',
+    entityId: (userId || email).toLowerCase(),
+    subjectUserId: userId,
+    subjectEmail: email,
+    idempotencyKey: `${eventType}:${email.toLowerCase()}:${Math.floor(Date.now() / 60000)}`,
+    message: eventType === 'LOGIN_SUCCESS'
+      ? `Dashboard sign-in for ${masked}`
+      : eventType === 'LOGOUT'
+        ? `Dashboard sign-out for ${masked}`
+        : eventType === 'ACCOUNT_LOCKED'
+          ? `Account locked after repeated failed sign-ins for ${masked}`
+          : `Failed dashboard sign-in for ${masked}`,
+  });
 }
 
 export async function login(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -21,6 +42,7 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
 
     const lockStatus = authService.checkLockout(email);
     if (lockStatus.locked) {
+      notifyAuth('ACCOUNT_LOCKED', email);
       throw new AppError('Too many failed login attempts. Please try again later.', 429, 'LOGIN_LOCKED', {
         retryAfterSeconds: lockStatus.retryAfterSeconds,
       });
@@ -29,7 +51,9 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     // No role in the payload means "authenticate against this account's own role".
     const result = await authService.login(email, password, role || '');
     if (!result) {
-      authService.recordFailedLogin(email);
+      const attempts = authService.recordFailedLogin(email);
+      const locked = authService.checkLockout(email).locked;
+      notifyAuth(locked ? 'ACCOUNT_LOCKED' : attempts >= 3 ? 'LOGIN_FAILED_MULTIPLE' : 'LOGIN_FAILED', email);
       await authService.logAuthEvent({
         action: 'login_failure',
         details: { email: `${email.slice(0, 3)}***`, role: role || '(unspecified)' },
@@ -41,6 +65,9 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     }
 
     authService.clearLoginAttempts(email);
+    const signedInId = (result.user as { _id?: { toString(): string } | string })._id;
+    const userId = signedInId ? String(signedInId) : undefined;
+    notifyAuth('LOGIN_SUCCESS', String(result.user.email || email), userId);
     await authService.logAuthEvent({
       action: 'login_success',
       userId: (result.user as { _id?: string })._id?.toString(),
@@ -108,6 +135,10 @@ export function logout(req: Request, res: Response, next: NextFunction): void {
     const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : undefined;
     const token = cookieToken || bearerToken;
     authService.logout(token);
+    if (token) {
+      const payload = jwt.decode(token) as { userId?: string; email?: string } | null;
+      if (payload?.email) notifyAuth('LOGOUT', payload.email, payload.userId);
+    }
 
     const isProduction = process.env.NODE_ENV === 'production';
     res.clearCookie('selorg_admin_token', {

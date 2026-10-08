@@ -8,6 +8,20 @@ const API_PREFIX = '/api/v1';
 
 function deny(req: Request, res: Response, modules: string[], action: RbacAction): void {
   logger.warn('RBAC denied', { userId: req.user?.userId, role: req.user?.role, method: req.method, path: req.originalUrl, modules, action });
+  void import('../modules/admin-inbox/admin-inbox.service')
+    .then(({ safeNotify }) => {
+      const actor = req.user?.userId || req.user?.email || 'unknown';
+      safeNotify({
+        eventType: 'PERMISSION_DENIED',
+        sourceService: 'rbac',
+        entityId: `${actor}:${req.method}:${(req.originalUrl || '').split('?')[0]}`,
+        subjectUserId: req.user?.userId,
+        subjectEmail: req.user?.email,
+        message: `${req.user?.email || 'A dashboard user'} was denied ${action} on ${modules.join(', ') || 'this module'}`,
+        metadata: { method: req.method, path: (req.originalUrl || '').split('?')[0], modules, action },
+      });
+    })
+    .catch(() => undefined);
   res.status(403).json({
     success: false,
     error: {

@@ -10,6 +10,7 @@ import {
   deliverOtpToPhone,
 } from '../../services/otpDelivery.service';
 import { HHDUser, HHDRefreshToken } from './hhd.models';
+import { emitOpsUpdate } from '../../services/realtime.service';
 import { PickerUser } from '../picker/picker.models';
 
 /**
@@ -354,6 +355,7 @@ export async function verifyOTPHandler(
     if (deviceId) user.deviceId = deviceId;
     user.sessionToken = randomUUID();
     await user.save();
+    emitOpsUpdate('darkstore', { event: 'handheld_online' });
     await linkPickerAccountOnHsdLogin(user as never);
 
     const tokens = await issueTokens(user, deviceId);
@@ -420,6 +422,7 @@ export async function logout(req: Request, res: Response, next: NextFunction): P
     }
     if (req.hhdUser?.id) {
       await HHDUser.updateOne({ _id: req.hhdUser.id }, { $set: { sessionToken: null } });
+      emitOpsUpdate('darkstore', { event: 'handheld_offline' });
     }
     logger.info('[HHD Auth] User logged out', { userId: req.hhdUser?.id });
     res.status(200).json(ResponseFormatter.success(null, 'Logged out successfully'));

@@ -31,6 +31,8 @@ export type SheetResult = {
   skipped: number;
   skippedRows: SkippedRow[];
   errors: ErrorRow[];
+  /** SKUs linked onto one dark store. Set only for a store-scoped upload. */
+  stocked?: number;
 };
 
 export type SheetKey =
@@ -679,9 +681,9 @@ async function resolveBannerObjectIds(codes: string[]): Promise<{ ids: unknown[]
    SHEET PROCESSORS
 ══════════════════════════════════════════════════════════════════════ */
 
-async function processSkuMaster(rows: Record<string, unknown>[]): Promise<SheetResult> {
+async function processSkuMaster(rows: Record<string, unknown>[], darkStoreId?: string, warehouseId?: string): Promise<SheetResult> {
   const { Product } = await import('../products/products.model');
-  const { WarehouseInventory } = await import('../products/store-inventory.model');
+  const { WarehouseInventory, StoreInventory } = await import('../products/store-inventory.model');
   const { WarehouseLocation } = await import('../warehouse/warehouse.models');
   const result = emptyResult(rows.length);
 
@@ -734,22 +736,60 @@ async function processSkuMaster(rows: Record<string, unknown>[]): Promise<SheetR
         result.created++;
       }
 
-      const whCode = String(row['Warehouse Code'] ?? row.warehouse_code ?? '').trim();
-      if (whCode) {
-        const warehouseId = await resolveWarehouseId(whCode);
-        if (warehouseId) {
-          await WarehouseInventory.updateOne(
-            { warehouseId, productId },
-            { $setOnInsert: { warehouseId, productId, quantity: 0, reservedQty: 0, isAvailable: true, lowStockThreshold: 5 } },
-            { upsert: true },
-          );
+      if (warehouseId) {
+        await WarehouseInventory.updateOne(
+          { warehouseId, productId },
+          { $setOnInsert: { warehouseId, productId, quantity: 0, reservedQty: 0, isAvailable: true, lowStockThreshold: 5 } },
+          { upsert: true },
+        );
+        result.stocked = (result.stocked ?? 0) + 1;
+      } else {
+        const whCode = String(row['Warehouse Code'] ?? row.warehouse_code ?? '').trim();
+        if (whCode) {
+          const codedWarehouseId = await resolveWarehouseId(whCode);
+          if (codedWarehouseId) {
+            await WarehouseInventory.updateOne(
+              { warehouseId: codedWarehouseId, productId },
+              { $setOnInsert: { warehouseId: codedWarehouseId, productId, quantity: 0, reservedQty: 0, isAvailable: true, lowStockThreshold: 5 } },
+              { upsert: true },
+            );
+          }
         }
+      }
+
+      if (darkStoreId) {
+        await StoreInventory.updateOne(
+          { storeId: darkStoreId, productId },
+          { $setOnInsert: { storeId: darkStoreId, productId, quantity: 0, reservedQty: 0, isAvailable: true, lowStockThreshold: 5 } },
+          { upsert: true },
+        );
+        result.stocked = (result.stocked ?? 0) + 1;
       }
     } catch (err) {
       result.errors.push({ row: i + 2, ref: sku, error: (err as Error).message });
     }
   }
   return result;
+}
+
+/** Stock one dark store from the SKU Master tab of a master sheet. Existing quantities are left as they are. */
+export async function importSkuMasterForDarkStore(buffer: Buffer, darkStoreId: string): Promise<SheetResult> {
+  const { sheets } = await parseAllSheets(buffer);
+  const rows = getSheetRows(sheets, 'SKU Master');
+  if (rows.length === 0) {
+    throw AppError.badRequest('SKU Master sheet was not found. Upload the master sheet workbook (.xlsx).');
+  }
+  return processSkuMaster(rows, darkStoreId);
+}
+
+/** Stock one warehouse from the SKU Master tab. Existing quantities at that warehouse are left as they are. */
+export async function importSkuMasterForWarehouse(buffer: Buffer, warehouseId: string): Promise<SheetResult> {
+  const { sheets } = await parseAllSheets(buffer);
+  const rows = getSheetRows(sheets, 'SKU Master');
+  if (rows.length === 0) {
+    throw AppError.badRequest('SKU Master sheet was not found. Upload the master sheet workbook (.xlsx).');
+  }
+  return processSkuMaster(rows, undefined, warehouseId);
 }
 
 async function processCategories(rows: Record<string, unknown>[]): Promise<SheetResult> {

@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
+import { emitOpsUpdate } from '../../services/realtime.service';
 import { WarehouseLocation } from '../warehouse/warehouse.models';
 import { WarehouseInventory } from '../products/store-inventory.model';
 import { Product } from '../products/products.model';
@@ -26,6 +27,10 @@ export function receiptTotals(lines: IGoodsReceiptLine[]) {
 
 function withTotals(r: LeanReceipt) {
   return { ...r, totals: receiptTotals(r.lines) };
+}
+
+function publishReceipt(event: string, warehouseId: unknown) {
+  emitOpsUpdate('warehouse', { event, warehouseId: warehouseId ? String(warehouseId) : undefined });
 }
 
 function newGrnNumber(code: string): string {
@@ -110,7 +115,9 @@ export async function createReceipt(input: CreateGoodsReceiptInput, actor: strin
         rejectedQty: null,
       })),
     });
-    return withTotals(receipt.toObject() as LeanReceipt);
+    const saved = withTotals(receipt.toObject() as LeanReceipt);
+    publishReceipt('goods_receipt_created', warehouse._id);
+    return saved;
   } catch (err) {
     if ((err as { code?: number }).code === 11000) throw AppError.conflict(`Invoice ${input.invoiceNumber} from ${input.supplierName} is already received`);
     throw err;
@@ -127,8 +134,10 @@ async function transition(grnNumber: string, from: IGoodsReceipt['status'][], se
   return withTotals(updated);
 }
 
-export function startReceiving(grnNumber: string, actor: string) {
-  return transition(grnNumber, ['expected'], { status: 'receiving', receivingStartedBy: actor, receivingStartedAt: new Date() });
+export async function startReceiving(grnNumber: string, actor: string) {
+  const updated = await transition(grnNumber, ['expected'], { status: 'receiving', receivingStartedBy: actor, receivingStartedAt: new Date() });
+  publishReceipt('goods_receipt_started', updated.warehouseId);
+  return updated;
 }
 
 export async function recordLines(grnNumber: string, input: RecordReceiptLinesInput) {
@@ -152,7 +161,9 @@ export async function recordLines(grnNumber: string, input: RecordReceiptLinesIn
   });
   const updated = await GoodsReceipt.findOneAndUpdate({ _id: receipt._id, status: 'receiving' }, { $set: { lines } }, { new: true, runValidators: true }).lean<LeanReceipt>();
   if (!updated) throw AppError.conflict(`${grnNumber} was completed or rejected while you were counting`);
-  return withTotals(updated);
+  const saved = withTotals(updated);
+  publishReceipt('goods_receipt_counted', saved.warehouseId);
+  return saved;
 }
 
 export async function completeReceipt(grnNumber: string, actor: string) {
@@ -184,12 +195,16 @@ export async function completeReceipt(grnNumber: string, actor: string) {
       result = await GoodsReceipt.findById(receipt._id).session(session).lean<LeanReceipt>();
     });
     if (!result) throw AppError.notFound('GRN');
+    emitOpsUpdate('inventory', { event: 'goods_receipt_completed', warehouseId: String(receipt.warehouseId) });
+    publishReceipt('goods_receipt_completed', receipt.warehouseId);
     return withTotals(result);
   } finally {
     await session.endSession();
   }
 }
 
-export function rejectReceipt(grnNumber: string, actor: string, reason: string) {
-  return transition(grnNumber, ['expected', 'receiving'], { status: 'rejected', rejectedBy: actor, rejectReason: reason });
+export async function rejectReceipt(grnNumber: string, actor: string, reason: string) {
+  const updated = await transition(grnNumber, ['expected', 'receiving'], { status: 'rejected', rejectedBy: actor, rejectReason: reason });
+  publishReceipt('goods_receipt_rejected', updated.warehouseId);
+  return updated;
 }

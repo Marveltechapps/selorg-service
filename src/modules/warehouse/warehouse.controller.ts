@@ -38,14 +38,16 @@ import {
   warehouseFieldsForCreate,
   mergeWarehouseFilter,
   warehouseKeyMatch,
+  WarehouseLocation,
   type ScopedWarehouseKey,
   type IWDTransferRequest,
 } from './warehouse.models';
 import { WarehouseInventory } from '../products/store-inventory.model';
 import { Product as CustomerProduct } from '../products/products.model';
 import { AppError } from '../../utils/AppError';
-import { assertWarehouseAccess, ownWarehouseCandidates } from '../admin/staff-scope';
+import { assertWarehouseAccess, ownWarehouseCandidates, warehouseCandidates } from '../admin/staff-scope';
 import { recordAuditLog } from '../../services/audit.service';
+import { emitOpsUpdate } from '../../services/realtime.service';
 import type {
   AcceptWDTransferInput,
   DispatchWDTransferInput,
@@ -1936,6 +1938,7 @@ export async function acceptWDTransferRequest(req: Request, res: Response, next:
       ? `Partially approved: ${totalApproved} of ${totalRequested} units. ${note}`
       : `Approved all ${totalApproved} units.${note ? ` ${note}` : ''}`;
     await WDTransferLog.create({ transfer_id: updated.transfer_id, action: 'accepted', performed_by: actor, note: summary, snapshot: { items: nextItems } });
+    emitOpsUpdate('darkstore', { event: 'goods_request_accepted', transferId: updated.transfer_id });
     await auditWD(req, partial ? 'wd_partial_approve' : 'wd_approve', updated, {
       totalRequested,
       totalApproved,
@@ -1960,6 +1963,7 @@ export async function rejectWDTransferRequest(req: Request, res: Response, next:
     );
     if (!updated) throw AppError.conflict('This request was already actioned by someone else');
     await WDTransferLog.create({ transfer_id: updated.transfer_id, action: 'rejected', performed_by: actor, note: reason });
+    emitOpsUpdate('darkstore', { event: 'goods_request_rejected', transferId: updated.transfer_id });
     await auditWD(req, 'wd_reject', updated, { reason, totalRequested: sumBy(wdItems(updated), 'requested_qty') }, 'warning');
     res.json({ success: true, data: updated });
   } catch (err) { next(err); }
@@ -1995,6 +1999,7 @@ export async function packWDTransferRequest(req: Request, res: Response, next: N
         .filter((i) => i.packed_qty !== i.approved_qty)
         .map((i) => ({ sku: i.sku, from: i.approved_qty, to: i.packed_qty })),
     });
+    emitOpsUpdate('darkstore', { event: 'goods_request_packed', transferId: updated.transfer_id });
     res.json({ success: true, data: updated });
   } catch (err) { next(err); }
 }
@@ -2063,6 +2068,8 @@ export async function dispatchWDTransferRequest(req: Request, res: Response, nex
       vehicle: vehicle_no,
       stockDeducted: toShip.map((i) => ({ sku: i.sku, qty: i.packed_qty })),
     });
+    emitOpsUpdate('darkstore', { event: 'goods_request_dispatched', transferId: dispatched.transfer_id });
+    emitOpsUpdate('inventory', { event: 'warehouse_stock_dispatch', transferId: dispatched.transfer_id });
     res.json({ success: true, data: dispatched });
   } catch (err) { next(err); }
 }
@@ -2071,31 +2078,181 @@ export async function dispatchWDTransferRequest(req: Request, res: Response, nex
 
 export async function getZones(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const wk = req.locationKey;
-    const bins = await StorageLocation.find(warehouseKeyMatch(wk)).select('zone aisle rack status sku').lean();
-    const zones = new Map<string, Map<string, { bins: number; used: number; skus: Set<string> }>>();
-    for (const bin of bins) {
-      const zoneName = bin.zone || `Aisle ${bin.aisle}`;
-      if (!zones.has(zoneName)) zones.set(zoneName, new Map());
-      const rackId = `${bin.aisle}-${String(bin.rack).padStart(2, '0')}`;
-      const racks = zones.get(zoneName)!;
-      if (!racks.has(rackId)) racks.set(rackId, { bins: 0, used: 0, skus: new Set() });
-      const rack = racks.get(rackId)!;
-      rack.bins += 1;
-      if (bin.status === 'occupied') rack.used += 1;
-      if (bin.sku) rack.skus.add(bin.sku);
+    const requested = String(req.query.warehouseId || '').trim();
+    if (requested && !mongoose.Types.ObjectId.isValid(requested)) throw AppError.badRequest('Invalid warehouseId');
+    const allowed = await warehouseCandidates(req);
+    const allowedSet = allowed === null ? null : new Set(allowed.map((value) => value.toLowerCase()));
+
+    let warehouses = await WarehouseLocation.find({ type: 'warehouse' })
+      .select('name code')
+      .sort({ name: 1 })
+      .lean();
+    if (allowedSet) {
+      warehouses = warehouses.filter((warehouse) =>
+        allowedSet.has(String(warehouse._id).toLowerCase()) || allowedSet.has(String(warehouse.code || '').toLowerCase()),
+      );
     }
-    const data = [...zones.entries()].map(([name, racks]) => {
-      const rackRows = [...racks.entries()].map(([id, r]) => ({ id, bins: r.bins, used: r.used, skus: r.skus.size }));
+    const options = warehouses.map((warehouse) => ({
+      id: String(warehouse._id),
+      name: warehouse.name,
+      code: warehouse.code,
+    }));
+    if (requested) {
+      if (!options.some((warehouse) => warehouse.id === requested)) {
+        throw AppError.forbidden('You do not have access to this warehouse.', 'SCOPE_VIOLATION');
+      }
+      warehouses = warehouses.filter((warehouse) => String(warehouse._id) === requested);
+    }
+
+    const warehouseIds = warehouses.map((warehouse) => warehouse._id);
+    const codes = warehouses.map((warehouse) => String(warehouse.code || '').toUpperCase()).filter(Boolean);
+    const stockRows = warehouseIds.length
+      ? await WarehouseInventory.find({ warehouseId: { $in: warehouseIds } })
+          .select('warehouseId productId quantity reservedQty isAvailable lowStockThreshold')
+          .lean()
+      : [];
+    const productIds = [...new Set(stockRows.map((row) => String(row.productId)))];
+    const products = productIds.length
+      ? await CustomerProduct.find({ _id: { $in: productIds } }).select('name sku').lean()
+      : [];
+    const productById = new Map(products.map((product) => [String(product._id), product]));
+
+    const binQuery: Record<string, unknown> = codes.length ? { warehouseKey: { $in: codes } } : { _id: { $exists: false } };
+    if (typeof req.locationKey === 'string' && req.locationKey) Object.assign(binQuery, warehouseKeyMatch(req.locationKey));
+    const bins = await StorageLocation.find(binQuery)
+      .select('warehouseKey zone aisle rack shelf status sku quantity')
+      .lean();
+
+    type StockItem = { sku: string; name: string; qty: number; reserved: number; status: string };
+    type RackRow = { id: string; bins: number; used: number; skus: number; note: string; items: StockItem[] };
+    const ITEM_CAP = 120;
+
+    const stockByWarehouse = new Map<string, typeof stockRows>();
+    for (const row of stockRows) {
+      const key = String(row.warehouseId);
+      const list = stockByWarehouse.get(key) ?? [];
+      list.push(row);
+      stockByWarehouse.set(key, list);
+    }
+    const binsByCode = new Map<string, typeof bins>();
+    for (const bin of bins) {
+      const key = String(bin.warehouseKey || '').toUpperCase();
+      const list = binsByCode.get(key) ?? [];
+      list.push(bin);
+      binsByCode.set(key, list);
+    }
+
+    const toItem = (row: (typeof stockRows)[number]): StockItem => {
+      const product = productById.get(String(row.productId));
+      const qty = Number(row.quantity) || 0;
+      const reserved = Number(row.reservedQty) || 0;
+      const threshold = Number(row.lowStockThreshold) || 0;
+      const status = qty <= 0 ? 'Out' : qty <= threshold ? 'Low' : reserved > 0 ? 'Reserved' : 'On hand';
       return {
-        name,
-        description: `${rackRows.length} racks`,
-        capacity: rackRows.reduce((s, r) => s + r.bins, 0),
-        used: rackRows.reduce((s, r) => s + r.used, 0),
-        racks: rackRows,
+        sku: String(product?.sku || ''),
+        name: String(product?.name || 'Product'),
+        qty,
+        reserved,
+        status,
       };
+    };
+    const rackFrom = (id: string, note: string, items: StockItem[], used: number): RackRow => ({
+      id,
+      bins: items.length,
+      used,
+      skus: items.length,
+      note,
+      items: items.slice(0, ITEM_CAP),
     });
-    res.json({ success: true, data });
+
+    const zones = warehouses.flatMap((warehouse) => {
+      const warehouseId = String(warehouse._id);
+      const code = String(warehouse.code || '').toUpperCase();
+      const rows = stockByWarehouse.get(warehouseId) ?? [];
+      const items = rows.map(toItem).sort((a, b) => a.sku.localeCompare(b.sku));
+      const onHand = items.filter((item) => item.qty > 0);
+      const low = items.filter((item) => item.status === 'Low');
+      const out = items.filter((item) => item.status === 'Out');
+      const reserved = items.filter((item) => item.reserved > 0);
+      const liveZone = {
+        name: `${warehouse.name} · Live stock`,
+        warehouseId,
+        warehouseName: warehouse.name,
+        warehouseCode: warehouse.code,
+        description: `${items.length} SKUs on the warehouse book`,
+        capacity: items.length,
+        used: onHand.length,
+        racks: [
+          rackFrom('On hand', 'Quantity in stock', onHand, onHand.length),
+          rackFrom('Low stock', 'At or under the low-stock line', low, low.length),
+          rackFrom('Reserved', 'Units held for transfers', reserved, reserved.length),
+          rackFrom('Out of stock', 'No units available', out, 0),
+        ].filter((rack) => rack.bins > 0),
+      };
+
+      const locationBins = binsByCode.get(code) ?? [];
+      const physical = new Map<string, Map<string, { bins: number; used: number; skus: Set<string>; items: StockItem[] }>>();
+      for (const bin of locationBins) {
+        const zoneName = bin.zone || `Aisle ${bin.aisle}`;
+        if (!physical.has(zoneName)) physical.set(zoneName, new Map());
+        const rackId = `${bin.aisle}-${String(bin.rack).padStart(2, '0')}`;
+        const racks = physical.get(zoneName)!;
+        if (!racks.has(rackId)) racks.set(rackId, { bins: 0, used: 0, skus: new Set(), items: [] });
+        const rack = racks.get(rackId)!;
+        rack.bins += 1;
+        if (bin.status === 'occupied') rack.used += 1;
+        if (bin.sku) {
+          rack.skus.add(bin.sku);
+          if (rack.items.length < ITEM_CAP) {
+            rack.items.push({
+              sku: bin.sku,
+              name: bin.sku,
+              qty: Number(bin.quantity) || 0,
+              reserved: 0,
+              status: bin.status === 'occupied' ? 'Occupied' : bin.status === 'restricted' ? 'Restricted' : 'Empty',
+            });
+          }
+        }
+      }
+      const physicalZones = [...physical.entries()].map(([name, racks]) => {
+        const rackRows = [...racks.entries()].map(([id, rack]) => ({
+          id,
+          bins: rack.bins,
+          used: rack.used,
+          skus: rack.skus.size,
+          note: `${rack.bins} bins`,
+          items: rack.items,
+        }));
+        return {
+          name: `${warehouse.code} · ${name}`,
+          warehouseId,
+          warehouseName: warehouse.name,
+          warehouseCode: warehouse.code,
+          description: `${rackRows.length} racks`,
+          capacity: rackRows.reduce((sum, rack) => sum + rack.bins, 0),
+          used: rackRows.reduce((sum, rack) => sum + rack.used, 0),
+          racks: rackRows,
+        };
+      });
+      return [...physicalZones, ...(liveZone.racks.length ? [liveZone] : [])];
+    });
+
+    const units = stockRows.reduce((sum, row) => sum + (Number(row.quantity) || 0), 0);
+    const reserved = stockRows.reduce((sum, row) => sum + (Number(row.reservedQty) || 0), 0);
+    const lowStock = stockRows.filter((row) => {
+      const qty = Number(row.quantity) || 0;
+      return qty > 0 && qty <= (Number(row.lowStockThreshold) || 0);
+    }).length;
+    const outOfStock = stockRows.filter((row) => (Number(row.quantity) || 0) <= 0).length;
+
+    res.json({
+      success: true,
+      data: {
+        warehouses: options,
+        live: { skus: stockRows.length, units, reserved, lowStock, outOfStock },
+        zones,
+      },
+    });
   } catch (err) {
     next(err);
   }

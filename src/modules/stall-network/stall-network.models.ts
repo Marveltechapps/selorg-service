@@ -27,7 +27,7 @@ const StallAreaSchema = new Schema<IStallArea>(
     darkStoreCode: { type: String, required: true, trim: true },
     darkStoreName: { type: String, required: true, trim: true },
     city: { type: String, default: '', trim: true },
-    targetStalls: { type: Number, required: true, min: 1, max: 20, default: 9 },
+    targetStalls: { type: Number, required: true, min: 1, max: 20, default: 9 }, // new areas are always 9
     status: { type: String, enum: AREA_STATUSES, default: 'active', index: true },
     notes: { type: String, default: '', trim: true },
   },

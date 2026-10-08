@@ -7,8 +7,10 @@ import { logger } from '../../utils/logger';
 import { uploadBufferToS3 } from '../../services/s3.service';
 import { Banner } from '../banners/banners.model';
 import { HomeSection, HomeSectionDefinition } from './home.models';
+import { bannerImageFingerprint, isTestBanner } from '../../utils/testBanner';
 
 const IMAGE_COMPONENTS = new Set(['Hero banner', 'Strip banner', 'Scroll banner', 'Promotional card', 'Content block', 'Image']);
+const PURE_BANNER_COMPONENTS = new Set(['Hero banner', 'Strip banner', 'Scroll banner', 'Promotional card', 'Image']);
 const LAYOUTS = new Set(['hero', 'strip', 'scroll', 'grid']);
 const TEXT_COMPONENTS = new Set(['Announcement', 'Text']);
 
@@ -401,11 +403,44 @@ async function attachPreviewItems(
   });
 }
 
+/** Hide test uploads, and drop a later banner module whose images already appear above it. */
+function omitDuplicateBannerModules(sections: BuilderSection[]): BuilderSection[] {
+  const seen = new Set<string>();
+  const kept: BuilderSection[] = [];
+  for (const section of sections) {
+    if (!IMAGE_COMPONENTS.has(section.component)) {
+      kept.push(section);
+      continue;
+    }
+    const slides = section.slides.filter((slide) => {
+      if (isTestBanner({ title: slide.title, imageUrl: slide.imageUrl })) return false;
+      const image = bannerImageFingerprint({ id: slide.id, imageUrl: slide.imageUrl });
+      const id = `id:${slide.id}`;
+      if ((image && seen.has(image)) || seen.has(id)) return false;
+      if (image) seen.add(image);
+      seen.add(id);
+      return true;
+    });
+    const hadSlides = section.slides.length > 0;
+    if (PURE_BANNER_COMPONENTS.has(section.component) && slides.length === 0) continue;
+    if (hadSlides && slides.length === 0 && !section.text) continue;
+    const imageUrl = slides.find((slide) => slide.imageUrl)?.imageUrl;
+    kept.push({
+      ...section,
+      slides,
+      imageUrl,
+      itemCount: slides.length || section.itemCount,
+      boundContent: slides.length === 1 ? slides[0]!.title || '1 banner' : slides.length > 1 ? `${slides.length} banners` : section.boundContent,
+    });
+  }
+  return kept;
+}
+
 export async function listBuilderSections(): Promise<BuilderSection[]> {
   const definitions = await HomeSectionDefinition.find().sort({ order: 1, createdAt: 1 }).lean();
   const banners = await loadBannerMap(definitions);
   const sections = definitions.map((def) => toSection(def as any, banners));
-  return attachPreviewItems(sections, definitions as any[]);
+  return omitDuplicateBannerModules(await attachPreviewItems(sections, definitions as any[]));
 }
 
 export async function listBuilderCollections(): Promise<BuilderCollectionOption[]> {

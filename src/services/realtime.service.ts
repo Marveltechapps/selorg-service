@@ -9,6 +9,13 @@ import { EVENT_TYPES } from '../events/eventTypes';
 import { Alert } from '../modules/shared/shared.models';
 import { NotificationHistory } from '../modules/admin/notification-campaign.model';
 import { Order } from '../modules/orders/order.model';
+import { HHDOrder, HHDRack } from '../modules/hhd/hhd.models';
+import { DarkStore, StagingRack } from '../modules/store/dark-store.model';
+import { StoreInventory, WarehouseInventory } from '../modules/products/store-inventory.model';
+import { GRN, InterWarehouseTransfer, StockAlert, StorageLocation, WarehouseLocation, WDTransferRequest } from '../modules/warehouse/warehouse.models';
+import { StockTransfer } from '../modules/stock-transfer/stock-transfer.model';
+import { WarehouseAudit } from '../modules/warehouse-audit/warehouse-audit.model';
+import { GoodsReceipt } from '../modules/receiving/goods-receipt.model';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'insecure-default';
 // Picker tokens may use a separate secret — fall back to the shared JWT_SECRET.
@@ -83,7 +90,14 @@ export function initRealtime(httpServer: HttpServer): IOServer {
 
     if (role === 'admin') {
       s.join('admin');
+      s.join(`admin-user:${userId}`);
       s.emit('realtime:ready', { role: 'admin', userId });
+      void import('../modules/admin-inbox/admin-inbox.service')
+        .then(async (inbox) => {
+          const count = await inbox.unreadCount(userId);
+          s.emit('notification.unread', { count });
+        })
+        .catch(() => undefined);
     }
     if (role === 'picker') {
       s.join(`rider:${userId}`);
@@ -178,16 +192,31 @@ export function initRealtime(httpServer: HttpServer): IOServer {
   OPS_ORDER_EVENTS.forEach((event) => {
     eventBus.on(event, (payload: Record<string, unknown> = {}) => {
       const detail = { event, orderId: payload.orderId ? String(payload.orderId) : undefined };
-      emitOpsUpdate('alerts', detail);
-      emitOpsUpdate('exceptions', detail);
+      const scopes: OpsScope[] = ['alerts', 'exceptions', 'orders', 'darkstore'];
+      if (
+        event === EVENT_TYPES.ORDER_RIDER_ACCEPTED ||
+        event === EVENT_TYPES.ORDER_OUT_FOR_DELIVERY ||
+        event === EVENT_TYPES.ORDER_DISPATCHED ||
+        event === EVENT_TYPES.ORDER_DELIVERED
+      ) {
+        scopes.push('riders');
+      }
+      if (event === EVENT_TYPES.INVENTORY_UPDATED || event === EVENT_TYPES.INVENTORY_LOW_STOCK) {
+        scopes.push('inventory');
+      }
+      if (event === EVENT_TYPES.PAYMENT_SUCCEEDED || event === EVENT_TYPES.PAYMENT_FAILED) {
+        scopes.push('finance');
+      }
       if (
         event === EVENT_TYPES.ORDER_HHD_SCANNED ||
         event === EVENT_TYPES.ORDER_PICKED ||
         event === EVENT_TYPES.ORDER_PICKING_STARTED ||
         event === EVENT_TYPES.ORDER_HANDED_OVER
       ) {
-        emitOpsUpdate('scanner', detail);
+        scopes.push('scanner', 'darkstore-floor');
       }
+      for (const scope of scopes) emitOpsUpdate(scope, detail);
+      publishOpsEventNotice(event, payload);
     });
   });
 
@@ -201,7 +230,76 @@ export function getIO(): IOServer | null {
   return io;
 }
 
-export type OpsScope = 'exceptions' | 'scanner' | 'alerts' | 'stall-network' | 'bulk-delivery' | 'darkstore-floor';
+/** Push a customer-support chat event to every open dashboard. */
+export function publishCustomerSupportChat(payload: { ticketId: string; channel?: string; from: 'customer' | 'agent' }): void {
+  if (!io) return;
+  io.to('admin').emit('customer:chat', { ...payload, ts: Date.now() });
+  if (payload.from === 'customer') {
+    void import('../modules/admin-inbox/admin-inbox.service')
+      .then(({ safeNotify }) => {
+        safeNotify({
+          eventType: 'CUSTOMER_CHAT',
+          sourceService: 'support-chat',
+          entityId: payload.ticketId,
+          title: 'Customer message',
+          message: `Live chat ${payload.ticketId}`,
+          actionUrl: '/support',
+        });
+      })
+      .catch(() => undefined);
+  }
+}
+
+/** Tell every connected dashboard to refresh coupons, promotions, banners, and analytics. */
+export function publishPromotionsUpdate(payload: { section: 'coupons' | 'banners'; action: string }): void {
+  if (!io) return;
+  io.to('admin').emit('promotions:update', { ...payload, ts: Date.now() });
+}
+
+export type AdminNoticeKind = 'order' | 'rider' | 'picker' | 'support' | 'ops';
+
+/** In-app (and browser) notice for every connected admin dashboard. */
+export function publishAdminNotice(notice: {
+  kind: AdminNoticeKind;
+  title: string;
+  body: string;
+  href?: string;
+}): void {
+  if (!io) return;
+  const title = notice.title.trim();
+  const body = notice.body.trim();
+  if (!title) return;
+  io.to('admin').emit('admin:notice', {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    kind: notice.kind,
+    title,
+    body,
+    href: notice.href || '/dashboard',
+    ts: Date.now(),
+  });
+}
+
+function noticeForOrderStatus(_status: string, _orderNumber: string): void {
+  // Persisted, role-scoped inbox handles order status. This used to broadcast to every admin.
+}
+
+function publishOpsEventNotice(_event: string, _payload: Record<string, unknown>): void {
+  // The admin inbox bridge persists these events for the roles and stores that may see them.
+}
+
+export type OpsScope =
+  | 'exceptions'
+  | 'scanner'
+  | 'alerts'
+  | 'stall-network'
+  | 'bulk-delivery'
+  | 'darkstore-floor'
+  | 'orders'
+  | 'darkstore'
+  | 'inventory'
+  | 'warehouse'
+  | 'finance'
+  | 'riders';
 
 const opsTimers = new Map<OpsScope, ReturnType<typeof setTimeout>>();
 
@@ -232,11 +330,28 @@ function bindOpsModelHooks(): void {
     schema.post('findOneAndUpdate', fire);
     schema.post('updateOne', fire);
     schema.post('updateMany', fire);
+    schema.post('deleteOne', { document: false, query: true }, fire);
+    schema.post('findOneAndDelete', fire);
   };
 
   watch(Alert.schema, ['exceptions', 'alerts']);
   watch(NotificationHistory.schema, ['alerts']);
-  watch(Order.schema, ['alerts', 'exceptions']);
+  watch(Order.schema, ['alerts', 'exceptions', 'orders', 'darkstore', 'riders']);
+  watch(HHDOrder.schema, ['orders', 'darkstore', 'darkstore-floor']);
+  watch(HHDRack.schema, ['darkstore', 'darkstore-floor']);
+  watch(StagingRack.schema, ['darkstore']);
+  watch(DarkStore.schema, ['darkstore']);
+  watch(StoreInventory.schema, ['inventory', 'darkstore']);
+  watch(WarehouseInventory.schema, ['inventory', 'warehouse']);
+  watch(StorageLocation.schema, ['warehouse', 'inventory']);
+  watch(WarehouseLocation.schema, ['warehouse']);
+  watch(GRN.schema, ['warehouse']);
+  watch(GoodsReceipt.schema, ['warehouse']);
+  watch(StockAlert.schema, ['warehouse', 'inventory']);
+  watch(InterWarehouseTransfer.schema, ['warehouse']);
+  watch(WDTransferRequest.schema, ['warehouse', 'darkstore']);
+  watch(StockTransfer.schema, ['warehouse', 'inventory']);
+  watch(WarehouseAudit.schema, ['warehouse', 'inventory']);
 }
 
 // ─── Emit helpers ────────────────────────────────────────────────────────────
@@ -247,6 +362,10 @@ export function emitOrderStatus(orderId: string, payload: Record<string, unknown
   if (!io) return;
   io.to(`order:${orderId}`).emit('order:status', { orderId, ...payload, ts: Date.now() });
   io.to('admin').emit('order:status', { orderId, ...payload, ts: Date.now() });
+  const status = String(payload.status || '').trim();
+  if (status) {
+    noticeForOrderStatus(status, String(payload.orderNumber || orderId));
+  }
 }
 
 export function emitOrderAssigned(orderId: string, riderId: string, payload: object = {}): void {

@@ -77,14 +77,26 @@ export async function startAudit(input: StartWarehouseAuditInput, actor: string)
   const open = await WarehouseAudit.findOne({ warehouseId: wh._id, status: 'in_progress' }).select('auditId').lean<{ auditId: string }>();
   if (open) throw AppError.conflict(`${wh.code} already has audit ${open.auditId} in progress. Submit or cancel it first.`);
 
-  const invFilter: Record<string, unknown> = { warehouseId: wh._id };
+  const stockFilter: Record<string, unknown> = { warehouseId: wh._id };
   if (input.scope === 'selected') {
-    invFilter.productId = { $in: (input.productIds ?? []).map((id) => new mongoose.Types.ObjectId(id)) };
+    stockFilter.productId = { $in: (input.productIds ?? []).map((id) => new mongoose.Types.ObjectId(id)) };
   }
+  const invFilter = {
+    $and: [
+      stockFilter,
+      {
+        $or: [
+          { quantity: { $gt: 0 } },
+          { reservedQty: { $gt: 0 } },
+          { $expr: { $gt: ['$updatedAt', { $add: ['$createdAt', 1000] }] } },
+        ],
+      },
+    ],
+  };
   const inventory = await WarehouseInventory.find(invFilter).select('_id productId quantity').lean();
   if (inventory.length === 0) {
     throw AppError.badRequest(
-      input.scope === 'selected' ? 'None of the selected products are stocked at this warehouse' : `${wh.code} has no products to audit yet`,
+      input.scope === 'selected' ? 'None of the selected products have live stock at this warehouse' : `${wh.code} has no live stock to audit yet`,
     );
   }
 

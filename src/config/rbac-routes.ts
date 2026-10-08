@@ -74,6 +74,8 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/rbac\/roles\/[^/]+\/reset$/, modules: ['roles'], action: 'edit' },
   { pattern: /^\/admin\/rbac(\/|$)/, modules: ['roles'] },
   { pattern: /^\/admin\/platform-config\/admin\.notification-prefs$/, anyAuthenticated: true },
+  // Personal inbox. Ownership is enforced in the handler; this is not the campaign Alerts module.
+  { pattern: /^\/admin\/inbox(\/|$)/, anyAuthenticated: true },
   { pattern: /^\/admin\/platform-config\/workspace\.([a-z0-9-]+)$/, modules: (m) => [m[1]!] },
 
   // System
@@ -258,10 +260,10 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
 
   // Warehouse ops API. Fulfilling a store's goods request: accept = approve; pack and dispatch
   // allocate stock and a vehicle to it = assign.
-  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/accept$/, modules: ['wh-approvals'], action: 'approve' },
-  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/reject$/, modules: ['wh-approvals'], action: 'reject' },
-  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/(pack|dispatch)$/, modules: ['wh-approvals'], action: 'assign' },
-  { pattern: /^\/warehouse\/darkstore-requests(\/|$)/, modules: ['wh-approvals'], read: ['ds-request'] },
+  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/accept$/, modules: ['wh-approvals', 'transfers'], action: 'approve' },
+  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/reject$/, modules: ['wh-approvals', 'transfers'], action: 'reject' },
+  { pattern: /^\/warehouse\/darkstore-requests\/[^/]+\/(pack|dispatch)$/, modules: ['wh-approvals', 'transfers'], action: 'assign' },
+  { pattern: /^\/warehouse\/darkstore-requests(\/|$)/, modules: ['wh-approvals', 'transfers'], read: ['ds-request'] },
   { pattern: /^\/warehouse\/(inbound|qc)(\/|$)/, modules: ['inbound', 'inbound-asn'] },
   { pattern: /^\/warehouse\/transfers(\/|$)/, modules: ['transfers', 'wh-transfer', 'wh-transfer-approve'] },
   { pattern: /^\/warehouse(\/|$)/, modules: WAREHOUSE },

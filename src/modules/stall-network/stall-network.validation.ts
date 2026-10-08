@@ -40,8 +40,7 @@ export const idParamsSchema = z.object({ id: objectId('a record') });
 const targetStalls = z.coerce
   .number({ invalid_type_error: 'Target stalls must be a number' })
   .int('Target stalls must be a whole number')
-  .min(1, 'Plan at least 1 stall')
-  .max(20, 'At most 20 stalls per area');
+  .refine((v) => v === 9, 'Each main dark store has exactly 9 container stores');
 
 export const createAreaSchema = z
   .object({ name: name('Area name'), darkStoreId: objectId('the main dark store'), targetStalls: targetStalls.default(9), notes: note })

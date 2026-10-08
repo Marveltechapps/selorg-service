@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
+import { emitOpsUpdate } from '../../services/realtime.service';
 import { WarehouseLocation } from '../warehouse/warehouse.models';
 import { WarehouseInventory } from '../products/store-inventory.model';
 import { Product } from '../products/products.model';
@@ -49,7 +50,12 @@ export async function listTransfers(query: ListStockTransfersQuery) {
     const id = new mongoose.Types.ObjectId(query.warehouseId);
     base.$or = [{ fromWarehouseId: id }, { toWarehouseId: id }];
   }
-  const filter = query.status ? { ...base, status: query.status } : base;
+  const live = query.live === 'true' || query.live === '1';
+  const filter = query.status
+    ? { ...base, status: query.status }
+    : live
+      ? { ...base, status: { $in: ['pending', 'approved', 'dispatched'] } }
+      : base;
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
@@ -154,6 +160,7 @@ export async function dispatchTransfer(transferId: string, actor: string, vehicl
       }
     });
     if (!result) throw AppError.notFound('Transfer');
+    emitOpsUpdate('inventory', { event: 'stock_transfer_dispatched', transferId });
     return result as LeanTransfer;
   } finally {
     await session.endSession();
@@ -185,6 +192,7 @@ export async function receiveTransfer(transferId: string, actor: string, input: 
       }
     });
     if (!result) throw AppError.notFound('Transfer');
+    emitOpsUpdate('inventory', { event: 'stock_transfer_received', transferId });
     return result as LeanTransfer;
   } finally {
     await session.endSession();

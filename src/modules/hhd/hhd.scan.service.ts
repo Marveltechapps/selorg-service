@@ -149,6 +149,16 @@ export async function registerPickScan(
   if (!match) {
     await writeAuditRow(userId, input, { verdict: 'reject' });
     await bumpAccuracy(userId, 'misScans');
+    const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+    safeNotify({
+      eventType: 'BARCODE_MISMATCH',
+      sourceService: 'hhd.scan',
+      entityId: `${ticketId}:${barcodeData}`,
+      orderId: ticketId,
+      storeId: String(order.hubKey || ''),
+      message: `Barcode on order ${ticketId} did not match a line`,
+      metadata: { barcode: barcodeData },
+    });
     return {
       verdict: 'reject',
       message: `This barcode isn't on order ${ticketId}. Scan the barcode printed on ${items.find((it) => Number(it.scannedQuantity ?? 0) < Number(it.quantity ?? 1) && it.status !== ITEM_STATUS.NOT_FOUND)?.name || 'the next item'}.`,
@@ -199,6 +209,17 @@ export async function registerPickScan(
     scannedQuantity: match.scannedQuantity,
   });
   await bumpAccuracy(userId, 'successfulUnits');
+
+  const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+  safeNotify({
+    eventType: 'PRODUCT_SCAN_SUCCESS',
+    sourceService: 'hhd.scan',
+    entityId: `${String(match._id)}:${match.scannedQuantity}`,
+    orderId: ticketId,
+    storeId: String(order.hubKey || ''),
+    message: `${match.name || 'Item'} scanned on order ${ticketId}`,
+    metadata: { sku: match.sku, barcode: barcodeData },
+  });
 
   return {
     verdict: 'success',

@@ -2,9 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
-import { Banner } from '../banners/banners.model';
+import { Banner, type IContentItem } from '../banners/banners.model';
 import { Product } from '../products/products.model';
 import { Category } from '../categories/categories.model';
+import { Collection } from '../collections/collections.model';
+import { OnboardingPage } from '../onboarding/onboarding.model';
+import { PricingCoupon } from '../coupons/coupon.model';
+import { syncPublishedImageUrl } from '../home/home.publish.service';
 import { recordAuditLog } from '../../services/audit.service';
 
 const labelSchema = new mongoose.Schema(
@@ -80,75 +84,133 @@ export async function updateMediaItem(
   return { id };
 }
 
+function sameMedia(value: unknown, match: string | RegExp, fromUrl: string): boolean {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  if (match instanceof RegExp) return match.test(value);
+  return mediaKey(value) === mediaKey(fromUrl);
+}
+
+function rewriteContentItems(items: IContentItem[] | undefined, matches: (value: unknown) => boolean, nextUrl: string): boolean {
+  let changed = false;
+  for (const item of items || []) {
+    if (matches(item.imageUrl)) {
+      item.imageUrl = nextUrl;
+      changed = true;
+    }
+    if (matches(item.videoUrl)) {
+      item.videoUrl = nextUrl;
+      changed = true;
+    }
+    if (item.nestedContentItems?.length && rewriteContentItems(item.nestedContentItems as IContentItem[], matches, nextUrl)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * The media library dedupes one file across banners, products, categories and the
+ * published home snapshot. A replace has to retarget every copy or the web app
+ * and customer app keep showing the previous image.
+ */
+async function rewriteImageEverywhere(fromUrl: string, nextUrl: string): Promise<void> {
+  const match = urlMatcher(fromUrl);
+  const matches = (value: unknown) => sameMedia(value, match, fromUrl);
+  const { LifestyleItem, PromoBlock } = await homeModels();
+
+  const banners = await Banner.find({
+    $or: [
+      { imageUrl: match },
+      { bannerImageUrl: match },
+      { thumbnailUrl: match },
+      { 'contentItems.imageUrl': match },
+      { 'contentItems.nestedContentItems.imageUrl': match },
+    ],
+  });
+  for (const banner of banners) {
+    const fields = ['imageUrl', 'bannerImageUrl', 'thumbnailUrl'] as const;
+    let changed = false;
+    for (const field of fields) {
+      if (matches(banner[field])) {
+        banner[field] = nextUrl;
+        changed = true;
+      }
+    }
+    if (rewriteContentItems(banner.contentItems, matches, nextUrl)) {
+      banner.markModified('contentItems');
+      changed = true;
+    }
+    if (changed) await banner.save();
+  }
+
+  const products = await Product.find({
+    $or: [{ imageUrl: match }, { images: match }, { thumbnailUrl: match }, { cardImageUrl: match }],
+  });
+  for (const product of products) {
+    let changed = false;
+    for (const field of ['imageUrl', 'thumbnailUrl', 'cardImageUrl'] as const) {
+      if (matches(product[field])) {
+        product[field] = nextUrl;
+        changed = true;
+      }
+    }
+    const images = (product.images || []).map(String);
+    if (images.some((url) => matches(url))) {
+      product.images = images.map((url) => (matches(url) ? nextUrl : url));
+      changed = true;
+    }
+    if (changed) await product.save();
+  }
+
+  const categories = await Category.find({
+    $or: [{ imageUrl: match }, { cardImageUrl: match }, { thumbnailUrl: match }, { bannerImage: match }],
+  });
+  for (const category of categories) {
+    let changed = false;
+    for (const field of ['imageUrl', 'cardImageUrl', 'thumbnailUrl', 'bannerImage'] as const) {
+      if (matches(category[field])) {
+        category[field] = nextUrl;
+        changed = true;
+      }
+    }
+    if (changed) await category.save();
+  }
+
+  await Promise.all([
+    LifestyleItem.updateMany({ imageUrl: match }, { $set: { imageUrl: nextUrl } }),
+    PromoBlock.updateMany({ imageUrl: match }, { $set: { imageUrl: nextUrl } }),
+    Collection.updateMany({ imageUrl: match }, { $set: { imageUrl: nextUrl } }),
+    OnboardingPage.updateMany({ imageUrl: match }, { $set: { imageUrl: nextUrl } }),
+    PricingCoupon.updateMany({ bannerImageUrl: match }, { $set: { bannerImageUrl: nextUrl } }),
+  ]);
+
+  await syncPublishedImageUrl((url) => matches(url), nextUrl);
+
+  const key = mediaKey(fromUrl);
+  if (key.startsWith('upload:') && mediaKey(nextUrl) !== key) {
+    const name = key.slice('upload:'.length);
+    if (name && !name.includes('..') && !name.includes('/') && !name.includes('\\')) {
+      const filePath = path.join(uploadsDir(), name);
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    }
+  }
+}
+
 async function replaceImage(
   asset: { kind: Kind; ref: string; index: number },
   nextUrl: string,
   currentUrl?: string,
 ): Promise<void> {
-  if (asset.kind === 'banner') {
-    const banner = await Banner.findById(asset.ref);
-    if (!banner) throw new AppError('Banner not found', 404, 'NOT_FOUND');
-    const fields = ['imageUrl', 'bannerImageUrl', 'thumbnailUrl'] as const;
-    let changed = false;
-    for (const field of fields) {
-      const value = String(banner[field] || '');
-      if (!currentUrl || value === currentUrl) {
-        banner[field] = nextUrl;
-        changed = true;
-      }
-    }
-    if (!changed) banner.imageUrl = nextUrl;
-    await banner.save();
-    return;
-  }
-
-  if (asset.kind === 'product') {
-    const product = await Product.findById(asset.ref);
-    if (!product) throw new AppError('Product not found', 404, 'NOT_FOUND');
-    const images = (product.images || []).map((url) => String(url));
-    if (currentUrl) {
-      product.images = images.map((url) => (url === currentUrl ? nextUrl : url));
-      if (product.imageUrl === currentUrl) product.imageUrl = nextUrl;
-    } else if (images[asset.index]) {
-      images[asset.index] = nextUrl;
-      product.images = images;
-    } else {
-      product.imageUrl = nextUrl;
-    }
-    await product.save();
-    return;
-  }
-
-  if (asset.kind === 'category') {
-    const category = await Category.findById(asset.ref);
-    if (!category) throw new AppError('Category not found', 404, 'NOT_FOUND');
-    if (!currentUrl || category.imageUrl === currentUrl) category.imageUrl = nextUrl;
-    if (currentUrl && category.cardImageUrl === currentUrl) category.cardImageUrl = nextUrl;
-    if (!category.imageUrl && !category.cardImageUrl) category.imageUrl = nextUrl;
-    await category.save();
-    return;
-  }
-
-  if (asset.kind === 'promo') {
-    const { PromoBlock } = await homeModels();
-    const doc = await PromoBlock.findById(asset.ref);
-    if (!doc) throw new AppError('Media source not found', 404, 'NOT_FOUND');
-    doc.imageUrl = nextUrl;
-    await doc.save();
-    return;
-  }
-
-  if (asset.kind === 'lifestyle') {
-    const { LifestyleItem } = await homeModels();
-    const doc = await LifestyleItem.findById(asset.ref);
-    if (!doc) throw new AppError('Media source not found', 404, 'NOT_FOUND');
-    doc.imageUrl = nextUrl;
-    await doc.save();
-    return;
-  }
-
-  const filePath = path.join(uploadsDir(), asset.ref);
-  if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  const candidates = await sourceUrls(asset);
+  const requested = currentUrl?.trim();
+  const fromUrl = requested
+    ? candidates.find((candidate) => mediaKey(candidate) === mediaKey(requested)) || requested
+    : asset.kind === 'product'
+      ? candidates[asset.index]
+      : candidates[0];
+  if (!fromUrl) throw new AppError('That image is not attached to this asset any more — refresh and try again', 409, 'MEDIA_STALE');
+  if (mediaKey(fromUrl) === mediaKey(nextUrl)) return;
+  await rewriteImageEverywhere(fromUrl, nextUrl);
 }
 
 const UPLOAD_SEGMENT = '/uploads/home-banners/';

@@ -992,6 +992,28 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
     });
   }
 
+  const freshSince = new Date(now.getTime() - 6 * 60 * 60 * 1000);
+  const freshOrders = await Order.find({
+    ...scope,
+    status: { $in: ['pending', 'confirmed', 'getting-packed'] },
+    createdAt: { $gte: freshSince },
+  })
+    .sort({ createdAt: -1 })
+    .limit(3)
+    .select('orderNumber customerName totalBill createdAt')
+    .lean();
+  for (const order of freshOrders) {
+    const number = String(order.orderNumber || '').trim();
+    alerts.push({
+      id: `new-order-${String(order._id)}`,
+      title: number ? `New order ${number}` : 'New customer order',
+      detail: [order.customerName, typeof order.totalBill === 'number' ? `₹${order.totalBill}` : ''].filter(Boolean).join(' · ') || 'Waiting to be packed',
+      severity: 'info',
+      at: order.createdAt ? new Date(order.createdAt).toISOString() : at,
+      linkTo: `/orders/${String(order._id)}`,
+    });
+  }
+
   for (const row of stored) {
     const priority = String(row.priority || 'medium');
     alerts.push({
@@ -1005,7 +1027,11 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   }
 
   const rank = { critical: 0, warning: 1, info: 2 };
-  return alerts.sort((a, b) => rank[a.severity] - rank[b.severity]).slice(0, 8);
+  const ranked = alerts.sort((a, b) => rank[a.severity] - rank[b.severity]);
+  const freshIds = new Set(freshOrders.map((order) => `new-order-${String(order._id)}`));
+  const fresh = ranked.filter((alert) => freshIds.has(alert.id));
+  const rest = ranked.filter((alert) => !freshIds.has(alert.id));
+  return [...fresh, ...rest].slice(0, 8);
 }
 
 export type ExceptionCategory = 'Order stuck' | 'Payment' | 'Picking / packing' | 'Delivery' | 'Resolved';

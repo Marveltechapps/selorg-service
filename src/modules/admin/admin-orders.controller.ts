@@ -2,8 +2,8 @@ import type { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { Order } from '../orders/order.model';
 import { orderFilter } from '../orders/order.repository';
-import { DEFAULT_HUB_KEY, runPostOrderIntegrations } from '../orders/fulfillment.service';
-import { resolveStoreId } from '../store/store.repository';
+import { runPostOrderIntegrations } from '../orders/fulfillment.service';
+import { DARKSTORE_SPACING_KM, matchServingDarkStore } from '../store/darkstore-network';
 import { adminAssignRider } from '../picker/picker.order.service';
 import { createAdminOrderRefund } from '../orders/admin-refund.service';
 import { z } from 'zod';
@@ -140,6 +140,27 @@ async function resolveHubKey(storeId: string): Promise<string | null> {
   return (store as unknown as { code?: string } | null)?.code ?? null;
 }
 
+/**
+ * Pick tickets this dark store actually owns.
+ * A ticket stamped with another hub still belongs here when the customer order's storeId does.
+ * A ticket on this hub belongs elsewhere when that order was assigned to a different store.
+ */
+async function darkStoreTicketFilter(storeId: string, hubKey: string | null): Promise<Record<string, unknown> | null> {
+  const oid = mongoose.Types.ObjectId.isValid(storeId) ? new mongoose.Types.ObjectId(storeId) : null;
+  if (!hubKey && !oid) return null;
+  const [ownedNumbers, foreignNumbers] = await Promise.all([
+    oid ? Order.find({ storeId: oid }).distinct('orderNumber') : Promise.resolve([]),
+    hubKey && oid
+      ? Order.find({ offerHubKey: hubKey, storeId: { $exists: true, $ne: oid } }).distinct('orderNumber')
+      : Promise.resolve([]),
+  ]);
+  const clauses: Record<string, unknown>[] = [];
+  if (hubKey) clauses.push(foreignNumbers.length ? { hubKey, orderId: { $nin: foreignNumbers } } : { hubKey });
+  if (ownedNumbers.length) clauses.push({ orderId: { $in: ownedNumbers } });
+  if (!clauses.length) return null;
+  return clauses.length === 1 ? clauses[0]! : { $or: clauses };
+}
+
 export async function listDarkstoreOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { storeId } = req.params;
@@ -148,16 +169,13 @@ export async function listDarkstoreOrders(req: Request, res: Response, next: Nex
 
     // Resolve hubKey from storeId so we can query hhd_orders by hubKey
     const hubKey = await resolveHubKey(storeId);
-
-    const filter: Record<string, unknown> = {};
-    // Match hubKey OR fall back to matching storeId directly on HHD orders
-    if (hubKey) {
-      filter.hubKey = hubKey;
-    } else {
-      // store not found — return empty
+    const owned = await darkStoreTicketFilter(storeId, hubKey);
+    if (!owned) {
       res.status(200).json({ success: true, data: [], meta: { total: 0, page, limit } });
       return;
     }
+
+    const filter: Record<string, unknown> = { ...owned };
 
     if (req.query.status) filter.status = req.query.status;
 
@@ -181,9 +199,33 @@ export async function listDarkstoreOrders(req: Request, res: Response, next: Nex
     const orderNumbers = orders.map((o) => o.orderId).filter(Boolean) as string[];
     const customerOrders = orderNumbers.length
       ? ((await Order.find({ orderNumber: { $in: orderNumbers } })
-          .select('orderNumber pickerId riderId riderStage')
-          .lean()) as Array<{ orderNumber: string; pickerId?: unknown; riderId?: string | null; riderStage?: string | null }>)
+          .select('orderNumber userId customerName customerPhone totalBill itemTotal paymentStatus paymentMethod items pickerId riderId riderStage status')
+          .lean()) as Array<{
+          orderNumber: string;
+          userId?: unknown;
+          customerName?: string;
+          customerPhone?: string;
+          totalBill?: number;
+          itemTotal?: number;
+          paymentStatus?: string;
+          paymentMethod?: { displayLabel?: string };
+          items?: unknown[];
+          pickerId?: unknown;
+          riderId?: string | null;
+          riderStage?: string | null;
+          status?: string;
+        }>)
       : [];
+    const customerUserIds = [
+      ...new Set(customerOrders.map((co) => (co.userId ? String(co.userId) : '')).filter((id) => mongoose.Types.ObjectId.isValid(id))),
+    ];
+    const customerUsers = customerUserIds.length
+      ? ((await CustomerUser.find({ _id: { $in: customerUserIds.map((id) => new mongoose.Types.ObjectId(id)) } })
+          .select('name phoneNumber savedCheckoutContact')
+          .lean()) as Array<{ _id: mongoose.Types.ObjectId; name?: string; phoneNumber?: string; savedCheckoutContact?: { fullName?: string; phone?: string } }>)
+      : [];
+    const customerUserById = new Map(customerUsers.map((user) => [String(user._id), user]));
+    const customerByOrderNumber = new Map(customerOrders.map((co) => [co.orderNumber, co]));
     const riderIds = [
       ...new Set(
         customerOrders
@@ -207,6 +249,10 @@ export async function listDarkstoreOrders(req: Request, res: Response, next: Nex
     const enriched = orders.map((o) => {
       const picker = o.userId ? pickerMap.get(o.userId.toString()) : null;
       const rider = o.orderId ? riderByOrderNumber.get(o.orderId) : null;
+      const customer = o.orderId ? customerByOrderNumber.get(o.orderId) : undefined;
+      const account = customer?.userId ? customerUserById.get(String(customer.userId)) : undefined;
+      const customerName = customer?.customerName || account?.name || account?.savedCheckoutContact?.fullName || '';
+      const customerPhone = customer?.customerPhone || account?.phoneNumber || account?.savedCheckoutContact?.phone || '';
       return {
         _id: o._id,
         orderId: o.orderId,
@@ -214,7 +260,7 @@ export async function listDarkstoreOrders(req: Request, res: Response, next: Nex
         status: o.status,
         priority: o.priority,
         zone: o.zone,
-        itemCount: o.itemCount,
+        itemCount: o.itemCount || customer?.items?.length || 0,
         bagId: o.bagId,
         rackLocation: o.rackLocation,
         riderName: rider?.name || o.riderName || null,
@@ -225,14 +271,14 @@ export async function listDarkstoreOrders(req: Request, res: Response, next: Nex
         startedAt: o.startedAt,
         completedAt: o.completedAt,
         createdAt: o.createdAt,
-        picker_name: (picker as unknown as { name?: string } | null)?.name ?? '—',
+        picker_name: (picker as unknown as { name?: string } | null)?.name ?? '',
         picker_mobile: (picker as unknown as { mobile?: string } | null)?.mobile ?? '',
-        // Aliases expected by the frontend
-        totalBill: 0,
-        itemTotal: 0,
-        paymentStatus: '—',
-        customer_name: (picker as unknown as { name?: string } | null)?.name ?? '—',
-        customer_phone: (picker as unknown as { mobile?: string } | null)?.mobile ?? '',
+        totalBill: customer?.totalBill ?? 0,
+        itemTotal: customer?.itemTotal ?? 0,
+        paymentStatus: customer?.paymentMethod?.displayLabel || customer?.paymentStatus || '',
+        customerOrderStatus: customer?.status || '',
+        customer_name: customerName,
+        customer_phone: customerPhone,
       };
     });
 
@@ -247,14 +293,14 @@ export async function getDarkstoreOrderKpis(req: Request, res: Response, next: N
   try {
     const { storeId } = req.params;
     const hubKey = await resolveHubKey(storeId);
-
-    if (!hubKey) {
+    const owned = await darkStoreTicketFilter(storeId, hubKey);
+    if (!owned) {
       res.status(200).json({ success: true, data: { totalOrders: 0, totalRevenue: 0, byStatus: {} } });
       return;
     }
 
     const counts = await HHDOrder.aggregate([
-      { $match: { hubKey } },
+      { $match: owned },
       { $group: { _id: '$status', count: { $sum: 1 } } },
     ]);
 
@@ -265,7 +311,14 @@ export async function getDarkstoreOrderKpis(req: Request, res: Response, next: N
       totalOrders += row.count;
     }
 
-    res.status(200).json(ResponseFormatter.success({ totalOrders, totalRevenue: 0, byStatus: kpis }));
+    const tickets = await HHDOrder.find(owned).select('orderId').lean();
+    const numbers = tickets.map((ticket) => ticket.orderId).filter(Boolean);
+    const bills = numbers.length
+      ? await Order.find({ orderNumber: { $in: numbers }, status: { $ne: 'cancelled' } }).select('totalBill').lean()
+      : [];
+    const totalRevenue = bills.reduce((sum, order) => sum + (Number(order.totalBill) || 0), 0);
+
+    res.status(200).json(ResponseFormatter.success({ totalOrders, totalRevenue, byStatus: kpis }));
   } catch (err) {
     next(err);
   }
@@ -777,18 +830,26 @@ export async function placeOrderOnBehalf(req: Request, res: Response, next: Next
 
     // Use customer's first delivery address if available
     const address = await CustomerAddress.findOne({ userId: customerId }).lean();
+    const pin = address as { latitude?: number; longitude?: number } | null;
+    if (pin?.latitude == null || pin?.longitude == null) {
+      throw AppError.badRequest('The customer address needs a map pin inside a dark store area.');
+    }
+    const serving = await matchServingDarkStore(Number(pin.latitude), Number(pin.longitude));
+    if (!serving) {
+      throw AppError.badRequest(`That address is outside every dark store's ${DARKSTORE_SPACING_KM} km area.`);
+    }
 
     const orderNumber = `ADM-${Date.now().toString(36).toUpperCase()}`;
     const paymentMethodType = paymentMethod ?? 'cash';
-    const storeObjectId = await resolveStoreId(DEFAULT_HUB_KEY);
 
     const created = await Order.create({
       userId: new mongoose.Types.ObjectId(customerId),
       orderNumber,
       status: 'pending',
-      timeline: [{ status: 'pending', timestamp: new Date(), note: 'Placed by admin on behalf of customer', actor: 'admin' }],
-      storeId: storeObjectId || undefined,
-      offerHubKey: DEFAULT_HUB_KEY,
+      timeline: [{ status: 'pending', timestamp: new Date(), note: `Placed by admin for ${serving.code}`, actor: 'admin' }],
+      storeId: serving.id,
+      offerHubKey: serving.code,
+      distanceKm: serving.distanceKm,
       customerName: customer.name || '',
       customerPhone: customer.phoneNumber || '',
       items: orderItems,
@@ -799,7 +860,14 @@ export async function placeOrderOnBehalf(req: Request, res: Response, next: Next
       totalBill: subtotal,
       paymentMethod: { methodType: paymentMethodType, displayLabel: paymentMethodType === 'cash' ? 'Cash on Delivery' : paymentMethodType },
       deliveryAddress: address
-        ? { line1: (address as Record<string, unknown>).line1, line2: (address as Record<string, unknown>).line2, city: (address as Record<string, unknown>).city, pincode: (address as Record<string, unknown>).pincode }
+        ? {
+            line1: (address as Record<string, unknown>).line1,
+            line2: (address as Record<string, unknown>).line2,
+            city: (address as Record<string, unknown>).city,
+            pincode: (address as Record<string, unknown>).pincode,
+            latitude: pin.latitude,
+            longitude: pin.longitude,
+          }
         : null,
       deliveryNotes: deliveryNotes || '',
       checkoutCouponCode: couponCode || undefined,

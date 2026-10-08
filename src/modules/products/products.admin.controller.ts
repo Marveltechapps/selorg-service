@@ -251,6 +251,14 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
     const product = await insertProductWithBarcode(productFields, (fields) =>
       Product.create({ ...fields, status: (fields.status as string) ?? 'draft' }),
     );
+    const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+    safeNotify({
+      eventType: 'PRODUCT_CREATED',
+      sourceService: 'products.admin',
+      entityId: String(product._id),
+      message: `${String(name)} (${String(sku)}) was added to the catalog`,
+      metadata: { sku: String(sku), name: String(name) },
+    });
 
     // Create per-warehouse inventory entries from explicit rows
     const validRows = Array.isArray(warehouseStock)
@@ -314,6 +322,15 @@ export async function updateProduct(req: Request, res: Response, next: NextFunct
       throw err;
     }
     if (!product) throw AppError.notFound('Product not found');
+    const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+    const priceChanged = body.price !== undefined || body.mrp !== undefined || body.sellingPrice !== undefined;
+    safeNotify({
+      eventType: priceChanged ? 'PRODUCT_PRICE_CHANGED' : 'PRODUCT_UPDATED',
+      sourceService: 'products.admin',
+      entityId: String(product._id),
+      message: `${String(product.name || 'Product')} was ${priceChanged ? 'repriced' : 'updated'}`,
+      metadata: { sku: product.sku },
+    });
     if (warehouseStock.length > 0) {
       const { WarehouseInventory } = await import('./store-inventory.model');
       await Promise.all(
@@ -339,6 +356,14 @@ export async function deleteProduct(req: Request, res: Response, next: NextFunct
   try {
     const product = await Product.findByIdAndUpdate(req.params.id, { $set: { status: 'inactive', isActive: false, deletedAt: new Date() } }, { new: true }).lean();
     if (!product) throw AppError.notFound('Product not found');
+    const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+    safeNotify({
+      eventType: 'PRODUCT_DEACTIVATED',
+      sourceService: 'products.admin',
+      entityId: String(product._id),
+      message: `${String(product.name || 'Product')} was deactivated`,
+      metadata: { sku: product.sku },
+    });
     res.status(200).json({ success: true, data: { message: 'Product deactivated' } });
   } catch (err) {
     next(err);

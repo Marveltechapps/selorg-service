@@ -89,6 +89,23 @@ export async function notifyRiderAssigned(
   // Socket first — it is in-process and costs nothing.
   try {
     emitOrderAssigned(orderId, riderId, { ...payload });
+    void import('../modules/admin-inbox/admin-inbox.service').then(async ({ safeNotify }) => {
+      const { Order } = await import('../modules/orders/order.model');
+      const order = /^[a-f0-9]{24}$/i.test(orderId)
+        ? await Order.findById(orderId).select('offerHubKey storeId orderNumber customerName totalBill').lean()
+        : null;
+      safeNotify({
+        eventType: 'RIDER_ASSIGNED',
+        sourceService: 'rider-assignment',
+        entityId: orderId,
+        orderId,
+        orderNumber: order?.orderNumber || payload.orderNum,
+        storeId: String(order?.storeId || order?.offerHubKey || ''),
+        customerName: order?.customerName,
+        amount: order?.totalBill,
+        riderName: riderId,
+      });
+    }).catch(() => undefined);
   } catch (err) {
     logger.warn('[assign] socket emit failed', { riderId, orderId, error: (err as Error).message });
   }

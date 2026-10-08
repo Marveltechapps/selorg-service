@@ -16,6 +16,7 @@ import { creditWallet } from '../wallet/wallet.service';
 import { refundWorldlinePayment } from '../payments/worldline-refund.service';
 import { WorldlinePayment } from '../payments/worldline-payment.model';
 import { CustomerUser } from '../auth/auth.model';
+import { WalletTransaction } from '../wallet/wallet-transaction.model';
 import { Notification } from '../notifications/notifications.model';
 import { CATEGORIES } from '../notifications/notifications.constants';
 import { orderRealtime } from '../../realtime/orderRealtime';
@@ -271,27 +272,83 @@ export async function getWalletTransactions(filters: Record<string, string> = {}
   return { items: [], total: 0, page: 1, limit: 50 };
 }
 
+const PLACEHOLDER_EMAIL = /@selorg\.internal$/i;
+
 function mapRefundForDashboard(refund: Record<string, any>) {
+  const email = String(refund.customerEmail || '');
   return {
     id: String(refund._id),
     orderNumber: refund.orderNumber || '',
     customerName: refund.customerName || '',
-    customerEmail: refund.customerEmail || '',
+    customerEmail: PLACEHOLDER_EMAIL.test(email) ? '' : email,
     customerPhone: refund.customerPhone || '',
     reason: refund.reasonText || refund.reason || '',
     amount: Number(refund.amount) || 0,
     status: refund.status === 'processed' ? 'completed' : refund.status,
     channel: refund.channel || '',
     refundMethod: refund.refundMethod || 'original_payment',
+    paymentMethod: refund.paymentMethod || '',
     bankDetails: refund.bankDetails?.accountNumber ? refund.bankDetails : null,
     provider: refund.provider || '',
     providerReference: refund.providerReference || '',
     providerStatus: refund.providerStatus || '',
     transactionReference: refund.providerReference || refund.transactionId || '',
     rejectionReason: refund.rejectionReason || '',
+    requestedAt: refund.requestedAt || refund.createdAt,
     createdAt: refund.createdAt || refund.requestedAt,
     completedAt: refund.completedAt,
   };
+}
+
+/** Fills blank customer and payment fields from the order and the wallet ledger. */
+async function presentRefunds(rows: Array<Record<string, any>>) {
+  const customerIds = [...new Set(rows.map((row) => String(row.customerId || '')).filter((id) => mongoose.isValidObjectId(id)))];
+  const orderNumbers = [...new Set(rows.map((row) => String(row.orderNumber || '')).filter(Boolean))];
+  const orderIds = [...new Set(rows.map((row) => String(row.orderId || '')).filter((id) => mongoose.isValidObjectId(id)))];
+  const referenceIds = [...new Set(rows.flatMap((row) => [
+    row.transactionId,
+    row.providerReference,
+    `dash-refund-${row._id}`,
+    String(row._id),
+    row.orderId ? `cancel-${row.orderId}` : '',
+    row.orderId ? `cancel-wallet-${row.orderId}` : '',
+  ].filter(Boolean).map(String)))];
+
+  const [customers, orders, walletTxns] = await Promise.all([
+    customerIds.length
+      ? CustomerUser.find({ _id: { $in: customerIds } }).select('name email phoneNumber').lean()
+      : [],
+    orderNumbers.length || orderIds.length
+      ? Order.find({ $or: [...(orderNumbers.length ? [{ orderNumber: { $in: orderNumbers } }] : []), ...(orderIds.length ? [{ _id: { $in: orderIds } }] : [])] })
+        .select('orderNumber customerName customerPhone paymentMethod')
+        .lean()
+      : [],
+    referenceIds.length
+      ? WalletTransaction.find({ source: 'refund', referenceId: { $in: referenceIds } }).select('referenceId').lean()
+      : [],
+  ]);
+
+  const customerById = new Map(customers.map((customer) => [String(customer._id), customer]));
+  const orderByNumber = new Map(orders.map((order) => [order.orderNumber, order]));
+  const orderById = new Map(orders.map((order) => [String(order._id), order]));
+  const walletRefs = new Set(walletTxns.map((txn) => txn.referenceId).filter(Boolean));
+
+  return rows.map((row) => {
+    const customer = customerById.get(String(row.customerId || ''));
+    const order = orderByNumber.get(String(row.orderNumber || '')) || orderById.get(String(row.orderId || ''));
+    const mapped = mapRefundForDashboard({
+      ...row,
+      customerName: row.customerName && row.customerName !== 'Customer' ? row.customerName : customer?.name || order?.customerName || row.customerName,
+      customerEmail: PLACEHOLDER_EMAIL.test(String(row.customerEmail || '')) ? customer?.email || '' : row.customerEmail || customer?.email || '',
+      customerPhone: row.customerPhone || customer?.phoneNumber || order?.customerPhone || '',
+      paymentMethod: order?.paymentMethod?.methodType || '',
+    });
+    if (!mapped.transactionReference) {
+      const candidates = [`dash-refund-${row._id}`, String(row._id), row.orderId ? `cancel-${row.orderId}` : '', row.orderId ? `cancel-wallet-${row.orderId}` : ''];
+      mapped.transactionReference = candidates.find((ref) => ref && walletRefs.has(ref)) || '';
+    }
+    return mapped;
+  });
 }
 
 /** In-app inbox notification for the customer; never fails the refund action itself. */
@@ -331,14 +388,29 @@ async function syncOrderRefundStatus(orderId: unknown, orderNumber: string, refu
 }
 
 export async function getRefundsSummary(_entityId?: string) {
-  const [total, pending, approved, completed, rejected] = await Promise.all([
-    CustomerRefund.countDocuments({}),
-    CustomerRefund.countDocuments({ status: 'pending' }),
-    CustomerRefund.countDocuments({ status: 'approved' }),
-    CustomerRefund.countDocuments({ status: { $in: ['completed', 'processed'] } }),
-    CustomerRefund.countDocuments({ status: 'rejected' }),
+  const grouped = await CustomerRefund.aggregate<{ _id: string; n: number; amt: number }>([
+    { $group: { _id: '$status', n: { $sum: 1 }, amt: { $sum: '$amount' } } },
   ]);
-  return { total, pending, approved, completed, rejected };
+  const bucket = (status: string) => grouped.find((row) => row._id === status) ?? { n: 0, amt: 0 };
+  const pending = bucket('pending');
+  const approved = bucket('approved');
+  const rejected = bucket('rejected');
+  const escalated = bucket('escalated');
+  const completedCount = bucket('completed').n + bucket('processed').n;
+  const completedAmount = (bucket('completed').amt || 0) + (bucket('processed').amt || 0);
+  return {
+    total: grouped.reduce((sum, row) => sum + row.n, 0),
+    pending: pending.n,
+    approved: approved.n,
+    completed: completedCount,
+    rejected: rejected.n,
+    escalated: escalated.n,
+    pendingAmount: pending.amt || 0,
+    approvedAmount: approved.amt || 0,
+    completedAmount,
+    rejectedAmount: rejected.amt || 0,
+    escalatedAmount: escalated.amt || 0,
+  };
 }
 
 export async function getRefundQueue(filters: Record<string, string> = {}, _entityId?: string) {
@@ -346,13 +418,13 @@ export async function getRefundQueue(filters: Record<string, string> = {}, _enti
   if (filters.status && filters.status !== 'all') {
     query.status = filters.status === 'completed' ? { $in: ['completed', 'processed'] } : filters.status;
   }
-  const page = parseInt(filters.page) || 1;
-  const limit = parseInt(filters.limit) || 50;
+  const page = Math.max(1, parseInt(filters.page) || 1);
+  const limit = Math.min(500, Math.max(1, parseInt(filters.limit) || 50));
   const [rows, total] = await Promise.all([
     CustomerRefund.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
     CustomerRefund.countDocuments(query),
   ]);
-  return { items: rows.map((row) => mapRefundForDashboard(row as Record<string, any>)), total, page, limit };
+  return { items: await presentRefunds(rows as Array<Record<string, any>>), total, page, limit };
 }
 
 export async function getChargebacks(entityId?: string) {
@@ -363,7 +435,9 @@ export async function getChargebacks(entityId?: string) {
 
 export async function getRefundById(id: string) {
   const refund = await CustomerRefund.findById(id).lean();
-  return refund ? mapRefundForDashboard(refund as Record<string, any>) : null;
+  if (!refund) return null;
+  const [presented] = await presentRefunds([refund as Record<string, any>]);
+  return presented;
 }
 
 /** Sign-off only: no money moves until the refund is processed from the approved state. */

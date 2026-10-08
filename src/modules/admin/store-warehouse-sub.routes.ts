@@ -1,6 +1,9 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
+import mongoose from 'mongoose';
 import { ResponseFormatter } from '../../utils/response';
 import { AppError } from '../../utils/AppError';
+import { emitOpsUpdate } from '../../services/realtime.service';
+import { importSkuMasterForDarkStore, importSkuMasterForWarehouse, uploadMiddleware } from '../mastersheet/mastersheet.controller';
 import { validate } from '../../middleware/validate.middleware';
 import { assertDarkStoreAccess, assertWarehouseAccess, darkStoreCandidates, warehouseCandidates } from './staff-scope';
 import {
@@ -25,9 +28,9 @@ router.get('/warehouse-inventory', async (req: Request, res: Response, next: Nex
     const { WarehouseInventory } = await import('../products/store-inventory.model');
     const { Product } = await import('../products/products.model');
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(200, parseInt(req.query.limit as string, 10) || 50);
+    const limit = Math.min(1000, parseInt(req.query.limit as string, 10) || 50);
     const { warehouseId } = req.query as Record<string, string>;
-    const query: Record<string, unknown> = {};
+    let query: Record<string, unknown> = {};
     // Location scope: a scoped caller only ever reads its own (or supplying) warehouses.
     const allowed = await warehouseCandidates(req);
     const allowedIds = allowed === null ? null : allowed.filter(isObjectId);
@@ -40,9 +43,59 @@ router.get('/warehouse-inventory', async (req: Request, res: Response, next: Nex
     } else if (allowedIds !== null) {
       query.warehouseId = { $in: allowedIds };
     }
-    const [items, total] = await Promise.all([
+    const liveOnly = req.query.live === '1' || req.query.live === 'true';
+    if (liveOnly) {
+      query = {
+        $and: [
+          query,
+          {
+            $or: [
+              { quantity: { $gt: 0 } },
+              { reservedQty: { $gt: 0 } },
+              { $expr: { $gt: ['$updatedAt', { $add: ['$createdAt', 1000] }] } },
+            ],
+          },
+        ],
+      };
+    }
+    const [items, total, liveStats] = await Promise.all([
       WarehouseInventory.find(query).sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       WarehouseInventory.countDocuments(query),
+      liveOnly
+        ? WarehouseInventory.aggregate<{ skus: number; reserved: number; outOfStock: number; lowStock: number; availableSkus: number }>([
+            { $match: query },
+            {
+              $group: {
+                _id: null,
+                skus: { $sum: 1 },
+                reserved: { $sum: '$reservedQty' },
+                outOfStock: {
+                  $sum: { $cond: [{ $lte: [{ $subtract: ['$quantity', '$reservedQty'] }, 0] }, 1, 0] },
+                },
+                lowStock: {
+                  $sum: {
+                    $cond: [{
+                      $and: [
+                        { $gt: [{ $subtract: ['$quantity', '$reservedQty'] }, 0] },
+                        { $lte: [{ $subtract: ['$quantity', '$reservedQty'] }, '$lowStockThreshold'] },
+                      ],
+                    }, 1, 0],
+                  },
+                },
+                availableSkus: {
+                  $sum: {
+                    $cond: [{
+                      $and: [
+                        { $eq: ['$isAvailable', true] },
+                        { $gt: [{ $subtract: ['$quantity', '$reservedQty'] }, 0] },
+                      ],
+                    }, 1, 0],
+                  },
+                },
+              },
+            },
+          ])
+        : Promise.resolve([]),
     ]);
     const productIds = [...new Set(items.map((i) => String(i.productId)))];
     const whIds = [...new Set(items.map((i) => String(i.warehouseId)))];
@@ -58,7 +111,22 @@ router.get('/warehouse-inventory', async (req: Request, res: Response, next: Nex
       product: productMap[String(i.productId)] ?? null,
       warehouse: warehouseMap[String(i.warehouseId)] ?? null,
     }));
-    res.json(ResponseFormatter.success({ items: enriched, total, page, limit }));
+    const stats = liveStats[0];
+    res.json(ResponseFormatter.success({
+      items: enriched,
+      total,
+      page,
+      limit,
+      ...(stats ? {
+        live: {
+          skus: stats.skus,
+          available: stats.availableSkus,
+          reserved: stats.reserved,
+          outOfStock: stats.outOfStock,
+          lowStock: stats.lowStock,
+        },
+      } : {}),
+    }));
   } catch (err) { next(err); }
 });
 
@@ -99,11 +167,36 @@ router.post('/warehouse-inventory', validate(addWarehouseInventorySchema), async
     await auditWarehouseStock(req, 'stock_add', String(item._id), {
       warehouse: warehouse.code, sku: product.sku, quantity: item.quantity, lowStockThreshold: item.lowStockThreshold,
     });
+    emitOpsUpdate('inventory', { event: 'warehouse_stock_add', warehouseId: String(input.warehouseId) });
     res.status(201).json(ResponseFormatter.success(item));
   } catch (err) {
     if ((err as { code?: number }).code === 11000) { next(AppError.conflict('This product is already stocked at this warehouse')); return; }
     next(err);
   }
+});
+
+router.post('/warehouse-inventory/mastersheet', uploadMiddleware, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const warehouseId = String(req.body?.warehouseId || req.query.warehouseId || '').trim();
+    if (!isObjectId(warehouseId)) throw AppError.badRequest('Select a warehouse before uploading the master sheet.');
+    await assertWarehouseAccess(req, 'write', warehouseId);
+    const { WarehouseLocation } = await import('../warehouse/warehouse.models');
+    const warehouse = await WarehouseLocation.findById(warehouseId).select('code type').lean();
+    if (!warehouse || warehouse.type !== 'warehouse') throw AppError.notFound('Warehouse');
+    if (!req.file?.buffer?.length) throw AppError.badRequest('Upload a master sheet (.xlsx or .xls).');
+    const ext = req.file.originalname.split('.').pop()?.toLowerCase();
+    if (!['xlsx', 'xls'].includes(ext ?? '')) throw AppError.badRequest('Only .xlsx and .xls files are supported.');
+    const result = await importSkuMasterForWarehouse(req.file.buffer, warehouseId);
+    await auditWarehouseStock(req, 'mastersheet_import', warehouseId, {
+      warehouse: warehouse.code,
+      stocked: result.stocked ?? 0,
+      created: result.created,
+      updated: result.updated,
+      failed: result.errors.length,
+    });
+    emitOpsUpdate('inventory', { event: 'warehouse_mastersheet', warehouseId });
+    res.json(ResponseFormatter.success(result, 'Master sheet applied to this warehouse'));
+  } catch (err) { next(err); }
 });
 
 router.put(
@@ -129,6 +222,7 @@ router.put(
       if (Object.keys(changes).length) {
         await auditWarehouseStock(req, 'stock_update', String(existing._id), { productId: String(existing.productId), changes });
       }
+      emitOpsUpdate('inventory', { event: 'warehouse_stock_update', warehouseId: String(existing.warehouseId) });
       res.json(ResponseFormatter.success(item));
     } catch (err) { next(err); }
   },
@@ -154,6 +248,7 @@ router.delete('/warehouse-inventory/:id', validate(inventoryIdParamsSchema, 'par
     await auditWarehouseStock(req, 'stock_remove', String(existing._id), {
       productId: String(existing.productId), quantity: existing.quantity,
     }, 'warning');
+    emitOpsUpdate('inventory', { event: 'warehouse_stock_remove', warehouseId: String(existing.warehouseId) });
     res.json(ResponseFormatter.success(null, 'Product removed from warehouse'));
   } catch (err) { next(err); }
 });
@@ -166,31 +261,156 @@ router.get('/delivery-zones', async (_req: Request, res: Response, next: NextFun
   } catch (err) { next(err); }
 });
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function toStoreObjectIds(ids: string[]): mongoose.Types.ObjectId[] {
+  return ids.filter(isObjectId).map((id) => new mongoose.Types.ObjectId(id));
+}
+
+router.get('/inventories/summary', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { StoreInventory } = await import('../products/store-inventory.model');
+    const match: Record<string, unknown> = {};
+    const scoped = await darkStoreCandidates(req);
+    if (scoped !== null) match.storeId = { $in: toStoreObjectIds(scoped) };
+    const rows = await StoreInventory.aggregate<{ _id: mongoose.Types.ObjectId; count: number }>([
+      { $match: match },
+      { $group: { _id: '$storeId', count: { $sum: 1 } } },
+    ]);
+    res.json(ResponseFormatter.success({
+      counts: rows.map((row) => ({ storeId: String(row._id), count: row.count })),
+    }));
+  } catch (err) { next(err); }
+});
+
+router.post('/inventories/mastersheet', uploadMiddleware, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const storeId = String(req.body?.storeId || req.query.storeId || '').trim();
+    if (!isObjectId(storeId)) throw AppError.badRequest('Select a dark store before uploading the master sheet.');
+    await assertDarkStoreAccess(req, storeId);
+    const { DarkStore } = await import('../store/dark-store.model');
+    if (!(await DarkStore.exists({ _id: storeId }))) throw AppError.notFound('Dark store');
+    if (!req.file?.buffer?.length) throw AppError.badRequest('Upload a master sheet (.xlsx or .xls).');
+    const ext = req.file.originalname.split('.').pop()?.toLowerCase();
+    if (!['xlsx', 'xls'].includes(ext ?? '')) throw AppError.badRequest('Only .xlsx and .xls files are supported.');
+    const result = await importSkuMasterForDarkStore(req.file.buffer, storeId);
+    emitOpsUpdate('inventory', { event: 'store_mastersheet', storeId });
+    emitOpsUpdate('darkstore', { event: 'store_mastersheet', storeId });
+    res.json(ResponseFormatter.success(result, 'Master sheet applied to this dark store'));
+  } catch (err) { next(err); }
+});
+
 router.get('/inventories', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { StoreInventory } = await import('../products/store-inventory.model');
     const { Product } = await import('../products/products.model');
+    const { DarkStore } = await import('../store/dark-store.model');
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(200, parseInt(req.query.limit as string, 10) || 50);
-    const { storeId } = req.query as Record<string, string>;
-    const query: Record<string, unknown> = {};
+    const limit = Math.min(1000, parseInt(req.query.limit as string, 10) || 500);
+    const { storeId, q } = req.query as Record<string, string>;
+    let query: Record<string, unknown> = {};
     const scoped = await darkStoreCandidates(req);
-    if (scoped !== null) query.storeId = { $in: scoped.filter(isObjectId) };
+    if (scoped !== null) query.storeId = { $in: toStoreObjectIds(scoped) };
     if (storeId) {
       if (!isObjectId(storeId)) throw AppError.badRequest('Invalid storeId');
       await assertDarkStoreAccess(req, storeId);
-      query.storeId = storeId;
+      query.storeId = new mongoose.Types.ObjectId(storeId);
     }
-    const [items, total] = await Promise.all([
+    const search = String(q || '').trim();
+    if (search) {
+      const matches = await Product.find({
+        $or: [
+          { name: { $regex: escapeRegex(search), $options: 'i' } },
+          { sku: { $regex: escapeRegex(search), $options: 'i' } },
+        ],
+      }).select('_id').limit(1000).lean();
+      query.productId = { $in: matches.map((product) => product._id) };
+    }
+    const liveOnly = req.query.live === '1' || req.query.live === 'true';
+    if (liveOnly) {
+      query = {
+        $and: [
+          query,
+          {
+            $or: [
+              { quantity: { $gt: 0 } },
+              { reservedQty: { $gt: 0 } },
+              { $expr: { $gt: ['$updatedAt', { $add: ['$createdAt', 1000] }] } },
+            ],
+          },
+        ],
+      };
+    }
+    const [items, total, liveStats] = await Promise.all([
       StoreInventory.find(query).sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       StoreInventory.countDocuments(query),
+      liveOnly
+        ? StoreInventory.aggregate<{ skus: number; reserved: number; outOfStock: number; lowStock: number; availableSkus: number }>([
+            { $match: query },
+            {
+              $group: {
+                _id: null,
+                skus: { $sum: 1 },
+                reserved: { $sum: '$reservedQty' },
+                outOfStock: {
+                  $sum: { $cond: [{ $lte: [{ $subtract: ['$quantity', '$reservedQty'] }, 0] }, 1, 0] },
+                },
+                lowStock: {
+                  $sum: {
+                    $cond: [{
+                      $and: [
+                        { $gt: [{ $subtract: ['$quantity', '$reservedQty'] }, 0] },
+                        { $lte: [{ $subtract: ['$quantity', '$reservedQty'] }, '$lowStockThreshold'] },
+                      ],
+                    }, 1, 0],
+                  },
+                },
+                availableSkus: {
+                  $sum: {
+                    $cond: [{
+                      $and: [
+                        { $eq: ['$isAvailable', true] },
+                        { $gt: [{ $subtract: ['$quantity', '$reservedQty'] }, 0] },
+                      ],
+                    }, 1, 0],
+                  },
+                },
+              },
+            },
+          ])
+        : Promise.resolve([]),
     ]);
-    // Enrich with product details
     const productIds = [...new Set(items.map((i) => String(i.productId)))];
-    const products = await Product.find({ _id: { $in: productIds } }).select('name sku price mrp imageUrl thumbnailUrl status').lean();
+    const storeIds = [...new Set(items.map((i) => String(i.storeId)))];
+    const [products, stores] = await Promise.all([
+      Product.find({ _id: { $in: productIds } }).select('name sku price mrp imageUrl thumbnailUrl status').lean(),
+      DarkStore.find({ _id: { $in: storeIds } }).select('name code').lean(),
+    ]);
     const productMap = Object.fromEntries(products.map((p) => [String(p._id), p]));
-    const enriched = items.map((i) => ({ ...i, product: productMap[String(i.productId)] ?? null }));
-    res.json(ResponseFormatter.success({ items: enriched, total, page, limit }));
+    const storeMap = Object.fromEntries(stores.map((s) => [String(s._id), s]));
+    const enriched = items.map((i) => ({
+      ...i,
+      product: productMap[String(i.productId)] ?? null,
+      store: storeMap[String(i.storeId)] ?? null,
+    }));
+    const stats = liveStats[0];
+    res.json(ResponseFormatter.success({
+      items: enriched,
+      total,
+      page,
+      limit,
+      ...(stats ? {
+        live: {
+          skus: stats.skus,
+          available: stats.availableSkus,
+          reserved: stats.reserved,
+          outOfStock: stats.outOfStock,
+          lowStock: stats.lowStock,
+        },
+      } : {}),
+    }));
   } catch (err) { next(err); }
 });
 

@@ -8,6 +8,7 @@ import { recordAuditLog } from '../../services/audit.service';
 import { sendTransactionalEmail } from '../../services/email.service';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
+import { STALLS_PER_DARKSTORE } from '../store/darkstore-network';
 import type {
   assignEmployeeSchema,
   createAreaSchema,
@@ -370,8 +371,9 @@ export async function createStall(input: In<typeof createStallSchema>, by: Actor
   const store = await DarkStore.findById(area.darkStoreId).select('name code isActive').lean();
   if (!store?.isActive) throw AppError.conflict(`${area.darkStoreCode} is not an active dark store`, 'STORE_INACTIVE');
   const open = await ContainerStall.countDocuments({ darkStoreId: area.darkStoreId, ...OPEN_STALL });
-  if (open >= area.targetStalls) {
-    throw AppError.conflict(`${area.code} already has ${open} of ${area.targetStalls} planned stalls. Raise the area target first.`, 'AREA_FULL');
+  const cap = Math.min(area.targetStalls, STALLS_PER_DARKSTORE);
+  if (open >= cap) {
+    throw AppError.conflict(`${area.code} already has all ${cap} container stores. A dark store holds ${STALLS_PER_DARKSTORE}.`, 'AREA_FULL');
   }
   await assertStallNameFree(area.darkStoreId, input.name);
   const stall = await ContainerStall.create({
@@ -421,7 +423,8 @@ export async function setStallStatus(id: string, input: In<typeof stallStatusSch
     const area = await areaOfStall(stall);
     if (!area || area.status === 'inactive') throw AppError.conflict('Reactivate the stall\'s area first', 'AREA_INACTIVE');
     const open = await ContainerStall.countDocuments({ darkStoreId: stall.darkStoreId, ...OPEN_STALL });
-    if (open >= area.targetStalls) throw AppError.conflict(`${area.code} is at its target of ${area.targetStalls} stalls. Raise the target first.`, 'AREA_FULL');
+    const cap = Math.min(area.targetStalls, STALLS_PER_DARKSTORE);
+    if (open >= cap) throw AppError.conflict(`${area.code} already has all ${cap} container stores.`, 'AREA_FULL');
   }
   const from = stall.status;
   stall.status = input.status;
