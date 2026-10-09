@@ -3,19 +3,51 @@ import { Schema } from 'mongoose';
 import { Server as IOServer, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
+import { isAllowedOrigin } from '../config/cors';
 import { getRedisClient } from '../database/redis';
 import { eventBus } from '../events/eventBus';
 import { EVENT_TYPES } from '../events/eventTypes';
 import { Alert } from '../modules/shared/shared.models';
-import { NotificationHistory } from '../modules/admin/notification-campaign.model';
+import { NotificationAutomation, NotificationHistory, NotificationTemplate } from '../modules/admin/notification-campaign.model';
+import { AuditLogModel } from './audit.service';
+import { RefundRequest } from '../modules/orders/refund-request.model';
+import { HHDAssignmentLog } from '../modules/hhd/hhd.models';
+import { InventoryAdjustment as WarehouseAdjustment } from '../modules/warehouse/warehouse.models';
+import { InventoryAdjustment as DarkstoreAdjustment } from '../modules/darkstore/darkstore.models';
 import { Order } from '../modules/orders/order.model';
-import { HHDOrder, HHDRack } from '../modules/hhd/hhd.models';
+import { HHDAssignOrder, HHDCompletedOrder, HHDOrder, HHDRack, HHDScannedItem } from '../modules/hhd/hhd.models';
+import { DarkstoreDevice, HSDDeviceIssue } from '../modules/darkstore/darkstore.models';
+import { ProductionHSDDevice } from '../modules/production/production.models';
 import { DarkStore, StagingRack } from '../modules/store/dark-store.model';
 import { StoreInventory, WarehouseInventory } from '../modules/products/store-inventory.model';
+import { Product } from '../modules/products/products.model';
 import { GRN, InterWarehouseTransfer, StockAlert, StorageLocation, WarehouseLocation, WDTransferRequest } from '../modules/warehouse/warehouse.models';
 import { StockTransfer } from '../modules/stock-transfer/stock-transfer.model';
 import { WarehouseAudit } from '../modules/warehouse-audit/warehouse-audit.model';
 import { GoodsReceipt } from '../modules/receiving/goods-receipt.model';
+import { PickerBulkBatch, PickerOnboardingApplication } from '../modules/picker/picker.rider.models';
+import { BulkDeliveryException } from '../modules/bulk-delivery/exception.model';
+import { RiderApplication, Vehicle } from '../modules/rider/rider.models';
+import {
+  PickerActionLog,
+  PickerAttendance,
+  PickerDocument,
+  PickerShift,
+  PickerShiftAssignment,
+  PickerTransaction,
+  PickerUser,
+  PickerWallet,
+  PickerWithdrawalRequest,
+} from '../modules/picker/picker.models';
+import { WorkforcePayroll } from '../modules/payroll/workforce-payroll.model';
+import { EarningRule, ShiftTemplate } from '../modules/admin/admin-workforce.models';
+import { SupportTicket, SupportTicketNote } from '../modules/support/support-ticket.model';
+import { SupportConversation } from '../modules/support-chat/support-conversation.model';
+import { SupportMessage } from '../modules/support-chat/support-message.model';
+import { City, Zone } from '../modules/admin/master-data.model';
+import { AdminDirectoryUser } from '../modules/admin/admin-directory.model';
+import { DashboardLoginUser } from '../modules/admin/admin-login.model';
+import { Role } from '../modules/admin/role.model';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'insecure-default';
 // Picker tokens may use a separate secret — fall back to the shared JWT_SECRET.
@@ -37,7 +69,10 @@ export function initRealtime(httpServer: HttpServer): IOServer {
   if (io) return io;
   io = new IOServer(httpServer, {
     cors: {
-      origin: (process.env.CORS_ORIGINS || '*').split(',').map((s) => s.trim()),
+      origin: (origin, callback) => {
+        if (!origin || isAllowedOrigin(origin)) callback(null, true);
+        else callback(null, false);
+      },
       credentials: true,
     },
   });
@@ -45,7 +80,10 @@ export function initRealtime(httpServer: HttpServer): IOServer {
   // JWT handshake: tries the shared secret first, then the picker-specific secret.
   // Role is inferred from JWT payload shape (picker tokens carry `aud: 'picker'`).
   io.use((socket: Socket, next) => {
-    const token = (socket.handshake.auth?.token || socket.handshake.query?.token) as string | undefined;
+    const cookie = String(socket.handshake.headers.cookie || '');
+    const session = cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('selorg_admin_token='));
+    const cookieToken = session ? decodeURIComponent(session.slice('selorg_admin_token='.length)) : '';
+    const token = (socket.handshake.auth?.token || socket.handshake.query?.token || cookieToken) as string | undefined;
     if (!token) return next(new Error('Missing auth token'));
     let payload: Record<string, unknown> | null = null;
     for (const secret of [JWT_SECRET, PICKER_JWT_SECRET]) {
@@ -299,13 +337,29 @@ export type OpsScope =
   | 'inventory'
   | 'warehouse'
   | 'finance'
-  | 'riders';
+  | 'riders'
+  | 'zones'
+  | 'workforce'
+  | 'earnings'
+  | 'shifts'
+  | 'support'
+  | 'catalog'
+  | 'audit'
+  | 'analytics'
+  | 'users'
+  | 'user-activity'
+  | 'roles';
 
 const opsTimers = new Map<OpsScope, ReturnType<typeof setTimeout>>();
+
+/** Scopes backed by heavy aggregations: at most one refresh per window, even under constant traffic. */
+const THROTTLED_SCOPES: Partial<Record<OpsScope, number>> = { analytics: 5_000 };
 
 /** Tell every connected dashboard to refresh one live operations panel. */
 export function emitOpsUpdate(scope: OpsScope, detail: Record<string, unknown> = {}): void {
   const previous = opsTimers.get(scope);
+  const throttle = THROTTLED_SCOPES[scope];
+  if (previous && throttle) return;
   if (previous) clearTimeout(previous);
   opsTimers.set(
     scope,
@@ -313,8 +367,45 @@ export function emitOpsUpdate(scope: OpsScope, detail: Record<string, unknown> =
       opsTimers.delete(scope);
       if (!io) return;
       io.to('admin').emit('ops:update', { scope, ...detail, ts: Date.now() });
-    }, 300),
+    }, throttle ?? 300),
   );
+}
+
+/** Location heartbeats touch only these fields; they must not refetch the directories on every ping. */
+const HEARTBEAT_FIELDS = new Set(['gpsLocation', 'lastSeenAt', 'batteryLevel', 'updatedAt']);
+
+function touchesOnlyHeartbeat(update: unknown): boolean {
+  if (!update || typeof update !== 'object') return false;
+  const paths: string[] = [];
+  for (const [key, value] of Object.entries(update as Record<string, unknown>)) {
+    if (key.startsWith('$')) {
+      if (value && typeof value === 'object') paths.push(...Object.keys(value as Record<string, unknown>));
+    } else {
+      paths.push(key);
+    }
+  }
+  return paths.length > 0 && paths.every((path) => HEARTBEAT_FIELDS.has(path.split('.')[0]!));
+}
+
+function watchWorkforceAccounts(schema: Schema): void {
+  const fromQuery = function (this: { getUpdate?: () => unknown }) {
+    if (touchesOnlyHeartbeat(this.getUpdate?.())) return;
+    emitOpsUpdate('workforce');
+  };
+  const heartbeatSaves = new WeakSet<object>();
+  schema.pre('save', function (this: { isNew: boolean; modifiedPaths: () => string[] }) {
+    const changed = this.modifiedPaths();
+    if (!this.isNew && changed.length && changed.every((path) => HEARTBEAT_FIELDS.has(path.split('.')[0]!))) {
+      heartbeatSaves.add(this);
+    }
+  });
+  schema.post('save', function (this: object) {
+    if (heartbeatSaves.delete(this)) return;
+    emitOpsUpdate('workforce');
+  });
+  schema.post('findOneAndUpdate', fromQuery);
+  schema.post('updateOne', fromQuery);
+  schema.post('updateMany', fromQuery);
 }
 
 function bindOpsModelHooks(): void {
@@ -336,12 +427,52 @@ function bindOpsModelHooks(): void {
 
   watch(Alert.schema, ['exceptions', 'alerts']);
   watch(NotificationHistory.schema, ['alerts']);
-  watch(Order.schema, ['alerts', 'exceptions', 'orders', 'darkstore', 'riders']);
+  watch(NotificationTemplate.schema, ['alerts']);
+  watch(NotificationAutomation.schema, ['alerts']);
+  watch(Order.schema, ['alerts', 'exceptions', 'orders', 'darkstore', 'riders', 'bulk-delivery', 'audit', 'analytics']);
+  watch(AuditLogModel.schema, ['audit', 'user-activity']);
+  watch(AdminDirectoryUser.schema, ['users']);
+  watch(DashboardLoginUser.schema, ['users', 'roles']);
+  watch(Role.schema, ['roles', 'users']);
+  watch(RefundRequest.schema, ['audit', 'analytics']);
+  watch(HHDAssignmentLog.schema, ['audit']);
+  watch(WarehouseAdjustment.schema, ['audit']);
+  watch(DarkstoreAdjustment.schema, ['audit']);
+  watch(PickerBulkBatch.schema, ['bulk-delivery', 'riders', 'earnings']);
+  watch(BulkDeliveryException.schema, ['bulk-delivery', 'exceptions']);
+  watch(Vehicle.schema, ['bulk-delivery']);
+  watch(Zone.schema, ['zones']);
+  watch(City.schema, ['zones']);
+  watch(PickerOnboardingApplication.schema, ['workforce']);
+  watch(RiderApplication.schema, ['workforce']);
+  watch(PickerDocument.schema, ['workforce']);
+  watch(PickerActionLog.schema, ['workforce', 'audit']);
+  watchWorkforceAccounts(PickerUser.schema as Schema);
+  watch(PickerWithdrawalRequest.schema, ['earnings']);
+  watch(WorkforcePayroll.schema, ['earnings']);
+  watch(EarningRule.schema, ['earnings']);
+  watch(PickerAttendance.schema, ['earnings', 'analytics']);
+  watch(PickerTransaction.schema, ['earnings']);
+  watch(PickerWallet.schema, ['earnings']);
+  watch(ShiftTemplate.schema, ['shifts']);
+  watch(PickerShift.schema, ['shifts']);
+  watch(PickerShiftAssignment.schema, ['shifts', 'earnings']);
+  watch(SupportTicket.schema, ['support']);
+  watch(SupportTicketNote.schema, ['support']);
+  watch(SupportConversation.schema, ['support']);
+  watch(SupportMessage.schema, ['support']);
   watch(HHDOrder.schema, ['orders', 'darkstore', 'darkstore-floor']);
+  watch(HHDCompletedOrder.schema, ['analytics']);
   watch(HHDRack.schema, ['darkstore', 'darkstore-floor']);
   watch(StagingRack.schema, ['darkstore']);
   watch(DarkStore.schema, ['darkstore']);
-  watch(StoreInventory.schema, ['inventory', 'darkstore']);
+  watch(Product.schema, ['catalog']);
+  watch(HHDScannedItem.schema, ['scanner']);
+  watch(HHDAssignOrder.schema, ['scanner']);
+  watch(DarkstoreDevice.schema, ['scanner']);
+  watch(ProductionHSDDevice.schema, ['scanner']);
+  watch(HSDDeviceIssue.schema, ['scanner']);
+  watch(StoreInventory.schema, ['inventory', 'darkstore', 'analytics']);
   watch(WarehouseInventory.schema, ['inventory', 'warehouse']);
   watch(StorageLocation.schema, ['warehouse', 'inventory']);
   watch(WarehouseLocation.schema, ['warehouse']);
@@ -349,7 +480,7 @@ function bindOpsModelHooks(): void {
   watch(GoodsReceipt.schema, ['warehouse']);
   watch(StockAlert.schema, ['warehouse', 'inventory']);
   watch(InterWarehouseTransfer.schema, ['warehouse']);
-  watch(WDTransferRequest.schema, ['warehouse', 'darkstore']);
+  watch(WDTransferRequest.schema, ['warehouse', 'darkstore', 'analytics']);
   watch(StockTransfer.schema, ['warehouse', 'inventory']);
   watch(WarehouseAudit.schema, ['warehouse', 'inventory']);
 }

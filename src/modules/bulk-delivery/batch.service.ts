@@ -9,14 +9,12 @@ import { pickerConfig } from '../picker/picker.config';
 import { AppError } from '../../utils/AppError';
 import { activeBatchByRegistration } from './fleet.service';
 import {
-  B2B_FILTER,
+  BATCHABLE_STATUSES,
   BATCH_STATUS_VIEW,
   CLOSED_ORDER,
   LAST_BATCHABLE_STAGE,
-  LOADABLE_STAGE,
   PLANNING_STATUSES,
   RUN_STATUSES,
-  STAGE_LABELS,
   assertFresh,
   assertScope,
   audit,
@@ -34,12 +32,17 @@ import {
   type Actor,
   type StoreScope,
 } from './ops.shared';
-import { queueBase, storeMap, toQueueRow } from './queue.service';
+import { storeMap, toQueueRow } from './queue.service';
 import type { CreateBatchInput, UpdateBatchInput, batchQuerySchema, loadQuerySchema } from './ops.validation';
 
 type BatchDoc = IPickerBulkBatch & { _id: mongoose.Types.ObjectId };
 
-const VEHICLE_CLASS: Record<string, 'auto' | 'van'> = { 'E-Auto': 'auto', Van: 'van', Car: 'van' };
+function batchVehicleClass(type: string): 'auto' | 'van' | 'motorcycle' {
+  const t = type.toLowerCase();
+  if (t.includes('auto')) return 'auto';
+  if (t.includes('bike') || t.includes('motor') || t.includes('scooter') || t.includes('cycle')) return 'motorcycle';
+  return 'van';
+}
 
 export async function loadBatch(batchId: string, scope: StoreScope): Promise<BatchDoc> {
   const batch = (await PickerBulkBatch.findOne({ batchId, source: 'admin' })) as BatchDoc | null;
@@ -97,7 +100,7 @@ export function toBatchRow(b: IPickerBulkBatch & { updatedAt?: Date }) {
     assignedAt: b.assignedAt,
     startedAt: b.startedAt ?? null,
     completedAt: b.completedAt ?? null,
-    locked: batchLocked(b),
+    locked: batchLocked(b) || b.source === 'cluster',
     updatedAt: new Date(b.updatedAt ?? Date.now()).toISOString(),
   };
 }
@@ -108,46 +111,59 @@ async function checkVehicle(vehicleId: string, storeId: string, exceptBatchId?: 
   const v = (await Vehicle.findById(vehicleId).lean()) as {
     _id: mongoose.Types.ObjectId; vehicleId: string; type: string; status: string; mode?: string; homeStoreId?: string; capacityBags?: number | null;
   } | null;
-  if (!v) throw AppError.badRequest('Vehicle not found', [{ field: 'vehicleId', message: 'Unknown vehicle' }]);
-  if (v.status !== 'active') throw AppError.conflict(`${v.vehicleId} is not available (${v.status})`, 'VEHICLE_UNAVAILABLE');
-  if (v.mode !== 'bulk') throw AppError.conflict(`${v.vehicleId} is a single-order vehicle`, 'VEHICLE_NOT_BULK');
-  if (v.homeStoreId !== storeId) throw AppError.conflict(`${v.vehicleId} belongs to another dark store`, 'VEHICLE_STORE_MISMATCH');
-  const busy = (await activeBatchByRegistration([v.vehicleId])).get(v.vehicleId);
-  if (busy && busy !== exceptBatchId) throw AppError.conflict(`${v.vehicleId} is already on batch ${busy}`, 'VEHICLE_BUSY');
-  return v;
+  if (v) {
+    if (v.status !== 'active') throw AppError.conflict(`${v.vehicleId} is not available (${v.status})`, 'VEHICLE_UNAVAILABLE');
+    if (v.homeStoreId && v.homeStoreId !== storeId) throw AppError.conflict(`${v.vehicleId} belongs to another dark store`, 'VEHICLE_STORE_MISMATCH');
+    const busy = (await activeBatchByRegistration([v.vehicleId])).get(v.vehicleId);
+    if (busy && busy !== exceptBatchId) throw AppError.conflict(`${v.vehicleId} is already on batch ${busy}`, 'VEHICLE_BUSY');
+    return v;
+  }
+  const rider = (await PickerUser.findOne({ _id: vehicleId, workforceRole: 'rider' })
+    .select('name status vehicleType vehicleRegistrationNumber')
+    .lean()) as { _id: mongoose.Types.ObjectId; name?: string; status?: string; vehicleType?: string; vehicleRegistrationNumber?: string } | null;
+  if (!rider) throw AppError.badRequest('Vehicle not found', [{ field: 'vehicleId', message: 'Choose a fleet vehicle or a rider' }]);
+  if (rider.status !== 'ACTIVE') throw AppError.conflict(`${rider.name || 'Rider'} is not active`, 'VEHICLE_UNAVAILABLE');
+  const registration = rider.vehicleRegistrationNumber?.trim() || `${rider.name || 'Rider'} · own vehicle`;
+  const busy = (await activeBatchByRegistration([registration])).get(registration);
+  if (busy && busy !== exceptBatchId) throw AppError.conflict(`${registration} is already on batch ${busy}`, 'VEHICLE_BUSY');
+  return {
+    _id: rider._id,
+    vehicleId: registration,
+    type: rider.vehicleType || 'Motorbike (Gas)',
+    status: 'active',
+    homeStoreId: storeId,
+    capacityBags: null as number | null,
+  };
 }
 
-async function checkOperator(operatorId: string, storeId: string, exceptBatchId?: string) {
+async function checkOperator(operatorId: string, exceptBatchId?: string) {
   const op = (await PickerUser.findById(operatorId)
-    .select('name status workforceRole deliveryMode storeId activeBatchId activeOrderId drivingLicence')
+    .select('name status workforceRole activeBatchId activeOrderId')
     .lean()) as {
-    _id: mongoose.Types.ObjectId; name?: string; status?: string; workforceRole?: string; deliveryMode?: string; storeId?: mongoose.Types.ObjectId;
-    activeBatchId?: string | null; activeOrderId?: string | null; drivingLicence?: { validTill?: Date };
+    _id: mongoose.Types.ObjectId; name?: string; status?: string; workforceRole?: string;
+    activeBatchId?: string | null; activeOrderId?: string | null;
   } | null;
-  if (!op || op.workforceRole !== 'rider' || op.deliveryMode !== 'bulk') {
-    throw AppError.badRequest('Operator not found', [{ field: 'operatorId', message: 'Choose a bulk vehicle operator' }]);
+  if (!op || op.workforceRole !== 'rider') {
+    throw AppError.badRequest('Operator not found', [{ field: 'operatorId', message: 'Choose an active rider' }]);
   }
   if (op.status !== 'ACTIVE') throw AppError.conflict(`${op.name || 'Operator'} is not active`, 'OPERATOR_INACTIVE');
-  if (String(op.storeId ?? '') !== storeId) throw AppError.conflict(`${op.name || 'Operator'} works at another dark store`, 'OPERATOR_STORE_MISMATCH');
-  if (!op.drivingLicence?.validTill || new Date(op.drivingLicence.validTill) < todayStartIst()) {
-    throw AppError.conflict(`${op.name || 'Operator'} has no valid driving licence on file`, 'LICENCE_INVALID');
-  }
   if (op.activeBatchId && op.activeBatchId !== exceptBatchId) throw AppError.conflict(`${op.name || 'Operator'} is on batch ${op.activeBatchId}`, 'OPERATOR_BUSY');
   if (op.activeOrderId) throw AppError.conflict(`${op.name || 'Operator'} is delivering another order`, 'OPERATOR_BUSY');
   return op;
 }
 
 async function checkOrders(orderNumbers: string[], storeId: string, batchId?: string): Promise<IOrder[]> {
-  const docs = await Order.find({ ...B2B_FILTER, orderNumber: { $in: orderNumbers } });
+  const docs = await Order.find({ orderNumber: { $in: orderNumbers } });
   const byNumber = new Map(docs.map((d) => [d.orderNumber, d]));
   const problems: { field: string; message: string }[] = [];
   for (const n of orderNumbers) {
     const o = byNumber.get(n);
+    const stage = o ? stageOf(o) : 0;
     if (!o) problems.push({ field: n, message: 'not found' });
     else if (String(o.storeId ?? '') !== storeId) problems.push({ field: n, message: 'fulfilled by another store' });
-    else if (CLOSED_ORDER.includes(o.status)) problems.push({ field: n, message: o.status });
+    else if (CLOSED_ORDER.includes(o.status) || !BATCHABLE_STATUSES.includes(o.status)) problems.push({ field: n, message: o.status });
     else if (o.bulkHold) problems.push({ field: n, message: 'on hold' });
-    else if (stageOf(o) > LAST_BATCHABLE_STAGE) problems.push({ field: n, message: 'already dispatched' });
+    else if (stage > LAST_BATCHABLE_STAGE) problems.push({ field: n, message: 'already dispatched' });
     else if (o.bulkBatchId && o.bulkBatchId !== batchId) problems.push({ field: n, message: `on batch ${o.bulkBatchId}` });
   }
   if (problems.length) {
@@ -251,7 +267,7 @@ export async function releaseOrders(ids: mongoose.Types.ObjectId[], batchId: str
 // ─── Queries ──────────────────────────────────────────────────────────────────
 
 function adminBatchFilter(scope: StoreScope): Record<string, unknown> {
-  return { source: 'admin', ...(scope === null ? {} : { storeId: { $in: scope } }) };
+  return scope === null ? {} : { storeId: { $in: scope } };
 }
 
 export async function listBatches(query: z.infer<typeof batchQuerySchema>, scope: StoreScope) {
@@ -295,38 +311,55 @@ export async function listBatches(query: z.infer<typeof batchQuerySchema>, scope
 /** Candidates for the create/edit dialog at one store. */
 export async function batchOptions(storeId: string, scope: StoreScope, batchId?: string) {
   const store = await resolveDarkStore(storeId, scope);
-  const orderFilter = queueBase(scope);
-  (orderFilter.$and as unknown[]).push({ storeId: new mongoose.Types.ObjectId(store.id) });
-  const [orders, vehicles, operators] = await Promise.all([
-    Order.find({ ...orderFilter, bulkHold: null }).sort({ estimatedDelivery: 1 }).limit(200),
-    Vehicle.find({ status: 'active', mode: 'bulk', homeStoreId: store.id }).sort({ vehicleId: 1 }).lean(),
-    PickerUser.find({ workforceRole: 'rider', deliveryMode: 'bulk', status: 'ACTIVE', storeId: store.id })
-      .select('name uniqueId phone activeBatchId activeOrderId drivingLicence shiftWindow')
-      .sort({ name: 1 })
-      .lean() as Promise<unknown[]>,
+  const storeMatch = { $in: [new mongoose.Types.ObjectId(store.id), store.id] };
+  const riderSelect = 'name uniqueId phone activeBatchId activeOrderId vehicleType vehicleRegistrationNumber currentLocationId storeId shiftWindow';
+  const atStore = await PickerUser.find({
+    workforceRole: 'rider',
+    status: 'ACTIVE',
+    $or: [{ storeId: store.id }, { currentLocationId: { $in: [store.id, store.code] } }],
+  }).select(riderSelect).sort({ name: 1 }).lean();
+  const operators = atStore.length
+    ? atStore
+    : await PickerUser.find({ workforceRole: 'rider', status: 'ACTIVE' }).select(riderSelect).sort({ name: 1 }).limit(50).lean();
+  const [orders, vehicles] = await Promise.all([
+    Order.find({
+      storeId: storeMatch,
+      status: { $in: BATCHABLE_STATUSES },
+      bulkHold: null,
+      ...notOnBatch,
+    }).sort({ createdAt: -1 }).limit(200),
+    Vehicle.find({ status: 'active', homeStoreId: store.id }).sort({ vehicleId: 1 }).lean(),
   ]);
-  const busy = await activeBatchByRegistration((vehicles as unknown as Array<{ vehicleId: string }>).map((v) => v.vehicleId));
-  const today = todayStartIst();
+  const fleet = vehicles as unknown as Array<{ _id: unknown; vehicleId: string; type: string; capacityBags?: number | null }>;
+  const riderVehicles = fleet.length
+    ? []
+    : (operators as Array<{ _id: unknown; name?: string; vehicleType?: string; vehicleRegistrationNumber?: string }>).map((op) => ({
+        _id: op._id,
+        vehicleId: op.vehicleRegistrationNumber?.trim() || `${op.name || 'Rider'} · own vehicle`,
+        type: op.vehicleType || 'Bike',
+        capacityBags: null as number | null,
+      }));
+  const vehicleRows = fleet.length ? fleet : riderVehicles;
+  const busy = await activeBatchByRegistration(vehicleRows.map((v) => v.vehicleId));
   const stores = await storeMap([store.id]);
   return {
     store: { id: store.id, code: store.code, name: store.name },
     orders: orders.map((o) => toQueueRow(o, stores)),
-    vehicles: (vehicles as unknown as Array<{ _id: unknown; vehicleId: string; type: string; capacityBags?: number | null }>).map((v) => {
+    vehicles: vehicleRows.map((v) => {
       const onBatch = busy.get(v.vehicleId);
       return { id: String(v._id), registration: v.vehicleId, type: v.type, capacityBags: v.capacityBags ?? null, busy: onBatch && onBatch !== batchId ? onBatch : null };
     }),
     operators: (operators as Array<{
       _id: unknown; name?: string; uniqueId?: string; activeBatchId?: string | null; activeOrderId?: string | null;
-      drivingLicence?: { validTill?: Date }; shiftWindow?: { start?: string; end?: string };
+      shiftWindow?: { start?: string; end?: string };
     }>).map((op) => {
-      const licenceOk = Boolean(op.drivingLicence?.validTill && new Date(op.drivingLicence.validTill) >= today);
       const onBatch = op.activeBatchId && op.activeBatchId !== batchId ? op.activeBatchId : null;
       return {
         id: String(op._id),
         name: op.name || 'Operator',
         code: op.uniqueId ?? '',
         shift: op.shiftWindow?.start && op.shiftWindow?.end ? `${op.shiftWindow.start}–${op.shiftWindow.end}` : '',
-        unavailable: !licenceOk ? 'Licence missing or expired' : onBatch ? `On ${onBatch}` : op.activeOrderId ? 'On a delivery' : null,
+        unavailable: onBatch ? `On ${onBatch}` : op.activeOrderId ? 'On a delivery' : null,
       };
     }),
   };
@@ -337,7 +370,7 @@ export async function batchOptions(storeId: string, scope: StoreScope, batchId?:
 export async function createBatch(input: CreateBatchInput, scope: StoreScope, actor: Actor) {
   const store = await resolveDarkStore(input.storeId, scope);
   const vehicle = await checkVehicle(input.vehicleId, store.id);
-  const operator = await checkOperator(input.operatorId, store.id);
+  const operator = await checkOperator(input.operatorId);
   const orders = await checkOrders(input.orderNumbers, store.id);
   const bags = assertCapacity(vehicle.capacityBags, orders, vehicle.vehicleId);
   const operatorRef = { id: String(operator._id), name: operator.name || 'Operator' };
@@ -357,7 +390,7 @@ export async function createBatch(input: CreateBatchInput, scope: StoreScope, ac
         hubLatitude: store.latitude,
         hubLongitude: store.longitude,
         vehicleId: String(vehicle._id),
-        vehicleType: VEHICLE_CLASS[vehicle.type] ?? 'van',
+        vehicleType: batchVehicleClass(vehicle.type),
         vehicleRegistrationNumber: vehicle.vehicleId,
         operatorName: operatorRef.name,
         status: 'assigned',
@@ -418,7 +451,7 @@ export async function updateBatch(batchId: string, input: UpdateBatchInput, scop
   if (!Object.keys(changed).length) throw new AppError('No changes to save', 400, 'NO_CHANGES');
 
   const vehicle = await checkVehicle(changed.vehicleId ?? batch.vehicleId!, storeId, batchId);
-  const operator = changed.operatorId ? await checkOperator(changed.operatorId, storeId, batchId) : null;
+  const operator = changed.operatorId ? await checkOperator(changed.operatorId, batchId) : null;
   const nextNumbers = changed.orderNumbers ?? currentOrders;
   const orders = await checkOrders(nextNumbers, storeId, batchId);
   assertCapacity(vehicle.capacityBags, orders, vehicle.vehicleId);
@@ -437,7 +470,7 @@ export async function updateBatch(batchId: string, input: UpdateBatchInput, scop
 
   const $set: Record<string, unknown> = {};
   if (changed.vehicleId) {
-    Object.assign($set, { vehicleId: String(vehicle._id), vehicleRegistrationNumber: vehicle.vehicleId, vehicleType: VEHICLE_CLASS[vehicle.type] ?? 'van' });
+    Object.assign($set, { vehicleId: String(vehicle._id), vehicleRegistrationNumber: vehicle.vehicleId, vehicleType: batchVehicleClass(vehicle.type) });
   }
   if (operator) Object.assign($set, { pickerId: operator._id, operatorName: operatorRef.name });
   if (changed.notes !== undefined) $set.notes = changed.notes;
@@ -548,19 +581,21 @@ export async function listLoadPlans(query: z.infer<typeof loadQuerySchema>, scop
   const rows = batches.map((b) => {
     const row = toBatchRow(b);
     const notReady = b.stops
-      .map((s) => ({ stop: s, o: orderState.get(String(s.orderId)) as (IOrder & { _id: unknown }) | undefined }))
-      .filter(({ o }) => !o || CLOSED_ORDER.includes(o.status) || o.bulkHold || stageOf(o) < LOADABLE_STAGE)
+      .map((s) => ({ stop: s, o: orderState.get(String(s.orderId)) as (IOrder & { status: string; bulkHold?: unknown }) | undefined }))
+      .filter(({ o }) => !o || CLOSED_ORDER.includes(o.status) || o.bulkHold)
       .map(({ stop, o }) => ({
         orderNumber: stop.orderNumber,
-        reason: !o ? 'missing' : CLOSED_ORDER.includes(o.status) ? o.status : o.bulkHold ? 'on hold' : `${STAGE_LABELS[stageOf(o)]} — not packed`,
+        reason: !o ? 'missing' : CLOSED_ORDER.includes(o.status) ? o.status : 'on hold',
       }));
     const v = b.vehicleId ? capacity.get(b.vehicleId) : undefined;
+    const ownVehicle = !v && Boolean(b.vehicleRegistrationNumber);
+    const vehicleAvailable = ownVehicle || v?.status === 'active';
     return {
       ...row,
       capacityBags: v?.capacityBags ?? null,
-      vehicleAvailable: v ? v.status === 'active' : false,
+      vehicleAvailable,
       notReady,
-      canConfirm: !row.locked && b.route?.status === 'published' && notReady.length === 0 && (v ? v.status === 'active' : false),
+      canConfirm: !row.locked && !b.load && PLANNING_STATUSES.includes(b.status) && notReady.length === 0 && vehicleAvailable,
     };
   });
   return { rows, total, page: query.page, limit: query.limit, kpis: { toLoad, loaded, loadedToday } };
@@ -593,21 +628,19 @@ export async function confirmLoad(batchId: string, scope: StoreScope, actor: Act
   const batch = await loadBatch(batchId, scope);
   if (batch.load) throw AppError.conflict(`${batchId} is already loaded`, 'LOAD_CONFIRMED');
   if (!PLANNING_STATUSES.includes(batch.status)) throw AppError.conflict(`${batchId} is ${batch.status}`, 'BATCH_LOCKED');
-  if (batch.route?.status !== 'published') {
-    throw AppError.conflict(batch.route ? `Publish route ${batch.route.routeId} v${batch.route.version} before loading` : 'Plan and publish a route before loading', 'ROUTE_NOT_PUBLISHED');
-  }
   const vehicle = (await Vehicle.findById(batch.vehicleId).select('status vehicleId capacityBags').lean()) as { status: string; vehicleId: string; capacityBags?: number | null } | null;
-  if (!vehicle || vehicle.status !== 'active') throw AppError.conflict(`${batch.vehicleRegistrationNumber} is not available`, 'VEHICLE_UNAVAILABLE');
+  if (vehicle && vehicle.status !== 'active') throw AppError.conflict(`${batch.vehicleRegistrationNumber} is not available`, 'VEHICLE_UNAVAILABLE');
+  if (!vehicle && !batch.vehicleRegistrationNumber) throw AppError.conflict('This batch has no vehicle', 'VEHICLE_UNAVAILABLE');
 
   const orders = await Order.find({ _id: { $in: batch.stops.map((s) => s.orderId) } });
   const notReady = batch.stops.filter((s) => {
     const o = orders.find((x) => String(x._id) === String(s.orderId));
-    return !o || CLOSED_ORDER.includes(o.status) || o.bulkHold || stageOf(o) < LOADABLE_STAGE;
+    return !o || CLOSED_ORDER.includes(o.status) || o.bulkHold;
   });
   if (notReady.length) {
-    throw new AppError(`Not packed yet: ${notReady.map((s) => s.orderNumber).join(', ')}`, 409, 'ORDERS_NOT_READY', notReady.map((s) => ({ field: s.orderNumber, message: 'not ready' })));
+    throw new AppError(`Can't load: ${notReady.map((s) => s.orderNumber).join(', ')}`, 409, 'ORDERS_NOT_READY', notReady.map((s) => ({ field: s.orderNumber, message: 'not ready' })));
   }
-  const bags = assertCapacity(vehicle.capacityBags, orders, vehicle.vehicleId);
+  const bags = assertCapacity(vehicle?.capacityBags, orders, batch.vehicleRegistrationNumber || 'vehicle');
   const units = orders.reduce((s, o) => s + unitsOf(o), 0);
 
   // Flip each reservation before touching stock so a concurrent cancel can't release it twice.
@@ -663,6 +696,40 @@ export async function confirmLoad(batchId: string, scope: StoreScope, actor: Act
     units,
     stock: consumed.map((l) => ({ sku: l.sku, qty: l.qty })),
     ordersWithoutReservation: orders.filter((o) => !flipped.includes(o)).map((o) => o.orderNumber),
+  });
+  return toBatchRow(saved as unknown as IPickerBulkBatch);
+}
+
+/** Sends a loaded batch out so its stops can be confirmed on the run sheet. */
+export async function dispatchBatch(batchId: string, scope: StoreScope, actor: Actor) {
+  const batch = await loadBatch(batchId, scope);
+  if (!batch.load) throw AppError.conflict(`Confirm the load for ${batchId} before sending it out`, 'LOAD_NOT_CONFIRMED');
+  if (batch.status !== 'ready') throw AppError.conflict(`${batchId} is ${batch.status}`, 'BATCH_LOCKED');
+  const now = new Date();
+  const saved = await PickerBulkBatch.findOneAndUpdate(
+    { _id: batch._id, status: 'ready', load: { $ne: null } },
+    { $set: { status: 'dispatched', startedAt: now } },
+    { new: true },
+  ).lean();
+  if (!saved) throw AppError.conflict('This batch was changed by someone else. Reload and try again.', 'STALE_RECORD');
+  const ids = batch.stops.map((s) => s.orderId);
+  await Order.updateMany(
+    { _id: { $in: ids }, status: { $nin: CLOSED_ORDER } },
+    {
+      $set: { status: 'on-the-way', riderStage: 'picked_up', 'adminFulfillment.stage': 7 },
+      $push: { timeline: { status: 'on-the-way', timestamp: now, note: `Dispatched on ${batchId} · ${batch.vehicleRegistrationNumber || 'vehicle'}`, actor: actor.name } },
+    },
+  );
+  await PickerNotification.create({
+    userId: batch.pickerId,
+    type: 'bulk.batch_dispatched',
+    title: `${batchId} is on the road`,
+    body: `${batch.stops.length} stops · ${batch.vehicleRegistrationNumber || 'your vehicle'}`,
+    data: { batchId },
+  });
+  await audit('bulk-dispatch', actor, 'load_plan_dispatch', 'BulkBatch', batchId, {
+    changes: { status: { from: 'ready', to: 'dispatched' } },
+    orders: batch.stops.map((s) => s.orderNumber),
   });
   return toBatchRow(saved as unknown as IPickerBulkBatch);
 }

@@ -104,6 +104,8 @@ usersRouter.get('/managers', requirePermission(PERMISSIONS.ADMIN_USERS_READ), ma
 usersRouter.get('/me', usersController.getCurrentUserProfile);
 usersRouter.get('/', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUsers);
 usersRouter.get('/:id', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUserById);
+usersRouter.get('/:id/access', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUserAccessList);
+usersRouter.get('/:id/activity', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUserActivity);
 usersRouter.post('/bulk', requirePermission(PERMISSIONS.ADMIN_USERS_WRITE), validate(bulkUserActionSchema), usersController.bulkUserAction);
 usersRouter.post(
   '/verification/send-otp',

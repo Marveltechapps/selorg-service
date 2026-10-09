@@ -17,6 +17,8 @@ export const LOADABLE_STAGE = 4;
 export const UNITS_PER_BAG = 10;
 export const PLANNING_STATUSES = ['assigned', 'loading'];
 export const RUN_STATUSES = ['dispatched', 'in_transit'];
+/** Open customer orders that can still be put on a delivery batch. */
+export const BATCHABLE_STATUSES = ['pending', 'confirmed', 'getting-packed'];
 
 export const STAGE_LABELS = ['Order Created', 'Payment Confirmed', 'Processing', 'Picking', 'Packed', 'Ready for Delivery', 'Rider Assigned', 'Out for Delivery', 'Delivered'];
 

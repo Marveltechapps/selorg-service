@@ -24,9 +24,11 @@ export async function openApprovalChecks(opts: {
   faceStatus?: string | null;
   vehicleStatus?: string | null;
   embeddedDocs?: Array<{ status?: string }>;
+  /** Rider approvals do not use face verification. */
+  requireFace?: boolean;
 }): Promise<string[]> {
   const open: string[] = [];
-  if (!VERIFIED_FACE.has(String(opts.faceStatus ?? ''))) open.push('face verification');
+  if (opts.requireFace !== false && !VERIFIED_FACE.has(String(opts.faceStatus ?? ''))) open.push('face verification');
 
   const docs: Array<{ status?: string }> = opts.embeddedDocs
     ?? (opts.userId ? await PickerDocument.find({ userId: opts.userId, supersededBy: null }).select('status').lean() : []);

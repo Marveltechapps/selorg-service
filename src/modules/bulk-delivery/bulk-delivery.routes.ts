@@ -10,6 +10,7 @@ router.post('/vehicles', c.createVehicle);
 router.patch('/vehicles/:id', c.updateVehicle);
 router.post('/vehicles/:id/retire', c.retireVehicle);
 
+router.get('/overview', c.listBoard);
 router.get('/queue', c.listQueue);
 router.post('/queue/:orderNumber/hold', c.holdOrder);
 router.post('/queue/:orderNumber/release', c.releaseHold);
@@ -22,6 +23,7 @@ router.delete('/batches/:batchId', c.deleteBatch);
 
 router.get('/load-plans', c.listLoadPlans);
 router.post('/load-plans/:batchId/confirm', c.confirmLoad);
+router.post('/load-plans/:batchId/dispatch', c.dispatchBatch);
 
 router.get('/routes', c.listRoutes);
 router.post('/routes', c.createRoute);
@@ -37,6 +39,7 @@ router.post('/exceptions/:exceptionId/resolve', c.resolveException);
 router.post('/exceptions/:exceptionId/reschedule', c.rescheduleException);
 
 router.get('/operators', c.listOperators);
+router.get('/tracking', c.listTracking);
 router.post('/operators', c.createOperator);
 router.patch('/operators/:id', c.updateOperator);
 

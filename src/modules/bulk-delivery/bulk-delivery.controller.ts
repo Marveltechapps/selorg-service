@@ -4,11 +4,13 @@ import { parseOrThrow } from '../admin/worker-approval.service';
 import { darkStoreCandidates } from '../admin/staff-scope';
 import * as fleet from './fleet.service';
 import * as queue from './queue.service';
+import * as board from './board.service';
 import * as batches from './batch.service';
 import * as routes from './route.service';
 import * as stops from './stop.service';
 import * as exceptions from './exception.service';
 import * as operators from './operator.service';
+import * as tracking from './tracking.service';
 import {
   batchIdParams,
   batchOptionsQuerySchema,
@@ -94,6 +96,7 @@ const orderNo = (req: Request) => parseOrThrow(orderParams, req.params).orderNum
 const batchNo = (req: Request) => parseOrThrow(batchIdParams, req.params).batchId;
 const routeNo = (req: Request) => parseOrThrow(routeParams, req.params).routeId;
 
+export const listBoard = handler((_req, scope) => board.listBoard(scope));
 export const listQueue = handler((req, scope) => queue.listQueue(parseOrThrow(queueQuerySchema, req.query), scope));
 export const holdOrder = handler((req, scope) => queue.holdOrder(orderNo(req), parseOrThrow(holdOrderSchema, req.body), scope, actor(req)), { emit: true });
 export const releaseHold = handler(
@@ -113,6 +116,7 @@ export const updateBatch = handler((req, scope) => batches.updateBatch(batchNo(r
 export const deleteBatch = handler((req, scope) => batches.deleteBatch(batchNo(req), scope, actor(req)), { emit: true });
 export const listLoadPlans = handler((req, scope) => batches.listLoadPlans(parseOrThrow(loadQuerySchema, req.query), scope));
 export const confirmLoad = handler((req, scope) => batches.confirmLoad(batchNo(req), scope, actor(req)), { emit: true });
+export const dispatchBatch = handler((req, scope) => batches.dispatchBatch(batchNo(req), scope, actor(req)), { emit: true });
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
@@ -149,6 +153,7 @@ export const rescheduleException = handler(
 // ─── Vehicle operators ────────────────────────────────────────────────────────
 
 export const listOperators = handler((req, scope) => operators.listOperators(parseOrThrow(operatorQuerySchema, req.query), scope));
+export const listTracking = handler((_req, scope) => tracking.listTracking(scope));
 export const createOperator = handler(
   (req, scope) => operators.createOperator(parseOrThrow(createOperatorSchema, req.body), scope, actor(req)),
   { status: 201, emit: true },

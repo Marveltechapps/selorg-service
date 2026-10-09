@@ -48,6 +48,10 @@ router.get('/dispatch/unassigned', authenticateAdmin, networkWideUnlessStoreAwar
 router.get('/dispatch/unassigned/count', authenticateAdmin, networkWideUnlessStoreAware, ctrl.getUnassignedOrdersCount);
 router.get('/dispatch/map', authenticateAdmin, networkWideUnlessStoreAware, ctrl.getMapData);
 router.get('/dispatch/map/riders', authenticateAdmin, networkWideUnlessStoreAware, ctrl.getMapRiders);
+router.get('/dispatch/incidents', authenticateAdmin, networkWideUnlessStoreAware, ctrl.listDispatchIncidents);
+router.post('/dispatch/riders/:id/break', authenticateAdmin, networkWideUnlessStoreAware, ctrl.setRiderBreak);
+router.post('/dispatch/riders/:id/incident', authenticateAdmin, networkWideUnlessStoreAware, ctrl.raiseRiderIncident);
+router.post('/dispatch/riders/:id/settlement', authenticateAdmin, networkWideUnlessStoreAware, ctrl.approveRiderSettlement);
 router.get('/dispatch/map/orders', authenticateAdmin, networkWideUnlessStoreAware, ctrl.getMapOrders);
 router.get('/dispatch/orders/:orderId/recommendations', authenticateAdmin, networkWideUnlessStoreAware, ctrl.getRecommendedRiders);
 router.get('/dispatch/orders/:orderId/assignment', authenticateAdmin, networkWideUnlessStoreAware, ctrl.getOrderAssignmentDetails);

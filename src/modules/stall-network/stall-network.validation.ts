@@ -289,6 +289,7 @@ const ruleCore = {
     .max(50_000, 'Reward must be at most ₹50,000'),
   period: z.enum(INCENTIVE_PERIODS, { errorMap: () => ({ message: 'Choose daily or monthly' }) }),
   areaId: z.union([objectId('an area'), z.null()]),
+  stallId: z.union([objectId('a stall'), z.null()]),
   effectiveFrom: isoDate,
   effectiveTo: z.union([isoDate, z.null()]),
 };
@@ -301,6 +302,7 @@ export const createRuleSchema = z
     threshold: ruleCore.threshold.default(1),
     period: ruleCore.period.default('monthly'),
     areaId: ruleCore.areaId.default(null),
+    stallId: ruleCore.stallId.default(null),
     effectiveTo: ruleCore.effectiveTo.default(null),
   })
   .strict()
@@ -315,6 +317,7 @@ export const updateRuleSchema = z
     amount: ruleCore.amount.optional(),
     period: ruleCore.period.optional(),
     areaId: ruleCore.areaId.optional(),
+    stallId: ruleCore.stallId.optional(),
     effectiveFrom: ruleCore.effectiveFrom.optional(),
     effectiveTo: ruleCore.effectiveTo.optional(),
     changeNote: z.string().trim().max(300).optional(),

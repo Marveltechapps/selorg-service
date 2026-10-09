@@ -33,6 +33,11 @@ export interface RbacModule {
   group: string;
   actions: RbacAction[];
   locationType?: RbacLocationType;
+  /**
+   * Not in the dashboard sidebar. Its grants still gate API routes (see rbac-routes.ts), so it
+   * stays in the registry, but it is not listed on the Roles screen or counted as a module.
+   */
+  hidden?: boolean;
 }
 
 const CRUD: RbacAction[] = ['view', 'create', 'edit', 'delete', 'export'];
@@ -40,6 +45,10 @@ const VIEW: RbacAction[] = ['view', 'export'];
 
 function mod(id: string, label: string, group: string, actions: RbacAction[], locationType?: RbacLocationType): RbacModule {
   return { id, label, group, actions, ...(locationType ? { locationType } : {}) };
+}
+
+function hidden(m: RbacModule): RbacModule {
+  return { ...m, hidden: true };
 }
 
 export const RBAC_MODULES: readonly RbacModule[] = Object.freeze([
@@ -84,7 +93,7 @@ export const RBAC_MODULES: readonly RbacModule[] = Object.freeze([
   mod('wh-transfer-approve', 'Transfer Approvals', 'Warehouse Management', ['view', 'approve', 'reject'], 'warehouse'),
   mod('wh-audit', 'Warehouse Audit', 'Warehouse Management', ['view', 'create', 'edit', 'approve'], 'warehouse'),
   mod('wh-users', 'Warehouse Users', 'Warehouse Management', CRUD, 'warehouse'),
-  mod('vendors', 'Vendors', 'Warehouse Management', CRUD, 'warehouse'),
+  hidden(mod('vendors', 'Vendors', 'Warehouse Management', CRUD, 'warehouse')),
 
   mod('stall-overview', 'Network Overview', 'Container Stalls', ['view']),
   mod('stall-areas', 'Areas & Mapping', 'Container Stalls', CRUD),
@@ -122,7 +131,7 @@ export const RBAC_MODULES: readonly RbacModule[] = Object.freeze([
   mod('picker-approvals', 'Picker Approvals', 'Workforce', ['view', 'edit', 'approve', 'reject']),
   mod('rider-dir', 'Rider Directory', 'Workforce', ['view', 'edit', 'assign', 'export']),
   mod('picker-dir', 'Picker Directory', 'Workforce', ['view', 'edit', 'assign', 'export']),
-  mod('rider-earn', 'Rider Earnings & Payouts', 'Workforce', ['view', 'create', 'edit', 'approve', 'reject', 'export']),
+  mod('rider-earn', 'Rider Earnings', 'Workforce', ['view', 'create', 'edit', 'approve', 'reject', 'export']),
   mod('picker-earn', 'Picker Earnings', 'Workforce', ['view', 'create', 'edit', 'approve', 'reject', 'export']),
   mod('earn-rules', 'Earning Rules', 'Workforce', ['view', 'create', 'edit', 'delete', 'approve']),
   mod('shifts', 'Shift Templates', 'Workforce', ['view', 'create', 'edit', 'delete', 'publish']),
@@ -145,11 +154,21 @@ export const RBAC_MODULES: readonly RbacModule[] = Object.freeze([
 
   mod('users', 'Users', 'System', CRUD),
   mod('roles', 'Roles & Permissions', 'System', ['view', 'create', 'edit', 'delete']),
-  mod('settings', 'Settings', 'System', ['view', 'edit']),
-  mod('integrations', 'Integrations', 'System', ['view', 'edit']),
+  hidden(mod('settings', 'Settings', 'System', ['view', 'edit'])),
+  hidden(mod('integrations', 'Integrations', 'System', ['view', 'edit'])),
 ]);
 
 export const RBAC_MODULE_IDS: ReadonlySet<string> = new Set(RBAC_MODULES.map((m) => m.id));
+
+/** Modules shown in the sidebar and on the Roles screen. */
+export const LISTED_RBAC_MODULES: readonly RbacModule[] = Object.freeze(RBAC_MODULES.filter((m) => !m.hidden));
+
+const HIDDEN_MODULE_IDS: ReadonlySet<string> = new Set(RBAC_MODULES.filter((m) => m.hidden).map((m) => m.id));
+
+export function isHiddenModuleGrant(permission: string): boolean {
+  const dot = permission.lastIndexOf('.');
+  return dot > 0 && HIDDEN_MODULE_IDS.has(permission.slice(0, dot));
+}
 
 export const ROLE_KEYS = [
   'super_admin',

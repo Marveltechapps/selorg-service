@@ -32,11 +32,14 @@ const TAB_MATCH: Record<string, () => Record<string, unknown>> = {
 
 export async function listConversions(query: In<typeof conversionQuerySchema>) {
   const scope: Record<string, unknown> = {};
-  if (query.stallId) scope.stallId = new Types.ObjectId(query.stallId);
-  else if (query.areaId) {
+  const stallMatch: Record<string, unknown> = { status: { $ne: 'inactive' } };
+  if (query.areaId) {
     const area = await StallArea.findById(query.areaId).select('darkStoreId').lean();
-    scope.darkStoreId = area?.darkStoreId ?? null;
+    const darkStoreId = area?.darkStoreId ?? null;
+    stallMatch.darkStoreId = darkStoreId;
+    if (!query.stallId) scope.darkStoreId = darkStoreId;
   }
+  if (query.stallId) scope.stallId = new Types.ObjectId(query.stallId);
   if (query.q) {
     const rx = new RegExp(escape(query.q), 'i');
     scope.$and = [{ $or: [{ customerName: rx }, { phone: rx }, { stallCode: rx }, { locality: rx }] }];
@@ -44,7 +47,7 @@ export async function listConversions(query: In<typeof conversionQuerySchema>) {
   const match = { ...scope, ...TAB_MATCH[query.tab]() };
   const today = startOfTodayIst();
 
-  const [total, rows, todayStats, tabCounts, lifetime] = await Promise.all([
+  const [total, rows, todayStats, tabCounts, lifetime, stallDocs] = await Promise.all([
     StallCustomerRecord.countDocuments(match),
     StallCustomerRecord.find(match)
       .sort({ createdAt: -1, _id: -1 })
@@ -65,8 +68,28 @@ export async function listConversions(query: In<typeof conversionQuerySchema>) {
     ]),
     Promise.all(Object.entries(TAB_MATCH).map(async ([tab, m]) => [tab, await StallCustomerRecord.countDocuments({ ...scope, ...m() })] as const)),
     StallCustomerRecord.countDocuments({ ...scope, orderPlaced: true }),
+    ContainerStall.find(stallMatch).sort({ createdAt: -1, code: 1 }).select('code name status areaName darkStoreName employeeId createdAt').lean<IContainerStall[]>(),
   ]);
   const t = todayStats[0] ?? { n: 0, downloads: 0, registered: 0, orders: 0 };
+  const [stallStats, employees] = await Promise.all([
+    stallDocs.length
+      ? StallCustomerRecord.aggregate<{ _id: Types.ObjectId; customers: number; today: number; downloads: number; orders: number }>([
+          { $match: { stallId: { $in: stallDocs.map((s) => s._id) } } },
+          {
+            $group: {
+              _id: '$stallId',
+              customers: { $sum: 1 },
+              today: { $sum: { $cond: [{ $gte: ['$createdAt', today] }, 1, 0] } },
+              downloads: { $sum: { $cond: ['$appDownloaded', 1, 0] } },
+              orders: { $sum: { $cond: ['$orderPlaced', 1, 0] } },
+            },
+          },
+        ])
+      : Promise.resolve([]),
+    StallEmployee.find({ _id: { $in: stallDocs.map((s) => s.employeeId).filter(Boolean) } }).select('name').lean(),
+  ]);
+  const statsByStall = new Map(stallStats.map((row) => [String(row._id), row]));
+  const employeeById = new Map(employees.map((e) => [String(e._id), e.name]));
 
   return {
     rows: rows.map((r) => ({
@@ -98,6 +121,22 @@ export async function listConversions(query: In<typeof conversionQuerySchema>) {
       conversionRateToday: rate(t.orders, t.n),
       lifetimeConversions: lifetime,
     },
+    stalls: stallDocs.map((s) => {
+      const stats = statsByStall.get(String(s._id));
+      return {
+        id: String(s._id),
+        code: s.code,
+        name: s.name,
+        status: s.status,
+        areaName: s.areaName || s.darkStoreName || '',
+        employeeName: s.employeeId ? employeeById.get(String(s.employeeId)) ?? '' : '',
+        customers: stats?.customers ?? 0,
+        today: stats?.today ?? 0,
+        downloads: stats?.downloads ?? 0,
+        firstOrders: stats?.orders ?? 0,
+        createdAt: s.createdAt,
+      };
+    }),
   };
 }
 
@@ -195,6 +234,7 @@ async function adView(ad: IStallAd, areaNames: Map<string, string>, today: strin
     scope: ad.scope,
     areaIds: ad.areaIds.map(String),
     stallIds: ad.stallIds.map(String),
+    coveredStallIds: stalls.map((s) => String(s._id)),
     areas: ad.scope === 'all' ? 'All areas' : ad.scope === 'areas' ? ad.areaIds.map((id) => areaNames.get(String(id)) ?? '—').join(', ') : '—',
     stallCount: stalls.length,
     stallCodes: stalls.slice(0, 6).map((s) => s.code),
@@ -210,24 +250,35 @@ async function adView(ad: IStallAd, areaNames: Map<string, string>, today: strin
 }
 
 export async function listAds(query: In<typeof adQuerySchema>) {
-  const filter: Record<string, unknown> = {};
-  if (query.q) {
-    const rx = new RegExp(escape(query.q), 'i');
-    filter.$or = [{ title: rx }, { campaign: rx }, { code: rx }];
-  }
   const today = todayIst();
-  const [ads, areas] = await Promise.all([
-    StallAd.find(filter).sort({ createdAt: -1 }).lean<IStallAd[]>(),
+  const [ads, areas, stallDocs] = await Promise.all([
+    StallAd.find().sort({ createdAt: -1 }).lean<IStallAd[]>(),
     StallArea.find().select('name').lean(),
+    ContainerStall.find(OPEN_STALL).sort({ createdAt: -1, code: 1 }).select('code name status areaName darkStoreName employeeId').lean<IContainerStall[]>(),
   ]);
   const areaNames = new Map(areas.map((a) => [String(a._id), a.name]));
   const views = await Promise.all(ads.map((ad) => adView(ad, areaNames, today)));
-  const counts = { all: views.length, running: 0, scheduled: 0, draft: 0, ended: 0 };
-  for (const v of views) counts[v.status] += 1;
-  const running = views.filter((v) => v.status === 'running');
-  const coveredStalls = new Set((await Promise.all(ads.filter((a) => adStatus(a, today) === 'running').map(targetStalls))).flat().map((s) => String(s._id)));
+  const rx = query.q ? new RegExp(escape(query.q), 'i') : null;
+  const matched = rx ? views.filter((v) => rx.test(v.title) || rx.test(v.campaign) || rx.test(v.code)) : views;
+  const counts = { all: matched.length, running: 0, scheduled: 0, draft: 0, ended: 0 };
+  for (const v of matched) counts[v.status] += 1;
+  const running = matched.filter((v) => v.status === 'running');
+  const coveredStalls = new Set(views.filter((v) => v.status === 'running').flatMap((v) => v.coveredStallIds));
+  const employees = await StallEmployee.find({ _id: { $in: stallDocs.map((s) => s.employeeId).filter(Boolean) } }).select('name').lean();
+  const employeeById = new Map(employees.map((e) => [String(e._id), e.name]));
+  const coverage = new Map(stallDocs.map((s) => [String(s._id), { ads: 0, running: 0, scheduled: 0, drafts: 0 }]));
+  for (const v of views) {
+    for (const id of v.coveredStallIds) {
+      const row = coverage.get(id);
+      if (!row) continue;
+      row.ads += 1;
+      if (v.status === 'running') row.running += 1;
+      else if (v.status === 'scheduled') row.scheduled += 1;
+      else if (v.status === 'draft') row.drafts += 1;
+    }
+  }
   return {
-    rows: query.tab === 'all' ? views : views.filter((v) => v.status === query.tab),
+    rows: query.tab === 'all' ? matched : matched.filter((v) => v.status === query.tab),
     tabCounts: counts,
     kpis: {
       running: counts.running,
@@ -237,6 +288,21 @@ export async function listAds(query: In<typeof adQuerySchema>) {
       liveInteractions: running.reduce((s, v) => s + v.interactions, 0),
       liveBudget: running.reduce((s, v) => s + v.budget, 0),
     },
+    stalls: stallDocs.map((s) => {
+      const stats = coverage.get(String(s._id)) ?? { ads: 0, running: 0, scheduled: 0, drafts: 0 };
+      return {
+        id: String(s._id),
+        code: s.code,
+        name: s.name,
+        status: s.status,
+        areaName: s.areaName || s.darkStoreName || '',
+        employeeName: s.employeeId ? employeeById.get(String(s.employeeId)) ?? '' : '',
+        ads: stats.ads,
+        running: stats.running,
+        scheduled: stats.scheduled,
+        drafts: stats.drafts,
+      };
+    }),
   };
 }
 

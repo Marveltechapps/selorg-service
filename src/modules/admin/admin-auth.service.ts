@@ -132,6 +132,12 @@ export async function issueAdminSession(user: LoginRow): Promise<AdminLoginResul
     { expiresIn: JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'] },
   );
 
+  if (directoryUser) {
+    await AdminDirectoryUser.updateOne({ _id: directoryUser._id }, { $set: { lastLogin: new Date() } }).catch((err) =>
+      logger.warn('Could not record last sign-in', { email: normalizedEmail, error: (err as Error).message }),
+    );
+  }
+
   const userObj = user.toObject() as Record<string, unknown>;
   delete userObj.password;
   userObj.permissions = permissions;

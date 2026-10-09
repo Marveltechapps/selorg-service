@@ -5,7 +5,12 @@ import * as riderService from './rider.service';
 import * as dispatchService from './dispatch.service';
 import * as shiftService from './shift.service';
 import { Compliance, Contract, Training, Vehicle, MaintenanceTask, RiderDashboardNotification, RiderHR } from './rider.models';
-import { PickerUser } from '../picker/picker.models';
+import { PickerUser, PickerWithdrawalRequest } from '../picker/picker.models';
+import { Order } from '../orders/order.model';
+import { processWithdrawal } from '../picker/picker.service';
+import { auditAdminAction } from '../admin/admin-audit';
+import { AuditLogModel } from '../../services/audit.service';
+import { AppError } from '../../utils/AppError';
 import { listActiveRiderPositions } from '../../services/realtime.service';
 import { scopeKeys } from '../../middleware/scope.middleware';
 import { applyStoreScope } from '../admin/admin-orders.controller';
@@ -718,27 +723,161 @@ export async function getDashboardCounts(req: Request, res: Response, next: Next
 
 export async function getFleetSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const summary = await cached('fleet:summary', async () => {
-      const [total, active, maintenance, inactive, onlineCount, totalRiders] = await Promise.all([
+    const summary = await cached('fleet:summary:live', async () => {
+      const openDelivery = { deliveryType: { $ne: 'bulk' }, riderStage: { $in: ['accepted', 'picked_up'] }, status: { $nin: ['delivered', 'cancelled'] } };
+      const [total, active, maintenance, inactive, onlineCount, totalRiders, onDelivery, available, unassignedOrders, delayed, rated] = await Promise.all([
         Vehicle.countDocuments({}),
         Vehicle.countDocuments({ status: 'active' }),
         Vehicle.countDocuments({ status: 'maintenance' }),
         Vehicle.countDocuments({ status: 'inactive' }),
-        PickerUser.countDocuments({ workforceRole: 'rider', isOnline: true }),
-        PickerUser.countDocuments({ workforceRole: 'rider', status: { $in: ['ACTIVE', 'active'] } }),
+        PickerUser.countDocuments({ workforceRole: 'rider', status: 'ACTIVE', isOnline: true }),
+        PickerUser.countDocuments({ workforceRole: 'rider', status: { $in: ['ACTIVE', 'SUSPENDED'] } }),
+        Order.countDocuments(openDelivery),
+        PickerUser.countDocuments({ workforceRole: 'rider', status: 'ACTIVE', isOnline: true, onBreak: { $ne: true }, $or: [{ activeOrderId: null }, { activeOrderId: { $exists: false } }] }),
+        Order.countDocuments({ deliveryType: { $ne: 'bulk' }, status: { $in: ['confirmed', 'getting-packed'] }, riderStage: { $in: [null, 'offered'] }, pickerId: null }),
+        Order.countDocuments({ ...openDelivery, slaDeadline: { $lt: new Date() } }),
+        PickerUser.aggregate<{ onTime: number; late: number }>([
+          { $match: { workforceRole: 'rider', status: { $in: ['ACTIVE', 'SUSPENDED'] } } },
+          { $group: { _id: null, onTime: { $sum: '$onTimeDeliveries' }, late: { $sum: '$lateDeliveries' } } },
+        ]),
       ]);
+      const onTime = rated[0]?.onTime ?? 0;
+      const late = rated[0]?.late ?? 0;
       return {
         total, active, maintenance, inactive,
         online: onlineCount,
-        onDelivery: 0,
-        available: onlineCount,
-        delayed: 0,
-        unassignedOrders: 0,
-        onTimePercent: '—',
+        onDelivery,
+        available,
+        delayed,
+        unassignedOrders,
+        onTimePercent: onTime + late === 0 ? '—' : `${Math.round((onTime / (onTime + late)) * 100)}%`,
         totalRiders,
       };
     });
     res.json(ResponseFormatter.success(summary));
+  } catch (err) { next(err); }
+}
+
+function ageLabel(from: Date): string {
+  const mins = Math.max(0, Math.round((Date.now() - from.getTime()) / 60000));
+  if (mins < 60) return `${mins} min`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `${hours} hr`;
+  return `${Math.round(hours / 24)} d`;
+}
+
+/** GET /rider/dispatch/incidents — failed deliveries and incidents raised from Riders & Live. */
+export async function listDispatchIncidents(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const [orders, logs] = await Promise.all([
+      Order.find({ deliveryType: { $ne: 'bulk' }, riderStage: { $in: ['delivery_failed', 'rider_cancelled'] } })
+        .sort({ updatedAt: -1 })
+        .limit(40)
+        .select('orderNumber riderStage pickerId riderId updatedAt status')
+        .lean(),
+      AuditLogModel.find({ module: 'riders', action: 'rider_incident' }).sort({ createdAt: -1 }).limit(40).lean(),
+    ]);
+    const riderIds = [...new Set(orders.map((o) => String(o.pickerId || o.riderId || '')).filter((id) => id && id !== 'undefined'))];
+    const riders = riderIds.length
+      ? await PickerUser.find({ _id: { $in: riderIds } }).select('name currentLocationId').lean()
+      : [];
+    const riderBy = new Map(riders.map((r) => [String(r._id), r]));
+    const failed = orders.map((o) => {
+      const rider = riderBy.get(String(o.pickerId || o.riderId || ''));
+      return {
+        id: String(o._id),
+        rider: rider?.name || 'Rider',
+        type: String(o.riderStage) === 'delivery_failed' ? 'Delivery failed' : 'Rider cancelled',
+        order: o.orderNumber || '—',
+        zone: rider?.currentLocationId || '—',
+        detail: o.status || '—',
+        age: ageLabel(new Date(o.updatedAt)),
+        status: 'Open',
+        at: o.updatedAt,
+      };
+    });
+    const raised = logs.map((log) => {
+      const details = (log as { details?: Record<string, unknown>; createdAt?: Date; _id?: unknown }).details ?? {};
+      const createdAt = (log as { createdAt?: Date }).createdAt ?? new Date();
+      return {
+        id: String((log as { _id?: unknown })._id),
+        rider: String(details.riderName || 'Rider'),
+        type: String(details.type || 'Incident'),
+        order: String(details.order || '—'),
+        zone: String(details.zone || '—'),
+        detail: String(details.detail || '—'),
+        age: ageLabel(new Date(createdAt)),
+        status: 'Open',
+        at: createdAt,
+      };
+    });
+    const rows = [...raised, ...failed].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()).slice(0, 50);
+    res.json(ResponseFormatter.success(rows));
+  } catch (err) { next(err); }
+}
+
+async function loadAppRider(id: string) {
+  if (!id || !/^[a-f\d]{24}$/i.test(id)) throw AppError.badRequest('Choose a rider from the live list');
+  const rider = await PickerUser.findOne({ _id: id, workforceRole: 'rider' }).select('name phone phoneIsPlaceholder isOnline onBreak currentLocationId activeOrderId status');
+  if (!rider) throw AppError.notFound('Rider', id);
+  return rider;
+}
+
+/** POST /rider/dispatch/riders/:id/break — put an online rider on break, or bring them back. */
+export async function setRiderBreak(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rider = await loadAppRider(req.params.id);
+    const onBreak = typeof req.body?.onBreak === 'boolean' ? req.body.onBreak : !rider.onBreak;
+    if (onBreak && !rider.isOnline) throw AppError.conflict(`${rider.name || 'Rider'} is offline`, 'RIDER_OFFLINE');
+    rider.onBreak = onBreak;
+    await rider.save();
+    await auditAdminAction(req, {
+      module: 'riders',
+      action: onBreak ? 'rider_break_start' : 'rider_break_end',
+      entityType: 'PickerUser',
+      entityId: String(rider._id),
+      details: { riderName: rider.name, onBreak },
+    });
+    res.json(ResponseFormatter.success({ id: String(rider._id), name: rider.name, onBreak }));
+  } catch (err) { next(err); }
+}
+
+/** POST /rider/dispatch/riders/:id/incident — record an incident against this rider. */
+export async function raiseRiderIncident(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rider = await loadAppRider(req.params.id);
+    const detail = String(req.body?.detail || '').trim();
+    const type = String(req.body?.type || 'Incident').trim() || 'Incident';
+    if (detail.length < 5) throw AppError.badRequest('Add a note (at least 5 characters)');
+    const order = rider.activeOrderId ? String(rider.activeOrderId) : '—';
+    await auditAdminAction(req, {
+      module: 'riders',
+      action: 'rider_incident',
+      entityType: 'PickerUser',
+      entityId: String(rider._id),
+      severity: 'warning',
+      details: { riderName: rider.name, type, detail, order, zone: rider.currentLocationId || '—' },
+    });
+    res.status(201).json(ResponseFormatter.success({ id: String(rider._id), name: rider.name }));
+  } catch (err) { next(err); }
+}
+
+/** POST /rider/dispatch/riders/:id/settlement — approve the rider's oldest pending withdrawal. */
+export async function approveRiderSettlement(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rider = await loadAppRider(req.params.id);
+    const pending = await PickerWithdrawalRequest.findOne({ userId: rider._id, status: 'PENDING' }).sort({ createdAt: 1 });
+    if (!pending) throw AppError.conflict(`${rider.name || 'Rider'} has no settlement waiting for approval`, 'NO_SETTLEMENT');
+    const actor = req.user?.userId && /^[a-f\d]{24}$/i.test(req.user.userId) ? req.user.userId : String(rider._id);
+    await processWithdrawal(String(pending._id), 'APPROVED', actor);
+    await auditAdminAction(req, {
+      module: 'riders',
+      action: 'rider_settlement_approve',
+      entityType: 'PickerWithdrawalRequest',
+      entityId: String(pending._id),
+      details: { riderName: rider.name, amount: pending.amount },
+    });
+    res.json(ResponseFormatter.success({ id: String(pending._id), name: rider.name, amount: pending.amount }));
   } catch (err) { next(err); }
 }
 

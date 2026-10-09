@@ -1,5 +1,8 @@
+import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
+import { CustomerUser } from '../auth/auth.model';
+import { PickerUser } from '../picker/picker.models';
 import {
   NotificationTemplate,
   INotificationTemplate,
@@ -312,7 +315,33 @@ export async function listHistory(filter: ListHistoryFilter) {
   if (filter.channel) query.channel = filter.channel;
   if (filter.campaignId) query.campaignId = filter.campaignId;
   const history = await NotificationHistory.find(query).sort({ sentAt: -1 }).limit(500).lean();
-  return history.map((h) => ({ ...h, id: h._id.toString(), _id: undefined }));
+  const names = await recipientNames(history.map((h) => h.userId));
+  return history.map((h) => ({
+    ...h,
+    id: h._id.toString(),
+    _id: undefined,
+    userName: (h.userId && names.get(String(h.userId))) || undefined,
+  }));
+}
+
+/** History stores only the recipient id; it may be a customer or a picker/rider account. */
+async function recipientNames(ids: Array<string | null | undefined>): Promise<Map<string, string>> {
+  const valid = [...new Set(ids.map((id) => String(id ?? '').trim()).filter((id) => mongoose.isValidObjectId(id)))];
+  const names = new Map<string, string>();
+  if (!valid.length) return names;
+  const [customers, workforce] = await Promise.all([
+    CustomerUser.find({ _id: { $in: valid } }).select('name phoneNumber email').lean(),
+    PickerUser.find({ _id: { $in: valid } }).select('name phone').lean(),
+  ]);
+  for (const c of customers as Array<{ _id: unknown; name?: string; phoneNumber?: string; email?: string }>) {
+    const label = c.name || c.phoneNumber || c.email;
+    if (label) names.set(String(c._id), label);
+  }
+  for (const w of workforce as Array<{ _id: unknown; name?: string; phone?: string }>) {
+    const label = w.name || w.phone;
+    if (label) names.set(String(w._id), label);
+  }
+  return names;
 }
 
 /** Both retry paths depend on legacy's `unifiedNotificationService`, which isn't ported yet (see createCampaign). */

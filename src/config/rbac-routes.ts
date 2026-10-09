@@ -120,7 +120,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/delivery-fleet\/queue$/, modules: ['bd-queue'], read: ['bd-batches'] },
   { pattern: /^\/admin\/delivery-fleet\/batches\/options$/, modules: ['bd-batches'], read: ['bulk-dispatch'] },
   { pattern: /^\/admin\/delivery-fleet\/batches(\/|$)/, modules: ['bd-batches'], read: ['bulk-dispatch', 'bd-route', 'bd-stops'] },
-  { pattern: /^\/admin\/delivery-fleet\/load-plans\/[^/]+\/confirm$/, modules: ['bulk-dispatch'], action: 'edit' },
+  { pattern: /^\/admin\/delivery-fleet\/load-plans\/[^/]+\/(confirm|dispatch)$/, modules: ['bulk-dispatch'], action: 'edit' },
   { pattern: /^\/admin\/delivery-fleet\/load-plans$/, modules: ['bulk-dispatch'] },
   { pattern: /^\/admin\/delivery-fleet\/routes\/[^/]+\/publish$/, modules: ['bd-route'], action: 'edit' },
   { pattern: /^\/admin\/delivery-fleet\/routes(\/|$)/, modules: ['bd-route'] },
@@ -129,6 +129,8 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/delivery-fleet\/exceptions\/[^/]+\/(resolve|reschedule)$/, modules: ['bd-exceptions'], action: 'edit' },
   { pattern: /^\/admin\/delivery-fleet\/exceptions$/, modules: ['bd-exceptions'] },
   { pattern: /^\/admin\/delivery-fleet\/operators(\/|$)/, modules: ['bd-ops'], read: ['bd-batches'] },
+  { pattern: /^\/admin\/delivery-fleet\/tracking$/, modules: ['bd-track'], read: ['bd-ops', 'bd-batches', 'vehicles'] },
+  { pattern: /^\/admin\/delivery-fleet\/overview$/, modules: ['bd-overview'], read: ['bd-queue', 'bd-batches', 'bulk-orders'] },
   { pattern: /^\/admin\/delivery-fleet(\/|$)/, modules: ['vehicles'] },
 
   // Finance
@@ -149,6 +151,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/(picker\/)?pickers(\/|$)/, modules: PICKER_PEOPLE, read: PICKER_READERS },
   { pattern: /^\/admin\/picker\/approvals(\/|$)/, modules: ['picker-approvals'] },
   { pattern: /^\/admin\/picker\/earnings(\/|$)/, modules: ['picker-earn'], read: ['riders', 'rider-earn'], networkWide: true },
+  { pattern: /^\/admin\/picker\/withdrawals\/[^/]+\/process$/, modules: ['picker-earn', 'rider-earn'], action: 'approve' },
   { pattern: /^\/admin\/picker\/(withdrawals|payout-verifications)(\/|$)/, modules: ['picker-earn', 'rider-earn'] },
   { pattern: /^\/admin\/picker\/(ot-requests|shift-change-requests)\/[^/]+\/decision$/, modules: ['roster'], action: 'approve' },
   { pattern: /^\/admin\/picker\/(roster|shifts|ot-requests|shift-change-requests|stores|attendance|devices)(\/|$)/, modules: ['roster', 'shifts'], read: ['picker-dir'] },
@@ -282,6 +285,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/rider\/(health|legal|support-chat)(\/|$)/, skip: true },
   { pattern: /^\/rider\/shifts\/(available|my|select|cancel|start|end)(\/|$)/, skip: true },
   { pattern: /^\/rider\/(dispatch\/(assign|batch-assign|batch-assign-by-store|auto-assign)|orders\/[^/]+\/assign)$/, modules: ['riders', 'deliveries', 'orders'], action: 'assign' },
+  { pattern: /^\/rider\/dispatch\/riders\/[^/]+\/(break|incident|settlement)$/, modules: ['riders', 'deliveries'], action: 'assign' },
   { pattern: /^\/rider\/(hr|compliance|contracts|training|kit)(\/|$)/, modules: ['rider-dir', 'rider-approvals', 'riders'], read: ['rider-support'] },
   { pattern: /^\/rider\/shifts(\/|$)/, modules: ['shifts', 'roster', 'riders'] },
   { pattern: /^\/rider\/fleet(\/|$)/, modules: ['vehicles', 'riders'], read: DELIVERY },
