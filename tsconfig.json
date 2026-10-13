@@ -6,10 +6,12 @@
     "moduleResolution": "node",
     "rootDir": "src",
     "outDir": "dist",
+    "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["src/*"]
     },
     "strict": true,
+    "isolatedModules": true,
     "noImplicitAny": true,
     "noUnusedLocals": false,
     "noUnusedParameters": false,

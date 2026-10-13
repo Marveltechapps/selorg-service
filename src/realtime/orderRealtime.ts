@@ -9,6 +9,8 @@ import { PICKER_JWT_SECRET, PICKER_TOKEN_AUDIENCE } from '../modules/picker/pick
 import { DEFAULT_HUB_KEY } from '../modules/orders/fulfillment.service';
 import mongoose from 'mongoose';
 import { isAllowedOrigin } from '../config/cors';
+import { socketBrand } from '../middleware/brand.middleware';
+import { tokenTenantError } from '../tenancy/tokenTenant';
 import { Order } from '../modules/orders/order.model';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
@@ -79,7 +81,7 @@ async function authHhd(socket: Socket): Promise<AuthedSocketData> {
   const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
   if (!token) throw new Error('AUTH_REQUIRED');
   const decoded = jwt.verify(token, requireJwtSecret()) as { id?: string };
-  if (!decoded?.id) throw new Error('AUTH_REQUIRED');
+  if (!decoded?.id || tokenTenantError(decoded, 'selorg')) throw new Error('AUTH_REQUIRED');
   const hubKey = String(socket.handshake.auth?.hubKey || socket.handshake.query?.hubKey || DEFAULT_HUB_KEY);
   return { role: 'hhd', userId: String(decoded.id), hubKey };
 }
@@ -89,6 +91,7 @@ async function authPicker(socket: Socket): Promise<AuthedSocketData> {
   if (!token) throw new Error('AUTH_REQUIRED');
   // Match HTTP picker auth: verify signature only (audience may be absent on older tokens).
   const decoded = jwt.verify(token, PICKER_JWT_SECRET) as { sub?: string; id?: string; aud?: string | string[] };
+  if (tokenTenantError(decoded, 'selorg')) throw new Error('AUTH_REQUIRED');
   const aud = decoded.aud;
   if (aud && aud !== PICKER_TOKEN_AUDIENCE && !(Array.isArray(aud) && aud.includes(PICKER_TOKEN_AUDIENCE))) {
     throw new Error('AUTH_REQUIRED');
@@ -103,7 +106,7 @@ async function authCustomer(socket: Socket): Promise<AuthedSocketData> {
   const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
   if (!token) throw new Error('AUTH_REQUIRED');
   const decoded = jwt.verify(token, getCustomerJwtSecret()) as { sub?: string };
-  if (!decoded?.sub) throw new Error('AUTH_REQUIRED');
+  if (!decoded?.sub || tokenTenantError(decoded, 'selorg')) throw new Error('AUTH_REQUIRED');
   return { role: 'customer', userId: String(decoded.sub) };
 }
 
@@ -113,6 +116,10 @@ function attachAuth(
   onJoin: (socket: Socket, data: AuthedSocketData) => void,
 ): void {
   io.use(async (socket, next) => {
+    if (!socketBrand(socket.handshake.headers.origin, socket.handshake.headers.host)) {
+      next(new Error('BRAND_NOT_ENABLED'));
+      return;
+    }
     try {
       const data = await authenticate(socket);
       (socket.data as AuthedSocketData) = data;

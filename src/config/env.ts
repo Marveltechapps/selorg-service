@@ -1,6 +1,7 @@
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
+import { BRAND_KEYS, DEFAULT_BRAND, brandEnvReport, isBrandKey, readSelorgEnvFile } from './brands';
 
 // Load env vars before anything else reads process.env.
 const rootDir = path.resolve(__dirname, '../..');
@@ -77,6 +78,8 @@ export function validateEnvironment(): void {
     errors.push('MONGO_URI is required but not set');
   } else if (!/^mongodb(\+srv)?:\/\//.test(mongoUri)) {
     errors.push('MONGO_URI format is invalid. Must start with mongodb:// or mongodb+srv://');
+  } else if (!/^mongodb(?:\+srv)?:\/\/[^/]+\/[^?/]+/.test(mongoUri.trim())) {
+    warnings.push('MONGO_URI has no database name; the driver will use the "test" database');
   }
 
   const jwtSecret = process.env.JWT_SECRET;
@@ -95,6 +98,20 @@ export function validateEnvironment(): void {
   }
   if (!process.env.NODE_ENV) {
     warnings.push('NODE_ENV not set - defaulting to development');
+  }
+
+  const brandKey = process.env.BRAND_KEY;
+  if (brandKey && brandKey !== DEFAULT_BRAND) {
+    if (!isBrandKey(brandKey)) {
+      errors.push(`BRAND_KEY "${brandKey}" is not a known brand (${BRAND_KEYS.join(', ')})`);
+    } else {
+      const values: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) if (typeof v === 'string') values[k] = v;
+      const report = brandEnvReport({ key: brandKey, source: 'file', file: null, values }, readSelorgEnvFile());
+      report.problems
+        .filter((p) => !p.startsWith('BRAND_ORIGINS'))
+        .forEach((p) => errors.push(`[${brandKey}] ${p}`));
+    }
   }
 
   warnings.forEach((w) => console.warn(`[env] ${w}`));

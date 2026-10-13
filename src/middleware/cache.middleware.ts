@@ -2,11 +2,17 @@ import type { NextFunction, Request, Response } from 'express';
 import { cacheService } from '../utils/cache';
 import { logger } from '../utils/logger';
 import { appConfig } from '../config/env';
+import { DEFAULT_BRAND, type BrandKey } from '../config/brands';
 
 export interface CacheMiddlewareOptions {
   skipPaths?: string[];
   cacheKeyExtra?: (req: Request) => string;
   ttlResolver?: (req: Request) => number;
+}
+
+/** Selorg keeps its existing `cache:` keys; any other brand gets its own namespace. */
+export function cacheKeyPrefix(brand: BrandKey | undefined): string {
+  return !brand || brand === DEFAULT_BRAND ? 'cache:' : `cache:${brand}:`;
 }
 
 /**
@@ -26,7 +32,7 @@ export function cacheMiddleware(ttlSeconds = 60, options: CacheMiddlewareOptions
     if (skipPaths.some((p) => req.path === p || req.path.startsWith(`${p}/`))) return next();
 
     const extra = typeof cacheKeyExtra === 'function' ? String(cacheKeyExtra(req) || '') : '';
-    const cacheKey = `cache:${req.originalUrl}:${JSON.stringify(req.query)}${extra}`;
+    const cacheKey = `${cacheKeyPrefix(req.brand)}${req.originalUrl}:${JSON.stringify(req.query)}${extra}`;
 
     try {
       const cached = await cacheService.get(cacheKey);

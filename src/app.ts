@@ -1,4 +1,5 @@
 import './config/env';
+import './tenancy/register';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import cors from 'cors';
@@ -21,6 +22,7 @@ import { ResponseFormatter } from './utils/response';
 import { apiEnvelopeMiddleware, errorHandlerMiddleware, notFoundMiddleware } from './middleware/error.middleware';
 import { authenticateAdmin } from './middleware/auth.middleware';
 import { rbacGuard } from './middleware/rbac.middleware';
+import { brandContext } from './middleware/brand.middleware';
 import { getConnectionPoolHealth } from './database/mongoose';
 
 import authRoutes from './modules/auth/auth.routes';
@@ -151,6 +153,7 @@ export function createApp() {
       origin: createCorsOriginHandler((origin, allowed) => logger.warn('CORS blocked origin', { origin, allowed })),
     }),
   );
+  app.use(brandContext);
 
   // Security middleware.
   app.use(

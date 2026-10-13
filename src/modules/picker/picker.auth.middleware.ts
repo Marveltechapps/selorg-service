@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { PickerUser } from './picker.models';
 import { PICKER_JWT_SECRET, PICKER_TOKEN_AUDIENCE } from './picker.auth.service';
 import { ResponseFormatter } from '../../utils/response';
+import { tokenTenantError } from '../../tenancy/tokenTenant';
 
 /**
  * Verifies a rider (picker) JWT and populates `req.pickerId` / `req.picker`.
@@ -48,6 +49,10 @@ async function authenticatePickerInner(
     } catch (err) {
       const message = (err as Error).name === 'TokenExpiredError' ? 'Token has expired.' : 'Invalid token.';
       sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', message);
+      return;
+    }
+    if (tokenTenantError(decoded, req.brand)) {
+      sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'Invalid token.');
       return;
     }
 
@@ -148,6 +153,10 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
     try {
       decoded = jwt.verify(token, PICKER_JWT_SECRET, { ignoreExpiration: true }) as jwt.JwtPayload;
     } catch {
+      sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'Invalid token.');
+      return;
+    }
+    if (tokenTenantError(decoded, req.brand)) {
       sendAuthError(res, 401, 'AUTH_TOKEN_INVALID', 'Invalid token.');
       return;
     }

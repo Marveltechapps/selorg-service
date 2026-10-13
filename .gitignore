@@ -3,6 +3,11 @@ dist/
 logs/
 .env
 .env.production
+.env.*
+!.env.example
+!.env.*.example
+# Unnamed scratch copy of .env (holds secrets)
+/Untitled
 *.log
 .DS_Store
 coverage/

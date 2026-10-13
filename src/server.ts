@@ -1,4 +1,5 @@
 import './config/env';
+import './tenancy/register';
 import { createServer } from 'http';
 import { createApp } from './app';
 import { appConfig, validateEnvironment } from './config/env';

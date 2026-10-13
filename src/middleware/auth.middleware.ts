@@ -9,6 +9,8 @@ import { CustomerUser } from '../modules/auth/auth.model';
 import { parseScopeClaim } from '../modules/admin/admin-scope.service';
 import { getLiveAccount, resolvePermissionsForRole, sameRole } from '../modules/admin/rbac.service';
 import type { AdminAuthUser, AdminScope } from '../types/express';
+import type { BrandKey } from '../config/brands';
+import { tokenTenantError } from '../tenancy/tokenTenant';
 
 /** Throws on startup if JWT_SECRET is missing or too weak. Call once during bootstrap. */
 export function validateJWTSecret(): void {
@@ -62,7 +64,7 @@ export async function authenticateAdmin(req: Request, res: Response, next: NextF
     }
     let decoded: jwt.JwtPayload;
     try {
-      decoded = jwt.verify(token, getAdminJwtSecret()) as jwt.JwtPayload;
+      decoded = jwt.verify(token, getAdminJwtSecret(req.brand)) as jwt.JwtPayload;
     } catch (jwtError) {
       logger.warn('JWT verification failed', { error: (jwtError as Error).message, requestId: req.id, path: req.path });
       const expired = (jwtError as Error).name === 'TokenExpiredError';
@@ -73,6 +75,11 @@ export async function authenticateAdmin(req: Request, res: Response, next: NextF
         expired ? 'AUTH_TOKEN_EXPIRED' : 'AUTH_TOKEN_INVALID',
         expired ? 'Your session has expired. Please sign in again.' : 'Invalid or malformed token. Please sign in again.',
       );
+      return;
+    }
+
+    if (tokenTenantError(decoded, req.brand)) {
+      sendAuthError(res, req, 401, 'AUTH_TOKEN_INVALID', 'Invalid or malformed token. Please sign in again.');
       return;
     }
 
@@ -230,8 +237,12 @@ export function requirePermission(...requiredPermissions: string[]) {
 
 // --- Customer (storefront) auth --------------------------------------------
 
-async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'wrong_audience'> {
-  const payload = jwt.verify(token, getCustomerJwtSecret()) as jwt.JwtPayload;
+async function resolveCustomerFromToken(
+  token: string,
+  brand: BrandKey | undefined,
+): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'wrong_audience'> {
+  const payload = jwt.verify(token, getCustomerJwtSecret(brand)) as jwt.JwtPayload;
+  if (tokenTenantError(payload, brand)) return null;
   const typ = String(payload.typ || payload.tokenType || '').toLowerCase();
   const role = String(payload.role || payload.roleId || '').toLowerCase();
   if (typ === 'picker' || role === 'picker' || role === 'workforce_picker') {
@@ -268,7 +279,7 @@ export async function authenticateCustomer(req: Request, res: Response, next: Ne
 
     let resolved;
     try {
-      resolved = await resolveCustomerFromToken(token);
+      resolved = await resolveCustomerFromToken(token, req.brand);
     } catch (jwtErr) {
       const expired = (jwtErr as Error)?.name === 'TokenExpiredError';
       deny(
@@ -314,7 +325,7 @@ export async function optionalCustomerAuth(req: Request, _res: Response, next: N
 
     let resolved;
     try {
-      resolved = await resolveCustomerFromToken(token);
+      resolved = await resolveCustomerFromToken(token, req.brand);
     } catch {
       return next();
     }

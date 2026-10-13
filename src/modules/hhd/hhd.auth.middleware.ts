@@ -4,6 +4,7 @@ import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { HHDUser, IHHDUser } from './hhd.models';
 import { UserRole } from './hhd.constants';
+import { tokenTenantError } from '../../tenancy/tokenTenant';
 
 export interface HHDJwtPayload {
   id: string;
@@ -45,6 +46,9 @@ export async function protect(req: Request, res: Response, next: NextFunction): 
       if (msg === 'TokenExpiredError') {
         return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
       }
+      return next(new AppError('Not authorized to access this route', 401, 'AUTH_REQUIRED'));
+    }
+    if (tokenTenantError(decoded as unknown as Record<string, unknown>, req.brand)) {
       return next(new AppError('Not authorized to access this route', 401, 'AUTH_REQUIRED'));
     }
 

@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { logger } from './logger';
+import { DEFAULT_BRAND, getResolvedBrandConfig, type BrandKey } from '../config/brands';
+import { requireBrandValue } from '../config/brandEnvMatrix';
 
 /**
  * In-memory blocklist for logout/revocation. Tokens are rejected by the auth
@@ -66,8 +68,23 @@ export function revokeToken(token: string) {
 const OTP_LENGTH = Number(process.env.OTP_LENGTH) || 4;
 const OTP_TTL_SECONDS = Number(process.env.OTP_TTL_SECONDS) || 300;
 
+/**
+ * A partner brand's secret from its own resolved env file — never Selorg's. Throws naming the key
+ * (not the value) when the brand is misconfigured.
+ */
+function partnerSecret(brand: Exclude<BrandKey, 'selorg'>, name: string): string {
+  const resolved = getResolvedBrandConfig(brand);
+  if (resolved.errors.length) {
+    throw new Error(`${brand} configuration is invalid (${resolved.errors.length} problem(s)); run npm run check:brands`);
+  }
+  return requireBrandValue(resolved, brand, name);
+}
+
+const isPartner = (brand: BrandKey | undefined): brand is Exclude<BrandKey, 'selorg'> => Boolean(brand) && brand !== DEFAULT_BRAND;
+
 /** Resolved lazily (not at module load) so it always reflects post-validateEnvironment() state. */
-function getOtpPepper(): string {
+function getOtpPepper(brand?: BrandKey): string {
+  if (isPartner(brand)) return partnerSecret(brand, 'OTP_HASH_SECRET');
   const pepper = process.env.OTP_PEPPER || process.env.CUSTOMER_JWT_SECRET || process.env.JWT_SECRET;
   if (!pepper) throw new Error('OTP_PEPPER (or CUSTOMER_JWT_SECRET / JWT_SECRET) is required but not set');
   return pepper;
@@ -80,12 +97,12 @@ export function generateOtp(length: number = OTP_LENGTH): string {
   return String(crypto.randomInt(min, max));
 }
 
-export function hashOtp(otp: string): string {
-  return crypto.createHmac('sha256', getOtpPepper()).update(String(otp)).digest('hex');
+export function hashOtp(otp: string, brand?: BrandKey): string {
+  return crypto.createHmac('sha256', getOtpPepper(brand)).update(String(otp)).digest('hex');
 }
 
-export function verifyOtp(otp: string, hash: string): boolean {
-  const computed = hashOtp(otp);
+export function verifyOtp(otp: string, hash: string, brand?: BrandKey): boolean {
+  const computed = hashOtp(otp, brand);
   const a = Buffer.from(computed);
   const b = Buffer.from(String(hash || ''));
   if (a.length !== b.length) return false;
@@ -103,13 +120,15 @@ export function getOtpExpiryDate(ttlSeconds: number = OTP_TTL_SECONDS): Date {
  * is the enforcement point, since callers (scripts, tests) may bypass server.ts's
  * validateEnvironment() bootstrap check.
  */
-export function getCustomerJwtSecret(): string {
+export function getCustomerJwtSecret(brand?: BrandKey): string {
+  if (isPartner(brand)) return partnerSecret(brand, 'CUSTOMER_JWT_SECRET');
   const secret = process.env.CUSTOMER_JWT_SECRET || process.env.JWT_SECRET;
   if (!secret) throw new Error('CUSTOMER_JWT_SECRET (or JWT_SECRET) is required but not set');
   return secret;
 }
 
-export function getAdminJwtSecret(): string {
+export function getAdminJwtSecret(brand?: BrandKey): string {
+  if (isPartner(brand)) return partnerSecret(brand, 'JWT_SECRET');
   const secret = process.env.JWT_SECRET;
   if (!secret) throw new Error('JWT_SECRET is required but not set');
   return secret;

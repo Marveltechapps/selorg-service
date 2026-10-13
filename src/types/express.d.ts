@@ -87,6 +87,8 @@ declare global {
       locationKey?: string | null;
       /** Which location class `locationKey` belongs to. */
       locationType?: LocationType;
+      /** Set by brand.middleware.ts from the server-side origin table; never from a client header. */
+      brand?: import('../config/brands').BrandKey;
       rawBody?: Buffer;
     }
   }

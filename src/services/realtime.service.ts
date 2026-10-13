@@ -4,6 +4,8 @@ import { Server as IOServer, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
 import { isAllowedOrigin } from '../config/cors';
+import { socketBrand } from '../middleware/brand.middleware';
+import { tokenTenantError } from '../tenancy/tokenTenant';
 import { getRedisClient } from '../database/redis';
 import { eventBus } from '../events/eventBus';
 import { EVENT_TYPES } from '../events/eventTypes';
@@ -80,6 +82,8 @@ export function initRealtime(httpServer: HttpServer): IOServer {
   // JWT handshake: tries the shared secret first, then the picker-specific secret.
   // Role is inferred from JWT payload shape (picker tokens carry `aud: 'picker'`).
   io.use((socket: Socket, next) => {
+    const brand = socketBrand(socket.handshake.headers.origin, socket.handshake.headers.host);
+    if (!brand) return next(new Error('BRAND_NOT_ENABLED'));
     const cookie = String(socket.handshake.headers.cookie || '');
     const session = cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('selorg_admin_token='));
     const cookieToken = session ? decodeURIComponent(session.slice('selorg_admin_token='.length)) : '';
@@ -95,6 +99,7 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       }
     }
     if (!payload) return next(new Error('Auth failed: invalid token'));
+    if (tokenTenantError(payload, brand)) return next(new Error('Auth failed: invalid token'));
     const userId = String(payload.sub || payload.userId || payload.id || '');
     if (!userId) return next(new Error('Invalid token: no user id'));
     const aud = payload.aud;
