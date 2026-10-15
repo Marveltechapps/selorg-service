@@ -22,6 +22,7 @@ import { orderRealtime } from '../../realtime/orderRealtime';
 import { sendTransactionalEmail } from '../../services/email.service';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
+import { publishCustomerSupportChat } from '../../services/realtime.service';
 
 const TICKET_STATUSES: TicketStatus[] = ['open', 'in_progress', 'waiting_for_customer', 'resolved', 'closed'];
 const TICKET_PRIORITIES = ['low', 'medium', 'high', 'urgent'];
@@ -154,10 +155,78 @@ export async function listAgents(req: Request, res: Response, next: NextFunction
   }
 }
 
+function orderSummary(order: {
+  _id: unknown;
+  orderNumber?: string;
+  status?: string;
+  paymentStatus?: string;
+  paymentMethod?: { methodType?: string } | null;
+  totalBill?: number;
+  refundAmount?: number;
+  createdAt?: Date;
+} | null | undefined) {
+  if (!order) return null;
+  return {
+    _id: order._id,
+    orderNumber: order.orderNumber,
+    status: order.status,
+    paymentStatus: order.paymentStatus,
+    paymentMethod: order.paymentMethod?.methodType,
+    totalBill: order.totalBill,
+    refundAmount: order.refundAmount,
+    createdAt: order.createdAt,
+  };
+}
+
 async function findTicketOrder(ticket: Pick<SupportTicketDocument, 'orderId' | 'orderNumber'>) {
-  if (ticket.orderId) return Order.findById(ticket.orderId).lean();
-  if (ticket.orderNumber) return Order.findOne({ orderNumber: ticket.orderNumber }).lean();
+  const storedId = ticket.orderId ? String(ticket.orderId) : '';
+  const storedNumber = String(ticket.orderNumber || '');
+  if (storedId && mongoose.isValidObjectId(storedId)) {
+    const byId = await Order.findById(storedId).lean();
+    if (byId) return byId;
+  }
+  if (mongoose.isValidObjectId(storedNumber)) {
+    const byId = await Order.findById(storedNumber).lean();
+    if (byId) return byId;
+  }
+  if (storedNumber) return Order.findOne({ orderNumber: storedNumber }).lean();
   return null;
+}
+
+/** Replaces a stored order id with the live order number, status, and payment from the order record. */
+async function attachOrders<T extends { orderId?: unknown; orderNumber?: string }>(tickets: T[]) {
+  const ids: mongoose.Types.ObjectId[] = [];
+  const numbers: string[] = [];
+  for (const ticket of tickets) {
+    const id = ticket.orderId ? String(ticket.orderId) : '';
+    const num = String(ticket.orderNumber || '');
+    if (id && mongoose.isValidObjectId(id)) ids.push(new mongoose.Types.ObjectId(id));
+    if (mongoose.isValidObjectId(num)) ids.push(new mongoose.Types.ObjectId(num));
+    else if (num) numbers.push(num);
+  }
+  const uniqueIds = [...new Map(ids.map((id) => [String(id), id])).values()];
+  const or: Record<string, unknown>[] = [];
+  if (uniqueIds.length) or.push({ _id: { $in: uniqueIds } });
+  if (numbers.length) or.push({ orderNumber: { $in: [...new Set(numbers)] } });
+  const orders = or.length
+    ? await Order.find({ $or: or }).select('orderNumber status paymentStatus paymentMethod totalBill refundAmount createdAt').lean()
+    : [];
+  const byId = new Map(orders.map((order) => [String(order._id), order]));
+  const byNumber = new Map(orders.map((order) => [String(order.orderNumber || ''), order]));
+  return tickets.map((ticket) => {
+    const num = String(ticket.orderNumber || '');
+    const order =
+      (ticket.orderId ? byId.get(String(ticket.orderId)) : undefined) ||
+      (mongoose.isValidObjectId(num) ? byId.get(num) : undefined) ||
+      (num ? byNumber.get(num) : undefined) ||
+      null;
+    const summary = orderSummary(order);
+    return {
+      ...ticket,
+      orderNumber: summary?.orderNumber || (mongoose.isValidObjectId(num) ? '' : ticket.orderNumber) || '',
+      order: summary,
+    };
+  });
 }
 
 const WORKER_CHANNEL = 'rider_app';
@@ -209,9 +278,12 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
     const scope = await audienceFilter(audience);
     const filter: Record<string, unknown> = { ...scope };
     const status = String(req.query.status || '');
+    const escalatedFilter = {
+      escalatedTo: { $in: [...ESCALATION_TARGETS] },
+      status: { $nin: ['resolved', 'closed'] },
+    };
     if (status === 'escalated') {
-      filter.escalatedTo = { $nin: ['', null] };
-      filter.status = { $nin: ['resolved', 'closed'] };
+      Object.assign(filter, escalatedFilter);
     } else if (status === 'active') {
       filter.status = { $nin: ['resolved', 'closed'] };
     } else if (status === 'done') {
@@ -229,10 +301,10 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
     }
 
     const [data, total, statusCounts, escalated] = await Promise.all([
-      SupportTicket.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      SupportTicket.find(filter).sort(status === 'escalated' ? { updatedAt: -1 } : { createdAt: -1 }).skip(skip).limit(limit).lean(),
       SupportTicket.countDocuments(filter),
       SupportTicket.aggregate<{ _id: string; n: number }>([{ $match: scope }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
-      SupportTicket.countDocuments({ ...scope, escalatedTo: { $nin: ['', null] }, status: { $nin: ['resolved', 'closed'] } }),
+      SupportTicket.countDocuments({ ...scope, ...escalatedFilter }),
     ]);
 
     const counts: Record<string, number> = { total: 0, escalated };
@@ -242,7 +314,13 @@ export async function listTickets(req: Request, res: Response, next: NextFunctio
       counts.total += row.n;
     }
 
-    res.json({ success: true, data, list: data, counts, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } });
+    const tickets = await attachOrders(data);
+    const meta = { total, page, limit, totalPages: Math.ceil(total / limit) };
+    if (req.query.shape === 'wrapped') {
+      res.json({ success: true, data: { tickets, counts, meta } });
+      return;
+    }
+    res.json({ success: true, data: tickets, list: tickets, counts, meta });
   } catch (err) {
     next(err);
   }
@@ -261,18 +339,8 @@ export async function getTicketById(req: Request, res: Response, next: NextFunct
       data: {
         ...ticket,
         notes,
-        order: order
-          ? {
-              _id: order._id,
-              orderNumber: order.orderNumber,
-              status: order.status,
-              paymentStatus: order.paymentStatus,
-              paymentMethod: order.paymentMethod?.methodType,
-              totalBill: order.totalBill,
-              refundAmount: order.refundAmount,
-              createdAt: order.createdAt,
-            }
-          : null,
+        orderNumber: order?.orderNumber || (mongoose.isValidObjectId(String(ticket.orderNumber || '')) ? '' : ticket.orderNumber) || '',
+        order: orderSummary(order),
         refund: refund
           ? { _id: refund._id, amount: refund.amount, status: refund.status, refundMethod: refund.refundMethod, createdAt: refund.createdAt }
           : null,
@@ -342,6 +410,21 @@ export async function createTicket(req: Request, res: Response, next: NextFuncti
         isInternal: true,
       });
     }
+
+    const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+    const priority = String(ticket.priority || 'medium');
+    safeNotify({
+      eventType: priority === 'urgent' || priority === 'high' ? 'HIGH_PRIORITY_COMPLAINT' : 'TICKET_CREATED',
+      sourceService: 'admin-support',
+      entityId: String(ticket._id),
+      orderId: orderId ? String(orderId) : undefined,
+      orderNumber,
+      customerName: ticket.customerName,
+      status: String(ticket.status || 'open'),
+      title: priority === 'urgent' || priority === 'high' ? 'High priority complaint' : 'Support ticket created',
+      message: `${ticket.ticketNumber}: ${ticket.subject}`,
+      actionUrl: '/support',
+    });
 
     res.status(201).json({ success: true, data: ticket });
   } catch (err) {
@@ -447,6 +530,12 @@ export async function addTicketNote(req: Request, res: Response, next: NextFunct
       if (Object.keys(set).length) await SupportTicket.updateOne({ _id: ticket._id }, { $set: set });
       fireAndForget('customer reply notification', () => notifyCustomerOfReply(ticket, note._id, noteContent));
     }
+
+    publishCustomerSupportChat({
+      ticketId: String(ticket._id),
+      channel: ticket.channel,
+      from: 'agent',
+    });
 
     res.status(201).json({ success: true, data: { ...note.toObject(), ticketId: ticket._id } });
   } catch (err) {

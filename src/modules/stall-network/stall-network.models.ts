@@ -27,7 +27,7 @@ const StallAreaSchema = new Schema<IStallArea>(
     darkStoreCode: { type: String, required: true, trim: true },
     darkStoreName: { type: String, required: true, trim: true },
     city: { type: String, default: '', trim: true },
-    targetStalls: { type: Number, required: true, min: 1, max: 20, default: 9 },
+    targetStalls: { type: Number, required: true, min: 1, max: 20, default: 9 }, // new areas are always 9
     status: { type: String, enum: AREA_STATUSES, default: 'active', index: true },
     notes: { type: String, default: '', trim: true },
   },
@@ -254,6 +254,7 @@ export interface IStallIncentiveRule extends Document {
   amount: number;
   period: (typeof INCENTIVE_PERIODS)[number];
   areaId: Types.ObjectId | null;
+  stallId: Types.ObjectId | null;
   effectiveFrom: string;
   effectiveTo: string | null;
   status: (typeof INCENTIVE_STATUSES)[number];
@@ -277,6 +278,7 @@ const StallIncentiveRuleSchema = new Schema<IStallIncentiveRule>(
     amount: { type: Number, required: true, min: 1 },
     period: { type: String, enum: INCENTIVE_PERIODS, default: 'monthly' },
     areaId: { type: Schema.Types.ObjectId, ref: 'StallArea', default: null, index: true },
+    stallId: { type: Schema.Types.ObjectId, ref: 'ContainerStall', default: null, index: true },
     effectiveFrom: { type: String, required: true },
     effectiveTo: { type: String, default: null },
     status: { type: String, enum: INCENTIVE_STATUSES, default: 'draft', index: true },

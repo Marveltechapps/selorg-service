@@ -5,6 +5,8 @@ import { AppError } from '../../utils/AppError';
 import { assertDarkStoreAccess, assertWarehouseAccess, darkStoreCandidates, ownWarehouseCandidates, warehouseCandidates } from './staff-scope';
 import type { CreateDarkStoreUserInput, UpdateDarkStoreUserInput } from './darkstore-users.validation';
 import { recordAuditLog } from '../../services/audit.service';
+import { emitOpsUpdate } from '../../services/realtime.service';
+import { buildStoreTeams } from '../store/store.controller';
 import {
   warehouseRuleIssues,
   type CreateWarehouseLocationInput,
@@ -323,6 +325,12 @@ export async function deleteWarehouseUser(req: Request, res: Response, next: Nex
 
 // ── Dark Store Staff ──────────────────────────────────────────────────────────
 
+function storeLookup(darkStoreId: unknown): Record<string, unknown> {
+  if (!darkStoreId) return {};
+  if (typeof darkStoreId === 'string') return { _id: darkStoreId };
+  return { _id: darkStoreId as Record<string, unknown> };
+}
+
 export async function listDarkStoreUsers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { DarkStoreStaff, DarkStore } = await import('../store/dark-store.model');
@@ -335,19 +343,64 @@ export async function listDarkStoreUsers(req: Request, res: Response, next: Next
       await assertDarkStoreAccess(req, req.query.darkStoreId);
       filter.darkStoreId = req.query.darkStoreId;
     }
-    const [items, total] = await Promise.all([
+    const [items, total, liveStores, staffForLive] = await Promise.all([
       DarkStoreStaff.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       DarkStoreStaff.countDocuments(filter),
+      DarkStore.find(storeLookup(filter.darkStoreId)).select('name code address location serviceRadius operatingHours contactPhone isActive').lean(),
+      DarkStoreStaff.find(filter).select('darkStoreId name email phone role shift isActive').lean(),
     ]);
-    const storeIds = [...new Set(items.map((i) => String(i.darkStoreId)))];
-    const stores = await DarkStore.find({ _id: { $in: storeIds } }).select('name code').lean();
-    const storeMap = Object.fromEntries(stores.map((s) => [String(s._id), s]));
-    const enriched = items.map((i) => ({
-      ...i,
-      darkStoreName: storeMap[String(i.darkStoreId)]?.name ?? null,
-      darkStoreCode: storeMap[String(i.darkStoreId)]?.code ?? null,
-    }));
-    res.json(ResponseFormatter.success({ items: enriched, total, page, limit }));
+    const teams = await buildStoreTeams(liveStores, staffForLive);
+    const storeMap = Object.fromEntries(liveStores.map((s) => [String(s._id), s]));
+    const live = liveStores.flatMap((store) => {
+      const id = String(store._id);
+      return (teams.get(id) ?? []).map((member) => ({
+        ...member,
+        darkStoreId: id,
+        darkStoreName: store.name,
+        darkStoreCode: store.code,
+      }));
+    }).sort((a, b) => (
+      Number(b.online) - Number(a.online)
+      || Number(b.onBreak) - Number(a.onBreak)
+      || a.darkStoreName.localeCompare(b.darkStoreName)
+      || a.name.localeCompare(b.name)
+    ));
+    const presence = new Map(live.filter((member) => member.source === 'store_staff').map((member) => [member.id, member]));
+    const sourceRank = { picker_app: 0, handheld: 1, login: 2, store_staff: 3 } as const;
+    const seen = new Set<string>();
+    const floorKey = (person: { darkStoreId: string; role: string; contact: string; id: string }) => {
+      const raw = person.contact.trim().toLowerCase();
+      const digits = raw.replace(/\D/g, '');
+      const token = raw.includes('@') ? raw : (digits.length >= 10 ? digits.slice(-10) : raw || person.id);
+      return `${person.darkStoreId}:${person.role}:${token}`;
+    };
+    const floor = live
+      .slice()
+      .sort((a, b) => sourceRank[a.source] - sourceRank[b.source])
+      .filter((person) => {
+        if (!person.contact) return true;
+        const key = floorKey(person);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => (
+        Number(b.online) - Number(a.online)
+        || Number(b.onBreak) - Number(a.onBreak)
+        || a.darkStoreName.localeCompare(b.darkStoreName)
+        || a.name.localeCompare(b.name)
+      ));
+    const enriched = items.map((i) => {
+      const liveMatch = presence.get(String(i._id));
+      return {
+        ...i,
+        darkStoreName: storeMap[String(i.darkStoreId)]?.name ?? null,
+        darkStoreCode: storeMap[String(i.darkStoreId)]?.code ?? null,
+        online: Boolean(liveMatch?.online),
+        onBreak: Boolean(liveMatch?.onBreak),
+      };
+    });
+    res.json(ResponseFormatter.success({ items: enriched, total, page, limit, live: floor }));
   } catch (err) { next(err); }
 }
 
@@ -359,6 +412,7 @@ export async function createDarkStoreUser(req: Request, res: Response, next: Nex
     if (!(await DarkStore.exists({ _id: input.darkStoreId }))) throw AppError.notFound('Dark store');
     await assertDarkStoreStaffUnique(input.darkStoreId, input.email, input.role);
     const item = await DarkStoreStaff.create(input);
+    emitOpsUpdate('darkstore', { event: 'staff_created' });
     res.status(201).json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }
@@ -377,6 +431,7 @@ export async function updateDarkStoreUser(req: Request, res: Response, next: Nex
       await assertDarkStoreStaffUnique(darkStoreId, emailChanged ? input.email : undefined, becomesManager ? 'manager' : undefined, existing._id);
     }
     const item = await DarkStoreStaff.findByIdAndUpdate(existing._id, { $set: input }, { new: true, runValidators: true }).lean();
+    emitOpsUpdate('darkstore', { event: 'staff_updated' });
     res.json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }
@@ -388,6 +443,7 @@ export async function deleteDarkStoreUser(req: Request, res: Response, next: Nex
     if (!existing) throw AppError.notFound('Dark store staff');
     await assertDarkStoreAccess(req, String(existing.darkStoreId));
     await DarkStoreStaff.deleteOne({ _id: existing._id });
+    emitOpsUpdate('darkstore', { event: 'staff_removed' });
     res.json(ResponseFormatter.success(null, 'Dark store staff removed'));
   } catch (err) { next(err); }
 }

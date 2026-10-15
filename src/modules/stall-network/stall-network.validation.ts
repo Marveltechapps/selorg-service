@@ -40,8 +40,7 @@ export const idParamsSchema = z.object({ id: objectId('a record') });
 const targetStalls = z.coerce
   .number({ invalid_type_error: 'Target stalls must be a number' })
   .int('Target stalls must be a whole number')
-  .min(1, 'Plan at least 1 stall')
-  .max(20, 'At most 20 stalls per area');
+  .refine((v) => v === 9, 'Each main dark store has exactly 9 container stores');
 
 export const createAreaSchema = z
   .object({ name: name('Area name'), darkStoreId: objectId('the main dark store'), targetStalls: targetStalls.default(9), notes: note })
@@ -290,6 +289,7 @@ const ruleCore = {
     .max(50_000, 'Reward must be at most ₹50,000'),
   period: z.enum(INCENTIVE_PERIODS, { errorMap: () => ({ message: 'Choose daily or monthly' }) }),
   areaId: z.union([objectId('an area'), z.null()]),
+  stallId: z.union([objectId('a stall'), z.null()]),
   effectiveFrom: isoDate,
   effectiveTo: z.union([isoDate, z.null()]),
 };
@@ -302,6 +302,7 @@ export const createRuleSchema = z
     threshold: ruleCore.threshold.default(1),
     period: ruleCore.period.default('monthly'),
     areaId: ruleCore.areaId.default(null),
+    stallId: ruleCore.stallId.default(null),
     effectiveTo: ruleCore.effectiveTo.default(null),
   })
   .strict()
@@ -316,6 +317,7 @@ export const updateRuleSchema = z
     amount: ruleCore.amount.optional(),
     period: ruleCore.period.optional(),
     areaId: ruleCore.areaId.optional(),
+    stallId: ruleCore.stallId.optional(),
     effectiveFrom: ruleCore.effectiveFrom.optional(),
     effectiveTo: ruleCore.effectiveTo.optional(),
     changeNote: z.string().trim().max(300).optional(),

@@ -428,10 +428,10 @@ export async function getBulkOrder(id: string): Promise<BulkOrderView> {
   return shape(await findBulk(id));
 }
 
-async function resolveDarkStore(id: string): Promise<{ id: mongoose.Types.ObjectId; label: string }> {
+async function resolveDarkStore(id: string): Promise<{ id: mongoose.Types.ObjectId; code: string; label: string }> {
   const dark = mongoose.isValidObjectId(id) ? await DarkStore.findOne({ _id: id, isActive: true }).select('code name').lean() : null;
   if (!dark) throw AppError.badRequest('Store was not found or is inactive', [{ field: 'storeId', message: 'Choose an active dark store' }]);
-  return { id: dark._id as mongoose.Types.ObjectId, label: dark.code || dark.name };
+  return { id: dark._id as mongoose.Types.ObjectId, code: dark.code, label: dark.code || dark.name };
 }
 
 async function nextBulkOrderNumber(): Promise<string> {
@@ -491,6 +491,7 @@ export async function createBulkOrder(input: CreateBulkOrderInput, by: string): 
         discount: 0,
         totalBill: itemTotal + totalTax,
         storeId: store.id,
+        offerHubKey: store.code,
         deliveryType: 'bulk',
         bulkStockReserved: true,
         adminFulfillment: {

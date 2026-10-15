@@ -10,7 +10,7 @@ import { creditEarnings } from '../picker/picker.service';
 import { AppError } from '../../utils/AppError';
 import { loadBatch } from './batch.service';
 import { EXCEPTION_LABEL, openStopException } from './exception.service';
-import { RUN_STATUSES, audit, bagsFor, escapeRx, istTime, todayStartIst, type Actor, type StoreScope } from './ops.shared';
+import { PLANNING_STATUSES, RUN_STATUSES, audit, bagsFor, escapeRx, istTime, todayStartIst, type Actor, type StoreScope } from './ops.shared';
 import type { DeliverStopInput, FailStopInput, stopQuerySchema } from './ops.validation';
 
 type StopRow = IBulkBatchStop & { batchId: string; batchStatus: string; operatorName?: string; vehicle?: string; storeCode?: string };
@@ -48,11 +48,12 @@ function toStopRow(r: StopRow) {
 }
 
 export async function listStops(query: z.infer<typeof stopQuerySchema>, scope: StoreScope) {
-  const batchMatch: Record<string, unknown> = { source: 'admin', ...(scope === null ? {} : { storeId: { $in: scope } }) };
+  const batchMatch: Record<string, unknown> = scope === null ? {} : { storeId: { $in: scope } };
   if (query.batchId) batchMatch.batchId = query.batchId;
   const today = todayStartIst();
+  const openRuns = ['ready', ...PLANNING_STATUSES, ...RUN_STATUSES];
   const tabMatch: Record<string, Record<string, unknown>> = {
-    pending: { 'stops.status': 'pending', status: { $in: ['ready', ...RUN_STATUSES] } },
+    pending: { 'stops.status': 'pending', status: { $in: openRuns } },
     delivered: { 'stops.status': 'delivered' },
     failed: { 'stops.status': 'failed' },
   };
@@ -90,7 +91,7 @@ export async function listStops(query: z.infer<typeof stopQuerySchema>, scope: S
     {
       $group: {
         _id: null,
-        pending: { $sum: { $cond: [{ $and: [{ $eq: ['$stops.status', 'pending'] }, { $in: ['$status', ['ready', ...RUN_STATUSES]] }] }, 1, 0] } },
+        pending: { $sum: { $cond: [{ $and: [{ $eq: ['$stops.status', 'pending'] }, { $in: ['$status', openRuns] }] }, 1, 0] } },
         deliveredToday: { $sum: { $cond: [{ $and: [{ $eq: ['$stops.status', 'delivered'] }, { $gte: ['$stops.deliveredAt', today] }] }, 1, 0] } },
         failedToday: { $sum: { $cond: [{ $and: [{ $eq: ['$stops.status', 'failed'] }, { $gte: ['$stops.failedAt', today] }] }, 1, 0] } },
       },
@@ -99,7 +100,7 @@ export async function listStops(query: z.infer<typeof stopQuerySchema>, scope: S
   const [[page], [kpis], runs] = await Promise.all([
     PickerBulkBatch.aggregate<{ rows: StopRow[]; total: { n: number }[] }>(pipeline),
     PickerBulkBatch.aggregate<{ pending: number; deliveredToday: number; failedToday: number }>(kpiPipeline),
-    PickerBulkBatch.find({ ...batchMatch, status: { $in: ['ready', ...RUN_STATUSES] } }).select('batchId status operatorName vehicleRegistrationNumber').sort({ assignedAt: 1 }).lean(),
+    PickerBulkBatch.find({ ...batchMatch, status: { $in: openRuns } }).select('batchId status operatorName vehicleRegistrationNumber').sort({ assignedAt: 1 }).lean(),
   ]);
   return {
     rows: (page?.rows ?? []).map(toStopRow),

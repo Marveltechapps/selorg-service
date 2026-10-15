@@ -1,5 +1,6 @@
 import mongoose, { type PipelineStage } from 'mongoose';
 import { Order } from '../orders/order.model';
+import { WorldlinePayment } from '../payments/worldline-payment.model';
 
 /**
  * Customer payments are derived from `customer_orders` (the source of truth for payment state),
@@ -94,8 +95,33 @@ const ENRICH_STAGES: PipelineStage.FacetPipelineStage[] = [
       from: 'worldline_payments',
       let: { oid: '$_id' },
       pipeline: [
-        { $match: { $expr: { $eq: ['$orderId', '$$oid'] } } },
-        { $sort: { attemptNo: -1 } },
+        {
+          $match: {
+            $expr: {
+              $or: [
+                { $eq: ['$orderId', '$$oid'] },
+                { $eq: [{ $toString: '$orderId' }, { $toString: '$$oid' }] },
+              ],
+            },
+          },
+        },
+        {
+          $addFields: {
+            hasGatewayId: {
+              $cond: [
+                {
+                  $or: [
+                    { $gt: [{ $strLenCP: { $ifNull: ['$tpslTxnId', ''] } }, 0] },
+                    { $gt: [{ $strLenCP: { $ifNull: ['$bankTxnId', ''] } }, 0] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+        { $sort: { hasGatewayId: -1, attemptNo: -1 } },
         { $limit: 1 },
         { $project: { txnId: 1, tpslTxnId: 1, bankTxnId: 1, status: 1, statusMessage: 1, attemptNo: 1 } },
       ],
@@ -156,7 +182,8 @@ function toPaymentRow(o: EnrichedOrder) {
     riderId: rider ? String(rider._id) : o.riderId || '',
     riderName,
     riderPhone: rider?.phone || '',
-    gatewayRef: gw?.tpslTxnId || gw?.bankTxnId || gw?.txnId || '',
+    gatewayRef: [gw?.tpslTxnId, gw?.bankTxnId, gw?.txnId].find((value) => typeof value === 'string' && value.trim()) || '',
+    merchantTxnId: gw?.txnId || '',
     gatewayStatus: gw?.status || '',
     gatewayMessage: gw?.statusMessage || '',
     gatewayAttempts: gw?.attemptNo ?? 0,
@@ -165,10 +192,29 @@ function toPaymentRow(o: EnrichedOrder) {
   };
 }
 
+async function ordersMatchingGatewayRef(q: string): Promise<mongoose.Types.ObjectId[]> {
+  const rx = new RegExp(escapeRegex(q), 'i');
+  const hits = await WorldlinePayment.find({
+    $or: [{ txnId: rx }, { tpslTxnId: rx }, { bankTxnId: rx }],
+  }).select('orderId').limit(200).lean();
+  return hits
+    .map((hit) => hit.orderId)
+    .filter((id): id is mongoose.Types.ObjectId => mongoose.isValidObjectId(String(id ?? '')))
+    .map((id) => new mongoose.Types.ObjectId(String(id)));
+}
+
 export async function listCustomerPayments(filters: Record<string, string> = {}) {
   const page = Math.max(1, parseInt(filters.page) || 1);
   const limit = Math.min(200, Math.max(1, parseInt(filters.limit) || 50));
   const baseMatch = buildBaseMatch(filters);
+  const q = (filters.q || filters.search || '').trim();
+  if (q) {
+    const gatewayOrderIds = await ordersMatchingGatewayRef(q);
+    if (gatewayOrderIds.length) {
+      const current = Array.isArray(baseMatch.$or) ? baseMatch.$or : [];
+      baseMatch.$or = [...current, { _id: { $in: gatewayOrderIds } }];
+    }
+  }
 
   const tab = (filters.status || '').toLowerCase();
   const listMatch = { ...baseMatch };

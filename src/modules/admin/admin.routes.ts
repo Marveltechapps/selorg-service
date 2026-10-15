@@ -46,6 +46,7 @@ import systemConfigRoutes from './system-config.routes';
 import complianceRoutes from './compliance.routes';
 import fraudRoutes from './fraud.routes';
 import notificationCampaignRoutes from './notification-campaign.routes';
+import adminInboxRoutes from '../admin-inbox/admin-inbox.routes';
 import analyticsRoutes from './analytics.routes';
 import deliveryStallsRoutes from '../delivery-stalls/ops.routes';
 import stallNetworkRoutes from '../stall-network/stall-network.routes';
@@ -103,6 +104,8 @@ usersRouter.get('/managers', requirePermission(PERMISSIONS.ADMIN_USERS_READ), ma
 usersRouter.get('/me', usersController.getCurrentUserProfile);
 usersRouter.get('/', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUsers);
 usersRouter.get('/:id', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUserById);
+usersRouter.get('/:id/access', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUserAccessList);
+usersRouter.get('/:id/activity', requirePermission(PERMISSIONS.ADMIN_USERS_READ), usersController.getUserActivity);
 usersRouter.post('/bulk', requirePermission(PERMISSIONS.ADMIN_USERS_WRITE), validate(bulkUserActionSchema), usersController.bulkUserAction);
 usersRouter.post(
   '/verification/send-otp',
@@ -195,6 +198,7 @@ protectedRouter.use('/system', systemConfigRoutes);
 protectedRouter.use('/compliance', complianceRoutes);
 protectedRouter.use('/fraud', fraudRoutes);
 protectedRouter.use('/notifications', notificationCampaignRoutes);
+protectedRouter.use('/inbox', adminInboxRoutes);
 protectedRouter.use('/analytics', analyticsRoutes);
 protectedRouter.use('/', deliveryAdminRoutes);
 protectedRouter.use('/stall-network', stallNetworkRoutes);

@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { RiderApplication } from '../rider/rider.models';
-import { PickerUser, PickerDocument, PickerActionLog, PickerNotification, PickerAttendance } from '../picker/picker.models';
+import { PickerUser, PickerDocument, PickerActionLog, PickerNotification, PickerAttendance, PickerWorkLocation } from '../picker/picker.models';
+import { Store } from '../store/store.model';
 import { PickerOnboardingApplication, PickerPushToken, PickerLocationPing } from '../picker/picker.rider.models';
 import { Order } from '../orders/order.model';
 import { AppError } from '../../utils/AppError';
@@ -77,7 +78,7 @@ function toApprovalShape(doc: any) {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function toDirectoryShape(p: any) {
+function toDirectoryShape(p: any, hubNames: Map<string, string> = new Map()) {
   const statusStr = String(p.status || 'PENDING').toUpperCase();
   const isOnline = Boolean(p.isOnline);
   const tone =
@@ -104,7 +105,7 @@ function toDirectoryShape(p: any) {
     kind: 'rider',
     name: p.name || 'Unknown',
     locationLabel: 'Zone',
-    location: p.currentLocationId ? String(p.currentLocationId) : (p.zone || '—'),
+    location: (p.currentLocationId && hubNames.get(String(p.currentLocationId))) || (p.currentLocationId ? String(p.currentLocationId) : (p.zone || '—')),
     contactLabel: 'Phone',
     contact: p.phoneIsPlaceholder ? '—' : (p.phone || '—'),
     vehicle: p.vehicleRegistrationNumber
@@ -153,6 +154,28 @@ export async function listRiders(req: Request, res: Response, next: NextFunction
     const riderFilter: Record<string, unknown> = { workforceRole: 'rider', ...(scoped ?? {}) };
     const pickerUsers = await PickerUser.find(riderFilter).sort({ createdAt: -1 }).limit(500).lean();
     await ensurePublicIds(PickerUser, pickerUsers, () => 'RDR');
+    const locationIds = [...new Set(pickerUsers.map((p: any) => String(p.currentLocationId || '')).filter(Boolean))];
+    const locationObjectIds = locationIds.filter((id) => mongoose.isValidObjectId(id));
+    const [hubDocs, storeDocs] = await Promise.all([
+      locationIds.length
+        ? PickerWorkLocation.find({
+            $or: [
+              { warehouseKey: { $in: locationIds } },
+              ...(locationObjectIds.length ? [{ _id: { $in: locationObjectIds } }] : []),
+            ],
+          }).select('warehouseKey name').lean()
+        : [],
+      locationObjectIds.length ? Store.find({ _id: { $in: locationObjectIds } }).select('name code').lean() : [],
+    ]);
+    const hubNames = new Map<string, string>();
+    for (const h of hubDocs as Array<{ _id?: unknown; warehouseKey?: string; name?: string }>) {
+      if (h.warehouseKey && h.name) hubNames.set(String(h.warehouseKey), h.name);
+      if (h._id && h.name) hubNames.set(String(h._id), h.name);
+    }
+    for (const s of storeDocs as Array<{ _id?: unknown; name?: string; code?: string }>) {
+      const label = s.name || s.code;
+      if (s._id && label) hubNames.set(String(s._id), label);
+    }
     const pickerIds = new Set(pickerUsers.map((p: any) => String(p._id)));
 
     // Approved applications not yet promoted to PickerUser
@@ -167,7 +190,7 @@ export async function listRiders(req: Request, res: Response, next: NextFunction
       .filter((a: any) => !pickerIds.has(String(a._id))) // avoid duplicates
       .map(approvedAppToDirectoryShape);
 
-    const data = [...pickerUsers.map(toDirectoryShape), ...appRows];
+    const data = [...pickerUsers.map((p) => toDirectoryShape(p, hubNames)), ...appRows];
     res.status(200).json({ success: true, data, total: data.length });
   } catch (error) {
     next(error);
@@ -461,9 +484,9 @@ async function applyRiderStatus(req: Request, res: Response, next: NextFunction,
       assertOpenApplication(legacy.status);
       if (status === 'approved') {
         assertChecksPassed(await openApprovalChecks({
-          faceStatus: legacy.faceVerificationStatus,
           vehicleStatus: legacy.vehicleStatus === 'Verified' ? 'approved' : 'pending',
           embeddedDocs: legacy.documents ?? [],
+          requireFace: false,
         }));
       }
       const updated = await RiderApplication.findOneAndUpdate(
@@ -487,11 +510,10 @@ async function applyRiderStatus(req: Request, res: Response, next: NextFunction,
     await assertDarkStoreAccess(req, account?.currentLocationId);
     assertOpenApplication(application.status);
     if (status === 'approved') {
-      const face = [application.faceVerificationStatus, account?.faceVerificationStatus].find((s) => s === 'verified' || s === 'overridden_approved');
       assertChecksPassed(await openApprovalChecks({
         userId: application.pickerId,
-        faceStatus: face ?? application.faceVerificationStatus,
         vehicleStatus: application.vehicleCheckStatus ?? 'pending',
+        requireFace: false,
       }));
     }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

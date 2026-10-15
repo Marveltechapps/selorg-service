@@ -8,13 +8,14 @@ import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { recordAuditLog } from '../../services/audit.service';
 import {
+  LISTED_RBAC_MODULES,
   RBAC_ACTIONS,
-  RBAC_MODULES,
   ROLE_DEFINITIONS,
   ROLE_KEYS,
   canonicalRoleKey,
   defaultPermissionsFor,
   hasGrant,
+  isHiddenModuleGrant,
   isRbacPermission,
   isSupersededDefault,
   roleDefinition,
@@ -253,7 +254,7 @@ export async function ensureSystemRoles(): Promise<void> {
 export function getRbacCatalog() {
   return {
     actions: RBAC_ACTIONS,
-    modules: RBAC_MODULES,
+    modules: LISTED_RBAC_MODULES,
     roles: ROLE_DEFINITIONS.map(({ key, name, description, scope }) => ({ key, name, description, scope })),
     customRoleBases: CUSTOM_ROLE_BASES,
   };
@@ -368,6 +369,11 @@ function parsePermissionList(permissions: unknown): string[] {
   return next;
 }
 
+/** The Roles screen does not list hidden modules, so an edit keeps the role's existing grants on them. */
+function keepHiddenGrants(next: string[], before: readonly string[]): string[] {
+  return [...new Set([...next.filter((p) => !isHiddenModuleGrant(p)), ...before.filter(isHiddenModuleGrant)])];
+}
+
 /** Refuses grants the editor does not hold themselves (privilege escalation through role edits). */
 function assertActorHolds(actor: RoleEditActor, grants: string[], before: readonly string[] = []): void {
   if (!actor.permissions || actor.permissions.includes('*')) return;
@@ -410,11 +416,10 @@ export async function updateRolePermissions(rawKey: string, permissions: unknown
   const key = canonicalRoleKey(rawKey);
   if (!key) throw AppError.notFound('Role');
   if (key === 'super_admin') throw AppError.forbidden('Super Admin always has full access and cannot be edited', 'SYSTEM_ROLE_PROTECTED');
-  const next = parsePermissionList(permissions);
-
   const def = roleDefinition(key);
   const doc = await Role.findOne({ systemKey: key });
   const before = doc?.permissions ?? [];
+  const next = keepHiddenGrants(parsePermissionList(permissions), doc ? before : getRolePermissions(key));
   assertActorHolds(actor, next, before);
   if (doc) {
     doc.permissions = next;
@@ -452,10 +457,11 @@ export async function updateRolePermissions(rawKey: string, permissions: unknown
 
 async function updateCustomRolePermissions(
   doc: NonNullable<Awaited<ReturnType<typeof findCustomRole>>>,
-  next: string[],
+  submitted: string[],
   actor: RoleEditActor,
 ) {
   const before = [...(doc.permissions ?? [])];
+  const next = keepHiddenGrants(submitted, before);
   assertActorHolds(actor, next, before);
   doc.permissions = next;
   await doc.save();

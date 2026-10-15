@@ -44,6 +44,23 @@ export async function getUserById(req: Request, res: Response, next: NextFunctio
   }
 }
 
+export async function getUserAccessList(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(ResponseFormatter.success(await usersService.getUserAccessList(req.params.id)));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getUserActivity(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const limit = Number(req.query.limit) || 20;
+    res.json(ResponseFormatter.success(await usersService.getUserActivity(req.params.id, limit)));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function getCurrentUserProfile(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const data = await usersService.getCurrentUserProfile(req.user?.userId, req.user?.email);

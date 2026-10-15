@@ -5,7 +5,8 @@ import * as repo from './admin.repository';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { cacheService } from '../../utils/cache';
-import { recordAuditLog } from '../../services/audit.service';
+import { AuditLogModel, recordAuditLog } from '../../services/audit.service';
+import { locationsForKeys, toScopeKey } from '../locations/location-registry.service';
 import { AdminDirectoryUser } from './admin-directory.model';
 import { ContainerStall } from '../stall-managers/stall.model';
 import { claimPublicId, ensurePublicIds } from '../../utils/publicUserId';
@@ -16,9 +17,18 @@ import {
   sendAdminPasswordResetEmail,
 } from './admin-user-emails';
 import { getDefaultPermissionsForRole } from '../../config/permissions';
-import { canonicalRoleKey, roleDefinition, roleDefinitionFor } from '../../config/rbac';
+import {
+  LISTED_RBAC_MODULES,
+  canonicalRoleKey,
+  hasGrant,
+  roleDefinition,
+  type RoleKey,
+  roleDefinitionFor,
+  visibleModules,
+  type RbacAction,
+} from '../../config/rbac';
 import { DashboardLoginUser } from './admin-login.model';
-import { CUSTOM_ROLE_BASES, invalidateLiveAccounts } from './rbac.service';
+import { CUSTOM_ROLE_BASES, customRoleBase, invalidateLiveAccounts, resolvePermissionsForRole } from './rbac.service';
 import { isOptionallyScopedRole, sameLocationKey } from './admin-scope.service';
 
 /** A restriction with nothing to restrict to would lock the user out at sign-in. */
@@ -243,17 +253,258 @@ export async function getLinkableWarehouseUsers(scope: AdminScope | undefined, s
     .map((u) => ({ id: String(u._id), name: u.name, email: u.email, role: u.role }));
 }
 
+/** Actions that move money, remove data or approve on someone's behalf. */
+const SENSITIVE_ACTIONS: ReadonlySet<RbacAction> = new Set<RbacAction>(['delete', 'approve', 'reject', 'refund', 'cancel', 'manage']);
+const REVIEW_AFTER_DAYS = 30;
+
+export interface UserAccessSummary {
+  hasLogin: boolean;
+  roleKey: string | null;
+  permissions: string[];
+  modules: string[];
+  moduleCount: number;
+  totalModules: number;
+  sensitiveRights: number;
+  scopeLabel: string;
+  lastLogin: Date | null;
+  reviewReason: string | null;
+}
+
+function sensitiveGrantCount(permissions: readonly string[]): number {
+  let n = 0;
+  for (const m of LISTED_RBAC_MODULES) for (const a of m.actions) if (SENSITIVE_ACTIONS.has(a) && hasGrant(permissions, m.id, a)) n += 1;
+  return n;
+}
+
+/**
+ * What each directory user can actually do, read from their dashboard login (the row the token
+ * and every permission check use) rather than from the directory's legacy permission list.
+ */
+async function accessSummaries(users: Array<Record<string, any>>): Promise<Map<string, UserAccessSummary>> {
+  const emails = users.map((u) => String(u.email || '').toLowerCase()).filter(Boolean);
+  const logins = await DashboardLoginUser.find({ email: { $in: emails } })
+    .select('email role customRoleId assignedStores primaryStoreId restrictToAssignment')
+    .lean();
+  const loginByEmail = new Map(logins.map((l) => [String(l.email).toLowerCase(), l]));
+
+  // Sign-ins before lastLogin was recorded on the directory are still in the audit trail.
+  const signIns = logins.length
+    ? await AuditLogModel.aggregate<{ _id: mongoose.Types.ObjectId; at: Date }>([
+        { $match: { module: 'auth', action: 'login_success', userId: { $in: logins.map((l) => l._id) } } },
+        { $group: { _id: '$userId', at: { $max: '$createdAt' } } },
+      ])
+    : [];
+  const signInByLogin = new Map(signIns.map((s) => [String(s._id), s.at]));
+
+  const locationKeys = [...new Set(logins.flatMap((l) => [...(l.assignedStores || []), l.primaryStoreId || '']).filter(Boolean))];
+  const known = await locationsForKeys(locationKeys);
+  const locationName = (key: string) => known.find((l) => toScopeKey(l.key) === toScopeKey(key))?.name ?? key;
+
+  const out = new Map<string, UserAccessSummary>();
+  for (const user of users) {
+    const login = loginByEmail.get(String(user.email || '').toLowerCase());
+    const permissions = login
+      ? resolvePermissionsForRole(login.role, [], login.customRoleId ? String(login.customRoleId) : null)
+      : [];
+    const modules = visibleModules(permissions).filter((id) => LISTED_RBAC_MODULES.some((m) => m.id === id));
+    const roleKey = login ? customRoleBase(login.customRoleId ? String(login.customRoleId) : null) ?? canonicalRoleKey(login.role) : null;
+    const stores = login ? [...new Set([...(login.assignedStores || []), login.primaryStoreId || ''].filter(Boolean))] : [];
+    const confined = roleKey
+      ? roleDefinition(roleKey).scope !== 'global' && !isOptionallyScopedRole(login?.role)
+        ? true
+        : Boolean((login as { restrictToAssignment?: boolean } | undefined)?.restrictToAssignment)
+      : false;
+    const scopeLabel = !login
+      ? 'No dashboard login'
+      : !confined
+        ? 'All locations'
+        : stores.length
+          ? stores.map(locationName).join(', ')
+          : roleKey === 'stall_manager' ? 'Assigned stall' : 'No location assigned';
+
+    const recorded = user.lastLogin ? new Date(user.lastLogin) : null;
+    const audited = login ? signInByLogin.get(String(login._id)) ?? null : null;
+    const lastLogin = recorded && audited ? (recorded > audited ? recorded : audited) : recorded ?? audited;
+
+    let reviewReason: string | null = null;
+    if (user.status === 'active' && login) {
+      if (!lastLogin) reviewReason = 'Never signed in';
+      else if (Date.now() - lastLogin.getTime() > REVIEW_AFTER_DAYS * 86_400_000) reviewReason = `No sign-in for ${REVIEW_AFTER_DAYS}+ days`;
+    }
+
+    out.set(String(user._id), {
+      hasLogin: Boolean(login),
+      roleKey,
+      permissions,
+      modules,
+      moduleCount: modules.length,
+      totalModules: LISTED_RBAC_MODULES.length,
+      sensitiveRights: sensitiveGrantCount(permissions),
+      scopeLabel,
+      lastLogin,
+      reviewReason,
+    });
+  }
+  return out;
+}
+
+function withAccess(user: Record<string, any>, access: UserAccessSummary | undefined) {
+  const formatted = formatDirectoryUser(user, user.roleId);
+  if (!access) return formatted;
+  const { permissions: _permissions, modules: _modules, ...summary } = access;
+  // Older accounts carry only a raw login role ("super_admin", "darkstore"); show its registry name.
+  const roleName = formatted.roleName || (access.roleKey ? roleDefinition(access.roleKey as RoleKey).name : undefined);
+  return { ...formatted, ...summary, roleName, lastLogin: access.lastLogin };
+}
+
+function displayNameFromEmail(email: string): string {
+  const local = email.split('@')[0] || email;
+  return local.replace(/[._-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()).trim() || email;
+}
+
+let linkingLogins: Promise<void> | null = null;
+
+/**
+ * Sign-in rows that predate the directory (seeded accounts) can still sign in but had no
+ * directory record, so nobody could see, deactivate or reset them. Give each one a record.
+ */
+function linkUnlistedLogins(): Promise<void> {
+  if (linkingLogins) return linkingLogins;
+  linkingLogins = (async () => {
+    const [logins, listed] = await Promise.all([
+      DashboardLoginUser.find({ email: { $type: 'string', $ne: '' } })
+        .select('email password name role assignedStores primaryStoreId restrictToAssignment customRoleId createdAt')
+        .lean(),
+      AdminDirectoryUser.find({}).select('email').lean(),
+    ]);
+    const known = new Set(listed.map((d) => String(d.email).toLowerCase().trim()));
+    for (const login of logins) {
+      const email = String(login.email).toLowerCase().trim();
+      if (known.has(email) || !login.password) continue;
+      const roleKey = canonicalRoleKey(login.role);
+      if (!roleKey && !login.customRoleId) continue;
+      try {
+        const created = await AdminDirectoryUser.create({
+          email,
+          password: login.password,
+          name: login.name?.trim() || displayNameFromEmail(email),
+          role: login.role,
+          permissions: roleKey ? getDefaultPermissionsForRole(roleKey) : [],
+          status: 'active',
+          emailVerified: true,
+          assignedStores: login.assignedStores || [],
+          primaryStoreId: login.primaryStoreId || '',
+          restrictToAssignment: Boolean(login.restrictToAssignment),
+          startDate: login.createdAt,
+          notes: 'Existing sign-in account added to the directory',
+        });
+        await claimPublicId(AdminDirectoryUser, created._id, 'USR');
+        known.add(email);
+        logger.info('Linked unlisted dashboard login to the directory', { email });
+      } catch (err) {
+        logger.warn('Could not link dashboard login to the directory', { email, error: (err as Error).message });
+      }
+    }
+  })().finally(() => {
+    linkingLogins = null;
+  });
+  return linkingLogins;
+}
+
 export async function getUsers(filter: repo.AdminDirectoryFilter) {
+  await linkUnlistedLogins().catch((err) => logger.warn('Login linking failed', { error: (err as Error).message }));
   const users = await repo.findDirectoryUsers(filter);
   await ensurePublicIds(AdminDirectoryUser, users, () => 'USR');
-  return users.map((u) => formatDirectoryUser(u, (u as any).roleId));
+  const access = await accessSummaries(users as Array<Record<string, any>>);
+  return users.map((u) => withAccess(u as Record<string, any>, access.get(String(u._id))));
 }
 
 export async function getUserById(id: string) {
   const user = await repo.findDirectoryUserById(id);
   if (!user) throw AppError.notFound('User', id);
   await ensurePublicIds(AdminDirectoryUser, [user], () => 'USR');
-  return formatDirectoryUser(user, (user as any).roleId);
+  const access = await accessSummaries([user as Record<string, any>]);
+  return withAccess(user as Record<string, any>, access.get(String(user._id)));
+}
+
+/** Every module and action the user's role grants, for review and export. */
+export async function getUserAccessList(id: string) {
+  const user = await repo.findDirectoryUserById(id);
+  if (!user) throw AppError.notFound('User', id);
+  const access = (await accessSummaries([user as Record<string, any>])).get(String(user._id))!;
+  const role = (user as any).roleId as { name?: string } | null;
+  return {
+    user: { id: String(user._id), uniqueId: user.uniqueId || '', name: user.name, email: user.email, role: role?.name || user.role || '' },
+    scope: access.scopeLabel,
+    generatedAt: new Date(),
+    modules: LISTED_RBAC_MODULES.filter((m) => access.modules.includes(m.id)).map((m) => ({
+      id: m.id,
+      label: m.label,
+      group: m.group,
+      actions: m.actions.filter((a) => hasGrant(access.permissions, m.id, a)),
+      sensitive: m.actions.filter((a) => SENSITIVE_ACTIONS.has(a) && hasGrant(access.permissions, m.id, a)),
+    })),
+  };
+}
+
+const ACTIVITY_LABELS: Record<string, string> = {
+  login_success: 'Signed in',
+  login_failure: 'Failed sign-in',
+  logout: 'Signed out',
+  login_otp_verified: 'Signed in with OTP',
+  user_create: 'Created a user',
+  user_update: 'Updated a user',
+  user_delete: 'Deleted a user',
+  role_assign: 'Changed a role',
+  user_password_reset: 'Reset a password',
+  role_permissions_update: 'Edited role permissions',
+  profile_update: 'Updated own profile',
+  password_change: 'Changed own password',
+};
+
+/** Wording when someone else did the action to this user's account. */
+const ACCOUNT_EVENT_LABELS: Record<string, string> = {
+  user_create: 'Account created',
+  manager_create: 'Account created',
+  user_update: 'Account updated',
+  role_assign: 'Role changed',
+  user_password_reset: 'Password reset by an admin',
+};
+
+/** Recent audit events done by the user, or done to their account. */
+export async function getUserActivity(id: string, limit = 20) {
+  const user = await repo.findDirectoryUserById(id);
+  if (!user) throw AppError.notFound('User', id);
+  const login = await DashboardLoginUser.findOne({ email: String(user.email).toLowerCase() }).select('_id').lean();
+  const actorIds = [user._id, ...(login ? [login._id] : [])];
+  const subjectIds = actorIds.map(String);
+  const rows = await AuditLogModel.find({
+    $or: [{ userId: { $in: actorIds } }, { entityId: { $in: subjectIds } }],
+  })
+    .sort({ createdAt: -1 })
+    .limit(Math.min(Math.max(limit, 1), 100))
+    .select('module action entityType entityId userId severity details ipAddress createdAt')
+    .lean<Array<Record<string, any>>>();
+  return rows.map((r) => {
+    const byUser = r.userId && subjectIds.includes(String(r.userId));
+    const aboutThisUser = r.entityId && subjectIds.includes(String(r.entityId));
+    const label =
+      (aboutThisUser && ACCOUNT_EVENT_LABELS[r.action]) ||
+      ACTIVITY_LABELS[r.action] ||
+      String(r.action).replace(/_/g, ' ').replace(/^\w/, (c: string) => c.toUpperCase());
+    const subject = typeof r.details?.email === 'string' ? r.details.email : r.entityId ? `${r.entityType || 'record'} ${r.entityId}` : '';
+    return {
+      id: String(r._id),
+      action: r.action,
+      label,
+      module: r.module,
+      entity: aboutThisUser || r.module === 'auth' ? '' : subject,
+      direction: byUser && !aboutThisUser ? 'by' : 'on',
+      severity: r.severity || 'info',
+      ipAddress: r.ipAddress || '',
+      at: r.createdAt,
+    };
+  });
 }
 
 export async function getCurrentUserProfile(userId?: string, email?: string) {

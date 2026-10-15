@@ -35,6 +35,7 @@ export const createCouponSchema = z.object({
   validTo: z.union([z.string(), z.date()]).optional(),
   isActive: z.boolean().optional(),
   usageLimit: z.number().nullable().optional(),
+  showInSections: z.array(z.string()).optional(),
 });
 export type CreateCouponInput = z.infer<typeof createCouponSchema>;
 

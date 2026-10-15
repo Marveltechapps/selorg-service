@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
+import { publishPromotionsUpdate } from '../../services/realtime.service';
 import * as couponsService from './coupons.service';
 import type { ValidateCouponInput, RedeemCouponInput, CreateCouponInput } from './coupons.validation';
 
@@ -102,6 +103,7 @@ export async function adminGetById(req: Request, res: Response, next: NextFuncti
 export async function adminCreate(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const created = await couponsService.adminCreateCoupon(req.body as CreateCouponInput);
+    publishPromotionsUpdate({ section: 'coupons', action: 'create' });
     res.status(201).json(ResponseFormatter.success(created));
   } catch (err) {
     const statusCode = (err as { statusCode?: number }).statusCode;
@@ -116,6 +118,7 @@ export async function adminCreate(req: Request, res: Response, next: NextFunctio
 export async function adminUpdate(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const updated = await couponsService.adminUpdateCoupon(req.params.id, req.body as Record<string, unknown>);
+    publishPromotionsUpdate({ section: 'coupons', action: 'update' });
     res.status(200).json(ResponseFormatter.success(updated));
   } catch (err) {
     const statusCode = (err as { statusCode?: number }).statusCode;
@@ -130,6 +133,7 @@ export async function adminUpdate(req: Request, res: Response, next: NextFunctio
 export async function adminRemove(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     await couponsService.adminDeleteCoupon(req.params.id);
+    publishPromotionsUpdate({ section: 'coupons', action: 'delete' });
     res.status(200).json(ResponseFormatter.success({ message: 'Coupon deleted' }));
   } catch (err) {
     const statusCode = (err as { statusCode?: number }).statusCode;

@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import type { z } from 'zod';
 import { PickerUser } from '../picker/picker.models';
+import { PickerBulkBatch } from '../picker/picker.rider.models';
 import { Vehicle } from '../rider/rider.models';
 import { claimPublicId } from '../../utils/publicUserId';
 import { AppError } from '../../utils/AppError';

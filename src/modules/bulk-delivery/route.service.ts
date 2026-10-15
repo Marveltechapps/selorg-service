@@ -4,12 +4,14 @@ import { PickerBulkBatch, type IBulkBatchStop, type IPickerBulkBatch } from '../
 import { pickerConfig } from '../picker/picker.config';
 import { haversineKm, hasCoords } from '../picker/picker.format';
 import { AppError } from '../../utils/AppError';
-import { batchLocked, loadBatch } from './batch.service';
+import { loadBatch } from './batch.service';
 import { PLANNING_STATUSES, assertFresh, audit, escapeRx, isDuplicateKey, istTime, nextSequence, type Actor, type StoreScope } from './ops.shared';
 import type { CreateRouteInput, UpdateRouteInput, routeQuerySchema } from './ops.validation';
 
 /** Leg length used when either end has no coordinates. */
 const FALLBACK_LEG_KM = 3;
+/** A route can be planned or changed until the batch leaves the store. */
+const ROUTABLE_STATUSES = [...PLANNING_STATUSES, 'ready'];
 
 type Point = { lat?: number; lng?: number };
 const pointOf = (s: Pick<IBulkBatchStop, 'latitude' | 'longitude'>): Point => ({ lat: s.latitude, lng: s.longitude });
@@ -88,7 +90,7 @@ export function toRouteRow(b: IPickerBulkBatch & { updatedAt?: Date }) {
     operator: b.operatorName ?? '',
     stops: p.legs,
     totals: { stops: p.legs.length, distanceKm: p.distanceKm, minutes: p.minutes, finish: istTime(new Date(new Date(r.plannedStartAt).getTime() + p.minutes * 60_000)) },
-    locked: batchLocked(b),
+    locked: !ROUTABLE_STATUSES.includes(b.status),
     updatedAt: new Date(b.updatedAt ?? Date.now()).toISOString(),
   };
 }
@@ -96,7 +98,7 @@ export function toRouteRow(b: IPickerBulkBatch & { updatedAt?: Date }) {
 export async function listRoutes(query: z.infer<typeof routeQuerySchema>, scope: StoreScope) {
   const base: Record<string, unknown> = { source: 'admin', ...(scope === null ? {} : { storeId: { $in: scope } }) };
   const tabs: Record<string, Record<string, unknown>> = {
-    draft: { 'route.status': 'draft', status: { $in: PLANNING_STATUSES } },
+    draft: { 'route.status': 'draft', status: { $in: ROUTABLE_STATUSES } },
     published: { 'route.status': 'published', status: { $nin: ['completed', 'cancelled'] } },
     completed: { route: { $ne: null }, status: 'completed' },
   };
@@ -110,7 +112,7 @@ export async function listRoutes(query: z.infer<typeof routeQuerySchema>, scope:
     PickerBulkBatch.countDocuments(filter),
     PickerBulkBatch.countDocuments({ ...base, ...tabs.draft }),
     PickerBulkBatch.countDocuments({ ...base, ...tabs.published }),
-    PickerBulkBatch.find({ ...base, route: null, status: { $in: PLANNING_STATUSES }, load: null })
+    PickerBulkBatch.find({ ...base, route: null, status: { $in: ROUTABLE_STATUSES } })
       .select('batchId operatorName vehicleRegistrationNumber storeCode stops.orderNumber stops.customerName stops.seq')
       .sort({ assignedAt: 1 })
       .lean(),
@@ -138,8 +140,7 @@ async function loadRouted(routeId: string, scope: StoreScope) {
 }
 
 function assertEditable(batch: IPickerBulkBatch) {
-  if (batch.load) throw AppError.conflict(`${batch.batchId} is loaded; its route is locked`, 'ROUTE_LOCKED');
-  if (!PLANNING_STATUSES.includes(batch.status)) throw AppError.conflict(`${batch.batchId} is ${batch.status}; its route is locked`, 'ROUTE_LOCKED');
+  if (!ROUTABLE_STATUSES.includes(batch.status)) throw AppError.conflict(`${batch.batchId} is ${batch.status}; its route is locked`, 'ROUTE_LOCKED');
 }
 
 export async function createRoute(input: CreateRouteInput, scope: StoreScope, actor: Actor) {
@@ -153,7 +154,7 @@ export async function createRoute(input: CreateRouteInput, scope: StoreScope, ac
     const routeId = await nextSequence(PickerBulkBatch, 'route.routeId', 'RTE', 300);
     try {
       const saved = await PickerBulkBatch.findOneAndUpdate(
-        { _id: batch._id, route: null, load: null, status: { $in: PLANNING_STATUSES } },
+        { _id: batch._id, route: null, status: { $in: ROUTABLE_STATUSES } },
         {
           $set: {
             route: { routeId, version: 1, status: 'draft', plannedStartAt: input.plannedStart, sequence, optimised: !input.sequence, createdBy: actor.name, createdAt: new Date() },
@@ -202,7 +203,7 @@ export async function updateRoute(routeId: string, input: UpdateRouteInput, scop
     Object.assign($set, { 'route.version': route.version + 1, 'route.status': 'draft' });
     changes.version = { from: route.version, to: route.version + 1 };
   }
-  const saved = await PickerBulkBatch.findOneAndUpdate({ _id: batch._id, updatedAt: batch.updatedAt, load: null }, { $set }, { new: true }).lean();
+  const saved = await PickerBulkBatch.findOneAndUpdate({ _id: batch._id, updatedAt: batch.updatedAt, status: { $in: ROUTABLE_STATUSES } }, { $set }, { new: true }).lean();
   if (!saved) throw AppError.conflict('This route was changed by someone else. Reload and try again.', 'STALE_RECORD');
   await audit('bd-route', actor, 'bulk_route_update', 'BulkRoute', routeId, { batchId: batch.batchId, changes });
   return toRouteRow(saved as unknown as IPickerBulkBatch);
@@ -227,7 +228,7 @@ export async function publishRoute(routeId: string, scope: StoreScope, actor: Ac
     .sort((a, b) => a.seq - b.seq);
   const publishedAt = new Date();
   const saved = await PickerBulkBatch.findOneAndUpdate(
-    { _id: batch._id, updatedAt: batch.updatedAt, load: null, 'route.status': 'draft' },
+    { _id: batch._id, updatedAt: batch.updatedAt, status: { $in: ROUTABLE_STATUSES }, 'route.status': 'draft' },
     {
       $set: {
         stops,

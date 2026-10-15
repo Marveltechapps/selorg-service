@@ -225,7 +225,6 @@ export async function approveEarning(id: string, input: In<typeof approveEarning
   const e = await loadEarning(id);
   assertFresh(e, input.updatedAt);
   assertStatus(e, ['pending'], 'approved');
-  if (e.period >= currentPeriod()) throw AppError.conflict(`${e.period} is still running — approve once the month closes`, 'PERIOD_OPEN');
   e.set({ status: 'approved', approvedAt: new Date(), approvedBy: by.name });
   await e.save();
   await audit(by, 'earning_approve', 'StallEarning', id, { code: e.code, total: e.total, changes: [{ field: 'status', from: 'pending', to: 'approved' }] });

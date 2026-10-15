@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import { Rider, AutoAssignRule, Cluster } from './rider.models';
 import { PickerUser, PickerWorkLocation } from '../picker/picker.models';
+import { Store } from '../store/store.model';
+import { DarkStore } from '../store/dark-store.model';
 import { Order } from '../orders/order.model';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
@@ -122,14 +124,41 @@ function scoreRider(rider: Record<string, unknown>, order: Record<string, unknow
 
 // ─── Exported Service Functions ───────────────────────────────────────────────
 
-const DELIVERY_STATUS_MAP: Record<string, string> = {
-  pending: 'Pending', new: 'Pending', processing: 'Pending',
-  assigned: 'Assigned',
-  picking: 'Picked up', picked: 'Picked up', packed: 'Picked up', ready_for_dispatch: 'Picked up',
-  out_for_delivery: 'Out for delivery', in_transit: 'Out for delivery', ASSIGNED: 'Assigned', PICKED: 'Picked up',
-  delivered: 'Delivered', completed: 'Delivered',
-  failed: 'Exception', exception: 'Exception', cancelled: 'Exception',
-};
+const LIVE_ORDER_STATUSES = ['pending', 'confirmed', 'getting-packed', 'on-the-way', 'arrived'] as const;
+
+function startOfTodayIst(): Date {
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  return new Date(`${day}T00:00:00+05:30`);
+}
+
+function clockIst(value: unknown): string {
+  if (!value) return '—';
+  const d = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' });
+}
+
+/** Board label from the customer status plus the rider's last-mile stage. */
+function liveBoardStatus(order: {
+  status?: string;
+  riderStage?: string | null;
+  riderId?: string | null;
+  pickerId?: unknown;
+  assignedAt?: Date | null;
+  deliveryFailedAt?: Date | null;
+  riderCancellationReason?: string | null;
+}): string {
+  const status = String(order.status ?? '');
+  const failed = Boolean(order.deliveryFailedAt) || order.riderStage === 'cancelled' || Boolean(order.riderCancellationReason);
+  if (status === 'cancelled' || (failed && status !== 'delivered')) return 'Exception';
+  if (status === 'delivered') return 'Delivered';
+  if (status === 'on-the-way' || status === 'arrived') return 'Out for delivery';
+  if (order.riderStage === 'picked_up') return 'Picked up';
+  if (order.riderId || order.pickerId || order.assignedAt || order.riderStage === 'accepted' || order.riderStage === 'at_store' || order.riderStage === 'offered') {
+    return 'Assigned';
+  }
+  return 'Waiting';
+}
 
 /** Location scope for dispatch: an order filter (`storeId`) and the caller's hub identifiers. `null` = global. */
 export interface DispatchScope {
@@ -139,61 +168,99 @@ export interface DispatchScope {
 
 export async function listLiveOrders(filters: { tab?: string; search?: string; page?: number; limit?: number } = {}, scope: DispatchScope | null = null) {
   const { tab = 'All', search, page = 1, limit = 100 } = filters;
+  const today = startOfTodayIst();
+  const windowFilter: Record<string, unknown> = {
+    $or: [
+      { status: { $in: [...LIVE_ORDER_STATUSES] } },
+      { status: { $in: ['delivered', 'cancelled'] }, updatedAt: { $gte: today } },
+      { deliveryFailedAt: { $gte: today } },
+    ],
+  };
+  const query: Record<string, unknown> = scope?.orders ? { $and: [scope.orders, windowFilter] } : windowFilter;
 
-  const LIVE_STATUSES = ['pending', 'new', 'processing', 'assigned', 'picking', 'picked', 'packed',
-    'ready_for_dispatch', 'out_for_delivery', 'in_transit', 'delivered', 'completed', 'failed', 'exception',
-    'ASSIGNED', 'PICKED', 'cancelled'];
+  const rawOrders = await Order.find(query)
+    .select('orderNumber customerName status riderStage riderId pickerId assignedAt acceptedAt pickedUpAt estimatedDelivery etaMinutes deliveredAt deliveryFailedAt riderCancellationReason storeId offerHubKey deliveryAddress.city adminFulfillment.riderName createdAt updatedAt')
+    .sort({ updatedAt: -1 })
+    .limit(500)
+    .lean();
 
-  const query: Record<string, unknown> = { status: { $in: LIVE_STATUSES }, ...(scope?.orders ?? {}) };
-  if (search) {
-    query.$or = [
-      { id: { $regex: search, $options: 'i' } },
-      { order_id: { $regex: search, $options: 'i' } },
-      { customerName: { $regex: search, $options: 'i' } },
-      { customer_name: { $regex: search, $options: 'i' } },
-    ];
+  const storeIds = [...new Set(rawOrders.map((o) => (o.storeId ? String(o.storeId) : '')).filter((id) => mongoose.isValidObjectId(id)))];
+  const riderIds = [...new Set(rawOrders.flatMap((o) => [o.pickerId, o.riderId].map((id) => (id ? String(id) : '')).filter((id) => mongoose.isValidObjectId(id))))];
+  const [stores, darkStores, riders] = await Promise.all([
+    storeIds.length ? Store.find({ _id: { $in: storeIds } }).select('name code').lean() : [],
+    storeIds.length ? DarkStore.find({ _id: { $in: storeIds } }).select('name code address.city').lean() : [],
+    riderIds.length ? PickerUser.find({ _id: { $in: riderIds } }).select('name').lean() : [],
+  ]);
+  const storeName = new Map<string, string>();
+  for (const store of stores) {
+    const label = store.name || store.code;
+    if (label) storeName.set(String(store._id), label);
   }
+  for (const store of darkStores) {
+    const label = store.name || store.code;
+    if (label) storeName.set(String(store._id), label);
+  }
+  const riderName = new Map(riders.map((r) => [String(r._id), r.name || 'Rider']));
 
-  const rawOrders = (await WarehouseOrderModel.find(query).sort({ createdAt: -1 }).limit(500).lean()) as Record<string, unknown>[];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let orders: any[] = rawOrders.map((raw) => {
-    const o = normalizeOrder(raw);
-    const statusKey = String(raw.status ?? '');
-    const displayStatus = DELIVERY_STATUS_MAP[statusKey] ?? 'Pending';
-    const assignedAt = raw.assignedAt ?? raw.assigned_at ?? null;
-    const eta = raw.estimatedDeliveryTime ?? raw.eta ?? null;
+  const needle = search?.trim().toLowerCase() ?? '';
+  const rows = rawOrders.map((raw) => {
+    const status = liveBoardStatus(raw);
+    const riderKey = raw.pickerId ? String(raw.pickerId) : raw.riderId && mongoose.isValidObjectId(raw.riderId) ? raw.riderId : '';
+    const name = raw.adminFulfillment?.riderName || (riderKey ? riderName.get(riderKey) : '') || null;
+    const store = (raw.storeId && storeName.get(String(raw.storeId))) || raw.offerHubKey || '—';
+    const eta = status === 'Delivered'
+      ? clockIst(raw.deliveredAt)
+      : raw.etaMinutes != null
+        ? `${raw.etaMinutes} min`
+        : clockIst(raw.estimatedDelivery);
     return {
-      id: o.id,
-      customerName: o.customerName,
-      riderId: o.riderId ?? null,
-      riderName: raw.riderName ?? raw.rider_name ?? null,
-      store: String(raw.store ?? raw.darkstoreId ?? raw.store_id ?? o.pickupLocation ?? '—'),
-      zone: String(o.zone ?? '—'),
-      assignedAt: assignedAt ? new Date(assignedAt as string).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—',
-      eta: eta ? new Date(eta as string).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—',
-      status: displayStatus,
-      rawStatus: statusKey,
+      id: raw.orderNumber || String(raw._id),
+      customerName: raw.customerName || 'Customer',
+      riderId: raw.riderId || (raw.pickerId ? String(raw.pickerId) : null),
+      riderName: name,
+      store,
+      zone: raw.deliveryAddress?.city || '—',
+      assignedAt: clockIst(raw.assignedAt || raw.acceptedAt),
+      eta,
+      status,
+      rawStatus: raw.status,
+      _minutes: raw.status === 'delivered' && raw.deliveredAt
+        ? Math.max(0, Math.round((new Date(raw.deliveredAt).getTime() - new Date(raw.pickedUpAt || raw.assignedAt || raw.createdAt).getTime()) / 60000))
+        : null,
     };
-  }).filter((o) => o.id);
-
-  if (tab !== 'All') {
-    orders = orders.filter((o) => o.status === tab);
-  }
-
-  const counts = { Active: 0, Assigned: 0, 'Picked up': 0, 'Out for delivery': 0, Delivered: 0, Exception: 0 };
-  rawOrders.forEach((raw) => {
-    const s = DELIVERY_STATUS_MAP[String(raw.status ?? '')] ?? 'Pending';
-    if (s === 'Assigned') counts.Assigned++;
-    else if (s === 'Picked up') counts['Picked up']++;
-    else if (s === 'Out for delivery') counts['Out for delivery']++;
-    else if (s === 'Delivered') counts.Delivered++;
-    else if (s === 'Exception') counts.Exception++;
-    if (s !== 'Delivered') counts.Active++;
+  }).filter((row) => {
+    if (!needle) return true;
+    return [row.id, row.customerName, row.riderName, row.store, row.zone].some((part) => String(part ?? '').toLowerCase().includes(needle));
   });
 
-  const total = orders.length;
+  const counts = { Active: 0, Waiting: 0, Assigned: 0, 'Picked up': 0, 'Out for delivery': 0, Delivered: 0, Exception: 0 };
+  const deliveredMinutes: number[] = [];
+  for (const row of rows) {
+    if (row.status === 'Assigned') counts.Assigned += 1;
+    else if (row.status === 'Picked up') counts['Picked up'] += 1;
+    else if (row.status === 'Out for delivery') counts['Out for delivery'] += 1;
+    else if (row.status === 'Delivered') counts.Delivered += 1;
+    else if (row.status === 'Exception') counts.Exception += 1;
+    else if (row.status === 'Waiting') counts.Waiting += 1;
+    if (row.status !== 'Delivered' && row.status !== 'Exception') counts.Active += 1;
+    if (row._minutes != null) deliveredMinutes.push(row._minutes);
+  }
+  const avgDelivery = deliveredMinutes.length
+    ? `${Math.round(deliveredMinutes.reduce((sum, n) => sum + n, 0) / deliveredMinutes.length)} min`
+    : '—';
+
+  const visible = tab === 'All' ? rows : rows.filter((row) => row.status === tab);
+  const total = visible.length;
   const skip = (page - 1) * limit;
-  return { orders: orders.slice(skip, skip + limit), total, counts, page, limit };
+  return {
+    orders: visible.slice(skip, skip + limit).map(({ _minutes: _ignored, ...row }) => row),
+    total,
+    counts,
+    avgDelivery,
+    page,
+    limit,
+    asOf: new Date().toISOString(),
+  };
 }
 
 export async function listUnassignedOrders(filters: { priority?: string; zone?: string; search?: string; sortBy?: string; sortOrder?: string; page?: number; limit?: number } = {}, scope: DispatchScope | null = null) {
@@ -289,22 +356,39 @@ export async function getMapRiders(filters: { status?: string; zone?: string } =
   const counts: Record<string, number> = {};
   legacyRiders.forEach((r) => { counts[r.status as string] = (counts[r.status as string] || 0) + 1; });
 
-  // Picker-flow riders (PickerUser with isOnline: true)
-  const pickerQuery: Record<string, unknown> = { workforceRole: 'rider', isOnline: true };
+  // Rider-app accounts, including offline and on-break riders so the board matches the directory.
+  const pickerQuery: Record<string, unknown> = { workforceRole: 'rider', status: { $in: ['ACTIVE', 'SUSPENDED'] } };
   if (filters.zone) pickerQuery.zone = filters.zone;
   if (scope) pickerQuery.currentLocationId = { $in: [...scope.hubs] };
   const pickerRiders = (await PickerUser.find(pickerQuery)
-    .select('_id name phone vehicleType vehicleRegistrationNumber gpsLocation isOnline onlineSince currentLocationId activeOrderId zone ratingSum ratingCount')
+    .sort({ isOnline: -1, name: 1 })
+    .limit(200)
+    .select('_id name phone phoneIsPlaceholder vehicleType vehicleRegistrationNumber gpsLocation isOnline onBreak onlineSince currentLocationId activeOrderId zone ratingSum ratingCount status')
     .lean()) as Record<string, unknown>[];
 
   // Batch-lookup hub names from warehouseKey
-  const hubKeys = [...new Set(pickerRiders.map((p: any) => p.currentLocationId).filter(Boolean))];
-  const hubDocs = hubKeys.length
-    ? await PickerWorkLocation.find({ warehouseKey: { $in: hubKeys } }).select('warehouseKey name').lean()
-    : [];
-  const hubNameMap: Record<string, string> = Object.fromEntries(
-    (hubDocs as any[]).map((h) => [h.warehouseKey, h.name])
-  );
+  const hubKeys = [...new Set(pickerRiders.map((p: any) => String(p.currentLocationId || '')).filter(Boolean))];
+  const hubObjectIds = hubKeys.filter((k) => mongoose.isValidObjectId(k));
+  const [hubDocs, storeDocs] = await Promise.all([
+    hubKeys.length
+      ? PickerWorkLocation.find({
+          $or: [
+            { warehouseKey: { $in: hubKeys } },
+            ...(hubObjectIds.length ? [{ _id: { $in: hubObjectIds } }] : []),
+          ],
+        }).select('warehouseKey name').lean()
+      : [],
+    hubObjectIds.length ? Store.find({ _id: { $in: hubObjectIds } }).select('name code').lean() : [],
+  ]);
+  const hubNameMap: Record<string, string> = {};
+  for (const h of hubDocs as Array<{ _id?: unknown; warehouseKey?: string; name?: string }>) {
+    if (h.warehouseKey && h.name) hubNameMap[h.warehouseKey] = h.name;
+    if (h._id && h.name) hubNameMap[String(h._id)] = h.name;
+  }
+  for (const s of storeDocs as Array<{ _id?: unknown; name?: string; code?: string }>) {
+    const label = s.name || s.code;
+    if (s._id && label) hubNameMap[String(s._id)] = label;
+  }
 
   const activeIds = pickerRiders.map((p: any) => p.activeOrderId).filter((id: unknown) => id && mongoose.isValidObjectId(String(id)));
   const liveOrders = activeIds.length
@@ -315,27 +399,43 @@ export async function getMapRiders(filters: { status?: string; zone?: string } =
   const pickerMapped = pickerRiders.map((p: any) => {
     const hubName = p.currentLocationId ? (hubNameMap[p.currentLocationId] ?? p.currentLocationId) : '—';
     const live = p.activeOrderId ? liveOrderMap.get(String(p.activeOrderId)) : undefined;
+    const account = String(p.status || '').toUpperCase();
+    const status = account === 'SUSPENDED'
+      ? 'Suspended'
+      : p.onBreak
+        ? 'On break'
+        : live
+          ? 'On delivery'
+          : p.isOnline
+            ? 'Available'
+            : 'Offline';
     return {
       id: String(p._id),
       name: p.name ?? 'Rider',
-      status: live ? 'On delivery' : 'online',
+      status,
       source: 'app',
-      location: p.gpsLocation ? { lat: p.gpsLocation.lat, lng: p.gpsLocation.lng } : null,
+      onBreak: Boolean(p.onBreak),
+      location: (() => {
+        const g = p.gpsLocation;
+        const lat = g?.lat ?? g?.latitude;
+        const lng = g?.lng ?? g?.longitude;
+        return lat != null && lng != null ? { lat: Number(lat), lng: Number(lng) } : null;
+      })(),
       zone: hubName,
       capacity: { currentLoad: live ? 1 : 0, maxLoad: 1 },
       hub: hubName,
       currentOrder: live ? live.orderNumber : '—',
-      eta: live?.etaMinutes != null ? `${live.etaMinutes} min` : '—',
+      eta: live?.etaMinutes != null ? `${live.etaMinutes} min` : (p.isOnline ? 'Available' : 'Offline'),
       vehicle: p.vehicleType
         ? (p.vehicleRegistrationNumber ? `${p.vehicleType} · ${p.vehicleRegistrationNumber}` : p.vehicleType)
         : '—',
       rating: p.ratingCount >= 5
         ? String(Math.round((p.ratingSum / p.ratingCount) * 10) / 10)
         : '—',
-      phone: p.phone ?? '—',
+      phone: p.phoneIsPlaceholder ? '—' : (p.phone ?? '—'),
     };
   });
-  counts.online = (counts.online || 0) + pickerRiders.length;
+  counts.online = (counts.online || 0) + pickerRiders.filter((p) => p.isOnline).length;
 
   const legacyMapped = legacyRiders
     .filter((r) => isValidCoord((r.location as { lat: number; lng: number } | null)?.lat, (r.location as { lat: number; lng: number } | null)?.lng))

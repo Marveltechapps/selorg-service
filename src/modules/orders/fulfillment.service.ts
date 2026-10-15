@@ -3,6 +3,7 @@ import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
 import { eventBus } from '../../events/eventBus';
 import { EVENT_TYPES } from '../../events/eventTypes';
+import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { sendWebPush } from '../../services/webpush.service';
 import { sendToTokens } from '../../services/fcm.service';
 import { Order, IOrder } from './order.model';
@@ -21,6 +22,17 @@ import { CATEGORIES } from '../notifications/notifications.constants';
 import { orderRealtime } from '../../realtime/orderRealtime';
 
 export const DEFAULT_HUB_KEY = 'DS-Adyar-01';
+
+/** Prefer the order's own hub, then the dark store it was assigned to. Adyar is only a last resort. */
+export async function resolveFulfillmentHub(order: { offerHubKey?: string | null; storeId?: unknown }): Promise<string> {
+  if (order.offerHubKey) return String(order.offerHubKey);
+  if (order.storeId) {
+    const { DarkStore } = await import('../store/dark-store.model');
+    const store = await DarkStore.findById(order.storeId).select('code').lean();
+    if (store?.code) return store.code;
+  }
+  return DEFAULT_HUB_KEY;
+}
 
 /** How long an open offer stays claimable before the sweeper re-offers it. */
 const OFFER_TTL_MS = Math.max(
@@ -401,7 +413,7 @@ async function createHhdPickTicket(order: IOrder): Promise<void> {
     await HHDOrder.create({
       orderId,
       userId: null,
-      hubKey: String(order.offerHubKey || DEFAULT_HUB_KEY),
+      hubKey: await resolveFulfillmentHub(order),
       zone: ZONE.A,
       itemCount: unitCount,
       lineCount: items.length || 1,
@@ -431,7 +443,7 @@ async function confirmAndTagOrder(orderId: string): Promise<IOrder | null> {
 
   const bagCode = order.bagCode || bagCodeForOrderNumber(order.orderNumber);
   const deliveryOtp = order.deliveryOtp || generateDeliveryOtp();
-  const hubKey = order.offerHubKey || DEFAULT_HUB_KEY;
+  const hubKey = await resolveFulfillmentHub(order);
   const set: Record<string, unknown> = {
     bagCode,
     deliveryOtp,
@@ -535,26 +547,77 @@ export async function runPostOrderIntegrations(
     const confirmed = await confirmAndTagOrder(orderId);
     if (!confirmed || confirmed.status === 'cancelled') return;
 
+    const hubKey = confirmed.offerHubKey || DEFAULT_HUB_KEY;
+    const orderEvent = {
+      orderId: String(confirmed._id),
+      orderNumber: confirmed.orderNumber,
+      userId: String(confirmed.userId),
+      hubKey,
+      offerHubKey: hubKey,
+      storeId: String(confirmed.storeId || hubKey),
+      customerName: confirmed.customerName,
+      amount: confirmed.totalBill,
+      status: confirmed.status,
+    };
+    // Persist the dashboard notification before inventory and pick-ticket work.
+    // Those steps can fail after the order is already confirmed, and the bus
+    // listener does not wait for the inbox insert.
+    eventBus.emit(EVENT_TYPES.ORDER_CREATED, orderEvent);
+    eventBus.emit(EVENT_TYPES.ORDER_CONFIRMED, { ...orderEvent, status: 'confirmed' });
+    await notifyOps({
+      eventType: 'ORDER_CREATED',
+      sourceService: 'fulfillment',
+      entityId: orderEvent.orderId,
+      orderId: orderEvent.orderId,
+      orderNumber: confirmed.orderNumber,
+      storeId: orderEvent.storeId,
+      customerName: confirmed.customerName,
+      amount: confirmed.totalBill,
+      status: confirmed.status,
+      metadata: { hubKey },
+    });
+    await notifyOps({
+      eventType: 'ORDER_CONFIRMED',
+      sourceService: 'fulfillment',
+      entityId: orderEvent.orderId,
+      orderId: orderEvent.orderId,
+      orderNumber: confirmed.orderNumber,
+      storeId: orderEvent.storeId,
+      customerName: confirmed.customerName,
+      amount: confirmed.totalBill,
+      status: 'confirmed',
+      metadata: { hubKey },
+    });
+    if (_methodType === 'cash') {
+      await notifyOps({
+        eventType: 'COD_ORDER',
+        sourceService: 'fulfillment',
+        entityId: orderEvent.orderId,
+        orderId: orderEvent.orderId,
+        orderNumber: confirmed.orderNumber,
+        storeId: orderEvent.storeId,
+        customerName: confirmed.customerName,
+        amount: confirmed.totalBill,
+        status: _paymentStatus,
+        metadata: { hubKey },
+      });
+    } else if (_paymentStatus === 'paid') {
+      await notifyOps({
+        eventType: 'PAYMENT_SUCCESS',
+        sourceService: 'fulfillment',
+        entityId: orderEvent.orderId,
+        orderId: orderEvent.orderId,
+        orderNumber: confirmed.orderNumber,
+        storeId: orderEvent.storeId,
+        customerName: confirmed.customerName,
+        amount: _totalBill ?? confirmed.totalBill,
+        status: 'paid',
+        metadata: { hubKey },
+      });
+    }
+
     await reserveInventoryForOrder(confirmed);
     await createHhdPickTicket(confirmed);
-
-    const hubKey = confirmed.offerHubKey || DEFAULT_HUB_KEY;
-    eventBus.emit(EVENT_TYPES.ORDER_CREATED, {
-      orderId: String(confirmed._id),
-      orderNumber: confirmed.orderNumber,
-      userId: String(confirmed.userId),
-      hubKey,
-      offerHubKey: hubKey,
-      status: confirmed.status,
-    });
-    eventBus.emit(EVENT_TYPES.ORDER_CONFIRMED, {
-      orderId: String(confirmed._id),
-      orderNumber: confirmed.orderNumber,
-      userId: String(confirmed.userId),
-      hubKey,
-      offerHubKey: hubKey,
-      status: 'confirmed',
-    });
 
     fireAndForget('notify-confirmed', () =>
       notifyCustomerOrderLifecycle(confirmed, 'confirmed', { actor: 'system' }),
@@ -623,19 +686,19 @@ export async function onHhdStatusChanged(hhdOrderId: string, hhdStatus: string):
   }
 }
 
-/** Free only the rack this order was placed on, once the rider collects the bag. */
+/**
+ * Free only the slot this order is still sitting on.
+ * Matching the bay code alone would also clear a newer bag that was just scanned
+ * onto the same rack after this order left.
+ */
 export async function releaseDispatchRack(order: {
   orderNumber?: string | null;
   dispatchBay?: string | null;
 }): Promise<void> {
   const orderNumber = String(order.orderNumber || '').trim();
-  const bay = String(order.dispatchBay || '').trim();
-  const or: Record<string, unknown>[] = [];
-  if (orderNumber) or.push({ currentOrderId: orderNumber });
-  if (bay) or.push({ rackCode: bay });
-  if (!or.length) return;
+  if (!orderNumber) return;
   await HHDRack.updateMany(
-    { $or: or },
+    { currentOrderId: orderNumber },
     {
       $set: { isAvailable: true, riderName: null, riderId: null, assignedAt: null },
       $unset: { currentOrderId: 1 },
@@ -670,20 +733,14 @@ export async function releaseOtherRackSlots(orderNumber: string, keepRackId: unk
 /** Empty racks whose orders have left the store (collected, out for delivery, delivered or cancelled). */
 export async function releaseCollectedDispatchRacks(): Promise<void> {
   const occupied = await HHDRack.find({ isAvailable: false })
-    .select('currentOrderId rackCode')
+    .select('currentOrderId')
     .lean();
   if (!occupied.length) return;
   const orderIds = [...new Set(occupied.map((rack) => String(rack.currentOrderId || '').trim()).filter(Boolean))];
-  const rackCodes = [...new Set(occupied.map((rack) => String(rack.rackCode || '').trim()).filter(Boolean))];
-  const match: Record<string, unknown>[] = [];
-  if (orderIds.length) match.push({ orderNumber: { $in: orderIds } });
-  if (rackCodes.length) match.push({ dispatchBay: { $in: rackCodes } });
-  if (!match.length) return;
+  if (!orderIds.length) return;
   const collected = await Order.find({
-    $and: [
-      { $or: [{ riderStage: { $in: OFF_RACK_RIDER_STAGES } }, { status: { $in: OFF_RACK_STATUSES } }] },
-      { $or: match },
-    ],
+    orderNumber: { $in: orderIds },
+    $or: [{ riderStage: { $in: OFF_RACK_RIDER_STAGES } }, { status: { $in: OFF_RACK_STATUSES } }],
   })
     .select('orderNumber dispatchBay')
     .lean();
@@ -1060,6 +1117,24 @@ export async function notifyPaymentOutcome(
 ): Promise<void> {
   const status = outcome === 'success' ? 'confirmed' : 'cancelled';
   await notifyCustomerOrderLifecycle(order, status, { note: opts?.reason || outcome });
+  const eventType = outcome === 'success'
+    ? 'PAYMENT_SUCCESS'
+    : outcome === 'timeout'
+      ? 'PAYMENT_TIMEOUT'
+      : 'PAYMENT_FAILED';
+  await notifyOps({
+    eventType,
+    sourceService: 'payments',
+    entityId: String(order._id),
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    storeId: String(order.storeId || order.offerHubKey || ''),
+    customerName: order.customerName,
+    amount: order.totalBill,
+    status: outcome,
+    message: opts?.reason,
+    metadata: { hubKey: String(order.offerHubKey || '') },
+  });
 }
 
 async function notifyHubRiders(order: IOrder, title: string, body: string): Promise<void> {

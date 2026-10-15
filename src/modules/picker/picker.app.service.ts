@@ -18,6 +18,7 @@ import { sendOtpSms } from '../../services/sms.service';
 import { storePickerUpload } from './picker.upload.service';
 import { parseBase64Image } from './picker.upload';
 import { ocrKycNumber } from './picker.ocr';
+import { emitOpsUpdate } from '../../services/realtime.service';
 import * as shiftService from './picker.shift.service';
 import * as supportService from './picker.support.service';
 import * as pickerService from './picker.service';
@@ -1636,6 +1637,7 @@ export async function autoCheckoutStaleAttendance(pickerId?: string, at: Date = 
       console.error('[autoCheckoutStaleAttendance]', uid, (err as Error).message);
     }
   }
+  if (closed > 0) emitOpsUpdate('darkstore', { event: 'workforce_offline' });
   return closed;
 }
 

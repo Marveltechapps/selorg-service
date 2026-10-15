@@ -13,7 +13,7 @@ import {
   type IStallSampleAllocation,
 } from './stall-network.models';
 import { AppError } from '../../utils/AppError';
-import { assertFresh, audit, diff, escape, todayIst, type Actor } from './stall-network.service';
+import { OPEN_STALL, areaByStore, assertFresh, audit, diff, escape, todayIst, type Actor } from './stall-network.service';
 import type {
   createRuleSchema,
   expireRuleSchema,
@@ -71,23 +71,54 @@ function sampleView(a: IStallSampleAllocation, areaName: string | undefined) {
 
 export async function listSamples(query: In<typeof sampleQuerySchema>) {
   const scope: Record<string, unknown> = {};
+  const stallMatch: Record<string, unknown> = { status: { $ne: 'inactive' } };
   if (query.areaId) {
     const area = await StallArea.findById(query.areaId).select('darkStoreId').lean();
-    scope.darkStoreId = area?.darkStoreId ?? null;
+    const darkStoreId = area?.darkStoreId ?? null;
+    scope.darkStoreId = darkStoreId;
+    stallMatch.darkStoreId = darkStoreId;
   }
   if (query.q) {
     const rx = new RegExp(escape(query.q), 'i');
     scope.$or = [{ productName: rx }, { sku: rx }, { stallCode: rx }, { stallName: rx }, { code: rx }];
   }
   const today = todayIst();
-  const [all, areas] = await Promise.all([
+  const [all, areas, stallDocs] = await Promise.all([
     StallSampleAllocation.find(scope).sort({ createdAt: -1 }).limit(500).lean<IStallSampleAllocation[]>(),
     StallArea.find().select('name darkStoreId').lean(),
+    ContainerStall.find(stallMatch).sort({ createdAt: -1, code: 1 }).select('code name status areaName darkStoreName employeeId').lean<IContainerStall[]>(),
   ]);
   const areaBy = new Map(areas.map((a) => [String(a.darkStoreId), a.name]));
   const counts = { all: all.length, active: 0, exhausted: 0, reconciled: 0 };
   for (const a of all) counts[a.status] += 1;
   const active = all.filter((a) => a.status === 'active');
+  const [allocStats, employees] = await Promise.all([
+    stallDocs.length
+      ? StallSampleAllocation.aggregate<{ _id: Types.ObjectId; allocations: number; active: number; distributed: number; remaining: number }>([
+          { $match: { stallId: { $in: stallDocs.map((s) => s._id) } } },
+          {
+            $group: {
+              _id: '$stallId',
+              allocations: { $sum: 1 },
+              active: { $sum: { $cond: [{ $eq: ['$status', 'active'] }, 1, 0] } },
+              distributed: { $sum: '$distributedQty' },
+              remaining: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'active'] },
+                    { $subtract: ['$allocatedQty', { $add: ['$distributedQty', { $ifNull: ['$returnedQty', 0] }, { $ifNull: ['$wastageQty', 0] }] }] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+      : Promise.resolve([]),
+    StallEmployee.find({ _id: { $in: stallDocs.map((s) => s.employeeId).filter(Boolean) } }).select('name').lean(),
+  ]);
+  const statsByStall = new Map(allocStats.map((row) => [String(row._id), row]));
+  const employeeById = new Map(employees.map((e) => [String(e._id), e.name]));
   return {
     rows: all.filter((a) => query.tab === 'all' || a.status === query.tab).map((a) => sampleView(a, areaBy.get(String(a.darkStoreId)))),
     tabCounts: counts,
@@ -99,6 +130,21 @@ export async function listSamples(query: In<typeof sampleQuerySchema>) {
       customersReached: all.reduce((s, a) => s + a.distributions.reduce((x, d) => x + (d.interactions ?? 0), 0), 0),
       exhausted: counts.exhausted,
     },
+    stalls: stallDocs.map((s) => {
+      const stats = statsByStall.get(String(s._id));
+      return {
+        id: String(s._id),
+        code: s.code,
+        name: s.name,
+        status: s.status,
+        areaName: s.areaName || s.darkStoreName || '',
+        employeeName: s.employeeId ? employeeById.get(String(s.employeeId)) ?? '' : '',
+        allocations: stats?.allocations ?? 0,
+        active: stats?.active ?? 0,
+        remaining: stats?.remaining ?? 0,
+        distributed: stats?.distributed ?? 0,
+      };
+    }),
   };
 }
 
@@ -220,7 +266,8 @@ export async function ruleEarnings(rule: IStallIncentiveRule, fromDay: string, t
   const out = new Map<string, { units: number; payout: number }>();
   if (start > end) return out;
   const match: Record<string, unknown> = { employeeId: { $type: 'objectId' }, createdAt: { $gte: istStart(start), $lt: nextDay(end) }, ...METRIC_MATCH[rule.metric] };
-  if (rule.areaId) {
+  if (rule.stallId) match.stallId = rule.stallId;
+  else if (rule.areaId) {
     const area = await StallArea.findById(rule.areaId).select('darkStoreId').lean();
     if (!area) return out;
     match.darkStoreId = area.darkStoreId;
@@ -241,6 +288,21 @@ export async function ruleEarnings(rule: IStallIncentiveRule, fromDay: string, t
   return out;
 }
 
+/** Matching customer records in the window, including stalls that have no employee yet. */
+async function ruleUnitCount(rule: IStallIncentiveRule, fromDay: string, toDay: string): Promise<number> {
+  const start = fromDay > rule.effectiveFrom ? fromDay : rule.effectiveFrom;
+  const end = rule.effectiveTo && rule.effectiveTo < toDay ? rule.effectiveTo : toDay;
+  if (start > end) return 0;
+  const match: Record<string, unknown> = { createdAt: { $gte: istStart(start), $lt: nextDay(end) }, ...METRIC_MATCH[rule.metric] };
+  if (rule.stallId) match.stallId = rule.stallId;
+  else if (rule.areaId) {
+    const area = await StallArea.findById(rule.areaId).select('darkStoreId').lean();
+    if (!area) return 0;
+    match.darkStoreId = area.darkStoreId;
+  }
+  return StallCustomerRecord.countDocuments(match);
+}
+
 const monthStart = (day: string) => `${day.slice(0, 7)}-01`;
 
 function ruleSnapshot(r: IStallIncentiveRule) {
@@ -252,6 +314,7 @@ function ruleSnapshot(r: IStallIncentiveRule) {
     amount: r.amount,
     period: r.period,
     areaId: r.areaId ? String(r.areaId) : null,
+    stallId: r.stallId ? String(r.stallId) : null,
     effectiveFrom: r.effectiveFrom,
     effectiveTo: r.effectiveTo,
   };
@@ -264,38 +327,53 @@ export async function listRules(query: In<typeof ruleQuerySchema>) {
     filter.$or = [{ name: rx }, { code: rx }];
   }
   const today = todayIst();
+  const from = monthStart(today);
   const [rules, areas] = await Promise.all([
     StallIncentiveRule.find(filter).sort({ status: 1, createdAt: -1 }).lean<IStallIncentiveRule[]>(),
     StallArea.find().select('name code').lean(),
   ]);
+  const namedStalls = await ContainerStall.find({ _id: { $in: rules.map((r) => r.stallId).filter(Boolean) } }).select('name code').lean();
+  const stallBy = new Map(namedStalls.map((s) => [String(s._id), s]));
   const areaBy = new Map(areas.map((a) => [String(a._id), `${a.name} (${a.code})`]));
   const counts = { all: rules.length, active: 0, draft: 0, expired: 0 };
   for (const r of rules) counts[r.status] += 1;
+  const activeRules = rules.filter((r) => r.status === 'active');
+  const [earnedByRule, unitsByRule] = await Promise.all([
+    Promise.all(activeRules.map(async (r) => [String(r._id), await ruleEarnings(r, from, today)] as const)),
+    Promise.all(activeRules.map(async (r) => [String(r._id), await ruleUnitCount(r, from, today)] as const)),
+  ]);
+  const earned = new Map(earnedByRule);
+  const units = new Map(unitsByRule);
 
-  const rows = await Promise.all(
-    rules.map(async (r) => {
-      const earned = r.status === 'active' ? await ruleEarnings(r, monthStart(today), today) : new Map();
-      const qualifying = [...earned.values()].filter((v) => v.payout > 0);
-      return {
-        id: String(r._id),
-        code: r.code,
-        ...ruleSnapshot(r),
-        areaName: r.areaId ? areaBy.get(String(r.areaId)) ?? 'Removed area' : 'All areas',
-        status: r.status,
-        version: r.version,
-        history: r.versions
-          .slice()
-          .reverse()
-          .map((v) => ({ version: v.version, changedBy: v.changedBy, changedAt: v.changedAt, note: v.note, snapshot: v.snapshot })),
-        monthToDate: { employees: qualifying.length, payout: qualifying.reduce((s, v) => s + v.payout, 0) },
-        activatedBy: r.activatedBy,
-        createdBy: r.createdBy,
-        updatedAt: r.updatedAt,
-      };
-    }),
-  );
+  const rows = rules.map((r) => {
+    const pay = earned.get(String(r._id));
+    const qualifying = pay ? [...pay.values()].filter((v) => v.payout > 0) : [];
+    const stall = r.stallId ? stallBy.get(String(r.stallId)) : undefined;
+    return {
+      id: String(r._id),
+      code: r.code,
+      ...ruleSnapshot(r),
+      areaName: r.areaId ? areaBy.get(String(r.areaId)) ?? 'Removed area' : 'All stalls',
+      stallName: stall ? `${stall.name} (${stall.code})` : r.stallId ? 'Removed stall' : '',
+      status: r.status,
+      version: r.version,
+      history: r.versions
+        .slice()
+        .reverse()
+        .map((v) => ({ version: v.version, changedBy: v.changedBy, changedAt: v.changedAt, note: v.note, snapshot: v.snapshot })),
+      monthToDate: {
+        employees: qualifying.length,
+        payout: qualifying.reduce((s, v) => s + v.payout, 0),
+        units: units.get(String(r._id)) ?? 0,
+      },
+      activatedBy: r.activatedBy,
+      createdBy: r.createdBy,
+      updatedAt: r.updatedAt,
+    };
+  });
+  const listed = query.tab === 'all' ? rows : rows.filter((r) => r.status === query.tab);
   return {
-    rows: query.tab === 'all' ? rows : rows.filter((r) => r.status === query.tab),
+    rows: listed,
     tabCounts: counts,
     kpis: {
       active: counts.active,
@@ -303,10 +381,7 @@ export async function listRules(query: In<typeof ruleQuerySchema>) {
       expired: counts.expired,
       areaSpecific: rules.filter((r) => r.status === 'active' && r.areaId).length,
       monthToDatePayout: rows.reduce((s, r) => s + r.monthToDate.payout, 0),
-      employeesEarning: new Set(
-        (await Promise.all(rules.filter((r) => r.status === 'active').map((r) => ruleEarnings(r, monthStart(today), today))))
-          .flatMap((m) => [...m.entries()].filter(([, v]) => v.payout > 0).map(([k]) => k)),
-      ).size,
+      employeesEarning: new Set(activeRules.flatMap((r) => [...(earned.get(String(r._id))?.entries() ?? [])].filter(([, v]) => v.payout > 0).map(([k]) => k))).size,
     },
   };
 }
@@ -338,6 +413,7 @@ async function assertNoOverlap(r: IStallIncentiveRule) {
     type: r.type,
     period: r.period,
     areaId: r.areaId ?? null,
+    stallId: r.stallId ?? null,
   })
     .select('code effectiveFrom effectiveTo')
     .lean();
@@ -346,15 +422,26 @@ async function assertNoOverlap(r: IStallIncentiveRule) {
   if (clash) throw AppError.conflict(`${clash.code} already pays for this metric in the same scope and dates. Expire it or narrow the dates.`, 'RULE_OVERLAP');
 }
 
+/** A chosen stall is kept even when it is still planned or being set up. Deactivated stalls are rejected. */
+async function resolveStall(stallId: string | null | undefined): Promise<{ stallId: Types.ObjectId | null; areaId: Types.ObjectId | null }> {
+  if (!stallId) return { stallId: null, areaId: null };
+  const stall = await ContainerStall.findOne({ _id: stallId, ...OPEN_STALL }).select('darkStoreId').lean<IContainerStall>();
+  if (!stall) throw AppError.badRequest('Choose an open stall');
+  const area = (await areaByStore()).get(String(stall.darkStoreId));
+  return { stallId: new Types.ObjectId(stallId), areaId: area?._id ?? null };
+}
+
 export async function createRule(input: In<typeof createRuleSchema>, by: Actor) {
   await assertRuleNameFree(input.name);
-  await assertAreaUsable(input.areaId);
+  const target = await resolveStall(input.stallId);
+  if (!input.stallId) await assertAreaUsable(input.areaId);
   if (input.effectiveTo && input.effectiveTo < todayIst()) throw AppError.badRequest('End date can’t be in the past');
   const rule = await StallIncentiveRule.create({
     code: await nextCode('rule'),
     ...input,
     threshold: input.type === 'per_unit' ? 1 : input.threshold,
-    areaId: input.areaId ? new Types.ObjectId(input.areaId) : null,
+    stallId: target.stallId,
+    areaId: input.stallId ? target.areaId : input.areaId ? new Types.ObjectId(input.areaId) : null,
     createdBy: by.name,
   });
   await audit(by, 'incentive_rule_create', 'StallIncentiveRule', String(rule._id), { code: rule.code, ...ruleSnapshot(rule) });
@@ -367,7 +454,8 @@ export async function updateRule(id: string, input: In<typeof updateRuleSchema>,
   if (rule.status === 'expired') throw AppError.conflict(`${rule.code} has expired — create a new rule instead`, 'RULE_EXPIRED');
   const before = ruleSnapshot(rule);
   if (input.name && input.name !== rule.name) await assertRuleNameFree(input.name, id);
-  if (input.areaId !== undefined) await assertAreaUsable(input.areaId);
+  if (input.stallId) await resolveStall(input.stallId);
+  else if (input.areaId !== undefined) await assertAreaUsable(input.areaId);
   if (rule.status === 'active' && input.effectiveFrom && input.effectiveFrom !== rule.effectiveFrom && input.effectiveFrom < todayIst()) {
     throw AppError.badRequest('An active rule’s start date can’t move into the past');
   }
@@ -378,7 +466,11 @@ export async function updateRule(id: string, input: In<typeof updateRuleSchema>,
   for (const k of ['name', 'metric', 'type', 'threshold', 'amount', 'period', 'effectiveFrom', 'effectiveTo'] as const) {
     if (input[k] !== undefined) rule.set(k, input[k]);
   }
-  if (input.areaId !== undefined) rule.areaId = input.areaId ? new Types.ObjectId(input.areaId) : null;
+  if (input.stallId !== undefined) {
+    const target = await resolveStall(input.stallId);
+    rule.stallId = target.stallId;
+    rule.areaId = input.stallId ? target.areaId : input.areaId !== undefined ? (input.areaId ? new Types.ObjectId(input.areaId) : null) : null;
+  } else if (input.areaId !== undefined) rule.areaId = input.areaId ? new Types.ObjectId(input.areaId) : null;
   if (rule.type === 'per_unit') rule.threshold = 1;
 
   const changes = diff(before, ruleSnapshot(rule), Object.keys(before));

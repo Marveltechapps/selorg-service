@@ -132,6 +132,12 @@ export async function issueAdminSession(user: LoginRow): Promise<AdminLoginResul
     { expiresIn: JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'] },
   );
 
+  if (directoryUser) {
+    await AdminDirectoryUser.updateOne({ _id: directoryUser._id }, { $set: { lastLogin: new Date() } }).catch((err) =>
+      logger.warn('Could not record last sign-in', { email: normalizedEmail, error: (err as Error).message }),
+    );
+  }
+
   const userObj = user.toObject() as Record<string, unknown>;
   delete userObj.password;
   userObj.permissions = permissions;
@@ -143,8 +149,8 @@ export function checkLockout(email: string) {
   return lockout.isLocked(email);
 }
 
-export function recordFailedLogin(email: string) {
-  lockout.recordFailure(email);
+export function recordFailedLogin(email: string): number {
+  return lockout.recordFailure(email);
 }
 
 export function clearLoginAttempts(email: string) {
@@ -266,6 +272,16 @@ export async function changePassword(actor: SelfActor, input: ChangePasswordInpu
     userAgent: actor.userAgent,
     severity: 'warning',
     details: { changes: [{ field: 'password', from: '(hidden)', to: '(changed)' }] },
+  });
+  const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+  safeNotify({
+    eventType: 'PASSWORD_CHANGED',
+    sourceService: 'admin-auth',
+    entityId: actor.userId,
+    subjectUserId: actor.userId,
+    subjectEmail: actor.email,
+    idempotencyKey: `PASSWORD_CHANGED:${actor.userId}:${Math.floor(Date.now() / 60000)}`,
+    message: 'Dashboard password was changed',
   });
 }
 

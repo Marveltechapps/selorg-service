@@ -85,6 +85,20 @@ export async function createAdminOrderRefund(orderIdOrNumber: string, input: Adm
   });
   await order.save();
 
+  const { safeNotify } = await import('../admin-inbox/admin-inbox.service');
+  const partial = amount < roundMoney(Number(order.totalBill) || amount);
+  safeNotify({
+    eventType: partial ? 'PAYMENT_PARTIAL_REFUND' : 'REFUND_REQUESTED',
+    sourceService: 'admin-refund',
+    entityId: String(refund._id),
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    storeId: String(order.storeId || order.offerHubKey || ''),
+    customerName: order.customerName,
+    amount,
+    status: refund.status,
+  });
+
   return {
     refundId: String(refund._id),
     orderNumber: order.orderNumber,

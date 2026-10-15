@@ -9,6 +9,7 @@ import { Category } from '../categories/categories.model';
 import { z } from 'zod';
 import { parseOrThrow } from '../admin/worker-approval.service';
 import { deleteMediaItem, mediaKey, overlayMediaLabels, updateMediaItem } from './cms.media.actions';
+import { isTestBanner } from '../../utils/testBanner';
 
 // ─── Overview ─────────────────────────────────────────────────────────────────
 
@@ -468,6 +469,9 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
 
     for (const banner of banners) {
       const imageUrl = String(banner.imageUrl || banner.bannerImageUrl || banner.thumbnailUrl || '').trim();
+      if (isTestBanner({ title: banner.title, bannerId: banner.bannerId, imageUrl, bannerImageUrl: banner.bannerImageUrl, thumbnailUrl: banner.thumbnailUrl })) {
+        continue;
+      }
       pushRow({
         id: `banner-${banner._id}`,
         filename: fileName(imageUrl, banner.title || banner.bannerId || 'Banner'),
@@ -506,6 +510,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
 
     for (const block of promos) {
       const imageUrl = String(block.imageUrl || '').trim();
+      if (isTestBanner({ title: block.blockKey, imageUrl })) continue;
       pushRow({
         id: `promo-${block._id}`,
         filename: fileName(imageUrl, block.blockKey || 'Promo'),
@@ -559,6 +564,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
     if (fs.existsSync(folder)) {
       const base = String(process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3333}`).replace(/\/$/, '');
       for (const name of fs.readdirSync(folder)) {
+        if (isTestBanner({ filename: name, imageUrl: name })) continue;
         const imageUrl = `${base}/uploads/home-banners/${name}`;
         const stat = fs.statSync(path.join(folder, name));
         pushRow({

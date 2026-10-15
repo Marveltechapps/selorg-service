@@ -119,6 +119,44 @@ function revive(row: Row): Row {
   return { ...row, _id: new mongoose.Types.ObjectId(String(row._id)) };
 }
 
+function rewriteTree(value: unknown, matches: (url: string) => boolean, nextUrl: string): unknown {
+  if (typeof value === 'string') return matches(value) ? nextUrl : value;
+  if (value instanceof Date || value instanceof mongoose.Types.ObjectId) return value;
+  if (Array.isArray(value)) return value.map((item) => rewriteTree(item, matches, nextUrl));
+  if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = rewriteTree(child, matches, nextUrl);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Media-library replacements must show on the customer home immediately.
+ * The published snapshot is what the web app and customer app read, so the
+ * new URL is written there and the publish fingerprint is refreshed from the
+ * live rows (already updated by the caller).
+ */
+export async function syncPublishedImageUrl(matches: (url: string) => boolean, nextUrl: string): Promise<void> {
+  const pub = await HomePublication.findOne({ key: 'main' });
+  if (pub) {
+    pub.banners = rewriteTree(pub.banners, matches, nextUrl) as Row[];
+    pub.definitions = rewriteTree(pub.definitions, matches, nextUrl) as Row[];
+    pub.homeSections = rewriteTree(pub.homeSections, matches, nextUrl) as Row[];
+    pub.markModified('banners');
+    pub.markModified('definitions');
+    pub.markModified('homeSections');
+    pub.fingerprint = fingerprintOf(await draftRows());
+    await pub.save();
+  }
+  await HomeConfig.updateOne({ key: 'main' }, { $inc: { contentRevision: 1 }, $setOnInsert: { key: 'main' } }, { upsert: true });
+  invalidate();
+}
+
 export async function getPublishedHomeSource(): Promise<PublishedHomeSource | null> {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.value;
   const pub = await HomePublication.findOne({ key: 'main' }).lean();

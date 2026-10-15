@@ -218,6 +218,14 @@ export async function getScannerLive(req: Request, res: Response, next: NextFunc
       const mine = (store: unknown) => own.has(String(store ?? '').trim().toLowerCase());
       data.devices = data.devices.filter((d) => mine(d.store));
       data.logs = data.logs.filter((l) => mine(l.store));
+      const today = new Date().toDateString();
+      const todays = data.logs.filter((l) => l.at && new Date(l.at).toDateString() === today);
+      data.summary = {
+        scansToday: todays.filter((l) => l.action.startsWith('Item scan')).length,
+        failedToday: todays.filter((l) => l.action.startsWith('Item scan') && l.tab === 'Exceptions').length,
+        verifiedToday: todays.filter((l) => l.action === 'Order verify').length,
+        openIssues: data.logs.filter((l) => l.status.label === 'Open').length,
+      };
     }
     res.json({ success: true, data });
   } catch (err) {

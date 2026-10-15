@@ -652,8 +652,8 @@ export async function pushPickerNotification(req: Request, res: Response, next: 
 
 export async function listPickerEarnings(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    // Fetch all approved/active pickers — include phone as fallback display name
-    const pickers = await PickerUser.find({ status: { $in: ['ACTIVE', 'active'] } })
+    // Active picker accounts only — riders have their own earnings view (/admin/riders/earnings).
+    const pickers = await PickerUser.find({ status: { $in: ['ACTIVE', 'active'] }, workforceRole: { $ne: 'rider' } })
       .select('_id name phone phoneIsPlaceholder currentLocationId totalTrips workforceRole employment')
       .lean() as any[];
 
@@ -667,13 +667,12 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
     // salary, OT, deductions, approval/credit state) — one source of truth.
     const month = currentMonthKey();
     const asWorker = (p: any) => ({ _id: p._id, name: p.name, phone: p.phone, phoneIsPlaceholder: p.phoneIsPlaceholder, currentLocationId: p.currentLocationId, employment: p.employment });
-    const [withdrawals, pickerPay, riderPay] = await Promise.all([
+    const [withdrawals, pickerPay] = await Promise.all([
       PickerWithdrawalRequest.find({ userId: { $in: pickerIds } })
         .sort({ createdAt: -1 }).lean() as any,
-      computeForWorkers(pickers.filter((p: any) => p.workforceRole !== 'rider').map(asWorker), 'picker', month),
-      computeForWorkers(pickers.filter((p: any) => p.workforceRole === 'rider').map(asWorker), 'rider', month),
+      computeForWorkers(pickers.map(asWorker), 'picker', month),
     ]);
-    const payByUser = new Map([...pickerPay, ...riderPay].map((row) => [row.userId, row]));
+    const payByUser = new Map(pickerPay.map((row) => [row.userId, row]));
 
     const withdrawalsByUser: Record<string, any[]> = {};
     for (const w of withdrawals) {
@@ -710,7 +709,7 @@ export async function listPickerEarnings(_req: Request, res: Response, next: Nex
         const statusLabel = pay.status === 'credited' ? 'Credited' : pay.status === 'approved' ? (pay.needsReapproval ? 'Re-approve' : 'Approved') : 'Draft';
         data.push({
           id: `${uid}-month`,
-          kind: p.workforceRole === 'rider' ? 'rider' : 'picker',
+          kind: 'picker',
           ref: `ERN-${uid.slice(-6).toUpperCase()}`,
           person: displayName,
           personLine,

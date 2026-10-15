@@ -10,7 +10,8 @@ import {
   dateDisplay, formatHhMm, relativeDateTimeDisplay, HUB_TIMEZONE,
 } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
-import { emitToPicker } from '../../services/realtime.service';
+import { emitOpsUpdate, emitToPicker } from '../../services/realtime.service';
+import { safeNotify } from '../admin-inbox/admin-inbox.service';
 import { logger } from '../../utils/logger';
 
 /**
@@ -21,6 +22,32 @@ import { logger } from '../../utils/logger';
  * caller has booked it, how many places are left, the formatted time and pay
  * lines — is derived here so the app renders without further computation.
  */
+
+function notifyWorkforcePresence(pickerId: string, online: boolean): void {
+  emitOpsUpdate('darkstore', { event: online ? 'workforce_online' : 'workforce_offline' });
+  emitOpsUpdate('riders', { event: online ? 'workforce_online' : 'workforce_offline' });
+  void PickerUser.findById(pickerId)
+    .select('name workforceRole hhdUserId currentLocationId')
+    .lean()
+    .then((user) => {
+      const row = user as { workforceRole?: string; hhdUserId?: unknown; name?: string; currentLocationId?: string } | null;
+      const role = row?.workforceRole === 'rider' || (row?.workforceRole !== 'picker' && !row?.hhdUserId) ? 'rider' : 'picker';
+      const label = role === 'picker' ? 'Picker' : 'Rider';
+      const name = String(row?.name || '').trim() || `A ${label.toLowerCase()}`;
+      safeNotify({
+        eventType: online
+          ? role === 'picker' ? 'PICKER_ONLINE' : 'RIDER_ONLINE'
+          : role === 'picker' ? 'PICKER_OFFLINE' : 'RIDER_OFFLINE',
+        sourceService: 'picker.shift',
+        entityId: pickerId,
+        storeId: String(row?.currentLocationId || ''),
+        pickerName: role === 'picker' ? name : undefined,
+        riderName: role === 'rider' ? name : undefined,
+        message: `${name} is now ${online ? 'online' : 'offline'}.`,
+      });
+    })
+    .catch(() => { /* presence notice is best-effort */ });
+}
 
 /** Minutes before a shift starts after which a booking can no longer be released. */
 const CANCELLATION_CUTOFF_MINUTES = parseInt(process.env.PICKER_SHIFT_CANCEL_CUTOFF_MINUTES || '60', 10);
@@ -843,6 +870,7 @@ export async function startShift(
   );
 
   emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: String(shift?._id || started.shiftId), shiftStatus: 'STARTED' });
+  notifyWorkforcePresence(pickerId, true);
   return buildStartResult(started, shift, true);
 }
 
@@ -959,6 +987,7 @@ export async function endShift(
       },
     },
   );
+  notifyWorkforcePresence(pickerId, false);
 
   const startedAt = assignment.startedAt ? new Date(assignment.startedAt) : completedAt;
   const workedMinutes = Math.max(0, Math.round((completedAt.getTime() - startedAt.getTime()) / 60000));
@@ -1062,6 +1091,7 @@ export async function goOnline(
   );
   PickerActionLog.create({ userId, action: 'WENT_ONLINE', entityType: 'presence', details: { location: location ?? null } })
     .catch(() => { /* non-blocking */ });
+  notifyWorkforcePresence(pickerId, true);
 
   const active = await getActiveAssignment(pickerId);
   return {
@@ -1144,6 +1174,7 @@ export async function goOffline(
   );
   PickerActionLog.create({ userId, action: 'WENT_OFFLINE', entityType: 'presence', details: { location: location ?? null, cashInHand } })
     .catch(() => { /* non-blocking */ });
+  notifyWorkforcePresence(pickerId, false);
 
   return {
     isOnline: false,

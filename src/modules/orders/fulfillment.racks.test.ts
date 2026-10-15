@@ -22,10 +22,13 @@ jest.mock('./order.model', () => ({
     findOne: jest.fn(() => Promise.resolve(mockState.order)),
     findById: jest.fn(() => Promise.resolve(null)),
     find: jest.fn((filter: Row) => mockQuery(() => {
-      const statusOr = filter.$and[0].$or as Row[];
+      const statusOr = filter.$or as Row[];
       const stages: string[] = statusOr[0].riderStage.$in;
       const statuses: string[] = statusOr[1].status.$in;
-      return mockState.orders.filter((o) => stages.includes(o.riderStage) || statuses.includes(o.status));
+      const ids: string[] = filter.orderNumber?.$in ?? [];
+      return mockState.orders.filter(
+        (o) => ids.includes(o.orderNumber) && (stages.includes(o.riderStage) || statuses.includes(o.status)),
+      );
     })),
   },
 }));
@@ -102,7 +105,16 @@ describe('rack slot lifecycle', () => {
       { orderNumber: 'ORD-WAITING', status: 'getting-packed', riderStage: 'at_store' },
     ];
     await releaseCollectedDispatchRacks();
-    const released = mockState.rackUpdates.flatMap((f) => (f.$or as Row[]).map((c) => c.currentOrderId)).filter(Boolean);
+    const released = mockState.rackUpdates.flatMap((f) => f.currentOrderId?.$in ?? [f.currentOrderId]).filter(Boolean);
     expect(released.sort()).toEqual(['ORD-CANCELLED', 'ORD-DELIVERED']);
+  });
+
+  it('leaves a newly scanned bag on a rack an older order already used', async () => {
+    mockState.racks = [{ currentOrderId: 'ORD-NEW', rackCode: 'Rack-DS-001-Slot1' }];
+    mockState.orders = [
+      { orderNumber: 'ORD-OLD', status: 'delivered', riderStage: 'delivered', dispatchBay: 'Rack-DS-001-Slot1' },
+    ];
+    await releaseCollectedDispatchRacks();
+    expect(mockState.rackUpdates).toEqual([]);
   });
 });

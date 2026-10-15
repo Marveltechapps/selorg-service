@@ -169,11 +169,23 @@ export async function assignException(req: Request, res: Response, next: NextFun
     if (!owner) throw AppError.badRequest('That user is not an active Exception Centre user');
     if (kase.ownerId === owner.id) throw AppError.conflict(`Already owned by ${owner.name}`);
     const me = actor(req);
-    await apply(req, kase, OPEN_GUARD, { ownerId: owner.id, ownerName: owner.name, assignedAt: new Date() }, {
-      status: 'assigned',
-      note: `Assigned to ${owner.name}${kase.owner && kase.owner !== 'Unassigned' ? ` (was ${kase.owner})` : ''}`,
-    }, 'This exception was resolved just now. Refresh and try again.');
-    await audit(req, 'exception_assign', kase, { from: kase.owner, to: owner.name, ownerId: owner.id });
+    const now = new Date();
+    const claimsUnacknowledged = owner.id === me.id && !kase.acknowledgedAt;
+    const set: Record<string, unknown> = { ownerId: owner.id, ownerName: owner.name, assignedAt: now };
+    if (claimsUnacknowledged) Object.assign(set, { status: 'acknowledged', acknowledgedBy: me.name, acknowledgedAt: now });
+    const previous = kase.owner && kase.owner !== 'Unassigned' ? ` (was ${kase.owner})` : '';
+    await apply(
+      req,
+      kase,
+      claimsUnacknowledged ? { ...OPEN_GUARD, acknowledgedAt: null } : OPEN_GUARD,
+      set,
+      {
+        status: claimsUnacknowledged ? 'acknowledged' : 'assigned',
+        note: claimsUnacknowledged ? `Acknowledged and taken by ${owner.name}${previous}` : `Assigned to ${owner.name}${previous}`,
+      },
+      'Someone else acknowledged or resolved this exception just now. Refresh and try again.',
+    );
+    await audit(req, 'exception_assign', kase, { from: kase.owner, to: owner.name, ownerId: owner.id, acknowledged: claimsUnacknowledged });
     if (owner.email && owner.id !== me.id) {
       sendTransactionalEmail({
         to: owner.email,

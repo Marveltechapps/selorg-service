@@ -16,7 +16,11 @@ const note = (min: number, label = 'Note') =>
 const page = z.coerce.number().int().min(1).default(1);
 const limit = z.coerce.number().int().min(1).max(100).default(25);
 const q = z.string().trim().max(60).optional();
-const orderNumber = z.string().trim().toUpperCase().regex(/^BLK-\d+$/, 'Use bulk order numbers (BLK-…)');
+const orderNumber = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z0-9][A-Z0-9-]{2,39}$/, 'Use a real order number');
 const orderList = z
   .array(orderNumber)
   .min(1, 'Add at least one order')

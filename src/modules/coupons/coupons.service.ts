@@ -375,9 +375,11 @@ export interface AdminCreateCouponInput {
   validTo?: string | Date;
   isActive?: boolean;
   usageLimit?: number | null;
+  showInSections?: string[];
 }
 
 export async function adminListCoupons(params: { search?: string; isActive?: boolean; page?: number; limit?: number }) {
+  await couponsRepository.processCouponStatusUpdates().catch(() => undefined);
   const page = params.page || 1;
   const limit = params.limit || 50;
   const skip = (page - 1) * limit;
@@ -419,6 +421,7 @@ export async function adminCreateCoupon(input: AdminCreateCouponInput) {
     isActive: input.isActive !== false,
     status: input.isActive === false ? 'paused' : 'active',
     usageLimit: input.usageLimit || null,
+    showInSections: input.showInSections?.length ? input.showInSections : ['COUPON_LIST'],
   });
 }
 

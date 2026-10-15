@@ -7,6 +7,7 @@ import { WarehouseInventory, StoreInventory } from '../products/store-inventory.
 import { Product as CustomerProduct } from '../products/products.model';
 import { DarkStore } from '../store/dark-store.model';
 import { AppError } from '../../utils/AppError';
+import { emitOpsUpdate } from '../../services/realtime.service';
 import type { CreateWDTransferInput, ReceiveWDTransferInput, UpdateWDTransferInput } from './wd-transfer.validation';
 
 /**
@@ -928,6 +929,7 @@ export async function createWDTransferRequest(req: Request, res: Response, next:
       notes,
     });
     await WDTransferLog.create({ transfer_id, action: 'created', performed_by: by, note: `${items.length} SKU(s) requested from warehouse ${warehouse_id}` });
+    emitOpsUpdate('darkstore', { event: 'goods_request_created', transferId: transfer_id });
     res.status(201).json(ResponseFormatter.success(request));
   } catch (err) { next(err); }
 }
@@ -998,6 +1000,7 @@ export async function updateWDTransferRequest(req: Request, res: Response, next:
       note: changes.join('; ') || 'No changes',
       snapshot: { before: { items: request.items, notes: request.notes }, after: { items: updated.items, notes: updated.notes } },
     });
+    emitOpsUpdate('darkstore', { event: 'goods_request_updated', transferId: request.transfer_id });
     res.json(ResponseFormatter.success(updated));
   } catch (err) { next(err); }
 }
@@ -1017,6 +1020,7 @@ export async function cancelWDTransferRequest(req: Request, res: Response, next:
       throw AppError.conflict(`A ${existing.status} request can't be cancelled. Only requests the warehouse hasn't packed yet can be.`);
     }
     await WDTransferLog.create({ transfer_id: updated.transfer_id, action: 'cancelled', performed_by: by, note: reason });
+    emitOpsUpdate('darkstore', { event: 'goods_request_cancelled', transferId: updated.transfer_id });
     res.json(ResponseFormatter.success(updated));
   } catch (err) { next(err); }
 }
@@ -1110,6 +1114,8 @@ export async function receiveWDTransferRequest(req: Request, res: Response, next
       performed_by: 'system',
       note: request.stock_deducted ? 'Dark store stock increased.' : 'Warehouse stock decreased, darkstore stock increased.',
     });
+    emitOpsUpdate('darkstore', { event: 'goods_request_received', transferId: request.transfer_id });
+    emitOpsUpdate('inventory', { event: 'goods_request_received', transferId: request.transfer_id });
 
     res.json(ResponseFormatter.success(request));
   } catch (err) { next(err); }

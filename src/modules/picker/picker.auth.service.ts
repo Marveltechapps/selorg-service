@@ -21,6 +21,7 @@ import {
 import { pickerConfig, toApiAccountStatus } from './picker.config';
 import { logger } from '../../utils/logger';
 import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
+import { emitOpsUpdate } from '../../services/realtime.service';
 
 /**
  * Picker (rider) authentication: OTP issue/verify over SMS, WhatsApp and email,
@@ -607,6 +608,8 @@ export async function logout(pickerId: string): Promise<{ loggedOut: boolean; wo
     { _id: pickerId },
     { $set: { sessionToken: null, isOnline: false, onlineSince: null } },
   );
+  emitOpsUpdate('darkstore', { event: 'workforce_offline' });
+  emitOpsUpdate('riders', { event: 'workforce_offline' });
   return { loggedOut: true, workSessionOpen: false };
 }
 

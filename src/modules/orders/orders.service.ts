@@ -6,11 +6,12 @@ import { PricingCoupon } from '../coupons/coupon.model';
 import { CouponRedemption } from '../coupons/coupon-redemption.model';
 import { calculatePricing, compareWithLegacy } from '../../services/pricing.service';
 import * as cartService from '../cart/cart.service';
-import { resolveStoreId } from '../store/store.repository';
 import { DarkStore } from '../store/dark-store.model';
+import { DARKSTORE_SPACING_KM, matchServingDarkStore } from '../store/darkstore-network';
 import { HHDItem, HHDOrder, HHDUser } from '../hhd/hhd.models';
 import { PickerUser } from '../picker/picker.models';
 import { emitOrderStatus } from '../../services/realtime.service';
+import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { notifyRiderAssigned } from '../../services/riderAssignment.notifier';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { assertStockAllowsAsync } from '../products/products.stock';
@@ -32,8 +33,6 @@ import { runWithPlacementLock } from './order-placement-lock';
 
 export { canCustomerCancel };
 
-/** All orders route to Adyar darkstore only — same hardcoded constant as legacy. */
-const ADYAR_STORE_ID = 'DS-Adyar-01';
 const usePricingEngineForOrders = true;
 
 /**
@@ -617,43 +616,16 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
     deliveryMode === 'scheduled' && scheduledWindowEnd
       ? Math.max(1, Math.round((scheduledWindowEnd.getTime() - Date.now()) / 60000))
       : slaMinutes;
-  // Route order to nearest active darkstore whose service radius covers the delivery point.
-  // Falls back to legacy Adyar constant only if lat/lng are unavailable (e.g. geocoding failed).
-  let matchedStoreObjectId: mongoose.Types.ObjectId | null = null;
-  let matchedStoreCode: string | null = null;
-  if (deliveryLatitude != null && deliveryLongitude != null) {
-    const nearest = await DarkStore.findOne({
-      isActive: true,
-      location: {
-        $near: {
-          $geometry: { type: 'Point', coordinates: [Number(deliveryLongitude), Number(deliveryLatitude)] },
-          $maxDistance: Number(process.env.DELIVERY_ASSIGN_SEARCH_MAX_M) || 10000,
-        },
-      },
-    }).lean();
-    if (nearest) {
-      const R = 6371;
-      const dLat = ((nearest.location.coordinates[1] - Number(deliveryLatitude)) * Math.PI) / 180;
-      const dLng = ((nearest.location.coordinates[0] - Number(deliveryLongitude)) * Math.PI) / 180;
-      const a =
-        Math.sin(dLat / 2) ** 2 +
-        Math.cos((Number(deliveryLatitude) * Math.PI) / 180) *
-          Math.cos((nearest.location.coordinates[1] * Math.PI) / 180) *
-          Math.sin(dLng / 2) ** 2;
-      const distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      if (distanceKm <= (nearest.serviceRadius || 5)) {
-        matchedStoreObjectId = nearest._id as mongoose.Types.ObjectId;
-        matchedStoreCode = nearest.code || null;
-      } else {
-        return { error: 'Delivery address is outside our service area' };
-      }
-    } else {
-      return { error: 'No serviceable store found near your location' };
-    }
-  } else {
-    matchedStoreObjectId = await resolveStoreId(ADYAR_STORE_ID);
-    matchedStoreCode = ADYAR_STORE_ID;
+  // The dark store whose 5 km radius covers this address owns the order. No other store is a fallback.
+  if (deliveryLatitude == null || deliveryLongitude == null) {
+    return { error: 'This address needs a map pin so it can be assigned to the dark store that covers it.' };
   }
+  const servingStore = await matchServingDarkStore(Number(deliveryLatitude), Number(deliveryLongitude));
+  if (!servingStore) {
+    return { error: `This address is outside every dark store's ${DARKSTORE_SPACING_KM} km area.` };
+  }
+  const matchedStoreObjectId = servingStore.id;
+  const matchedStoreCode = servingStore.code;
 
   // --- Selorg Wallet checkout (full or partial) ---
   // Amounts are always computed server-side from live wallet balance + order total.
@@ -762,8 +734,9 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
             status: 'pending',
             timeline: [{ status: 'pending', timestamp: new Date(), note: timelineNote, actor: 'customer' }],
             addressId: address._id,
-            storeId: matchedStoreObjectId || undefined,
-            offerHubKey: matchedStoreCode || fulfillment.DEFAULT_HUB_KEY,
+            storeId: matchedStoreObjectId,
+            offerHubKey: matchedStoreCode,
+            distanceKm: servingStore.distanceKm,
             deliveryAddress: {
               line1: address.line1,
               line2: address.line2,
@@ -851,6 +824,21 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
   if (!deferFulfillment) {
     await runPostOrderIntegrations(userId, response, paymentStatus, storedMethodType, totalBill);
     await Order.updateOne({ _id: order._id }, { $set: { fulfillmentReleased: true } });
+  }
+
+  if (deferFulfillment) {
+    await notifyOps({
+      eventType: 'PAYMENT_PENDING',
+      sourceService: 'orders.service',
+      entityId: String(order._id),
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      storeId: String(order.storeId || order.offerHubKey || ''),
+      customerName: order.customerName,
+      amount: order.totalBill,
+      status: order.paymentStatus,
+      metadata: { hubKey: String(order.offerHubKey || '') },
+    });
   }
 
   return response;

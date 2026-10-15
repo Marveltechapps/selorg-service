@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { PickerAttendance, PickerShift, PickerUser } from './picker.models';
 import { pickerConfig } from './picker.config';
 import { AppError } from '../../utils/AppError';
+import { emitOpsUpdate } from '../../services/realtime.service';
 
 /**
  * Picker breaks. Each attendance session carries a break allowance (the shift's
@@ -123,6 +124,7 @@ export async function startBreak(pickerId: string): Promise<BreakStatus> {
   ).lean() as any;
   if (!updated) return getBreakStatus(pickerId) as Promise<BreakStatus>;
   await PickerUser.updateOne({ _id: oid(pickerId) }, { $set: { onBreak: true } });
+  emitOpsUpdate('darkstore', { event: 'workforce_break' });
   return breakStatusOf(updated, now);
 }
 
@@ -136,5 +138,6 @@ export async function endBreak(pickerId: string): Promise<BreakStatus> {
     await rec.save();
   }
   await PickerUser.updateOne({ _id: oid(pickerId) }, { $set: { onBreak: false } });
+  emitOpsUpdate('darkstore', { event: 'workforce_break' });
   return breakStatusOf(rec);
 }

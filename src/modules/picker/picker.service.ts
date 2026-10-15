@@ -508,11 +508,34 @@ export async function listWithdrawalRequests(filters: { status?: string; page?: 
   return { requests, total, page, limit };
 }
 
-export async function processWithdrawal(requestId: string, action: 'APPROVED' | 'REJECTED' | 'PAID', processedBy: string, rejectionReason?: string) {
+const WITHDRAWAL_ACTIONS: Record<string, 'APPROVED' | 'REJECTED' | 'PAID'> = {
+  approve: 'APPROVED', approved: 'APPROVED',
+  reject: 'REJECTED', rejected: 'REJECTED',
+  pay: 'PAID', paid: 'PAID',
+};
+const WITHDRAWAL_FROM: Record<'APPROVED' | 'REJECTED' | 'PAID', string[]> = {
+  APPROVED: ['PENDING'],
+  REJECTED: ['PENDING', 'APPROVED'],
+  PAID: ['APPROVED'],
+};
+
+export async function processWithdrawal(requestId: string, rawAction: string, processedBy: string, rejectionReason?: string) {
+  const action = WITHDRAWAL_ACTIONS[String(rawAction ?? '').trim().toLowerCase()];
+  if (!action) throw Object.assign(new Error('action must be approve, reject or pay'), { statusCode: 400 });
+  if (!mongoose.isValidObjectId(requestId)) throw Object.assign(new Error('Withdrawal request not found'), { statusCode: 404 });
   const request = await PickerWithdrawalRequest.findById(requestId);
   if (!request) throw Object.assign(new Error('Withdrawal request not found'), { statusCode: 404 });
+  if (!WITHDRAWAL_FROM[action].includes(request.status)) {
+    throw Object.assign(new Error(`This withdrawal is already ${request.status.toLowerCase()}`), { statusCode: 409 });
+  }
+  if (action === 'REJECTED' && !String(rejectionReason ?? '').trim()) {
+    throw Object.assign(new Error('A rejection reason is required'), { statusCode: 400 });
+  }
   request.status = action;
-  if (action === 'APPROVED') request.approvedBy = new mongoose.Types.ObjectId(processedBy);
+  if (action === 'APPROVED') {
+    if (mongoose.isValidObjectId(processedBy)) request.approvedBy = new mongoose.Types.ObjectId(processedBy);
+    request.approvedAt = new Date();
+  }
   if (action === 'REJECTED') {
     request.rejectionReason = rejectionReason;
     const wallet = await PickerWallet.findOne({ userId: request.userId });
