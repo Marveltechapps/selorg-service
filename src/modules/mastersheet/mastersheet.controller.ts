@@ -792,6 +792,16 @@ export async function importSkuMasterForWarehouse(buffer: Buffer, warehouseId: s
   return processSkuMaster(rows, undefined, warehouseId);
 }
 
+/**
+ * Match a catalog line and its pack sizes only.
+ * "Moong Dal" matches "Moong Dal - 500g" and "Moong Dal 500g", not "Moong Dal Sprouts".
+ * Dashes include hyphen, en dash, and em dash (mastersheet names use all three).
+ */
+function productLineNameRegex(productName: string): RegExp {
+  const escaped = productName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped}(?:\\s*[-–—]\\s*\\d|\\s+\\d|$)`, 'i');
+}
+
 async function processCategories(rows: Record<string, unknown>[]): Promise<SheetResult> {
   const { Category } = await import('../categories/categories.model');
   const { Product } = await import('../products/products.model');
@@ -845,12 +855,11 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
           result.created++;
         }
       } else if (productName && hierarchyCode) {
-        const escaped = productName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const setPayload: Record<string, unknown> = { hierarchyCode };
         if (currentL2Id) setPayload['subcategoryId'] = currentL2Id;
         if (currentL1Id) setPayload['categoryId'] = currentL1Id;
         const res = await Product.updateMany(
-          { name: new RegExp(`^${escaped}(\\s|-|$)`, 'i') },
+          { name: productLineNameRegex(productName) },
           { $set: setPayload },
         );
         if (res.matchedCount > 0) {

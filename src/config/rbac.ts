@@ -67,7 +67,7 @@ export const RBAC_MODULES: readonly RbacModule[] = Object.freeze([
   mod('categories', 'Categories', 'Catalog & Content', ['view', 'create', 'edit', 'delete', 'publish']),
   mod('promotions', 'Promotions', 'Catalog & Content', ['view', 'create', 'edit', 'delete', 'approve', 'publish']),
   mod('cms-home', 'Home Page Builder', 'Catalog & Content', ['view', 'create', 'edit', 'delete', 'publish']),
-  mod('cms-media', 'Media Library', 'Catalog & Content', ['view', 'create', 'delete']),
+  mod('cms-media', 'Media Library', 'Catalog & Content', ['view', 'create', 'edit', 'delete']),
   mod('mastersheet', 'Master Sheet', 'Catalog & Content', ['view', 'import', 'export']),
 
   mod('ds-overview', 'Dark Store Network', 'Dark Stores', ['view'], 'darkstore'),

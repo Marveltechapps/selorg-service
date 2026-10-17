@@ -8,7 +8,7 @@ import { Product } from '../products/products.model';
 import { Category } from '../categories/categories.model';
 import { z } from 'zod';
 import { parseOrThrow } from '../admin/worker-approval.service';
-import { deleteMediaItem, mediaKey, overlayMediaLabels, updateMediaItem } from './cms.media.actions';
+import { createMediaFile, deleteMediaItem, listRemoteUploads, mediaKey, overlayMediaLabels, updateMediaItem, type VideoPlayback } from './cms.media.actions';
 import { isTestBanner } from '../../utils/testBanner';
 
 // ─── Overview ─────────────────────────────────────────────────────────────────
@@ -385,7 +385,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
     const { LifestyleItem, PromoBlock } = await import('../home/home.models');
 
     const [banners, products, promos, lifestyle, categories] = await Promise.all([
-      Banner.find().select('title imageUrl bannerImageUrl thumbnailUrl isActive updatedAt bannerId').lean(),
+      Banner.find().select('title imageUrl bannerImageUrl thumbnailUrl videoUrl isActive updatedAt bannerId').lean(),
       Product.find({
         $or: [{ imageUrl: { $nin: ['', null] } }, { images: { $exists: true, $ne: [] } }],
       }).select('name sku imageUrl images isActive updatedAt').lean(),
@@ -407,6 +407,7 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
       status: { label: string; tone: 'green' | 'grey' | 'amber' };
       categories: string[];
       usageCount?: number;
+      playback?: VideoPlayback;
     };
     type Usage = { name: string; active: boolean };
 
@@ -420,6 +421,11 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
       if (clean.endsWith('.gif')) return 'GIF';
       if (clean.endsWith('.svg')) return 'SVG';
       if (clean.endsWith('.mp4')) return 'MP4';
+      if (clean.endsWith('.webm')) return 'WEBM';
+      if (clean.endsWith('.mov')) return 'MOV';
+      if (clean.endsWith('.m4v')) return 'M4V';
+      if (clean.endsWith('.ogv') || clean.endsWith('.ogg')) return 'OGV';
+      if (clean.includes('youtube.com') || clean.includes('youtu.be')) return 'YOUTUBE';
       return 'JPEG';
     }
 
@@ -487,6 +493,25 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
           : { label: 'In use', tone: 'green' },
         categories: ['Banners'],
       }, { name: `Banner: ${banner.title || banner.bannerId || 'Home banner'}`, active: banner.isActive !== false });
+
+      const videoUrl = String(banner.videoUrl || '').trim();
+      if (videoUrl && mediaKey(videoUrl) !== mediaKey(imageUrl)) {
+        pushRow({
+          id: `video-${banner._id}`,
+          filename: fileName(videoUrl, `${banner.title || 'Banner'} video`),
+          format: formatOf(videoUrl),
+          dimensions: 'Video',
+          usedIn: banner.title || 'Home banner',
+          uploadedBy: 'Catalog',
+          size: '—',
+          updated: stamp(banner.updatedAt),
+          imageUrl: videoUrl,
+          status: banner.isActive === false
+            ? { label: 'Unused', tone: 'grey' }
+            : { label: 'In use', tone: 'green' },
+          categories: ['Banners'],
+        }, { name: `Video: ${banner.title || banner.bannerId || 'Home banner'}`, active: banner.isActive !== false });
+      }
     }
 
     for (const product of products as Array<{ _id: unknown; name?: string; sku?: string; imageUrl?: string; images?: string[]; isActive?: boolean; updatedAt?: Date }>) {
@@ -574,13 +599,31 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
           dimensions: 'Upload',
           usedIn: 'Home banner upload',
           uploadedBy: 'Admin',
-          size: `${Math.max(1, Math.round(stat.size / 1024))} KB`,
+          size: stat.size >= 1024 * 1024
+            ? `${(stat.size / (1024 * 1024)).toFixed(1)} MB`
+            : `${Math.max(1, Math.round(stat.size / 1024))} KB`,
           updated: stamp(stat.mtime),
           imageUrl,
           status: { label: 'In use', tone: 'green' },
           categories: ['Banners'],
         });
       }
+    }
+
+    for (const remote of await listRemoteUploads()) {
+      pushRow({
+        id: remote.id,
+        filename: remote.filename,
+        format: formatOf(remote.imageUrl),
+        dimensions: 'Upload',
+        usedIn: 'Media library',
+        uploadedBy: 'Admin',
+        size: '—',
+        updated: '—',
+        imageUrl: remote.imageUrl,
+        status: { label: 'Unused', tone: 'grey' },
+        categories: [],
+      });
     }
 
     finaliseUsage();
@@ -590,8 +633,18 @@ export async function listMedia(_req: Request, res: Response, next: NextFunction
   }
 }
 
-export async function createMedia(_req: Request, res: Response): Promise<void> {
-  res.status(200).json({ success: true, message: 'Media upload not yet implemented.' });
+export async function createMedia(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const storeOnly = req.body?.storeOnly === true || req.body?.storeOnly === '1' || req.body?.storeOnly === 'true';
+    const data = await createMediaFile(req.file, {
+      title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+      playback: req.body?.playback,
+      storeOnly,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
 }
 
 export async function updateMedia(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -600,6 +653,7 @@ export async function updateMedia(req: Request, res: Response, next: NextFunctio
       title: req.body?.title,
       imageUrl: req.body?.imageUrl,
       currentUrl: req.body?.currentUrl,
+      playback: req.body?.playback,
     });
     res.status(200).json({ success: true, data });
   } catch (error) {
