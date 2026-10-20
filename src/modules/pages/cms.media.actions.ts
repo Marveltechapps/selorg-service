@@ -77,7 +77,7 @@ export function normalizePlayback(input: unknown): VideoPlayback | undefined {
   const base = PLAYBACK_DEFAULTS[mode];
   return {
     mode,
-    muted: mode === 'autoplay' ? true : boolOr(record.muted, base.muted),
+    muted: boolOr(record.muted, base.muted),
     loop: boolOr(record.loop, base.loop),
     controls: boolOr(record.controls, base.controls),
     playsInline: boolOr(record.playsInline, base.playsInline),
