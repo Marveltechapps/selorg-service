@@ -45,7 +45,10 @@ export const appConfig = {
 
   rateLimit: {
     windowMs: int(process.env.RATE_LIMIT_WINDOW_MS, 900000),
-    maxRequests: int(process.env.RATE_LIMIT_MAX_REQUESTS, 1000),
+    // Per client IP. Picker/rider apps poll and stream location, and a hub's
+    // devices often share one public IP — 1000/15 min tripped mid-shift (429s
+    // that surfaced as "session expired" logouts).
+    maxRequests: int(process.env.RATE_LIMIT_MAX_REQUESTS, 10000),
   },
 
   otp: {

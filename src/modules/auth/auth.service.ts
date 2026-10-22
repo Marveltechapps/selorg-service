@@ -11,7 +11,8 @@ import { logger } from '../../utils/logger';
 import * as authRepo from './auth.repository';
 import { ICustomerUser, IOtpSession } from './auth.model';
 
-const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) || 60 * 60 * 24;
+// Customer apps have no refresh token, so expiry means a forced re-login.
+const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) || 60 * 60 * 24 * 30;
 
 /**
  * Verifies `otp` against `session`, tracking attempts and locking the session out (burning it,

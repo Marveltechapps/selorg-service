@@ -815,7 +815,11 @@ export async function updateRiderProfile(req: Request, res: Response, next: Next
     if (input.vehicleType !== undefined) after.vehicleType = input.vehicleType;
     if (input.vehicleRegistrationNumber !== undefined) after.vehicleRegistrationNumber = input.vehicleRegistrationNumber.replace(/[\s-]+/g, '') || null;
     if (input.emergencyContact !== undefined) {
-      after.emergencyContact = { name: input.emergencyContact.name, phone: input.emergencyContact.phone, relation: input.emergencyContact.relation ?? null };
+      after.emergencyContact = {
+        name: input.emergencyContact.name,
+        phone: input.emergencyContact.phone,
+        ...(input.emergencyContact.relation ? { relation: input.emergencyContact.relation } : {}),
+      };
     }
     const changes = diffFields(before, after);
     if (!Object.keys(changes).length) throw new AppError('No changes to save', 400, 'NO_CHANGES');

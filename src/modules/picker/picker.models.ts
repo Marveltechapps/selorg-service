@@ -214,7 +214,8 @@ const PickerUserSchema = new Schema<IPickerUser>(
     emergencyContact: {
       name: { type: String, maxlength: 100 },
       phone: { type: String },
-      relation: { type: String, enum: ['Spouse', 'Parent', 'Sibling', 'Friend'] },
+      // null allowed: legacy/admin writes stored `relation: null`, which fails enum validation on save().
+      relation: { type: String, enum: ['Spouse', 'Parent', 'Sibling', 'Friend', null] },
     },
     onboarding: {
       currentStep: { type: Number, default: 1, min: 1, max: 8 },

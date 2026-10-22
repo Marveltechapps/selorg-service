@@ -227,15 +227,22 @@ export async function activeWorkSession(pickerId: string): Promise<{ since: Date
   return { since: assignment?.startedAt || attendance?.punchIn || new Date() };
 }
 
-async function issueSession(user: {
-  _id: unknown;
-  sessionToken?: string | null;
-  workforceRole?: string | null;
-  isOnline?: boolean;
-  onlineSince?: Date | null;
-  save: () => Promise<unknown>;
-}): Promise<{ token: string; expiresAt: string }> {
-  const sessionToken = crypto.randomUUID();
+async function issueSession(
+  user: {
+    _id: unknown;
+    sessionToken?: string | null;
+    workforceRole?: string | null;
+    isOnline?: boolean;
+    onlineSince?: Date | null;
+    save: () => Promise<unknown>;
+  },
+  { rotate = true }: { rotate?: boolean } = {},
+): Promise<{ token: string; expiresAt: string }> {
+  // Login starts a new session (signing out other devices). Refresh keeps the
+  // current one: rotating it there 401s every request still in flight with the
+  // previous token, which cascades into more refreshes and, once one of those
+  // fails (e.g. rate-limited), a logout.
+  const sessionToken = (!rotate && user.sessionToken) || crypto.randomUUID();
   user.sessionToken = sessionToken;
   // Re-login / refresh while a shift is still running: restore the on-duty
   // state from the backend work session (repairs older logouts that cleared it).
@@ -621,7 +628,7 @@ export async function refreshSession(pickerId: string): Promise<PickerAuthResult
     return { success: false, message: 'Your account has been suspended. Please contact support.', errorCode: 'ACCOUNT_SUSPENDED', statusCode: 403 };
   }
 
-  const { token, expiresAt } = await issueSession(user);
+  const { token, expiresAt } = await issueSession(user, { rotate: false });
   const { user: dto, nextScreen } = await buildAuthUserDto(user);
   return { success: true, message: 'Token refreshed', token, expiresAt, user: dto, nextScreen };
 }
