@@ -82,7 +82,7 @@ export async function authenticateAdmin(req: Request, res: Response, next: NextF
       return;
     }
 
-    if (tokenBlocklist.has(token)) {
+    if (await tokenBlocklist.has(token)) {
       sendAuthError(res, req, 401, 'AUTH_TOKEN_REVOKED', 'Token has been revoked. Please log in again.');
       return;
     }
@@ -230,7 +230,7 @@ export function requirePermission(...requiredPermissions: string[]) {
 
 // --- Customer (storefront) auth --------------------------------------------
 
-async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'wrong_audience'> {
+async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'inactive' | 'wrong_audience'> {
   const payload = jwt.verify(token, getCustomerJwtSecret()) as jwt.JwtPayload;
   const typ = String(payload.typ || payload.tokenType || '').toLowerCase();
   const role = String(payload.role || payload.roleId || '').toLowerCase();
@@ -243,6 +243,7 @@ async function resolveCustomerFromToken(token: string): Promise<{ _id: string; p
   const profile = await CustomerUser.findById(payload.sub).lean();
   if (profile) {
     if (profile.status === 'blocked') return 'blocked';
+    if (profile.status === 'inactive') return 'inactive';
     result.profile = profile as unknown as Record<string, unknown>;
   }
   return result;
@@ -278,12 +279,16 @@ export async function authenticateCustomer(req: Request, res: Response, next: Ne
       );
       return;
     }
-    if (tokenBlocklist.has(token)) {
+    if (await tokenBlocklist.has(token)) {
       deny(401, 'This session has been revoked. Please sign in again.', 'AUTH_TOKEN_REVOKED');
       return;
     }
     if (resolved === 'blocked') {
       deny(403, 'Your account has been blocked. Please contact support.', 'ACCOUNT_BLOCKED');
+      return;
+    }
+    if (resolved === 'inactive') {
+      deny(403, 'This account is closed. Please contact support.', 'ACCOUNT_INACTIVE');
       return;
     }
     if (resolved === 'wrong_audience') {
@@ -318,7 +323,7 @@ export async function optionalCustomerAuth(req: Request, _res: Response, next: N
     } catch {
       return next();
     }
-    if (tokenBlocklist.has(token) || resolved === 'blocked' || resolved === 'wrong_audience' || !resolved) return next();
+    if ((await tokenBlocklist.has(token)) || resolved === 'blocked' || resolved === 'inactive' || resolved === 'wrong_audience' || !resolved) return next();
     req.customer = resolved;
     next();
   } catch (err) {

@@ -12,14 +12,14 @@ function roundMoney(amount: unknown): number {
   return Math.round((Number(amount) || 0) * 100) / 100;
 }
 
-/** Daily cancel cap per user (calendar day). Default 1000; override with CUSTOMER_MAX_CANCELLATIONS_PER_DAY. */
+/** Daily cancel cap per user (calendar day). Default 5; override with CUSTOMER_MAX_CANCELLATIONS_PER_DAY. */
 function getEffectiveMaxCancellationsPerDay(): number {
   const raw = process.env.CUSTOMER_MAX_CANCELLATIONS_PER_DAY;
   if (raw !== undefined && raw !== '') {
     const n = Number(raw);
     if (Number.isFinite(n) && n >= 0) return Math.floor(n);
   }
-  return 1000;
+  return 5;
 }
 
 type EffectivePolicy = Pick<ICancellationPolicy, 'allowedStatuses' | 'freeWindowMinutes' | 'cancellationFeePercent' | 'maxCancellationFee' | 'customerCanCancel' | 'autoRefundOnCancel' | 'refundMethod'> & {
@@ -40,7 +40,7 @@ async function getActivePolicy(paymentMethod?: string): Promise<EffectivePolicy>
     customerCanCancel: true,
     autoRefundOnCancel: true,
     refundMethod: 'original_payment',
-    maxCancellationsPerDay: 1000,
+    maxCancellationsPerDay: 5,
   };
   return { ...base, maxCancellationsPerDay: getEffectiveMaxCancellationsPerDay() };
 }

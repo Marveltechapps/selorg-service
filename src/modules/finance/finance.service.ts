@@ -504,8 +504,30 @@ export async function initiateRefund(id: string, actorName: string) {
     mongoose.Types.ObjectId.isValid(orderKey) &&
     Boolean(await WorldlinePayment.exists({ orderId: new mongoose.Types.ObjectId(orderKey), status: 'success', purpose: { $ne: 'wallet_topup' } }));
 
-  if (refund.refundMethod === 'bank_transfer' || gatewayPaid) {
-    if (refund.refundMethod === 'bank_transfer' && !refund.bankDetails?.accountNumber) throw AppError.badRequest('Bank account details are missing');
+  if (refund.refundMethod === 'bank_transfer') {
+    if (!refund.bankDetails?.accountNumber) throw AppError.badRequest('Bank account details are missing');
+    if (refund.provider === 'manual_bank' && refund.status === 'approved') return mapRefundForDashboard(refund.toObject());
+    const last4 = String(refund.bankDetails.accountNumber).slice(-4);
+    const bankName = refund.bankDetails.bankName || 'the bank';
+    refund.provider = 'manual_bank';
+    refund.providerStatus = 'awaiting_transfer';
+    refund.status = 'approved';
+    refund.timeline.push({
+      status: 'approved',
+      timestamp: new Date(),
+      actor: actorName,
+      note: `Queued for a transfer to ${bankName} account ending ${last4}. This is not sent back through the original card or UPI payment.`,
+    });
+    await refund.save();
+    await notifyRefundCustomer(
+      refund.toObject(),
+      'Refund approved',
+      `Your ${rupees(refund.amount)} refund for order ${refund.orderNumber} is approved. We will transfer it to the bank account ending ${last4}.`,
+    );
+    return mapRefundForDashboard(refund.toObject());
+  }
+
+  if (gatewayPaid) {
     if (refund.providerReference) return mapRefundForDashboard(refund.toObject());
     const sent = await refundWorldlinePayment({
       orderId: String(refund.orderId || ''),

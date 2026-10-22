@@ -1,5 +1,5 @@
 import type { Server as HttpServer } from 'http';
-import { Schema } from 'mongoose';
+import mongoose, { Schema } from 'mongoose';
 import { Server as IOServer, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
@@ -145,9 +145,24 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       s.emit('realtime:ready', { role: displayRole, userId });
     }
 
-    // Customers/admin can subscribe to a specific order feed.
+    // Customers may only join rooms for orders they own. Staff can follow any order.
     s.on('order:subscribe', (orderId: string) => {
-      if (typeof orderId === 'string' && orderId) s.join(`order:${orderId}`);
+      if (typeof orderId !== 'string' || !orderId) return;
+      if (role !== 'customer') {
+        s.join(`order:${orderId}`);
+        return;
+      }
+      const key = orderId.trim();
+      if (!mongoose.isValidObjectId(userId) || !key) return;
+      const or: Record<string, unknown>[] = [{ orderNumber: key }];
+      if (mongoose.isValidObjectId(key)) or.push({ _id: key });
+      void Order.findOne({ $or: or, userId }).select('_id orderNumber').lean()
+        .then((owned) => {
+          if (!owned) return;
+          s.join(`order:${String(owned._id)}`);
+          if (owned.orderNumber) s.join(`order:${String(owned.orderNumber)}`);
+        })
+        .catch((err) => logger.warn('[realtime] order:subscribe rejected', { error: (err as Error).message }));
     });
     s.on('order:unsubscribe', (orderId: string) => {
       if (typeof orderId === 'string' && orderId) s.leave(`order:${orderId}`);

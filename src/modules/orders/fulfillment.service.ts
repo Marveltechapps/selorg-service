@@ -232,15 +232,39 @@ export function resolvePackageScan(
   );
 }
 
-async function reserveInventoryForOrder(order: IOrder): Promise<void> {
-  const items = (order.items || []) as Array<{ productId?: unknown; quantity?: unknown }>;
-  for (const item of items) {
+export async function reserveInventoryForOrder(order: IOrder, session?: mongoose.ClientSession): Promise<void> {
+  if (!order.storeId) {
+    throw new AppError('This address is not covered by a dark store.', 409, 'OUT_OF_STOCK');
+  }
+  const merged = new Map<string, { productId: string; qty: number; name: string }>();
+  for (const item of (order.items || []) as Array<{ productId?: unknown; quantity?: unknown; productName?: unknown }>) {
     const productId = item.productId ? String(item.productId) : '';
     const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
     if (!productId || !mongoose.isValidObjectId(productId) || qty < 1) continue;
-    const filter: Record<string, unknown> = { productId: new mongoose.Types.ObjectId(productId) };
-    if (order.storeId) filter.storeId = order.storeId;
-    await StoreInventory.updateOne(filter, { $inc: { reservedQty: qty } });
+    const prev = merged.get(productId);
+    if (prev) prev.qty += qty;
+    else merged.set(productId, { productId, qty, name: String(item.productName || 'Product') });
+  }
+  for (const item of merged.values()) {
+    const updated = await StoreInventory.findOneAndUpdate(
+      {
+        productId: new mongoose.Types.ObjectId(item.productId),
+        storeId: order.storeId,
+        isAvailable: { $ne: false },
+        $expr: {
+          $gte: [{ $subtract: [{ $ifNull: ['$quantity', 0] }, { $ifNull: ['$reservedQty', 0] }] }, item.qty],
+        },
+      },
+      { $inc: { reservedQty: item.qty } },
+      { new: true, session },
+    );
+    if (!updated) {
+      throw new AppError(
+        `${item.name} is not available in the quantity you asked for at the store that delivers to this address.`,
+        409,
+        'OUT_OF_STOCK',
+      );
+    }
   }
 }
 
@@ -616,7 +640,6 @@ export async function runPostOrderIntegrations(
       });
     }
 
-    await reserveInventoryForOrder(confirmed);
     await createHhdPickTicket(confirmed);
 
     fireAndForget('notify-confirmed', () =>

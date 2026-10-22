@@ -174,9 +174,47 @@ export function assertStockAllows(product: ProductStockFields | null | undefined
   return { available, stock: available, inStock: true, maxOrderLimit: limitCheck.maxOrderLimit };
 }
 
-/** Resolves live storeQty first (single DB round trip), then applies assertStockAllows. */
-export async function assertStockAllowsAsync(product: ProductStockFields | null | undefined, requestedQty: number, existingCartQty = 0, mode: 'set' | 'add' = 'set', options: { storeId?: string | null } = {}): Promise<StockCheckResult> {
+/**
+ * Order placement must use the serving dark store's sellable quantity
+ * (`quantity - reservedQty`), not catalog stock and not the best store in the network.
+ */
+export function assertStoreSellable(product: ProductStockFields | null | undefined, requestedQty: number, existingCartQty = 0, mode: 'set' | 'add' = 'set', storeQty = 0): StockCheckResult {
   if (!product) return { error: 'Product not found' };
+  if (product.isActive === false || product.status === 'inactive' || product.status === 'draft') {
+    return { error: 'This product is currently unavailable.' };
+  }
+  if (product.isSaleable === false) {
+    return { error: 'This product is currently unavailable.' };
+  }
+  const limitCheck = assertMaxOrderLimit(product, requestedQty, existingCartQty, mode);
+  if (limitCheck.error) return limitCheck;
+
+  const available = Math.max(0, Math.floor(Number(storeQty) || 0));
+  if (available <= 0) {
+    return { error: 'This product is currently out of stock at the store that delivers to this address.' };
+  }
+  const desired = mode === 'add' ? (Number(existingCartQty) || 0) + (Number(requestedQty) || 0) : Number(requestedQty) || 0;
+  if (desired > available) {
+    return { error: `Only ${available} unit(s) available at the store that delivers to this address.`, available };
+  }
+  return { available, stock: available, inStock: true, maxOrderLimit: limitCheck.maxOrderLimit };
+}
+
+/** Resolves live storeQty first (single DB round trip), then applies assertStockAllows. */
+export async function assertStockAllowsAsync(
+  product: ProductStockFields | null | undefined,
+  requestedQty: number,
+  existingCartQty = 0,
+  mode: 'set' | 'add' = 'set',
+  options: { storeId?: string | null; inventoryOnly?: boolean } = {},
+): Promise<StockCheckResult> {
+  if (!product) return { error: 'Product not found' };
+  if (options.inventoryOnly) {
+    if (!options.storeId) return { error: 'This address is not covered by a dark store.' };
+    const map = await getStoreSellableQtyMap([product._id || product.id], options.storeId);
+    const available = map.get(String(product._id || product.id || '')) || 0;
+    return assertStoreSellable(product, requestedQty, existingCartQty, mode, available);
+  }
   const available = await resolveAvailableStockForProduct(product, options);
   return assertStockAllows(product, requestedQty, existingCartQty, mode, available);
 }

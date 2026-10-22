@@ -16,16 +16,20 @@ function mockQuery<T>(result: T) {
   return q;
 }
 
-jest.mock('./order.model', () => ({
-  Order: {
-    findOne: jest.fn(() => {
-      if (!mockState.order) return Promise.resolve(null);
-      const doc = mockState.order;
-      doc.save = async () => { mockState.saves += 1; };
-      return Promise.resolve(doc);
-    }),
-  },
-}));
+jest.mock('./order.model', () => {
+  const actual = jest.requireActual('./order.model');
+  return {
+    ...actual,
+    Order: {
+      findOne: jest.fn(() => {
+        if (!mockState.order) return Promise.resolve(null);
+        const doc = mockState.order;
+        doc.save = async () => { mockState.saves += 1; };
+        return Promise.resolve(doc);
+      }),
+    },
+  };
+});
 
 jest.mock('./refund-request.model', () => ({
   RefundRequest: {

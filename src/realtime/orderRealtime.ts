@@ -61,10 +61,15 @@ function orderRoom(orderId: string): string {
   return `order:${orderId}`;
 }
 
-async function customerOwnsOrder(userId: string, orderId: string): Promise<boolean> {
-  if (!mongoose.isValidObjectId(orderId) || !mongoose.isValidObjectId(userId)) return false;
-  const doc = await Order.exists({ _id: orderId, userId });
-  return Boolean(doc);
+async function customerOwnsOrder(userId: string, orderId: string): Promise<{ id: string; orderNumber: string } | null> {
+  if (!mongoose.isValidObjectId(userId)) return null;
+  const key = String(orderId || '').trim();
+  if (!key) return null;
+  const or: Record<string, unknown>[] = [{ orderNumber: key }];
+  if (mongoose.isValidObjectId(key)) or.push({ _id: key });
+  const doc = await Order.findOne({ $or: or, userId }).select('_id orderNumber').lean();
+  if (!doc) return null;
+  return { id: String(doc._id), orderNumber: doc.orderNumber ? String(doc.orderNumber) : '' };
 }
 
 function corsOriginCheck(origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) {
@@ -259,8 +264,10 @@ export function initOrderRealtime(httpServer: HttpServer): void {
       const id = String(orderId || '').trim();
       if (!id) return;
       void customerOwnsOrder(data.userId, id)
-        .then((owns) => {
-          if (owns) socket.join(orderRoom(id));
+        .then((owned) => {
+          if (!owned) return;
+          socket.join(orderRoom(owned.id));
+          if (owned.orderNumber) socket.join(orderRoom(owned.orderNumber));
         })
         .catch((err) => {
           logger.warn('[realtime] subscribe:order rejected', { err });

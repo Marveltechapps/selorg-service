@@ -11,4 +11,5 @@ module.exports = {
   transform: {
     '^.+\\.ts$': ['ts-jest', { isolatedModules: true, diagnostics: false }],
   },
+  setupFilesAfterEnv: ['<rootDir>/src/jest-teardown.ts'],
 };

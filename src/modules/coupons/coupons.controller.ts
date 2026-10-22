@@ -1,6 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
+import mongoose from 'mongoose';
 import { ResponseFormatter } from '../../utils/response';
 import { publishPromotionsUpdate } from '../../services/realtime.service';
+import { Order } from '../orders/order.model';
 import * as couponsService from './coupons.service';
 import type { ValidateCouponInput, RedeemCouponInput, CreateCouponInput } from './coupons.validation';
 
@@ -26,7 +28,7 @@ export async function validate(req: Request, res: Response, next: NextFunction):
     const body = req.body as ValidateCouponInput;
     const result = await couponsService.validateCoupon(
       body.coupon_code,
-      String(body.user_id || req.customer?._id || ''),
+      String(req.customer?._id || ''),
       (body.cart_items as couponsService.CartItemForValidation[]) || [],
       parseFloat(String(body.cart_value)) || 0,
       body.payment_method || 'ALL',
@@ -42,10 +44,24 @@ export async function validate(req: Request, res: Response, next: NextFunction):
 export async function redeem(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const body = req.body as RedeemCouponInput;
+    const userId = String(req.customer?._id || '');
+    if (!userId) {
+      res.status(401).json(ResponseFormatter.error('Authentication required', 401));
+      return;
+    }
+    if (!body.order_id || !mongoose.isValidObjectId(body.order_id)) {
+      res.status(400).json(ResponseFormatter.error('An existing order is required to redeem a coupon', 400));
+      return;
+    }
+    const owned = await Order.exists({ _id: body.order_id, userId });
+    if (!owned) {
+      res.status(404).json(ResponseFormatter.error('Order not found', 404));
+      return;
+    }
     const result = await couponsService.redeemCoupon({
       couponCode: body.coupon_code,
-      userId: String(body.user_id || req.customer?._id || ''),
-      orderId: body.order_id,
+      userId,
+      orderId: String(body.order_id),
       cartItems: body.cart_items as couponsService.CartItemForValidation[] | undefined,
       cartValue: parseFloat(String(body.cart_value)) || 0,
       paymentMethod: body.payment_method || 'ALL',

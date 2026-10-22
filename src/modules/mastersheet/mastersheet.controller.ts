@@ -59,12 +59,13 @@ type Job = {
 };
 const jobStore = new Map<string, Job>();
 
-setInterval(() => {
+const mastersheetJobCleanup = setInterval(() => {
   const cutoff = Date.now() - JOB_TTL_MS;
   for (const [id, job] of jobStore) {
     if (job.createdAt < cutoff) jobStore.delete(id);
   }
 }, 5 * 60 * 1000);
+mastersheetJobCleanup.unref?.();
 
 async function persistJob(job: Job): Promise<void> {
   const { MastersheetJob } = await import('./mastersheet-job.model');
@@ -568,13 +569,13 @@ async function parseAllSheets(buffer: Buffer): Promise<{
   sheets: Map<string, Record<string, unknown>[]>;
   headers: Map<string, string[]>;
 }> {
-  const XLSX = await import('xlsx');
-  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const { readXlsxWorkbook, worksheetToAoa } = await import('../../utils/excel-read');
+  const wb = await readXlsxWorkbook(buffer);
   const sheets = new Map<string, Record<string, unknown>[]>();
   const headersMap = new Map<string, string[]>();
-  for (const name of wb.SheetNames) {
-    const ws = wb.Sheets[name]!;
-    const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+  for (const worksheet of wb.worksheets) {
+    const name = worksheet.name;
+    const aoa = worksheetToAoa(worksheet);
     const isBlankCell = (c: unknown) => c == null || String(c).trim() === '';
     const isBlankRow = (r: unknown[]) => (r ?? []).every(isBlankCell);
     const headerIdx = findHeaderIndex(aoa, name);

@@ -14,7 +14,6 @@ jest.mock('./admin-login.model', () => ({ DashboardLoginUser: {} }));
 jest.mock('./admin-directory.model', () => ({ AdminDirectoryUser: {} }));
 jest.mock('../../services/audit.service', () => ({ recordAuditLog: async () => undefined }));
 
-// eslint-disable-next-line import/first
 import {
   createCustomRoleSchema,
   customRoleBase,
@@ -22,7 +21,6 @@ import {
   refreshRolePermissions,
   resolvePermissionsForRole,
 } from './rbac.service';
-// eslint-disable-next-line import/first
 import { defaultPermissionsFor } from '../../config/rbac';
 
 describe('rbac.service grant resolution', () => {

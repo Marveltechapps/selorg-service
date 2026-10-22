@@ -117,7 +117,22 @@ export async function createRefundRequest(customerId: string, body: CreateRefund
   }).lean();
   if (!order) throw AppError.notFound('Order');
 
-  const refundAmount = typeof amount === 'number' && amount > 0 ? amount : order.totalBill ?? order.itemTotal ?? 0;
+  const methodType = order.paymentMethod?.methodType;
+  const codCollected = methodType === 'cash' && order.status === 'delivered';
+  if (order.paymentStatus !== 'paid' && !codCollected) {
+    throw AppError.badRequest('Refunds are available only after the order is paid or delivered');
+  }
+
+  const paidAmount = Math.round((Number(order.totalBill) || Number(order.itemTotal) || 0) * 100) / 100;
+  const alreadyRefunded = await refundsRepository.sumCommittedRefunds(String(order._id));
+  const remaining = Math.round((paidAmount - alreadyRefunded) * 100) / 100;
+  if (remaining <= 0) throw AppError.badRequest('This order has already been refunded');
+
+  const requested = typeof amount === 'number' && amount > 0 ? amount : remaining;
+  if (requested - remaining > 0.009) {
+    throw AppError.badRequest(`Refund amount cannot exceed ₹${remaining.toFixed(2)}`);
+  }
+  const refundAmount = Math.round(Math.min(requested, remaining) * 100) / 100;
   if (refundAmount <= 0) throw AppError.badRequest('Invalid refund amount');
 
   const existing = await refundsRepository.findExistingActiveForOrder(String(order._id), customerId);
