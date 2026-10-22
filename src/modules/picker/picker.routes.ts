@@ -241,73 +241,20 @@ export const pickerRouter = router;
 
 const adminRouter = Router();
 
-// Picker listing and approvals
-adminRouter.get('/approvals', authenticateAdmin, ctrl.adminListPickers);
-adminRouter.get('/pickers', authenticateAdmin, ctrl.adminListPickers);
-adminRouter.put('/pickers/:pickerId/approve', authenticateAdmin, ctrl.adminApprovePicker);
-adminRouter.put('/pickers/:pickerId/reject', authenticateAdmin, ctrl.adminRejectPicker);
-adminRouter.patch('/pickers/:id/status', authenticateAdmin, ctrl.adminUpdatePickerStatus);
-adminRouter.patch('/pickers/:pickerId/assignment', authenticateAdmin, ctrl.adminUpdateAssignment);
-adminRouter.post('/pickers/:pickerId/push', authenticateAdmin, ctrl.adminSendPickerPush);
-adminRouter.get('/pickers/:id/action-logs', authenticateAdmin, ctrl.adminGetPickerActionLogs);
-adminRouter.get('/pickers/:id/training-progress', authenticateAdmin, ctrl.adminGetPickerTrainingProgress);
-adminRouter.get('/pickers/:id/face-verification', authenticateAdmin, ctrl.adminGetFaceVerification);
-adminRouter.post('/pickers/:id/link-hhd', authenticateAdmin, ctrl.adminLinkHHD);
-adminRouter.delete('/pickers/:id/link-hhd', authenticateAdmin, ctrl.adminUnlinkHHD);
+// Paths that also exist on admin.routes `/picker` are registered there only.
+// This router keeps the endpoints that router does not serve.
 adminRouter.patch('/pickers/:id/documents/review', authenticateAdmin, ctrl.adminReviewDocument);
-adminRouter.patch('/pickers/:id/bank/:accountId/review', authenticateAdmin, ctrl.adminReviewBankAccount);
 adminRouter.patch('/pickers/:id/upi/review', authenticateAdmin, ctrl.adminReviewUpiPayout);
-adminRouter.patch('/pickers/:id/face-verification/override', authenticateAdmin, ctrl.adminOverrideFaceVerification);
-adminRouter.get('/pickers/:id', authenticateAdmin, ctrl.adminGetPickerById);
 
-// Payout method verification (bank + UPI)
 adminRouter.get('/payout-verifications', authenticateAdmin, ctrl.adminListPayoutVerifications);
-
-// Withdrawals
 adminRouter.get('/withdrawals', authenticateAdmin, ctrl.adminListWithdrawals);
 adminRouter.put('/withdrawals/:requestId/process', authenticateAdmin, ctrl.adminProcessWithdrawal);
 
-// Roster
-adminRouter.get('/roster/available-pickers', authenticateAdmin, ctrl.adminGetAvailablePickers);
-adminRouter.post('/roster/assign', authenticateAdmin, ctrl.adminAssignRoster);
-adminRouter.post('/roster/remove', authenticateAdmin, ctrl.adminRemoveRoster);
-adminRouter.get('/roster', authenticateAdmin, ctrl.adminGetRoster);
-
-// Earnings
-adminRouter.get('/earnings', authenticateAdmin, ctrl.adminGetPickerEarnings);
-
-// Attendance
-adminRouter.get('/attendance/export', authenticateAdmin, ctrl.adminExportAttendance);
 adminRouter.get('/attendance/live', authenticateAdmin, ctrl.adminLiveAttendance);
-adminRouter.get('/attendance', authenticateAdmin, ctrl.adminGetAttendanceByMonth);
-
-// Devices
 adminRouter.get('/devices', authenticateAdmin, ctrl.adminListDevices);
 adminRouter.post('/devices/assign', authenticateAdmin, ctrl.adminAssignDevice);
 adminRouter.delete('/devices/:deviceId/unassign', authenticateAdmin, ctrl.adminUnassignDevice);
-
-// Documents
 adminRouter.put('/documents/:documentId/review', authenticateAdmin, ctrl.adminReviewDocument);
-
-// Agencies
-adminRouter.get('/agencies', authenticateAdmin, ctrl.adminListAgencies);
-adminRouter.post('/agencies', authenticateAdmin, ctrl.adminCreateAgency);
-adminRouter.post('/agencies/:agencyId/deactivate', authenticateAdmin, ctrl.adminDeactivateAgency);
-adminRouter.post('/agencies/:agencyId/activate', authenticateAdmin, ctrl.adminActivateAgency);
-
-// Store shift slots
-adminRouter.get('/stores/:storeId/shift-slots', authenticateAdmin, ctrl.adminListStoreShiftSlots);
-adminRouter.post('/stores/:storeId/shift-slots', authenticateAdmin, ctrl.adminCreateStoreShiftSlot);
-
-// OT requests
-adminRouter.get('/ot-requests', authenticateAdmin, ctrl.adminListOtRequests);
-adminRouter.post('/ot-requests/:requestId/decision', authenticateAdmin, ctrl.adminDecideOtRequest);
-
-// Shift change requests
-adminRouter.get('/shift-change-requests', authenticateAdmin, ctrl.adminListShiftChangeRequests);
-adminRouter.post('/shift-change-requests/:requestId/decision', authenticateAdmin, ctrl.adminDecideShiftChangeRequest);
-
-// Shift reassign
 adminRouter.post('/shifts/:shiftId/reassign', authenticateAdmin, ctrl.adminReassignPickerShift);
 
 // Picker shift slot CRUD (admin creates daily bookable slots for riders)

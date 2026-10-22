@@ -1,6 +1,7 @@
 import { logger } from '../utils/logger';
 import { validateCoupon } from '../modules/coupons/coupons.service';
 import { Product } from '../modules/products/products.model';
+import { findEmbeddedVariant } from '../modules/products/variant-match';
 import { computeDeliveryFee, getDeliveryPricingConfig } from './deliveryPricing.service';
 
 /**
@@ -207,8 +208,10 @@ async function getBasePrices(context: PricingContext): Promise<PricingContext> {
             gstRate = toNumber(product.gstRate, 0);
             source = 'product';
             if (Array.isArray(product.variants) && product.variants.length) {
-              const variant = (product.variants as Array<{ _id?: unknown; price?: number }>).find(
-                (v) => String(v._id) === String(item.variantId),
+              const variant = findEmbeddedVariant(
+                product.variants as Array<{ _id?: unknown; id?: unknown; price?: number }>,
+                String(item.productId),
+                item.variantId,
               );
               if (variant) {
                 unitPrice = toNumber(variant.price, unitPrice);

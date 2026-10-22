@@ -61,7 +61,7 @@ async function compute(): Promise<UnlinkedPlacement> {
     if (c.level === 2) l2 = c;
     else if (c.level === 3 && c.parentId) l2 = byId.get(String(c.parentId));
     for (const raw of c.hierarchyCodes || []) {
-      const code = String(raw || '').trim();
+      const code = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
       if (!code) continue;
       if (l2?.level === 2) {
         if (!subOwners.has(code)) subOwners.set(code, new Set());
@@ -78,7 +78,7 @@ async function compute(): Promise<UnlinkedPlacement> {
     .select('_id name hierarchyCode categoryId')
     .lean()) as ProductRow[];
 
-  const ambiguousCodes = [...new Set(unlinked.map((p) => String(p.hierarchyCode).trim()))].filter((code) => (subOwners.get(code)?.size || 0) > 1);
+  const ambiguousCodes = [...new Set(unlinked.map((p) => String(p.hierarchyCode).trim().toUpperCase().replace(/\s+/g, '')))].filter((code) => (subOwners.get(code)?.size || 0) > 1);
   const siblings = ambiguousCodes.length
     ? ((await Product.find({ classification: 'Style', isActive: true, hierarchyCode: { $in: ambiguousCodes }, subcategoryId: { $ne: null } })
       .select('name hierarchyCode subcategoryId')
@@ -86,7 +86,7 @@ async function compute(): Promise<UnlinkedPlacement> {
     : [];
   const siblingsByCode = new Map<string, ProductRow[]>();
   for (const s of siblings) {
-    const code = String(s.hierarchyCode).trim();
+    const code = String(s.hierarchyCode).trim().toUpperCase().replace(/\s+/g, "");
     const list = siblingsByCode.get(code);
     if (list) list.push(s);
     else siblingsByCode.set(code, [s]);
@@ -96,7 +96,7 @@ async function compute(): Promise<UnlinkedPlacement> {
   const byTopCategory = new Map<string, Oid[]>();
 
   for (const p of unlinked) {
-    const code = String(p.hierarchyCode).trim();
+    const code = String(p.hierarchyCode).trim().toUpperCase().replace(/\s+/g, "");
     let candidates = [...(subOwners.get(code) || [])];
     // A stored categoryId is never overridden: only its own subcategories may claim the product.
     if (p.categoryId) {

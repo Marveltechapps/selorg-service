@@ -3,6 +3,24 @@ import mongoose from 'mongoose';
 import { DeliveryMessage } from './delivery-chat.model';
 import { Order } from '../orders/order.model';
 import { getIO } from '../../services/realtime.service';
+import { AppError } from '../../utils/AppError';
+
+/** True when this customer owns the order, looked up by id or order number. */
+export async function customerOwnsOrder(userId: string, orderId: string): Promise<boolean> {
+  if (!userId || !mongoose.isValidObjectId(userId)) return false;
+  const key = String(orderId || '').trim();
+  if (!key) return false;
+  const or: Record<string, unknown>[] = [{ orderNumber: key }];
+  if (mongoose.isValidObjectId(key)) or.push({ _id: key });
+  const owned = await Order.exists({ $or: or, userId });
+  return Boolean(owned);
+}
+
+export async function assertCustomerOwnsOrder(userId: string, orderId: string): Promise<void> {
+  if (!(await customerOwnsOrder(userId, orderId))) {
+    throw new AppError('Order not found', 404, 'NOT_FOUND');
+  }
+}
 
 /** Order number and id, so a message saved under either key is still found. */
 async function orderChatKeys(orderId: string): Promise<string[]> {

@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import { AppError } from '../../utils/AppError';
 import { appConfig } from '../../config/env';
 import { generateOtp, verifyOtp as verifyOtpHash, signCustomerToken, revokeToken, hashOtp, getOtpExpiryDate } from '../../utils/auth';
+import { assertOtpSendAllowed, assertOtpVerifyAllowed, recordFailedOtpSession } from './otp-rate-limit';
 import { sendOtpSms, sendOtpWhatsApp } from '../../services/sms.service';
 import { sendOtpEmail, isEmailConfigured } from '../../services/email.service';
 import { recordAuditLog } from '../../services/audit.service';
@@ -11,20 +12,24 @@ import { logger } from '../../utils/logger';
 import * as authRepo from './auth.repository';
 import { ICustomerUser, IOtpSession } from './auth.model';
 
-const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) || 60 * 60 * 24;
+/** Matches the webapp session cookie (7 days). Override with JWT_ACCESS_EXPIRES_SECONDS. */
+const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) || 7 * 24 * 60 * 60;
 
 /**
  * Verifies `otp` against `session`, tracking attempts and locking the session out (burning it,
  * so a guessed sessionId can't be retried) once `appConfig.otp.maxVerifyAttempts` is exceeded.
  * Throws AppError on wrong/locked OTP; returns silently when correct (caller still marks verified).
  */
-async function checkOtpAttempt(session: IOtpSession, otp: string): Promise<void> {
+async function checkOtpAttempt(session: IOtpSession, otp: string, ip?: string): Promise<void> {
+  const target = session.phoneNumber || session.email || '';
+  await assertOtpVerifyAllowed(target, ip);
   const ok = verifyOtpHash(otp, session.otpHash);
   session.attemptCount = (session.attemptCount || 0) + 1;
   if (!ok && session.attemptCount >= appConfig.otp.maxVerifyAttempts) {
     session.verified = true;
     session.verifiedAt = new Date();
     await session.save();
+    await recordFailedOtpSession(target);
     throw new AppError('Too many incorrect attempts. Please request a new code.', 429, 'OTP_LOCKED');
   }
   await session.save();
@@ -56,8 +61,11 @@ function generateSecurePassword(length = 8): string {
 }
 
 function pickTestOtp(digits: string): string | null {
+  if (!appConfig.otp.allowFixedTestOtp) return null;
   const testMobile = normalizePhone(appConfig.otp.testMobile);
-  return appConfig.otp.allowFixedTestOtp && digits === testMobile ? appConfig.otp.testOtp : null;
+  const testOtp = String(appConfig.otp.testOtp || '');
+  if (testMobile.length !== 10 || !testOtp) return null;
+  return digits === testMobile ? testOtp : null;
 }
 
 /** Provider-agnostic OTP delivery result — both phone and email delivery normalize to this shape. */
@@ -107,6 +115,7 @@ export interface SendOtpParams {
    * undefined -> legacy auto-upsert behaviour.
    */
   intent?: 'login' | 'signup';
+  ip?: string;
 }
 
 // How long the API waits for the OTP provider before responding anyway. If the
@@ -239,7 +248,8 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
       throw new AppError('Email OTP is not configured on the server. Please use Mobile or WhatsApp login.', 503, 'EMAIL_NOT_CONFIGURED');
     }
 
-    const otp = generateOtp(4);
+    await assertOtpSendAllowed(normalizedEmail, params.ip);
+    const otp = generateOtp(appConfig.otp.length);
     logger.info(`[sendOtp] Generated email OTP for ${normalizedEmail}`);
     // Resend/SMTP reporting "sent" only means the provider accepted the message — it can
     // still land in spam or bounce from an unverified sender domain with no error surfaced
@@ -299,7 +309,8 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     }
   }
 
-  const otp = pickTestOtp(digits) || generateOtp(4);
+  await assertOtpSendAllowed(digits, params.ip);
+  const otp = pickTestOtp(digits) || generateOtp(appConfig.otp.length);
   logger.info(`[sendOtp] Generated OTP for ${digits}`);
   // Twilio's API only confirms the message was *queued*, not delivered — a WhatsApp
   // sandbox number that hasn't opted in (sent "join <code>") silently never receives
@@ -396,7 +407,7 @@ export async function verifyOtp(
     }
   }
 
-  await checkOtpAttempt(session, otp);
+  await checkOtpAttempt(session, otp, context.ip);
 
   session.verified = true;
   session.verifiedAt = new Date();
@@ -461,7 +472,7 @@ export interface ResendOtpResult {
   deliveryStatus?: 'sent' | 'failed' | 'pending';
 }
 
-export async function resendOtp(sessionId: string, requesterId?: string): Promise<ResendOtpResult> {
+export async function resendOtp(sessionId: string, requesterId?: string, ip?: string): Promise<ResendOtpResult> {
   const session = await authRepo.findOtpSessionById(sessionId);
   if (!session) throw AppError.badRequest('Invalid session');
   if (session.purpose === 'link_phone') {
@@ -475,13 +486,13 @@ export async function resendOtp(sessionId: string, requesterId?: string): Promis
   }
 
   const channel = String(session.channel || 'sms').toLowerCase();
+  const isEmail = channel === 'email' && !!session.email;
+  const target = isEmail ? session.email! : normalizePhone(session.phoneNumber || '');
+  await assertOtpSendAllowed(target, ip);
   const otp =
     channel !== 'email' && session.phoneNumber && pickTestOtp(normalizePhone(session.phoneNumber))
       ? (pickTestOtp(normalizePhone(session.phoneNumber)) as string)
-      : generateOtp(4);
-
-  const isEmail = channel === 'email' && !!session.email;
-  const target = isEmail ? session.email! : normalizePhone(session.phoneNumber || '');
+      : generateOtp(appConfig.otp.length);
   const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
 
   // Persist the new code first, then deliver in the background (same as sendOtp)
@@ -508,9 +519,8 @@ export async function resendOtp(sessionId: string, requesterId?: string): Promis
 }
 
 /** Revokes the current access/refresh token so it is rejected by auth middleware. Never throws — logout must always succeed for the client. */
-export function logout(accessToken?: string, refreshToken?: string): void {
-  revokeToken(accessToken || '');
-  revokeToken(refreshToken || '');
+export async function logout(accessToken?: string, refreshToken?: string): Promise<void> {
+  await Promise.all([revokeToken(accessToken || ''), revokeToken(refreshToken || '')]);
 }
 
 export async function sendLinkPhoneOtp(
@@ -532,7 +542,8 @@ export async function sendLinkPhoneOtp(
   const taken = await authRepo.findCustomerByPhone(digits, customerId);
   if (taken) throw new AppError('This phone number is already linked to another account', 409, 'PHONE_IN_USE');
 
-  const otp = pickTestOtp(digits) || generateOtp(4);
+  await assertOtpSendAllowed(digits);
+  const otp = pickTestOtp(digits) || generateOtp(appConfig.otp.length);
   const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
   const deliveredChannel = channel === 'whatsapp' ? 'whatsapp' : 'sms';
 
@@ -651,7 +662,9 @@ export async function sendDeleteAccountOtp(customerId: string): Promise<SendOtpR
     throw new AppError('Add a verified mobile number or email before deleting this account', 400, 'NO_CONTACT');
   }
 
-  const otp = (usePhone ? pickTestOtp(phone) : null) || generateOtp();
+  const targetForLimit = usePhone ? phone : email!;
+  await assertOtpSendAllowed(targetForLimit);
+  const otp = (usePhone ? pickTestOtp(phone) : null) || generateOtp(appConfig.otp.length);
   const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
 
   const sessionId = await authRepo.createOtpSession({
@@ -739,5 +752,5 @@ export async function confirmDeleteAccount(customerId: string, sessionId: string
   const { CustomerWallet } = await import('../wallet/wallet.model');
   await CustomerWallet.updateOne({ customerId: userObjectId }, { $set: { isActive: false } });
 
-  revokeToken(accessToken || '');
+  await revokeToken(accessToken || '');
 }

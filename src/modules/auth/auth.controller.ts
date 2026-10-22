@@ -22,7 +22,7 @@ function otpSentMessage(deliveryStatus?: string): string {
 export async function sendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const body = req.body as SendOtpInput;
-    const result = await authService.sendOtp(body);
+    const result = await authService.sendOtp({ ...body, ip: requesterIp(req) });
     res.status(200).json(ResponseFormatter.success(result, otpSentMessage(result.deliveryStatus)));
   } catch (err) {
     next(err);
@@ -42,7 +42,7 @@ export async function verifyOtpController(req: Request, res: Response, next: Nex
 export async function resendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { sessionId } = req.body as ResendOtpInput;
-    const result = await authService.resendOtp(sessionId, req.customer?._id);
+    const result = await authService.resendOtp(sessionId, req.customer?._id, requesterIp(req));
     res.status(200).json(ResponseFormatter.success(result, otpSentMessage(result.deliveryStatus)));
   } catch (err) {
     next(err);
@@ -50,12 +50,12 @@ export async function resendOtp(req: Request, res: Response, next: NextFunction)
 }
 
 /** Auth is optional here — a client that already cleared local storage can still send the raw token. */
-export function logout(req: Request, res: Response): void {
+export async function logout(req: Request, res: Response): Promise<void> {
   try {
     const authHeader = req.headers.authorization;
     const accessToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const { refreshToken } = (req.body || {}) as LogoutInput;
-    authService.logout(accessToken, refreshToken);
+    await authService.logout(accessToken, refreshToken);
   } finally {
     // Never block client logout on server failure.
     res.status(200).json(ResponseFormatter.success(null, 'Logged out successfully.'));

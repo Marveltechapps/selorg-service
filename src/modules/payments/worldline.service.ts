@@ -1,6 +1,9 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Order, IOrder } from '../orders/order.model';
+import { RefundRequest } from '../orders/refund-request.model';
+import { CustomerUser } from '../auth/auth.model';
+import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { matchOrderPayment, PRICING_MISMATCH_MESSAGE } from '../orders/order-pricing-guard';
 import { WorldlinePayment } from './worldline-payment.model';
 import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders.service';
@@ -1049,13 +1052,9 @@ export async function completePayment(
   };
 
   if (!hashOk || !amountOk) {
-    if (mapped === 'cancelled' || mapped === 'failed') {
-      update.status = mapped;
-      update.statusMessage = statusMessage || (mapped === 'cancelled' ? 'Payment cancelled by user' : 'Payment failed');
-    } else {
-      update.status = 'unknown';
-      update.statusMessage = !hashOk ? (tpslEmpty ? WORLDLINE_ERROR_HASH_MISMATCH_EMPTY_TPSL : 'Hash verification failed') : 'Amount mismatch';
-    }
+    // An unverified failure must not cancel the order. Leave it unknown so reconciliation can ask the gateway.
+    update.status = 'unknown';
+    update.statusMessage = !hashOk ? (tpslEmpty ? WORLDLINE_ERROR_HASH_MISMATCH_EMPTY_TPSL : 'Hash verification failed') : 'Amount mismatch';
   } else if (tpslEmpty) {
     logger.warn('Worldline verify ok but tpsl_txn_id empty (unusual)', { orderId: String(orderId), txnId: String(txnId), rawTopKeys });
   }
@@ -1071,7 +1070,7 @@ export async function completePayment(
   if (effectivePayment.status === 'success' && effectivePayment.verificationError === 'none') {
     if (order) {
       if ((order as unknown as { status?: string }).status === 'cancelled') {
-        logger.warn('Worldline success on cancelled order — refund attention needed', { orderId: String(orderId), txnId: String(txnId) });
+        await alertAndRefundPaidCancelledOrder(order as unknown as IOrder, String(txnId), Number(effectivePayment.amountInr));
       } else {
         const mismatch = matchOrderPayment(order, Number(effectivePayment.amountInr));
         if (mismatch) {
@@ -1154,6 +1153,52 @@ export async function completePayment(
   }
 
   return { data: baseData };
+}
+
+/** Verified capture on an order that is already cancelled: alert ops and queue a refund. Never silent. */
+async function alertAndRefundPaidCancelledOrder(order: IOrder, txnId: string, amountInr: number): Promise<void> {
+  logger.error('Worldline success on cancelled order — refund required', { orderId: String(order._id), txnId });
+  try {
+    await notifyOps({
+      eventType: 'PAYMENT_ON_CANCELLED_ORDER',
+      sourceService: 'worldline',
+      entityId: String(order._id),
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      storeId: String(order.storeId || order.offerHubKey || ''),
+      customerName: order.customerName,
+      amount: amountInr,
+      status: 'cancelled',
+      metadata: { txnId, hubKey: String(order.offerHubKey || '') },
+    });
+  } catch (err) {
+    logger.warn('ops alert for paid cancelled order failed', { error: (err as Error).message });
+  }
+  const existing = await RefundRequest.findOne({
+    orderId: String(order._id),
+    channel: 'ops_adjustment',
+    status: { $nin: ['rejected'] },
+    reasonText: /Payment captured after the order was cancelled/,
+  }).lean();
+  if (existing) return;
+  const user = await CustomerUser.findById(order.userId).select('name email').lean();
+  const amount = Number(amountInr) || Number(order.totalBill) || 0;
+  if (!(amount > 0)) return;
+  await RefundRequest.create({
+    orderId: String(order._id),
+    orderNumber: order.orderNumber || '',
+    customerId: String(order.userId),
+    customerName: (user as { name?: string } | null)?.name || order.customerName || 'Customer',
+    customerEmail: (user as { email?: string } | null)?.email || 'no-email@selorg.internal',
+    reasonCode: 'other',
+    reasonText: 'Payment captured after the order was cancelled. Automatic refund request.',
+    amount,
+    currency: 'INR',
+    status: 'pending',
+    channel: 'ops_adjustment',
+    refundMethod: 'original_payment',
+    timeline: [{ status: 'pending', timestamp: new Date(), note: `Verified Worldline success ${txnId} on a cancelled order` }],
+  });
 }
 
 /** Lightweight lookup for redirect routing — no status mutation. */
@@ -1300,13 +1345,9 @@ export async function processGatewayReturn({
   };
 
   if (!hashOk || !amountOk) {
-    if (mapped === 'cancelled' || mapped === 'failed') {
-      update.status = mapped;
-      update.statusMessage = statusMessage || (mapped === 'cancelled' ? 'Payment cancelled by user' : 'Payment failed');
-    } else {
-      update.status = 'unknown';
-      update.statusMessage = !hashOk ? (tpslEmpty ? WORLDLINE_ERROR_HASH_MISMATCH_EMPTY_TPSL : 'Hash verification failed') : 'Amount mismatch';
-    }
+    // An unverified failure must not cancel the order. Leave it unknown so reconciliation can ask the gateway.
+    update.status = 'unknown';
+    update.statusMessage = !hashOk ? (tpslEmpty ? WORLDLINE_ERROR_HASH_MISMATCH_EMPTY_TPSL : 'Hash verification failed') : 'Amount mismatch';
   }
 
   const finalPayment = await WorldlinePayment.findOneAndUpdate(
@@ -1320,7 +1361,7 @@ export async function processGatewayReturn({
   if (effectivePayment.status === 'success' && effectivePayment.verificationError === 'none') {
     if (order) {
       if ((order as unknown as { status?: string }).status === 'cancelled') {
-        logger.warn('Worldline gateway return success on cancelled order — refund attention needed', { orderId: String(order._id), txnId });
+        await alertAndRefundPaidCancelledOrder(order as unknown as IOrder, txnId, Number(effectivePayment.amountInr));
       } else {
         const mismatch = matchOrderPayment(order, Number(effectivePayment.amountInr));
         if (mismatch) {

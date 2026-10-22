@@ -286,8 +286,8 @@ export async function changePassword(actor: SelfActor, input: ChangePasswordInpu
 }
 
 /** Revoke a raw JWT (adds it to the blocklist until its own expiry). */
-export function logout(token?: string): void {
+export async function logout(token?: string): Promise<void> {
   if (!token) throw AppError.badRequest('Authorization Bearer token required for logout.');
-  revokeToken(token);
+  await revokeToken(token);
   logger.info('Admin logout', { hasToken: true });
 }

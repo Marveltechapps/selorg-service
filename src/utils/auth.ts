@@ -1,11 +1,15 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import { getRedisClient } from '../database/redis';
 import { logger } from './logger';
 
+function revokedKey(token: string): string {
+  return `auth:revoked:${crypto.createHash('sha256').update(token).digest('hex')}`;
+}
+
 /**
- * In-memory blocklist for logout/revocation. Tokens are rejected by the auth
- * middleware until they would have expired. For multi-instance deployments,
- * back this with Redis (see database/redis.ts) instead.
+ * Logout and account-deletion revocations. The process-local map covers this
+ * instance immediately; Redis shares the revocation across instances and restarts.
  */
 class TokenBlocklist {
   private blocklist = new Map<string, number>();
@@ -28,14 +32,7 @@ class TokenBlocklist {
     this.cleanInterval.unref?.();
   }
 
-  add(token: string, exp: number) {
-    if (!token || !exp) return;
-    this.blocklist.set(token, exp);
-    this.startCleanInterval();
-  }
-
-  has(token: string): boolean {
-    if (!token) return false;
+  private memoryHas(token: string): boolean {
     const exp = this.blocklist.get(token);
     if (!exp) return false;
     if (exp <= Math.floor(Date.now() / 1000)) {
@@ -44,17 +41,53 @@ class TokenBlocklist {
     }
     return true;
   }
+
+  remember(token: string, exp: number) {
+    if (!token || !exp) return;
+    this.blocklist.set(token, exp);
+    this.startCleanInterval();
+  }
+
+  async persist(token: string, exp: number): Promise<void> {
+    const ttl = exp - Math.floor(Date.now() / 1000);
+    if (ttl <= 0) return;
+    const redis = getRedisClient();
+    if (!redis) return;
+    try {
+      await redis.set(revokedKey(token), '1', 'EX', ttl);
+    } catch (err) {
+      logger.warn('token blocklist redis write failed', { error: (err as Error).message });
+    }
+  }
+
+  async has(token: string): Promise<boolean> {
+    if (!token) return false;
+    if (this.memoryHas(token)) return true;
+    const redis = getRedisClient();
+    if (!redis) return false;
+    try {
+      const hit = await redis.get(revokedKey(token));
+      if (!hit) return false;
+      const ttl = await redis.ttl(revokedKey(token));
+      if (ttl > 0) this.remember(token, Math.floor(Date.now() / 1000) + ttl);
+      return true;
+    } catch (err) {
+      logger.warn('token blocklist redis read failed', { error: (err as Error).message });
+      return false;
+    }
+  }
 }
 
 export const tokenBlocklist = new TokenBlocklist();
 
-/** Revoke a raw JWT (adds it to the blocklist until its own expiry). Safe to call with an invalid token. */
-export function revokeToken(token: string) {
+/** Revoke a raw JWT until its own expiry. Safe to call with an invalid token. */
+export async function revokeToken(token: string): Promise<void> {
   if (!token) return;
   try {
     const decoded = jwt.decode(token) as { exp?: number } | null;
     if (decoded?.exp && decoded.exp > Math.floor(Date.now() / 1000)) {
-      tokenBlocklist.add(token, decoded.exp);
+      tokenBlocklist.remember(token, decoded.exp);
+      await tokenBlocklist.persist(token, decoded.exp);
     }
   } catch {
     // Still succeed so the client can clear local state.

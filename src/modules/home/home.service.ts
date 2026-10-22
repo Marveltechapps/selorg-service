@@ -6,6 +6,7 @@ import { dedupeTopCategoriesByFingerprint } from '../categories/categories.taxon
 import { HomeConfig, HomeSectionDefinition, HomeSection, LifestyleItem, PromoBlock } from './home.models';
 import { getPublishedHomeSource, type PublishedHomeSource } from './home.publish.service';
 import { bannerImageFingerprint, isTestBanner } from '../../utils/testBanner';
+import { applyPlaybackInPlace } from '../pages/cms.media.actions';
 
 // ── Home payload ──────────────────────────────────────────────────────────────
 
@@ -105,8 +106,10 @@ async function mergeHomeSectionsIntoDefinitions(definitions: any[], published: P
     const mapped = definitionFromHomeSection(section, sectionOrder);
     if (!mapped) continue;
 
+    const sectionVideo = String(section.videoUrl || '').trim();
     const existing = byKey.get(mapped.key);
     if (existing) {
+      if (sectionVideo) existing.videoUrl = sectionVideo;
       if (mapped.bannerIds?.length) {
         const current = Array.isArray(existing.bannerIds) ? existing.bannerIds.map(String) : [];
         const add = mapped.bannerIds.map(String).filter((id: string) => !current.includes(id));
@@ -126,6 +129,7 @@ async function mergeHomeSectionsIntoDefinitions(definitions: any[], published: P
 
     const entry = {
       ...mapped,
+      videoUrl: sectionVideo,
       order: mapped.key === 'hero_banner' ? 0 : sectionOrder,
     };
     merged.push(entry);
@@ -234,14 +238,23 @@ async function buildSharedHomePayload() {
       sections[d.key] = topCategories;
     } else if (d.type === 'banner_main' || d.key === 'hero_banner') {
       // Prefer curated bannerIds from the definition / mastersheet merge; fall back to slot=hero.
+      // A Hero Video row's link rides on the section and is copied onto slides that have no file of their own.
       const ids = Array.isArray(d.bannerIds) && d.bannerIds.length > 0 ? d.bannerIds : [];
+      const sectionVideo = String(d.videoUrl || '').trim();
+      const withHeroVideo = (banners: any[]) => banners.map((b: any) => {
+        const enriched = enrichBanner(b);
+        if (sectionVideo && !String(enriched.videoUrl || '').trim()) {
+          return { ...enriched, videoUrl: sectionVideo };
+        }
+        return enriched;
+      });
       if (ids.length > 0) {
         const curated = await activeBannersById(ids, published);
         const byId = new Map(curated.map((b) => [String(b._id), b]));
         const ordered = ids.map((id: any) => byId.get(String(id))).filter(Boolean);
-        sections[d.key] = (ordered.length > 0 ? ordered : heroBanners).map((b: any) => enrichBanner(b));
+        sections[d.key] = withHeroVideo(ordered.length > 0 ? ordered : heroBanners);
       } else {
-        sections[d.key] = heroBanners;
+        sections[d.key] = withHeroVideo(heroBanners);
       }
     } else if (d.type === 'lifestyle' || d.key === 'lifestyle') {
       sections[d.key] = lifestyleItems;
@@ -250,7 +263,14 @@ async function buildSharedHomePayload() {
       if (ids.length > 0) {
         const found = await activeBannersById(ids, published);
         const byId = new Map(found.map((b) => [String(b._id), b]));
-        sections[d.key] = ids.map((id: any) => byId.get(String(id))).filter(Boolean).map((b: any) => enrichBanner(b));
+        const sectionVideo = String(d.videoUrl || '').trim();
+        sections[d.key] = ids.map((id: any) => byId.get(String(id))).filter(Boolean).map((b: any) => {
+          const enriched = enrichBanner(b);
+          if (sectionVideo && !String(enriched.videoUrl || '').trim()) {
+            return { ...enriched, videoUrl: sectionVideo };
+          }
+          return enriched;
+        });
       }
     }
   }
@@ -272,6 +292,7 @@ async function buildSharedHomePayload() {
   }
 
   definitions = dropRepeatedBannerModules(definitions, sections);
+  await applyPlaybackInPlace(Object.values(sections));
 
   return {
     config: {

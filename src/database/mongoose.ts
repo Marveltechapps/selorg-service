@@ -211,6 +211,7 @@ function setupPoolMonitoring() {
       // Monitoring is non-critical.
     }
   }, 30000);
+  interval.unref?.();
   process.on('exit', () => clearInterval(interval));
 }
 

@@ -1,6 +1,28 @@
 import { Router } from 'express';
+import multer from 'multer';
+import type { NextFunction, Request, Response } from 'express';
 import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
 import * as cmsAdminController from './cms.admin.controller';
+
+const mediaUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 80 * 1024 * 1024 },
+});
+
+function mediaUploadError(err: unknown, _req: Request, res: Response, next: NextFunction): void {
+  if (!err) {
+    next();
+    return;
+  }
+  if (err instanceof multer.MulterError) {
+    const message = err.code === 'LIMIT_FILE_SIZE'
+      ? 'That file is too large. Videos can be up to 80 MB and images up to 8 MB.'
+      : err.message;
+    res.status(400).json({ success: false, error: message });
+    return;
+  }
+  next(err);
+}
 
 const router = Router();
 router.use(authenticateAdmin, requireRole('admin', 'super_admin'));
@@ -30,7 +52,7 @@ router.delete('/collections/:id', cmsAdminController.deleteCollection);
 
 // Media
 router.get('/media', cmsAdminController.listMedia);
-router.post('/media', cmsAdminController.createMedia);
+router.post('/media', mediaUpload.single('file'), mediaUploadError, cmsAdminController.createMedia);
 router.put('/media/:id', cmsAdminController.updateMedia);
 router.delete('/media/:id', cmsAdminController.deleteMedia);
 

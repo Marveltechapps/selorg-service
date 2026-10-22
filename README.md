@@ -77,6 +77,6 @@ src/
 ```bash
 cp .env.example .env   # fill in MONGO_URI, JWT_SECRET, CUSTOMER_JWT_SECRET at minimum
 npm install
-npm run dev             # ts-node-dev on src/server.ts
+npm run dev             # tsx watch on src/server.ts
 npm run typecheck
 ```

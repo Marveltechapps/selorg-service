@@ -25,3 +25,13 @@ export function findExistingActiveForOrder(orderId: string, customerId: string) 
 export function createRefundRequest(doc: Record<string, unknown>) {
   return RefundRequest.create(doc);
 }
+
+export async function sumCommittedRefunds(orderId: string): Promise<number> {
+  const rows = await RefundRequest.find({
+    orderId: String(orderId),
+    status: { $nin: ['rejected'] },
+  })
+    .select('amount')
+    .lean();
+  return rows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
+}

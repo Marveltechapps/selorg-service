@@ -4,6 +4,7 @@ import { cacheService } from '../../utils/cache';
 import { pickFirstNonStubString } from '../../utils/mediaEnrichment';
 import { pickMaxOrderLimit } from '../../utils/catalogMediaFields';
 import { Product } from '../products/products.model';
+import { findEmbeddedVariant } from '../products/variant-match';
 import {
   resolveAvailableStock,
   resolveAvailableStockForProduct,
@@ -180,9 +181,7 @@ export async function resolveLineSnapshot(productId: string, variantId?: string 
   const variants = catalogProduct.variants as Array<Record<string, unknown>> | undefined;
   let matchedEmbedded = false;
   if (Array.isArray(variants) && variants.length > 0 && requestedVid) {
-    const embedded = variants.find(
-      (v, i) => String(v.id ?? v._id ?? `${pid}-v${i}`) === requestedVid || String(v._id ?? '') === requestedVid,
-    );
+    const embedded = findEmbeddedVariant(variants, pid, requestedVid);
     if (embedded) {
       matchedEmbedded = true;
       price = Number(embedded.price ?? catalogProduct.price ?? 0);

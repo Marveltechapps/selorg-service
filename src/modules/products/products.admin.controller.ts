@@ -474,7 +474,7 @@ export async function bulkUpload(req: Request, res: Response, next: NextFunction
   try {
     if (!req.file) throw AppError.badRequest('No file uploaded');
     const ext = req.file.originalname.split('.').pop()?.toLowerCase();
-    if (!['xlsx', 'xls', 'csv'].includes(ext ?? '')) throw AppError.badRequest('Only .xlsx, .xls, and .csv files are supported');
+    if (!['xlsx', 'csv'].includes(ext ?? '')) throw AppError.badRequest('Only .xlsx and .csv files are supported. Save .xls files as .xlsx first.');
 
     let rows: Record<string, unknown>[] = [];
 
@@ -487,11 +487,8 @@ export async function bulkUpload(req: Request, res: Response, next: NextFunction
         return Object.fromEntries(headers.map((h, i) => [h, values[i] ?? '']));
       });
     } else {
-      const XLSX = await import('xlsx');
-      const wb = XLSX.read(req.file.buffer, { type: 'buffer' });
-      const sheetName = wb.SheetNames.includes('SKU Master') ? 'SKU Master' : wb.SheetNames[0]!;
-      const ws = wb.Sheets[sheetName]!;
-      rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+      const { readSheetObjects } = await import('../../utils/excel-read');
+      rows = await readSheetObjects(req.file.buffer, 'SKU Master');
     }
 
     if (rows.length === 0) throw AppError.badRequest('File contains no data rows');

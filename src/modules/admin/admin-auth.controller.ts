@@ -128,13 +128,13 @@ export async function verifyOtp(req: Request, res: Response, next: NextFunction)
   }
 }
 
-export function logout(req: Request, res: Response, next: NextFunction): void {
+export async function logout(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const cookieToken = (req.cookies as Record<string, string | undefined>)?.selorg_admin_token;
     const authHeader = req.headers.authorization;
     const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : undefined;
     const token = cookieToken || bearerToken;
-    authService.logout(token);
+    await authService.logout(token);
     if (token) {
       const payload = jwt.decode(token) as { userId?: string; email?: string } | null;
       if (payload?.email) notifyAuth('LOGOUT', payload.email, payload.userId);

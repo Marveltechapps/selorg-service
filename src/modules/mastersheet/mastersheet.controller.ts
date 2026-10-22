@@ -59,12 +59,13 @@ type Job = {
 };
 const jobStore = new Map<string, Job>();
 
-setInterval(() => {
+const mastersheetJobCleanup = setInterval(() => {
   const cutoff = Date.now() - JOB_TTL_MS;
   for (const [id, job] of jobStore) {
     if (job.createdAt < cutoff) jobStore.delete(id);
   }
 }, 5 * 60 * 1000);
+mastersheetJobCleanup.unref?.();
 
 async function persistJob(job: Job): Promise<void> {
   const { MastersheetJob } = await import('./mastersheet-job.model');
@@ -568,13 +569,13 @@ async function parseAllSheets(buffer: Buffer): Promise<{
   sheets: Map<string, Record<string, unknown>[]>;
   headers: Map<string, string[]>;
 }> {
-  const XLSX = await import('xlsx');
-  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const { readXlsxWorkbook, worksheetToAoa } = await import('../../utils/excel-read');
+  const wb = await readXlsxWorkbook(buffer);
   const sheets = new Map<string, Record<string, unknown>[]>();
   const headersMap = new Map<string, string[]>();
-  for (const name of wb.SheetNames) {
-    const ws = wb.Sheets[name]!;
-    const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+  for (const worksheet of wb.worksheets) {
+    const name = worksheet.name;
+    const aoa = worksheetToAoa(worksheet);
     const isBlankCell = (c: unknown) => c == null || String(c).trim() === '';
     const isBlankRow = (r: unknown[]) => (r ?? []).every(isBlankCell);
     const headerIdx = findHeaderIndex(aoa, name);
@@ -792,6 +793,16 @@ export async function importSkuMasterForWarehouse(buffer: Buffer, warehouseId: s
   return processSkuMaster(rows, undefined, warehouseId);
 }
 
+/**
+ * Match a catalog line and its pack sizes only.
+ * "Moong Dal" matches "Moong Dal - 500g" and "Moong Dal 500g", not "Moong Dal Sprouts".
+ * Dashes include hyphen, en dash, and em dash (mastersheet names use all three).
+ */
+function productLineNameRegex(productName: string): RegExp {
+  const escaped = productName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped}(?:\\s*[-–—]\\s*\\d|\\s+\\d|$)`, 'i');
+}
+
 async function processCategories(rows: Record<string, unknown>[]): Promise<SheetResult> {
   const { Category } = await import('../categories/categories.model');
   const { Product } = await import('../products/products.model');
@@ -845,12 +856,11 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
           result.created++;
         }
       } else if (productName && hierarchyCode) {
-        const escaped = productName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const setPayload: Record<string, unknown> = { hierarchyCode };
         if (currentL2Id) setPayload['subcategoryId'] = currentL2Id;
         if (currentL1Id) setPayload['categoryId'] = currentL1Id;
         const res = await Product.updateMany(
-          { name: new RegExp(`^${escaped}(\\s|-|$)`, 'i') },
+          { name: productLineNameRegex(productName) },
           { $set: setPayload },
         );
         if (res.matchedCount > 0) {

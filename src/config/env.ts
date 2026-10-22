@@ -54,11 +54,11 @@ export const appConfig = {
     resendCooldownSeconds: int(process.env.OTP_RESEND_COOLDOWN_SECONDS, 30),
     maxVerifyAttempts: int(process.env.OTP_MAX_VERIFY_ATTEMPTS, 5),
     allowFixedTestOtp:
-      String(process.env.ALLOW_CUSTOMER_TEST_OTP || '').toLowerCase() === 'true' ||
-      (process.env.NODE_ENV || 'development') !== 'production',
+      (process.env.NODE_ENV || 'development') !== 'production' &&
+      String(process.env.ALLOW_CUSTOMER_TEST_OTP || '').toLowerCase() === 'true',
     devMode: process.env.OTP_DEV_MODE === '1' || process.env.OTP_DEV_MODE === 'true',
-    testMobile: (process.env.OTP_TEST_MOBILE || '9698790921').replace(/\D/g, '').slice(-10),
-    testOtp: process.env.OTP_TEST_OTP || '8790',
+    testMobile: String(process.env.OTP_TEST_MOBILE || '').replace(/\D/g, '').slice(-10),
+    testOtp: String(process.env.OTP_TEST_OTP || ''),
   },
 
   customerAppName: process.env.CUSTOMER_APP_NAME || 'Selorg Customer',

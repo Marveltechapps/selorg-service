@@ -6,6 +6,7 @@ import { pickCategoryMediaFields, pickMaxOrderLimit } from '../../utils/catalogM
 import { enrichProductsWithVariants, pickImageFields } from '../products/products.variants';
 import { attachLiveSellableStock } from '../products/products.stock';
 import { Banner } from '../banners/banners.model';
+import { applyPlaybackInPlace } from '../pages/cms.media.actions';
 import * as categoriesRepo from './categories.repository';
 import {
   normalizeCategoryName,
@@ -96,7 +97,7 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
     const key = String(b.categoryId);
     if (!bannerBySubId.has(key)) bannerBySubId.set(key, enrichBanner(b as any));
   }
-  return {
+  const payload = {
     category: {
       id: String(category._id),
       name: category.name,
@@ -166,6 +167,8 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
       };
     }),
   };
+  await applyPlaybackInPlace([payload.subcategories, payload.banners]);
+  return payload;
 }
 
 // --- Controller-level business logic (ported from legacy categoriesController.js) ---------
@@ -404,6 +407,8 @@ export async function getCategoryProductsBySlug(
     }
   }
   const mappedSubs = mapSubcategoriesWithCounts(subcategories, countMap, bannerByCategoryId);
+  const subcategoriesOut = filterCatalogLabels(dedupeSubcategoriesByName(mappedSubs));
+  await applyPlaybackInPlace([subcategoriesOut]);
 
   return {
     category: {
@@ -414,7 +419,7 @@ export async function getCategoryProductsBySlug(
       emoji: category.emoji || '',
       bannerImage: pickCategoryMediaFields(category as any).bannerImage,
     },
-    subcategories: filterCatalogLabels(dedupeSubcategoriesByName(mappedSubs)),
+    subcategories: subcategoriesOut,
     products: productsWithStock.map((p) => {
       const enriched = enrichProduct(p);
       const media = pickImageFields(enriched);

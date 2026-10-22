@@ -4,7 +4,7 @@
   "description": "Selorg backend — modular TypeScript rewrite of selorg-backend-v1.2",
   "main": "dist/server.js",
   "scripts": {
-    "dev": "ts-node-dev --respawn --transpile-only -r tsconfig-paths/register src/server.ts",
+    "dev": "tsx watch -r tsconfig-paths/register src/server.ts",
     "build": "tsc -p tsconfig.json",
     "start": "npm run build && node -r tsconfig-paths/register dist/server.js",
     "typecheck": "tsc --noEmit",
@@ -37,7 +37,7 @@
     "morgan": "^1.10.0",
     "multer": "^2.2.0",
     "node-fetch": "^2.7.0",
-    "nodemailer": "^6.10.1",
+    "nodemailer": "^10.2.0",
     "pdfkit": "^0.20.2",
     "socket.io": "^4.8.3",
     "socket.io-client": "^4.8.3",
@@ -48,7 +48,6 @@
     "uuid": "^14.0.2",
     "web-push": "^3.6.7",
     "winston": "^3.11.0",
-    "xlsx": "^0.18.5",
     "xss-clean": "^0.1.4",
     "zod": "^3.22.4"
   },
@@ -59,13 +58,12 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^4.17.17",
     "@types/hpp": "^0.2.7",
-    "@types/jest": "^29.5.12",
+    "@types/jest": "^30.0.0",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/morgan": "^1.9.9",
     "@types/multer": "^2.2.0",
     "@types/node": "^20.10.0",
     "@types/node-fetch": "^2.6.11",
-    "@types/nodemailer": "^6.4.15",
     "@types/pdfkit": "^0.17.6",
     "@types/pngjs": "^6.0.5",
     "@types/supertest": "^6.0.3",
@@ -73,17 +71,30 @@
     "@types/swagger-ui-express": "^4.1.6",
     "@types/uuid": "^10.0.0",
     "@types/web-push": "^3.6.4",
-    "@typescript-eslint/eslint-plugin": "^7.0.0",
-    "@typescript-eslint/parser": "^7.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.72.0",
+    "@typescript-eslint/parser": "^8.72.0",
     "@zxing/library": "^0.23.0",
     "eslint": "^8.57.0",
-    "jest": "^29.7.0",
+    "jest": "^30.5.2",
     "pngjs": "^7.0.0",
     "supertest": "^6.3.3",
     "ts-jest": "^29.1.2",
     "ts-node": "^10.9.1",
-    "ts-node-dev": "^2.0.0",
     "tsconfig-paths": "^4.2.0",
-    "typescript": "^5.4.5"
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3"
+  },
+  "overrides": {
+    "exceljs": {
+      "fast-csv": "4.3.6",
+      "tmp": "0.2.7",
+      "uuid": "11.1.1"
+    },
+    "gaxios": {
+      "uuid": "11.1.1"
+    },
+    "@istanbuljs/load-nyc-config": {
+      "js-yaml": "4.3.2"
+    }
   }
 }

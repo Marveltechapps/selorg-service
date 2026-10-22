@@ -24,7 +24,6 @@ jest.mock('../modules/admin/rbac.service', () => {
   };
 });
 
-// eslint-disable-next-line import/first
 import { rbacGuard } from './rbac.middleware';
 
 const GLOBAL_SCOPE = { mode: 'global', types: ['warehouse', 'darkstore'], warehouseKeys: [], storeIds: [], primary: null };

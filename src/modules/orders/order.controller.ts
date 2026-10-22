@@ -9,7 +9,7 @@ import { orderFilter } from './order.repository';
 import { scopeKeys } from '../../middleware/scope.middleware';
 import { applyStoreScope } from '../admin/admin-orders.controller';
 import { assertDarkStoreAccess } from '../admin/staff-scope';
-import type { CreateOrderInput, RateOrderInput, VerifyOrderOtpInput, UpdateOrderStatusInput } from './order.validation';
+import type { CreateOrderInput, RateOrderInput, UpdateOrderStatusInput } from './order.validation';
 import {
   persistCustomerOrderIdempotency,
   readCustomerIdempotencyKey,
@@ -121,45 +121,17 @@ export async function rate(req: Request, res: Response, next: NextFunction): Pro
   try {
     const userId = requireCustomerId(req);
     const { rating, comment } = req.body as RateOrderInput;
-    const order = await Order.findOneAndUpdate({ _id: req.params.id, userId }, { ratingScore: rating, ratingComment: comment || '' }, { new: true });
-    if (!order) throw AppError.notFound('Order');
+    const order = await Order.findOneAndUpdate(
+      { _id: req.params.id, userId, status: 'delivered' },
+      { ratingScore: rating, ratingComment: comment || '' },
+      { new: true },
+    );
+    if (!order) {
+      const owned = await Order.exists({ _id: req.params.id, userId });
+      if (!owned) throw AppError.notFound('Order');
+      throw AppError.badRequest('You can rate an order after it is delivered');
+    }
     res.status(200).json(ResponseFormatter.success({ message: 'Rating recorded', rating: order.ratingScore }));
-  } catch (err) {
-    next(err);
-  }
-}
-
-export async function verifyOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const userId = requireCustomerId(req);
-    const { otp } = req.body as VerifyOrderOtpInput;
-    const order = await Order.findOne({ _id: req.params.id, userId });
-    if (!order) throw AppError.notFound('Order');
-
-    if (order.otpVerified) {
-      res.status(200).json(ResponseFormatter.success({ verified: true, message: 'OTP already verified' }));
-      return;
-    }
-
-    order.otpAttempts = (order.otpAttempts || 0) + 1;
-    if (order.otpAttempts > 5) {
-      await order.save();
-      res.status(429).json(ResponseFormatter.error('Too many OTP attempts', 429));
-      return;
-    }
-
-    if (order.deliveryOtp === otp) {
-      order.otpVerified = true;
-      order.status = 'delivered';
-      order.deliveredAt = new Date();
-      // COD stays cod_pending until the rider cash deposit settles it.
-      order.timeline.push({ status: 'delivered', timestamp: new Date(), note: 'OTP verified, order delivered', actor: 'rider' });
-      await order.save();
-      res.status(200).json(ResponseFormatter.success({ verified: true, message: 'OTP verified successfully' }));
-    } else {
-      await order.save();
-      res.status(400).json(ResponseFormatter.error('Invalid OTP', 400, { attemptsRemaining: 5 - order.otpAttempts }));
-    }
   } catch (err) {
     next(err);
   }

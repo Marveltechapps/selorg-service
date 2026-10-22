@@ -334,7 +334,8 @@ export async function releaseOrderFulfillment(orderId: string): Promise<{ ok?: t
   const session = await mongoose.startSession();
   try {
     await session.withTransaction(async () => {
-      if (order.checkoutCouponCode) {
+      const releasedCoupon = (order.pricingSnapshot as { appliedCoupon?: { status?: string } } | undefined)?.appliedCoupon;
+      if (order.checkoutCouponCode && releasedCoupon?.status === 'applied') {
         const normalizedCode = String(order.checkoutCouponCode).trim().toUpperCase();
         const couponDoc = await PricingCoupon.findOne({ code: normalizedCode }).session(session);
         if (couponDoc) {
@@ -382,6 +383,7 @@ export async function voidUnpaidOnlineOrder(userId: string, orderId: string, rea
   );
   if (!claimed) return { ok: true, skipped: true };
 
+  await fulfillment.releaseInventoryForOrder(claimed);
   await refundWalletDeductionOnVoid(claimed);
 
   if (claimed.cartRestoredAt == null) {
@@ -542,17 +544,38 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
       deliveryLongitude = geo.longitude;
     }
   }
+  // The dark store whose 5 km radius covers this address owns the order. Stock is checked against that store only.
+  if (deliveryLatitude == null || deliveryLongitude == null) {
+    return { error: 'This address needs a map pin so it can be assigned to the dark store that covers it.' };
+  }
+  const servingStore = await matchServingDarkStore(Number(deliveryLatitude), Number(deliveryLongitude));
+  if (!servingStore) {
+    return { error: `This address is outside every dark store's ${DARKSTORE_SPACING_KM} km area.` };
+  }
+  const matchedStoreObjectId = servingStore.id;
+  const matchedStoreCode = servingStore.code;
 
   let itemTotal = 0;
   let totalTax = 0;
   const orderItems: Array<Record<string, unknown>> = [];
+  const preparedLines: Array<{ snapshot: Awaited<ReturnType<typeof cartService.resolveLineSnapshot>> & { error?: undefined }; qty: number }> = [];
   for (const line of items) {
     const snapshot = await cartService.resolveLineSnapshot(String(line.productId), line.variantId);
     if ('error' in snapshot) return { error: snapshot.error === 'Product not found' ? `Product not found: ${line.productId}` : snapshot.error };
-    const { catalogProduct, quantityPrice: price, originalPrice, variantSize, productName, lineProductId, lineVariantId, image, gstRate } = snapshot;
     const qty = Math.max(1, line.quantity || 1);
+    const key = `${snapshot.lineProductId}::${snapshot.lineVariantId || ''}`;
+    const existing = preparedLines.find((row) => `${row.snapshot.lineProductId}::${row.snapshot.lineVariantId || ''}` === key);
+    if (existing) existing.qty += qty;
+    else preparedLines.push({ snapshot, qty });
+  }
+  for (const prepared of preparedLines) {
+    const { catalogProduct, quantityPrice: price, originalPrice, variantSize, productName, lineProductId, lineVariantId, image, gstRate } = prepared.snapshot;
+    const qty = prepared.qty;
     if (!isPositivePrice(price)) return zeroPriceError(productName);
-    const stockCheck = await assertStockAllowsAsync(catalogProduct as never, qty, 0, 'set');
+    const stockCheck = await assertStockAllowsAsync(catalogProduct as never, qty, 0, 'set', {
+      storeId: String(matchedStoreObjectId),
+      inventoryOnly: true,
+    });
     if (stockCheck.error) return { error: `${productName || 'Product'}: ${stockCheck.error}` };
 
     const lineTotal = price * qty;
@@ -563,7 +586,7 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
     orderItems.push({
       productId: lineProductId,
       productName,
-      variantId: lineVariantId || line.variantId || '',
+      variantId: lineVariantId || '',
       variantSize,
       quantity: qty,
       price,
@@ -594,8 +617,13 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
       mode: 'order',
     });
     compareWithLegacy({ itemTotal, totalBill }, engineResult?.totals || {});
-  } catch {
-    // Pricing-engine shadow execution is non-blocking, same as legacy.
+  } catch (err) {
+    logger.error('pricing engine failed; refusing order', { error: (err as Error)?.message });
+    return { error: 'We could not calculate this order total. Please try again.' };
+  }
+
+  if (!engineResult?.totals) {
+    return { error: 'We could not calculate this order total. Please try again.' };
   }
 
   if (usePricingEngineForOrders && engineResult?.totals) {
@@ -616,16 +644,6 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
     deliveryMode === 'scheduled' && scheduledWindowEnd
       ? Math.max(1, Math.round((scheduledWindowEnd.getTime() - Date.now()) / 60000))
       : slaMinutes;
-  // The dark store whose 5 km radius covers this address owns the order. No other store is a fallback.
-  if (deliveryLatitude == null || deliveryLongitude == null) {
-    return { error: 'This address needs a map pin so it can be assigned to the dark store that covers it.' };
-  }
-  const servingStore = await matchServingDarkStore(Number(deliveryLatitude), Number(deliveryLongitude));
-  if (!servingStore) {
-    return { error: `This address is outside every dark store's ${DARKSTORE_SPACING_KM} km area.` };
-  }
-  const matchedStoreObjectId = servingStore.id;
-  const matchedStoreCode = servingStore.code;
 
   // --- Selorg Wallet checkout (full or partial) ---
   // Amounts are always computed server-side from live wallet balance + order total.
@@ -772,14 +790,16 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
             etaMinutes,
             pricingSnapshot: usePricingEngineForOrders ? engineResult : undefined,
             fulfillmentReleased: false,
-            checkoutCouponCode: checkoutCouponCode || '',
+            checkoutCouponCode: engineResult?.appliedCoupon?.status === 'applied' ? checkoutCouponCode : '',
           },
         ],
         session,
       );
       order = created[0];
+      await fulfillment.reserveInventoryForOrder(order, session);
 
-      if (!deferFulfillment && couponCode) {
+      const couponApplied = engineResult?.appliedCoupon?.status === 'applied';
+      if (!deferFulfillment && couponApplied && checkoutCouponCode) {
         const normalizedCode = String(couponCode).trim().toUpperCase();
         const couponDoc = await PricingCoupon.findOne({ code: normalizedCode }).session(session);
         if (couponDoc) {
@@ -800,6 +820,9 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
   } catch (err) {
     const code = (err as { code?: string })?.code;
     const message = (err as Error)?.message || '';
+    if (code === 'OUT_OF_STOCK') {
+      return { error: message || 'This item is out of stock at the store that delivers to this address.' };
+    }
     if (code === 'WALLET_DEBIT_FAILED' || /insufficient wallet|wallet not available/i.test(message)) {
       return { error: message || 'Wallet payment failed' };
     }
