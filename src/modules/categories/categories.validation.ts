@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const categoryDetailQuerySchema = z.object({
   subCategoryId: z.string().trim().optional(),
+  storeId: z.string().trim().optional(),
 });
 export type CategoryDetailQuery = z.infer<typeof categoryDetailQuerySchema>;
 

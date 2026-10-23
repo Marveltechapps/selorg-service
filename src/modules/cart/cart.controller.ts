@@ -8,6 +8,11 @@ function errorStatus(message: string): number {
   return message === 'Item not found' || message === 'Cart not found' ? 404 : 400;
 }
 
+function readStoreId(req: Request): string | null {
+  const fromQuery = typeof req.query?.storeId === 'string' ? req.query.storeId.trim() : '';
+  return fromQuery || null;
+}
+
 export async function getCart(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     if (!req.customer?._id) throw AppError.unauthorized();
@@ -18,6 +23,7 @@ export async function getCart(req: Request, res: Response, next: NextFunction): 
       couponCode: couponCode || null,
       zone: zone || null,
       paymentMethod: paymentMethod || null,
+      storeId: readStoreId(req),
     });
     res.status(200).json(ResponseFormatter.success(data));
   } catch (err) {
@@ -28,7 +34,7 @@ export async function getCart(req: Request, res: Response, next: NextFunction): 
 export async function addCartItem(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     if (!req.customer?._id) throw AppError.unauthorized();
-    const result = await cartService.addItem(req.customer._id, req.body as AddCartItemInput);
+    const result = await cartService.addItem(req.customer._id, req.body as AddCartItemInput, { storeId: readStoreId(req) });
     if ('error' in result) {
       res.status(400).json(ResponseFormatter.error(result.error, 400));
       return;
@@ -43,7 +49,7 @@ export async function updateCartItem(req: Request, res: Response, next: NextFunc
   try {
     if (!req.customer?._id) throw AppError.unauthorized();
     const { quantity, productId, variantId } = req.body as UpdateCartItemInput;
-    const result = await cartService.updateItem(req.customer._id, req.params.itemId, quantity, { productId, variantId });
+    const result = await cartService.updateItem(req.customer._id, req.params.itemId, quantity, { productId, variantId, storeId: readStoreId(req) });
     if ('error' in result) {
       res.status(errorStatus(result.error)).json(ResponseFormatter.error(result.error, errorStatus(result.error)));
       return;
@@ -59,7 +65,7 @@ export async function updateCartItemByProductVariant(req: Request, res: Response
   try {
     if (!req.customer?._id) throw AppError.unauthorized();
     const { quantity, productId, variantId } = req.body as UpdateCartItemByProductVariantInput;
-    const result = await cartService.updateItem(req.customer._id, null, quantity, { productId, variantId });
+    const result = await cartService.updateItem(req.customer._id, null, quantity, { productId, variantId, storeId: readStoreId(req) });
     if ('error' in result) {
       res.status(errorStatus(result.error)).json(ResponseFormatter.error(result.error, errorStatus(result.error)));
       return;
@@ -74,7 +80,7 @@ export async function removeCartItem(req: Request, res: Response, next: NextFunc
   try {
     if (!req.customer?._id) throw AppError.unauthorized();
     const { productId, variantId } = (req.body || {}) as RemoveCartItemInput;
-    const result = await cartService.removeItem(req.customer._id, req.params.itemId, { productId, variantId });
+    const result = await cartService.removeItem(req.customer._id, req.params.itemId, { productId, variantId, storeId: readStoreId(req) });
     if ('error' in result) {
       res.status(404).json(ResponseFormatter.error(result.error, 404));
       return;
@@ -93,7 +99,7 @@ export async function mergeCart(req: Request, res: Response, next: NextFunction)
   try {
     if (!req.customer?._id) throw AppError.unauthorized();
     const { mergeKey, items } = req.body as MergeCartInput;
-    const result = await cartService.mergeGuestItems(req.customer._id, items || [], mergeKey);
+    const result = await cartService.mergeGuestItems(req.customer._id, items || [], mergeKey, { storeId: readStoreId(req) });
     if ('error' in result) {
       res.status(400).json(ResponseFormatter.error(result.error, 400));
       return;

@@ -12,6 +12,7 @@ import {
   isProductPurchasable,
   assertStockAllowsAsync,
   attachLiveSellableStock,
+  getStoreSellableQtyMap,
 } from '../products/products.stock';
 import { calculatePricing } from '../../services/pricing.service';
 import { logger } from '../../utils/logger';
@@ -23,6 +24,8 @@ interface CartOptions {
   couponCode?: string | null;
   zone?: string | null;
   paymentMethod?: string | null;
+  /** Serving dark store. When set, line stock is that store's sellable qty only. */
+  storeId?: string | null;
 }
 
 interface CartLineDto {
@@ -305,8 +308,18 @@ async function hydrateCartItemImages(items: CartLineDto[]): Promise<CartLineDto[
   });
 }
 
+function servingStoreId(options: CartOptions = {}): string | null {
+  const id = String(options.storeId || '').trim();
+  return id && mongoose.Types.ObjectId.isValid(id) ? id : null;
+}
+
+function stockCheckOptions(options: CartOptions = {}): { storeId?: string; inventoryOnly?: boolean } {
+  const storeId = servingStoreId(options);
+  return storeId ? { storeId, inventoryOnly: true } : {};
+}
+
 /** Attach live stockStatus from Product + StoreInventory onto each cart line. */
-async function hydrateCartItemStock(items: CartLineDto[]): Promise<CartLineDto[]> {
+async function hydrateCartItemStock(items: CartLineDto[], options: CartOptions = {}): Promise<CartLineDto[]> {
   if (items.length === 0) return items;
   const productIds = [...new Set(items.map((it) => it.productId).filter((id) => mongoose.Types.ObjectId.isValid(id)))];
   if (productIds.length === 0) return items.map((it) => ({ ...it, stock: 0, inStock: false }));
@@ -315,13 +328,16 @@ async function hydrateCartItemStock(items: CartLineDto[]): Promise<CartLineDto[]
     .select('stock stockQuantity fixedStock isActive isSaleable isPurchasable status maxOrderLimit hierarchyCode classification')
     .lean<Record<string, unknown>[]>();
   const withInherited = await Promise.all(products.map((p) => ensureMaxOrderLimitFromStyle(p)));
-  const withStock = await attachLiveSellableStock(withInherited);
+  const storeId = servingStoreId(options);
+  const withStock = await attachLiveSellableStock(withInherited, { storeId, inventoryOnly: Boolean(storeId) });
   const byId = new Map(withStock.map((p) => [String(p._id), p]));
 
   return items.map((it) => {
     const catalog = byId.get(it.productId);
-    const stock = resolveAvailableStock(catalog);
-    const inStock = isProductPurchasable(catalog);
+    const stock = storeId ? Number(catalog?.stock) || 0 : resolveAvailableStock(catalog);
+    const inStock = storeId
+      ? stock > 0 && catalog?.isActive !== false && catalog?.isSaleable !== false && catalog?.status !== 'inactive' && catalog?.status !== 'draft'
+      : isProductPurchasable(catalog);
     return {
       ...it,
       stock,
@@ -347,7 +363,7 @@ async function formatCartResponse(cart: { items: ICartItem[] }, _options: CartOp
     image: pickFirstNonStubString(it.image),
   }));
   items = await hydrateCartItemImages(items);
-  items = await hydrateCartItemStock(items);
+  items = await hydrateCartItemStock(items, _options);
 
   return { items, ...(await computeTotals(items, _options)) };
 }
@@ -373,11 +389,16 @@ async function locateCartLine(cart: ICart | null, productId: string, variantId?:
 }
 
 /** Live stock lookup that degrades to catalog stock if StoreInventory query fails. */
-async function resolveAvailableStockForProductSafe(product: Record<string, unknown>): Promise<number> {
+async function resolveAvailableStockForProductSafe(product: Record<string, unknown>, options: CartOptions = {}): Promise<number> {
+  const storeId = servingStoreId(options);
   try {
+    if (storeId) {
+      const map = await getStoreSellableQtyMap([product._id || product.id], storeId);
+      return map.get(String(product._id || product.id || '')) || 0;
+    }
     return await resolveAvailableStockForProduct(product);
   } catch {
-    return resolveAvailableStock(product);
+    return storeId ? 0 : resolveAvailableStock(product);
   }
 }
 
@@ -390,7 +411,7 @@ export async function getCartForUser(userId: string | undefined, options: CartOp
   return formatCartResponse(cart as unknown as { items: ICartItem[] }, { userId: uid.toString(), ...options });
 }
 
-export async function addItem(userId: string | undefined, body: { productId?: string; variantId?: string; quantity?: number }): Promise<CartResponse | { error: string }> {
+export async function addItem(userId: string | undefined, body: { productId?: string; variantId?: string; quantity?: number }, options: CartOptions = {}): Promise<CartResponse | { error: string }> {
   const uid = toObjectId(userId);
   const { productId, variantId, quantity } = body;
   const qty = Math.max(1, Number(quantity) || 1);
@@ -406,7 +427,7 @@ export async function addItem(userId: string | undefined, body: { productId?: st
   let cart = await cartRepo.findByUser(uid);
   const existingQty = cart ? Number(cart.items.find((it) => matchCartLine(it, lineProductId, lineVariantId))?.quantity) || 0 : 0;
 
-  const stockCheck = await assertStockAllowsAsync(catalogProduct, qty, existingQty, 'add');
+  const stockCheck = await assertStockAllowsAsync(catalogProduct, qty, existingQty, 'add', stockCheckOptions(options));
   if (stockCheck.error) return { error: stockCheck.error };
 
   if (!cart) {
@@ -427,7 +448,7 @@ export async function addItem(userId: string | undefined, body: { productId?: st
       ],
     });
     await invalidateCartGetCache();
-    return formatCartResponse(cart.toObject(), { userId: uid.toString() });
+    return formatCartResponse(cart.toObject(), { userId: uid.toString(), storeId: options.storeId });
   }
 
   const existing = cart.items.find((it) => matchCartLine(it, lineProductId, lineVariantId));
@@ -452,18 +473,20 @@ export async function addItem(userId: string | undefined, body: { productId?: st
   await dedupeCartLines(uid);
   await invalidateCartGetCache();
   const fresh = await cartRepo.findByUser(uid);
-  return formatCartResponse((fresh || cart).toObject(), { userId: uid.toString() });
+  return formatCartResponse((fresh || cart).toObject(), { userId: uid.toString(), storeId: options.storeId });
 }
 
 export async function updateItem(
   userId: string | undefined,
   itemId: string | null,
   quantity: number | null | undefined,
-  opts: { productId?: string; variantId?: string } = {},
+  opts: { productId?: string; variantId?: string; storeId?: string | null } = {},
 ): Promise<CartResponse | { error: string }> {
   const { productId, variantId } = opts;
   if (quantity == null || quantity < 0) return { error: 'Invalid quantity' };
   if (quantity === 0) return removeItem(userId, itemId, opts);
+
+  const stockOptions = stockCheckOptions(opts);
 
   const uid = tryObjectId(userId);
   if (!uid) return { error: 'Invalid user id' };
@@ -486,7 +509,7 @@ export async function updateItem(
     productForStock = await Product.findById(currentLine.productId).lean<Record<string, unknown>>();
   }
   if (productForStock) {
-    const stockCheck = await assertStockAllowsAsync(productForStock, quantity, 0, 'set');
+    const stockCheck = await assertStockAllowsAsync(productForStock, quantity, 0, 'set', stockOptions);
     if (stockCheck.error) return { error: stockCheck.error };
   }
 
@@ -506,10 +529,10 @@ export async function updateItem(
   if (!cart) return { error: 'Item not found' };
 
   await invalidateCartGetCache();
-  return formatCartResponse(cart as unknown as { items: ICartItem[] }, { userId: uid.toString() });
+  return formatCartResponse(cart as unknown as { items: ICartItem[] }, { userId: uid.toString(), storeId: opts.storeId });
 }
 
-export async function removeItem(userId: string | undefined, itemId: string | null, opts: { productId?: string; variantId?: string } = {}): Promise<CartResponse | { error: string }> {
+export async function removeItem(userId: string | undefined, itemId: string | null, opts: { productId?: string; variantId?: string; storeId?: string | null } = {}): Promise<CartResponse | { error: string }> {
   const { productId, variantId } = opts;
   const uid = tryObjectId(userId);
   if (!uid) return { error: 'Invalid user id' };
@@ -530,7 +553,7 @@ export async function removeItem(userId: string | undefined, itemId: string | nu
   if (!cart) return { error: 'Cart not found' };
 
   await invalidateCartGetCache();
-  return formatCartResponse(cart as unknown as { items: ICartItem[] }, { userId: uid.toString() });
+  return formatCartResponse(cart as unknown as { items: ICartItem[] }, { userId: uid.toString(), storeId: opts.storeId });
 }
 
 export async function clearCart(userId: string | undefined, session?: mongoose.ClientSession): Promise<CartResponse> {
@@ -596,6 +619,7 @@ export async function mergeGuestItems(
   userId: string | undefined,
   guestItems: Array<{ productId?: string; variantId?: string; quantity?: number }>,
   mergeKey: string,
+  options: CartOptions = {},
 ): Promise<CartResponse | { error: string }> {
   const uid = toObjectId(userId);
   const key = String(mergeKey || '').trim();
@@ -615,7 +639,7 @@ export async function mergeGuestItems(
   const cart = await cartRepo.claimMergeKey(uid, key, MAX_APPLIED_MERGE_KEYS);
   if (!cart) {
     const current = await cartRepo.findByUserLean(uid);
-    return formatCartResponse((current || { items: [] }) as unknown as { items: ICartItem[] }, { userId: uid.toString() });
+    return formatCartResponse((current || { items: [] }) as unknown as { items: ICartItem[] }, { userId: uid.toString(), storeId: options.storeId });
   }
 
   const skipped: Array<{ productId: string; reason: string }> = [];
@@ -631,8 +655,11 @@ export async function mergeGuestItems(
     const existing = cart.items.find((it) => matchCartLine(it, lineProductId, lineVariantId));
     const existingQty = Number(existing?.quantity) || 0;
 
-    const available = await resolveAvailableStockForProductSafe(catalogProduct);
-    if (!isProductPurchasable(catalogProduct, available) || available <= 0) {
+    const available = await resolveAvailableStockForProductSafe(catalogProduct, options);
+    const purchasable = servingStoreId(options)
+      ? available > 0 && catalogProduct.isActive !== false && catalogProduct.isSaleable !== false && catalogProduct.status !== 'inactive' && catalogProduct.status !== 'draft'
+      : isProductPurchasable(catalogProduct, available);
+    if (!purchasable || available <= 0) {
       skipped.push({ productId: guestLine.productId, reason: 'Out of stock' });
       continue;
     }
@@ -674,7 +701,7 @@ export async function mergeGuestItems(
   await invalidateCartGetCache();
 
   const fresh = await cartRepo.findByUserLean(uid);
-  const response = await formatCartResponse((fresh || cart.toObject()) as unknown as { items: ICartItem[] }, { userId: uid.toString() });
+  const response = await formatCartResponse((fresh || cart.toObject()) as unknown as { items: ICartItem[] }, { userId: uid.toString(), storeId: options.storeId });
   if (skipped.length > 0) response.skippedItems = skipped;
   return response;
 }

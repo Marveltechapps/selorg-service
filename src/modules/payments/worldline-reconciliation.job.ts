@@ -1,8 +1,12 @@
 import { WorldlinePayment } from './worldline-payment.model';
 import { Order } from '../orders/order.model';
-import { voidUnpaidOnlineOrder } from '../orders/orders.service';
+import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders.service';
+import { reconcileStoreReservations } from '../orders/fulfillment.service';
+import { matchOrderPayment } from '../orders/order-pricing-guard';
 import { logger } from '../../utils/logger';
-import { isEnabled } from './worldline.service';
+import { mapStatus } from './worldline.crypto';
+import { inquireWorldlinePayment, refundWorldlinePayment } from './worldline-refund.service';
+import { isEnabled, maybeCreditWalletForSuccessfulPayment, maybeSettleFloatCashForSuccessfulPayment } from './worldline.service';
 
 /**
  * Ported from legacy `customer-backend/jobs/worldlineReconciliationJob.js`. Sweeps stale
@@ -27,54 +31,81 @@ export async function runOnce(): Promise<void> {
     if (candidates.length === 0) return;
 
     for (const p of candidates) {
-      const timeSinceUpdateMs = Date.now() - new Date((p as unknown as { updatedAt: Date }).updatedAt).getTime();
-      const isExtremelyStale = timeSinceUpdateMs > 24 * 60 * 60 * 1000;
+      const createdAt = new Date((p as unknown as { createdAt?: Date }).createdAt || (p as unknown as { updatedAt: Date }).updatedAt).getTime();
+      const isExtremelyStale = Date.now() - createdAt > 24 * 60 * 60 * 1000;
+      const lastInquiryAt = (p as unknown as { lastInquiryAt?: Date | null }).lastInquiryAt;
+      const inquiredRecently = lastInquiryAt && Date.now() - new Date(lastInquiryAt).getTime() < staleAfterMinutes * 60 * 1000;
+      if (inquiredRecently && !isExtremelyStale) continue;
+
       const sessionExpired = p.sessionExpiresAt && new Date(p.sessionExpiresAt).getTime() < Date.now();
       const abandonedBeforeGateway = (p.status === 'created' || p.status === 'initiated') && sessionExpired;
+      const inquiry = p.txnId
+        ? await inquireWorldlinePayment({ txnId: p.txnId, amountInr: Number(p.amountInr) || 0, at: new Date(createdAt) })
+        : null;
+      const mapped = inquiry ? mapStatus(inquiry.statusCode) : null;
 
-      const update: Record<string, unknown> = {
-        status: 'unknown',
-        statusMessage: 'Reconciliation: stale pending payment',
-        verificationSource: 'reconciliation',
-      };
-
-      if (abandonedBeforeGateway) {
-        update.status = 'failed';
-        update.statusMessage = 'Payment session expired without completion';
-      } else if (isExtremelyStale) {
-        update.status = 'failed';
-        update.statusMessage = 'Reconciliation: timed out after 24h';
+      let nextStatus: 'unknown' | 'pending' | 'failed' | 'cancelled' | 'success' = 'unknown';
+      let statusMessage = 'Reconciliation: awaiting gateway status';
+      if (mapped === 'success') {
+        nextStatus = 'success';
+        statusMessage = inquiry?.statusMessage || 'Captured';
+      } else if (mapped === 'failed' || mapped === 'cancelled') {
+        nextStatus = mapped;
+        statusMessage = inquiry?.statusMessage || 'Payment was not captured';
+      } else if (abandonedBeforeGateway) {
+        nextStatus = 'failed';
+        statusMessage = 'Payment session expired without completion';
+      } else if (isExtremelyStale && p.verificationError !== 'amount_mismatch') {
+        nextStatus = 'failed';
+        statusMessage = 'Reconciliation: timed out after 24h';
+      } else if (mapped === 'pending') {
+        nextStatus = 'pending';
+        statusMessage = inquiry?.statusMessage || 'Payment is still pending at the bank';
       }
 
-      await WorldlinePayment.updateOne({ _id: p._id, status: p.status }, { $set: update });
+      if (nextStatus === 'success' && inquiry?.amount != null && Math.abs(inquiry.amount - (Number(p.amountInr) || 0)) > 0.05) {
+        nextStatus = 'unknown';
+        statusMessage = 'Gateway amount does not match the payment';
+        await WorldlinePayment.updateOne(
+          { _id: p._id, status: p.status },
+          { $set: { status: 'unknown', statusMessage, verificationError: 'amount_mismatch', verificationSource: 'reconciliation', lastInquiryAt: new Date() } },
+        );
+        logger.error('[worldlineReconciliationJob] gateway amount mismatch left unresolved', { orderId: String(p.orderId), txnId: p.txnId });
+        continue;
+      }
+
+      if (nextStatus === 'unknown') {
+        await WorldlinePayment.updateOne({ _id: p._id }, { $set: { lastInquiryAt: new Date(), verificationSource: 'reconciliation' } });
+        continue;
+      }
+
+      await WorldlinePayment.updateOne(
+        { _id: p._id, status: p.status },
+        {
+          $set: {
+            status: nextStatus,
+            statusCode: inquiry?.statusCode || '',
+            statusMessage,
+            verificationSource: 'reconciliation',
+            verificationError: nextStatus === 'success' ? 'none' : p.verificationError || 'none',
+            lastInquiryAt: new Date(),
+          },
+        },
+      );
+
+      if (nextStatus === 'success') {
+        await settleCapturedPayment(p, statusMessage);
+        continue;
+      }
 
       const latestAttempt = await WorldlinePayment.findOne({ orderId: p.orderId }).sort({ attemptNo: -1 });
-      if (latestAttempt && String(latestAttempt._id) === String(p._id)) {
-        const orderForGuard = await Order.findById(p.orderId).select('paymentMethod').lean();
-        const methodType = (orderForGuard as unknown as { paymentMethod?: { methodType?: string } } | null)?.paymentMethod?.methodType;
-        if (orderForGuard && methodType !== 'card' && methodType !== 'upi' && methodType !== 'digital') {
-          logger.warn('[worldlineReconciliationJob] skipped non-gateway order with payment row', { orderId: String(p.orderId), methodType });
-          continue;
-        }
-        if (update.status === 'failed') {
-          const o = await Order.findById(p.orderId).lean();
-          const oRec = o as unknown as { _id: unknown; userId: unknown; fulfillmentReleased?: boolean; paymentStatus?: string } | null;
-          if (oRec && oRec.fulfillmentReleased === false && oRec.paymentStatus !== 'paid') {
-            try {
-              await voidUnpaidOnlineOrder(String(oRec.userId), String(oRec._id), String(update.statusMessage) || 'Payment timed out', 'timeout');
-            } catch (e) {
-              logger.warn('[worldlineReconciliationJob] voidUnpaidOnlineOrder failed', { orderId: String(p.orderId), error: (e as Error)?.message });
-            }
-          } else if (oRec && oRec.paymentStatus !== 'paid') {
-            await Order.updateOne({ _id: p.orderId }, { $set: { paymentStatus: 'failed' } });
-          }
-        } else {
-          await Order.updateOne({ _id: p.orderId, paymentStatus: { $ne: 'paid' } }, { $set: { paymentStatus: 'pending' } });
-        }
+      if (!latestAttempt || String(latestAttempt._id) !== String(p._id)) continue;
+      if (nextStatus === 'failed' || nextStatus === 'cancelled') {
+        await failUnpaidOrder(p, statusMessage);
       }
     }
 
-    logger.warn('[worldlineReconciliationJob] marked stale payments as unknown', { count: candidates.length, staleAfterMinutes });
+    logger.info('[worldlineReconciliationJob] resolved stale payments', { count: candidates.length, staleAfterMinutes });
   } catch (err) {
     logger.error('[worldlineReconciliationJob] run failed', { error: (err as Error)?.message });
   }
@@ -114,6 +145,79 @@ export async function voidAbandonedUnpaidOrders(): Promise<void> {
   }
 }
 
+async function settleCapturedPayment(
+  payment: { _id: unknown; orderId: unknown; userId: unknown; txnId?: string; amountInr?: number; purpose?: string; standaloneCheckout?: boolean },
+  statusMessage: string,
+): Promise<void> {
+  const fresh = await WorldlinePayment.findById(payment._id);
+  if (!fresh || fresh.status !== 'success') return;
+
+  if (fresh.purpose === 'wallet_topup') {
+    await maybeCreditWalletForSuccessfulPayment(fresh);
+    return;
+  }
+  if (fresh.purpose === 'float_cash') {
+    await maybeSettleFloatCashForSuccessfulPayment(fresh);
+    return;
+  }
+  if (fresh.standaloneCheckout) return;
+
+  const order = await Order.findById(payment.orderId);
+  if (!order) return;
+  if (order.status === 'cancelled') {
+    try {
+      await refundWorldlinePayment({ orderId: String(order._id), amountInr: Number(fresh.amountInr) || 0 });
+    } catch (err) {
+      logger.error('[worldlineReconciliationJob] captured payment on cancelled order needs a refund', {
+        orderId: String(order._id),
+        txnId: fresh.txnId,
+        error: (err as Error)?.message,
+      });
+    }
+    return;
+  }
+
+  const charged = Number(fresh.amountInr) || 0;
+  const mismatch = matchOrderPayment(order, charged);
+  if (mismatch) {
+    await WorldlinePayment.updateOne(
+      { _id: fresh._id },
+      { $set: { status: 'unknown', verificationError: 'amount_mismatch', statusMessage: mismatch.error || statusMessage } },
+    );
+    logger.error('[worldlineReconciliationJob] captured amount does not match the order', { orderId: String(order._id), txnId: fresh.txnId });
+    return;
+  }
+
+  if (order.paymentStatus !== 'paid') {
+    order.paymentStatus = 'paid';
+    await order.save();
+  }
+  try {
+    await releaseOrderFulfillment(String(order._id));
+  } catch (err) {
+    logger.warn('[worldlineReconciliationJob] releaseOrderFulfillment failed', { orderId: String(order._id), error: (err as Error)?.message });
+  }
+}
+
+async function failUnpaidOrder(payment: { orderId: unknown }, statusMessage: string): Promise<void> {
+  const orderForGuard = await Order.findById(payment.orderId).select('paymentMethod userId fulfillmentReleased paymentStatus').lean();
+  const methodType = (orderForGuard as unknown as { paymentMethod?: { methodType?: string } } | null)?.paymentMethod?.methodType;
+  if (orderForGuard && methodType !== 'card' && methodType !== 'upi' && methodType !== 'digital') {
+    logger.warn('[worldlineReconciliationJob] skipped non-gateway order with payment row', { orderId: String(payment.orderId), methodType });
+    return;
+  }
+  const oRec = orderForGuard as unknown as { _id: unknown; userId: unknown; fulfillmentReleased?: boolean; paymentStatus?: string } | null;
+  if (oRec && oRec.fulfillmentReleased === false && oRec.paymentStatus !== 'paid') {
+    try {
+      await voidUnpaidOnlineOrder(String(oRec.userId), String(oRec._id), statusMessage || 'Payment timed out', 'timeout');
+    } catch (e) {
+      logger.warn('[worldlineReconciliationJob] voidUnpaidOnlineOrder failed', { orderId: String(payment.orderId), error: (e as Error)?.message });
+    }
+  } else if (oRec && oRec.paymentStatus !== 'paid') {
+    await Order.updateOne({ _id: payment.orderId }, { $set: { paymentStatus: 'failed' } });
+  }
+}
+
 const SWEEP_INTERVAL_MS = parseInt(process.env.WORLDLINE_RECONCILE_INTERVAL_MS || '300000', 10);
 let timer: NodeJS.Timeout | null = null;
 let running = false;
@@ -123,7 +227,7 @@ export function startWorldlineReconciliation(): void {
   timer = setInterval(() => {
     if (running) return;
     running = true;
-    Promise.all([runOnce(), voidAbandonedUnpaidOrders()])
+    Promise.all([runOnce(), voidAbandonedUnpaidOrders(), reconcileStoreReservations()])
       .catch((err) => logger.error('[worldlineReconciliationJob] tick failed', { error: (err as Error)?.message }))
       .finally(() => {
         running = false;

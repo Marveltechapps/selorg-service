@@ -53,7 +53,7 @@ async function countForSubcategories(subIds: unknown[]): Promise<number> {
 }
 
 /** Full category payload for the Category Detail screen: category, subcategories, banners, products. */
-export async function getCategoryPayload(categoryId: string, subCategoryId?: string) {
+export async function getCategoryPayload(categoryId: string, subCategoryId?: string, storeId?: string | null) {
   const category = await categoriesRepo.findCategoryByIdActive(categoryId);
   if (!category) return null;
 
@@ -88,7 +88,10 @@ export async function getCategoryPayload(categoryId: string, subCategoryId?: str
   // NOTE: no fallback to the whole category when a subcategory is empty — that used to leak
   // unrelated products into subcategory views.
   const rawProducts = await categoriesRepo.findProductsForCategoryPayload(productFilter, DEFAULT_PRODUCT_LIMIT);
-  const products = await attachLiveSellableStock(await enrichProductsWithVariants(rawProducts));
+  const products = await attachLiveSellableStock(await enrichProductsWithVariants(rawProducts), {
+    storeId: storeId || null,
+    inventoryOnly: Boolean(storeId),
+  });
 
   const categoryOut = enrichCategory(category);
   const bannerBySubId = new Map<string, any>();
@@ -241,13 +244,13 @@ export async function listCategories() {
   );
 }
 
-export async function getCategoryDetail(id: string, subCategoryId?: string) {
+export async function getCategoryDetail(id: string, subCategoryId?: string, storeId?: string | null) {
   if (!id) throw AppError.badRequest('Category id required');
   if (!categoriesRepo.isValidObjectId(id)) throw AppError.badRequest('Invalid category id');
   if (subCategoryId != null && subCategoryId !== '' && !categoriesRepo.isValidObjectId(subCategoryId)) {
     throw AppError.badRequest('Invalid subCategoryId');
   }
-  const payload = await getCategoryPayload(id, subCategoryId || undefined);
+  const payload = await getCategoryPayload(id, subCategoryId || undefined, storeId);
   if (!payload) throw AppError.notFound('Category');
   return payload;
 }
@@ -359,7 +362,10 @@ export async function getCategoryProductsBySlug(
     categoriesRepo.countListingFacets(query),
   ]);
   const products = await enrichProductsWithVariants(rawProducts, { dedupeProductLines: false });
-  const productsWithStock = await attachLiveSellableStock(products, { storeId: storeId || null });
+  const productsWithStock = await attachLiveSellableStock(products, {
+    storeId: storeId || null,
+    inventoryOnly: Boolean(storeId),
+  });
 
   // Chip counts use the same twin grouping as the listing so the badge always matches the grid.
   const productCountEntries = await Promise.all(

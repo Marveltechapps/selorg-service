@@ -29,6 +29,8 @@ export interface IWorldlinePayment extends Document {
   verificationSource: 'app_complete' | 'gateway_return' | 'reconciliation' | 'client_abort' | 'none';
   verificationError: 'hash_mismatch' | 'amount_mismatch' | 'none';
   sessionExpiresAt?: Date;
+  /** Last time reconciliation asked Paynimo for a non-terminal payment. */
+  lastInquiryAt?: Date | null;
   timeoutNotified: boolean;
   tpslTxnId: string;
   bankTxnId: string;
@@ -84,6 +86,7 @@ const worldlinePaymentSchema = new Schema<IWorldlinePayment>(
     verificationError: { type: String, enum: ['hash_mismatch', 'amount_mismatch', 'none'], default: 'none' },
 
     sessionExpiresAt: { type: Date },
+    lastInquiryAt: { type: Date, default: null },
     timeoutNotified: { type: Boolean, default: false },
     tpslTxnId: { type: String, default: '' },
     bankTxnId: { type: String, default: '' },

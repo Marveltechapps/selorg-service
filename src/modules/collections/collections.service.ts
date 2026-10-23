@@ -50,7 +50,7 @@ async function attachSubcategoryNames(products: any[]): Promise<any[]> {
 
 export async function resolveCollectionProducts(
   collectionId: mongoose.Types.ObjectId,
-  options: { page?: number; limit?: number; sort?: string } = {},
+  options: { page?: number; limit?: number; sort?: string; storeId?: string | null } = {},
 ): Promise<{ products: any[]; total: number }> {
   const col = await Collection.findOne({ _id: collectionId, isActive: true }).lean();
   if (!col) return { products: [], total: 0 };
@@ -95,11 +95,12 @@ export async function resolveCollectionProducts(
   const total = products.length;
   const start = (page - 1) * limit;
   const pageProducts = await attachSubcategoryNames(products.slice(start, start + limit));
-  const withStock = await attachLiveSellableStock(pageProducts);
+  const storeId = options.storeId || null;
+  const withStock = await attachLiveSellableStock(pageProducts, { storeId, inventoryOnly: Boolean(storeId) });
   return { products: withStock, total };
 }
 
-export async function getCollectionBySlug(slug: string, options: { page?: number; limit?: number; sort?: string } = {}) {
+export async function getCollectionBySlug(slug: string, options: { page?: number; limit?: number; sort?: string; storeId?: string | null } = {}) {
   const isObjectId = mongoose.Types.ObjectId.isValid(slug) && String(new mongoose.Types.ObjectId(slug)) === slug;
   const query = isObjectId ? { _id: slug, isActive: true } : { slug, isActive: true };
   const collection = await Collection.findOne(query).lean();

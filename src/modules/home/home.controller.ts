@@ -603,6 +603,8 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
     const { key } = req.params;
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
+    const storeId = typeof req.query.storeId === 'string' ? req.query.storeId.trim() : '';
+    const stockOptions = { storeId: storeId || null, inventoryOnly: Boolean(storeId) };
 
     const { getPublishedHomeSource } = await import('./home.publish.service');
     const published = await getPublishedHomeSource();
@@ -614,7 +616,7 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
     if (definition?.type === 'collections' && definition.collectionId) {
       const { products, total } = await resolveCollectionProducts(
         definition.collectionId as import('mongoose').Types.ObjectId,
-        { page, limit },
+        { page, limit, storeId: storeId || null },
       );
       res.status(200).json({
         success: true,
@@ -645,7 +647,7 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
       const products = await Product.find({ _id: { $in: pageIds }, isActive: true }).lean();
       const byId = new Map(products.map((p) => [String(p._id), p]));
       const ordered = pageIds.map((id) => byId.get(String(id))).filter(Boolean).map((p) => enrichProduct(p as any));
-      const withStock = await attachLiveSellableStock(ordered);
+      const withStock = await attachLiveSellableStock(ordered, stockOptions);
       res.status(200).json({
         success: true,
         data: {
@@ -686,7 +688,7 @@ export async function getSectionProducts(req: Request, res: Response, next: Next
       success: true,
       data: {
         title: definition?.label || key.replace(/_/g, ' '),
-        products: await attachLiveSellableStock(products.map((p) => enrichProduct(p as any))),
+        products: await attachLiveSellableStock(products.map((p) => enrichProduct(p as any)), stockOptions),
         pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
       },
     });

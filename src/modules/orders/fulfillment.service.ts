@@ -269,22 +269,89 @@ export async function reserveInventoryForOrder(order: IOrder, session?: mongoose
 }
 
 export async function releaseInventoryForOrder(order: IOrder): Promise<void> {
-  const items = (order.items || []) as Array<{ productId?: unknown; quantity?: unknown }>;
-  for (const item of items) {
-    const productId = item.productId ? String(item.productId) : '';
-    const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
-    if (!productId || !mongoose.isValidObjectId(productId) || qty < 1) continue;
-    const filter: Record<string, unknown> = { productId: new mongoose.Types.ObjectId(productId) };
-    if (order.storeId) filter.storeId = order.storeId;
-    await StoreInventory.updateOne(filter, [
-      {
-        $set: {
-          reservedQty: {
-            $max: [0, { $subtract: [{ $ifNull: ['$reservedQty', 0] }, qty] }],
+  if (!order?._id || order.stockConsumedAt) return;
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, inventoryReleasedAt: null, stockConsumedAt: null },
+    { $set: { inventoryReleasedAt: new Date() } },
+    { new: true },
+  );
+  if (!claimed) return;
+
+  try {
+    const items = (claimed.items || []) as Array<{ productId?: unknown; quantity?: unknown }>;
+    const merged = new Map<string, number>();
+    for (const item of items) {
+      const productId = item.productId ? String(item.productId) : '';
+      const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
+      if (!productId || !mongoose.isValidObjectId(productId) || qty < 1) continue;
+      merged.set(productId, (merged.get(productId) || 0) + qty);
+    }
+    for (const [productId, qty] of merged) {
+      const filter: Record<string, unknown> = { productId: new mongoose.Types.ObjectId(productId) };
+      if (claimed.storeId) filter.storeId = claimed.storeId;
+      await StoreInventory.updateOne(filter, [
+        {
+          $set: {
+            reservedQty: {
+              $max: [0, { $subtract: [{ $ifNull: ['$reservedQty', 0] }, qty] }],
+            },
           },
         },
-      },
-    ]);
+      ]);
+    }
+  } catch (err) {
+    await Order.updateOne({ _id: order._id }, { $set: { inventoryReleasedAt: null } });
+    throw err;
+  }
+}
+
+/**
+ * Reserved units should equal what open, not-yet-picked orders still hold.
+ * Corrects rows that drifted high (a payment that never finished) or low
+ * (a release that ran twice). Skips rows touched in the last two minutes so
+ * an in-flight checkout is not overwritten.
+ */
+export async function reconcileStoreReservations(): Promise<void> {
+  const orders = await Order.find({
+    status: { $ne: 'cancelled' },
+    stockConsumedAt: null,
+    inventoryReleasedAt: null,
+    storeId: { $ne: null },
+  })
+    .select('storeId items')
+    .lean();
+
+  const wanted = new Map<string, number>();
+  for (const order of orders) {
+    const storeId = order.storeId ? String(order.storeId) : '';
+    if (!storeId) continue;
+    for (const item of (order.items || []) as Array<{ productId?: unknown; quantity?: unknown }>) {
+      const productId = item.productId ? String(item.productId) : '';
+      const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
+      if (!mongoose.isValidObjectId(productId) || qty < 1) continue;
+      const key = `${storeId}:${productId}`;
+      wanted.set(key, (wanted.get(key) || 0) + qty);
+    }
+  }
+
+  const staleBefore = new Date(Date.now() - 2 * 60 * 1000);
+  const rows = await StoreInventory.find({ updatedAt: { $lte: staleBefore } })
+    .select('_id storeId productId reservedQty')
+    .lean();
+
+  let corrected = 0;
+  for (const row of rows) {
+    const target = wanted.get(`${String(row.storeId)}:${String(row.productId)}`) || 0;
+    const current = Math.max(0, Math.floor(Number(row.reservedQty) || 0));
+    if (current === target) continue;
+    const result = await StoreInventory.updateOne(
+      { _id: row._id, reservedQty: row.reservedQty, updatedAt: { $lte: staleBefore } },
+      { $set: { reservedQty: target } },
+    );
+    if (result.modifiedCount === 1) corrected += 1;
+  }
+  if (corrected > 0) {
+    logger.info('[fulfillment] reconciled drifted stock reservations', { corrected });
   }
 }
 
@@ -354,38 +421,45 @@ async function resolvePickedLines(order: IOrder): Promise<Array<{ productId: str
 
 async function decrementStockForLine(
   productId: string,
-  qty: number,
+  pickedQty: number,
+  reservedQty: number,
   storeId?: mongoose.Types.ObjectId | null,
 ): Promise<void> {
   const productObjectId = new mongoose.Types.ObjectId(productId);
-  await Product.updateOne({ _id: productObjectId }, [
-    {
-      $set: {
-        stockQuantity: { $max: [0, { $subtract: [{ $ifNull: ['$stockQuantity', 0] }, qty] }] },
-        stock: { $max: [0, { $subtract: [{ $ifNull: ['$stock', 0] }, qty] }] },
-      },
-    },
-  ]);
-
-  if (storeId) {
-    await StoreInventory.updateOne({ productId: productObjectId, storeId }, [
+  const picked = Math.max(0, Math.floor(pickedQty) || 0);
+  const reserved = Math.max(0, Math.floor(reservedQty) || 0);
+  if (picked > 0) {
+    await Product.updateOne({ _id: productObjectId }, [
       {
         $set: {
-          quantity: { $max: [0, { $subtract: [{ $ifNull: ['$quantity', 0] }, qty] }] },
-          reservedQty: { $max: [0, { $subtract: [{ $ifNull: ['$reservedQty', 0] }, qty] }] },
+          stockQuantity: { $max: [0, { $subtract: [{ $ifNull: ['$stockQuantity', 0] }, picked] }] },
+          stock: { $max: [0, { $subtract: [{ $ifNull: ['$stock', 0] }, picked] }] },
         },
       },
     ]);
   }
 
+  if (storeId && (picked > 0 || reserved > 0)) {
+    await StoreInventory.updateOne({ productId: productObjectId, storeId }, [
+      {
+        $set: {
+          quantity: { $max: [0, { $subtract: [{ $ifNull: ['$quantity', 0] }, picked] }] },
+          reservedQty: { $max: [0, { $subtract: [{ $ifNull: ['$reservedQty', 0] }, reserved] }] },
+        },
+      },
+    ]);
+  }
+
+  if (picked < 1) return;
+
   const warehouseRows = await WarehouseInventory.find({ productId: productObjectId }).sort({ quantity: -1 });
-  await decrementDocuments(warehouseRows, qty);
+  await decrementDocuments(warehouseRows, picked);
 
   const product = await Product.findById(productObjectId).select('sku').lean();
   const sku = String(product?.sku || '').trim();
   if (sku) {
     const binRows = await HHDInventory.find({ sku, status: 'available' }).sort({ quantity: -1 });
-    await decrementDocuments(binRows, qty);
+    await decrementDocuments(binRows, picked);
   }
 }
 
@@ -402,14 +476,25 @@ export async function consumeInventoryForCompletedPick(order: IOrder): Promise<v
   if (!claimed) return;
 
   try {
-    const lines = await resolvePickedLines(claimed);
-    for (const line of lines) {
-      await decrementStockForLine(line.productId, line.qty, claimed.storeId);
+    const ordered = new Map<string, number>();
+    for (const item of (claimed.items || []) as Array<{ productId?: unknown; quantity?: unknown }>) {
+      const productId = item.productId ? String(item.productId) : '';
+      const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
+      if (!mongoose.isValidObjectId(productId) || qty < 1) continue;
+      ordered.set(productId, (ordered.get(productId) || 0) + qty);
+    }
+    const picked = new Map<string, number>();
+    for (const line of await resolvePickedLines(claimed)) {
+      picked.set(line.productId, (picked.get(line.productId) || 0) + line.qty);
+    }
+    const productIds = new Set<string>([...ordered.keys(), ...picked.keys()]);
+    for (const productId of productIds) {
+      await decrementStockForLine(productId, picked.get(productId) || 0, ordered.get(productId) || 0, claimed.storeId);
     }
     logger.info('[fulfillment] stock reduced for completed pick', {
       orderId: String(claimed._id),
       orderNumber: claimed.orderNumber,
-      lines: lines.length,
+      lines: productIds.size,
     });
   } catch (err) {
     logger.warn('[fulfillment] stock reduction failed', {

@@ -193,6 +193,8 @@ export interface IOrder extends Document {
   fulfillmentReleased: boolean;
   /** Set once, when picked units are taken out of stock. Stops a later delivery from reducing stock again. */
   stockConsumedAt?: Date | null;
+  /** Set once, when this order's reserved units are returned to the store. */
+  inventoryReleasedAt?: Date | null;
   cartRestoredAt: Date | null;
   checkoutCouponCode: string;
   createdAt: Date;
@@ -312,6 +314,7 @@ const orderSchema = new Schema<IOrder>(
     ratingComment: { type: String, default: '' },
     fulfillmentReleased: { type: Boolean, default: false },
     stockConsumedAt: { type: Date, default: null },
+    inventoryReleasedAt: { type: Date, default: null },
     cartRestoredAt: { type: Date, default: null },
     checkoutCouponCode: { type: String, default: '' },
   },

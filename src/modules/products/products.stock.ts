@@ -103,18 +103,26 @@ export function isProductPurchasable(product?: ProductStockFields | null, storeQ
  * to the live sellable qty (clients read those fields directly), keeps catalogStockQuantity/
  * storeStock for debugging transparency.
  */
-export async function attachLiveSellableStock<T extends ProductStockFields>(products: T[], options: { storeId?: string | null } = {}): Promise<Array<T & { catalogStockQuantity: number; storeStock: number; availableStock: number; stockQuantity: number; stock: number }>> {
+export async function attachLiveSellableStock<T extends ProductStockFields>(
+  products: T[],
+  options: { storeId?: string | null; inventoryOnly?: boolean } = {},
+): Promise<Array<T & { catalogStockQuantity: number; storeStock: number; availableStock: number; stockQuantity: number; stock: number }>> {
   const list = Array.isArray(products) ? products : [];
   if (list.length === 0) return list as never;
-  const storeId = options.storeId || null;
+  const storeId =
+    options.storeId && mongoose.Types.ObjectId.isValid(String(options.storeId)) ? String(options.storeId) : null;
+  // A known serving store must match checkout: sellable units at that store only.
+  // Catalog Fixed Stock and other dark stores must not show an item as in stock.
+  const inventoryOnly = options.inventoryOnly === true || Boolean(storeId);
   const ids = list.map((p) => p?._id || p?.id).filter(Boolean);
-  const qtyById = await getStoreSellableQtyMap(ids, storeId);
+  const qtyById =
+    inventoryOnly && !storeId ? new Map<string, number>() : await getStoreSellableQtyMap(ids, storeId);
 
   return list.map((p) => {
     const id = String(p._id || p.id || '');
     const catalog = resolveCatalogStock(p);
     const storeStock = qtyById.get(id) || 0;
-    const available = Math.max(catalog, storeStock);
+    const available = inventoryOnly ? storeStock : Math.max(catalog, storeStock);
     return { ...p, catalogStockQuantity: catalog, storeStock, availableStock: available, stockQuantity: available, stock: available };
   });
 }

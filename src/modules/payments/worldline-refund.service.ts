@@ -17,7 +17,7 @@ export interface WorldlineRefundRequest {
       currency: 'INR';
       dateTime: string;
       token: string;
-      requestType: 'R';
+      requestType: 'R' | 'O';
       identifier: string;
     };
   };
@@ -59,6 +59,100 @@ export function istRefundDate(now = new Date()): string {
     year: 'numeric',
   }).format(now);
   return parts.replace(/\//g, '-');
+}
+
+/** Paynimo offline status (request type O). Same pipe shape as the refund call, with O. */
+export function buildWorldlineStatusRequest(input: {
+  merchantId: string;
+  txnId: string;
+  amount: string;
+  dateTime: string;
+  salt: string;
+  deviceId: string;
+}): WorldlineRefundRequest {
+  const pipe = [input.merchantId, input.txnId, input.amount, 'INR', input.dateTime, 'O', input.salt].join('|');
+  const token = hashForDeviceId(input.deviceId, pipe);
+  return {
+    token,
+    body: {
+      merchant: { identifier: input.merchantId },
+      transaction: {
+        deviceIdentifier: 'S',
+        amount: input.amount,
+        currency: 'INR',
+        dateTime: input.dateTime,
+        token,
+        requestType: 'O',
+        identifier: input.txnId,
+      },
+    },
+  };
+}
+
+export interface WorldlineStatusInquiry {
+  statusCode: string;
+  statusMessage: string;
+  amount: number | null;
+}
+
+/**
+ * Ask Paynimo whether a transaction was captured. Returns null when Worldline
+ * is not configured or the call fails — callers must not treat that as a decline.
+ */
+export async function inquireWorldlinePayment(input: {
+  txnId: string;
+  amountInr: number;
+  at?: Date;
+}): Promise<WorldlineStatusInquiry | null> {
+  const merchantId = trimEnv(process.env.WORLDLINE_MERCHANT_ID || process.env.WORLDLINE_MERCHANT_CODE);
+  const salt = trimEnv(process.env.WORLDLINE_SALT);
+  const deviceId = deviceIdForPlatform('web');
+  const txnId = String(input.txnId || '').trim();
+  if (!merchantId || !salt || !deviceId || !txnId) return null;
+
+  const amount = formatWorldlineTxnAmount(input.amountInr);
+  const request = buildWorldlineStatusRequest({
+    merchantId,
+    txnId,
+    amount,
+    dateTime: istRefundDate(input.at || new Date()),
+    salt,
+    deviceId,
+  });
+  const url = trimEnv(process.env.WORLDLINE_REFUND_URL) || DEFAULT_REFUND_URL;
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request.body),
+    });
+    const text = await res.text();
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      logger.warn('Worldline status inquiry returned non-JSON', { txnId });
+      return null;
+    }
+    if (!res.ok && !payload.paymentMethod) {
+      logger.warn('Worldline status inquiry HTTP failure', { txnId, status: res.status });
+      return null;
+    }
+    const parsed = readStatus(payload);
+    if (!parsed.statusCode) return null;
+    const paymentMethod = (payload.paymentMethod || {}) as Record<string, unknown>;
+    const txn = (paymentMethod.paymentTransaction || payload.paymentTransaction || {}) as Record<string, unknown>;
+    const rawAmount = Number(txn.amount ?? payload.amount);
+    return {
+      statusCode: parsed.statusCode,
+      statusMessage: parsed.statusMessage,
+      amount: Number.isFinite(rawAmount) ? rawAmount : null,
+    };
+  } catch (err) {
+    logger.warn('Worldline status inquiry failed', { txnId, error: (err as Error)?.message });
+    return null;
+  }
 }
 
 function readStatus(payload: Record<string, unknown>): { statusCode: string; statusMessage: string; reference: string } {

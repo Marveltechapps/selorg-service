@@ -56,7 +56,11 @@ export async function debitForCheckout(req: Request, res: Response, next: NextFu
       return;
     }
 
-    const expected = Number(order.walletDeduction) > 0 ? Number(order.walletDeduction) : Number(order.totalBill) || 0;
+    const expected = Number(order.walletDeduction) || 0;
+    if (!(expected > 0)) {
+      res.status(400).json(ResponseFormatter.error('Wallet debit is only available when this order already records a wallet portion', 400));
+      return;
+    }
     const requested = Number(amount);
     if (Number.isFinite(requested) && Math.abs(requested - expected) > 0.009) {
       res.status(400).json(ResponseFormatter.error('Wallet amount must match the order wallet deduction computed by the server', 400));
