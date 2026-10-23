@@ -24,12 +24,19 @@ function bool(name: string, fallback: boolean): boolean {
 }
 
 export const pickerConfig = {
-  otpLength: 4,
+  /** Login codes are 6 digits. A 4-digit code is small enough to guess inside the attempt cap. */
+  otpLength: 6,
   get otpResendSeconds() { return num('PICKER_OTP_RESEND_SECONDS', 24); },
   /** Max OTP sends per identifier inside `otpThrottleWindowMinutes`. */
   get otpMaxSendsPerWindow() { return num('PICKER_OTP_MAX_SENDS', 3); },
   get otpThrottleWindowMinutes() { return num('PICKER_OTP_THROTTLE_WINDOW_MINUTES', 15); },
   get otpMaxVerifyAttempts() { return num('PICKER_OTP_MAX_VERIFY_ATTEMPTS', 5); },
+  /** Access-token lifetime. Refresh rotates it; a year-long token stays valid on a lost phone. */
+  get tokenTtlDays() { return num('PICKER_TOKEN_TTL_DAYS', 7); },
+  /** Newly added bank accounts cannot be paid out until this many hours have passed. */
+  get bankAccountHoldHours() { return num('PICKER_BANK_HOLD_HOURS', 24); },
+  /** A recent on-site GPS fix may stand in for a missing one, and the punch is flagged for review. */
+  get locationGraceMinutes() { return num('PICKER_LOCATION_GRACE_MINUTES', 10); },
 
   /** ₹2,000 — the FloatCash screen's stated carry limit. */
   get codDepositLimit() { return num('PICKER_COD_DEPOSIT_LIMIT', 2000); },

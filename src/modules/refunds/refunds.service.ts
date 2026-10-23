@@ -124,7 +124,22 @@ export async function createRefundRequest(customerId: string, body: CreateRefund
   }
 
   const paidAmount = Math.round((Number(order.totalBill) || Number(order.itemTotal) || 0) * 100) / 100;
-  const alreadyRefunded = await refundsRepository.sumCommittedRefunds(String(order._id));
+  const ledgerRefunded = await refundsRepository.sumCommittedRefunds(String(order._id));
+  const markedRefund = ['pending', 'approved', 'processed'].includes(String(order.refundStatus || ''))
+    ? Math.max(0, Number(order.refundAmount) || 0)
+    : 0;
+  const walletReturned = order.walletRefundedAt ? Math.max(0, Number(order.walletDeduction) || 0) : 0;
+  const walletCancelSettled =
+    order.paymentMethod?.methodType === 'wallet' &&
+    ['pending', 'approved', 'processed'].includes(String(order.refundStatus || ''))
+      ? Math.max(markedRefund, walletReturned, Number(order.walletDeduction) || 0, paidAmount)
+      : 0;
+  // A paid cancel stores the new refund in refundAmount. An earlier wallet restore is separate and must be added.
+  const alreadyRefunded = Math.max(
+    ledgerRefunded,
+    walletCancelSettled,
+    Math.round((markedRefund + walletReturned) * 100) / 100,
+  );
   const remaining = Math.round((paidAmount - alreadyRefunded) * 100) / 100;
   if (remaining <= 0) throw AppError.badRequest('This order has already been refunded');
 

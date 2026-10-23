@@ -314,8 +314,16 @@ const OPEN_RESERVATION_STATUSES = ['pending', 'confirmed', 'getting-packed'];
 const RESERVATION_BATCH = 400;
 
 export async function backfillDeliveredStockMarkers(): Promise<void> {
+  const cutoff = new Date(Date.now() - 60 * 60 * 1000);
   await Order.updateMany(
-    { status: 'delivered', stockConsumedAt: null },
+    {
+      status: 'delivered',
+      stockConsumedAt: null,
+      $or: [
+        { deliveredAt: { $lte: cutoff } },
+        { deliveredAt: null, updatedAt: { $lte: cutoff } },
+      ],
+    },
     { $set: { stockConsumedAt: new Date() } },
   );
 }

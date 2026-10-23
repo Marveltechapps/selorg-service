@@ -23,6 +23,11 @@ function requirePickerId(req: Request): string {
   return id;
 }
 
+function clientIp(req: Request): string | undefined {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
+  return req.ip || req.socket?.remoteAddress || forwarded || undefined;
+}
+
 function clientWorkforceRole(req: Request) {
   return parseWorkforceRole(req.headers['x-selorg-client'])
     || parseWorkforceRole((req.body as { workforceRole?: unknown } | undefined)?.workforceRole);
@@ -44,14 +49,14 @@ function sendAuthResult(res: Response, result: authService.PickerAuthResult): vo
 export async function sendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { phone, preferredChannel } = req.body;
-    sendAuthResult(res, await authService.sendOtp(phone, { preferredChannel }));
+    sendAuthResult(res, await authService.sendOtp(phone, { preferredChannel, ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
 export async function resendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { phone, preferredChannel } = req.body;
-    sendAuthResult(res, await authService.resendOtp(phone, { preferredChannel }));
+    sendAuthResult(res, await authService.resendOtp(phone, { preferredChannel, ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
@@ -63,19 +68,20 @@ export async function verifyOtp(req: Request, res: Response, next: NextFunction)
       storeId,
       intent,
       workforceRole: clientWorkforceRole(req),
+      ip: clientIp(req),
     }));
   } catch (err) { next(err); }
 }
 
 export async function sendOtpEmail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    sendAuthResult(res, await authService.sendOtpEmail(req.body.email));
+    sendAuthResult(res, await authService.sendOtpEmail(req.body.email, { ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
 export async function resendOtpEmail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    sendAuthResult(res, await authService.resendOtpEmail(req.body.email));
+    sendAuthResult(res, await authService.resendOtpEmail(req.body.email, { ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
@@ -85,6 +91,7 @@ export async function verifyOtpEmail(req: Request, res: Response, next: NextFunc
     sendAuthResult(res, await authService.verifyOtpEmail(email, otp, {
       intent,
       workforceRole: clientWorkforceRole(req),
+      ip: clientIp(req),
     }));
   } catch (err) { next(err); }
 }
@@ -945,28 +952,6 @@ export async function returnDevice(req: Request, res: Response, next: NextFuncti
 
 export async function uploadDeviceConditionPhoto(req: Request, res: Response, next: NextFunction): Promise<void> {
   try { res.json(ResponseFormatter.success({ uploaded: true, url: null })); } catch (err) { next(err); }
-}
-
-// ─── Manager OTP ──────────────────────────────────────────────────────────────
-
-export async function requestManagerOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    res.json(ResponseFormatter.success(await appService.requestManagerOtp(requirePickerId(req))));
-  } catch (err) { next(err); }
-}
-
-export async function verifyManagerOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    res.json(ResponseFormatter.success(await appService.verifyManagerOtp(requirePickerId(req), req.body?.otp)));
-  } catch (err) { next(err); }
-}
-
-// ─── Approval ─────────────────────────────────────────────────────────────────
-
-export async function verifyLocationOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    res.json(ResponseFormatter.success(await appService.verifyManagerOtp(requirePickerId(req), req.body?.otp)));
-  } catch (err) { next(err); }
 }
 
 // ─── Heartbeat / Presence ─────────────────────────────────────────────────────

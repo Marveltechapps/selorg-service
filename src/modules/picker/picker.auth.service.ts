@@ -13,6 +13,14 @@ import {
 } from './picker.models';
 import { PickerOnboardingApplication } from './picker.rider.models';
 import { generateOtp } from '../../utils/auth';
+import { AppError } from '../../utils/AppError';
+import {
+  assertOtpDailySendAllowed,
+  assertOtpDailyVerifyAllowed,
+  assertOtpSendAllowed,
+  assertOtpVerifyAllowed,
+  recordFailedOtpSession,
+} from '../auth/otp-rate-limit';
 import {
   awaitOtpDelivery,
   deliverOtpToEmail,
@@ -60,7 +68,65 @@ function riderEmailFrom(): string | undefined {
 }
 
 export const PICKER_TOKEN_AUDIENCE = 'picker';
-const TOKEN_TTL_DAYS = 365;
+
+function tokenTtlDays(): number {
+  const days = pickerConfig.tokenTtlDays;
+  return Number.isFinite(days) && days >= 1 && days <= 30 ? Math.floor(days) : 7;
+}
+
+function hashPickerOtp(otp: string): string {
+  return crypto.createHmac('sha256', JWT_SECRET).update(`picker-otp:${String(otp).trim()}`).digest('hex');
+}
+
+/** Hashed codes compare in constant time. Plaintext rows from before hashing still match until they expire. */
+function otpMatches(stored: string, otp: string): boolean {
+  const hashed = hashPickerOtp(otp);
+  const a = Buffer.from(hashed);
+  const b = Buffer.from(String(stored || ''));
+  if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  const plain = String(stored || '');
+  return plain.length > 0 && plain.length <= 8 && plain === String(otp).trim();
+}
+
+function otpPattern(): RegExp {
+  return new RegExp(`^\\d{${pickerConfig.otpLength}}$`);
+}
+
+async function guardOtpSend(identifier: string, ip?: string): Promise<PickerAuthResult | null> {
+  try {
+    await assertOtpSendAllowed(identifier, ip);
+    await assertOtpDailySendAllowed(identifier, ip);
+  } catch (err) {
+    if (err instanceof AppError) {
+      return {
+        success: false,
+        message: err.message,
+        errorCode: 'OTP_RATE_LIMITED',
+        statusCode: err.statusCode,
+      };
+    }
+    throw err;
+  }
+  return null;
+}
+
+async function guardOtpVerify(identifier: string, ip?: string): Promise<PickerAuthResult | null> {
+  try {
+    await assertOtpVerifyAllowed(identifier, ip);
+    await assertOtpDailyVerifyAllowed(identifier, ip);
+  } catch (err) {
+    if (err instanceof AppError) {
+      return {
+        success: false,
+        message: err.message,
+        errorCode: 'OTP_RATE_LIMITED',
+        statusCode: err.statusCode,
+      };
+    }
+    throw err;
+  }
+  return null;
+}
 
 export type PickerNextScreen = 'main' | 'onboarding' | 'pending_review' | 'rejected' | 'suspended';
 
@@ -150,7 +216,7 @@ async function storeOtp(identifier: string, otp: string): Promise<void> {
   await PickerOtp.findOneAndUpdate(
     { identifier },
     {
-      $set: { identifier, otp, expiresAt, attempts: 0, verified: false, windowStartedAt },
+      $set: { identifier, otp: hashPickerOtp(otp), expiresAt, attempts: 0, verified: false, windowStartedAt },
       $inc: { sendCount: 1 },
     },
     { upsert: true, new: true },
@@ -165,20 +231,22 @@ type OtpCheck = { ok: true } | { ok: false; errorCode: 'OTP_EXPIRED' | 'OTP_RATE
  * so a correct OTP + ACCOUNT_NOT_FOUND (login intent) can be retried as signup.
  */
 async function matchOtp(identifier: string, otp: string): Promise<OtpCheck> {
-  const record = await PickerOtp.findOne({ identifier, verified: false, expiresAt: { $gt: new Date() } });
-  if (!record) return { ok: false, errorCode: 'OTP_EXPIRED' };
-
-  if ((record.attempts || 0) >= pickerConfig.otpMaxVerifyAttempts) {
-    return { ok: false, errorCode: 'OTP_RATE_LIMITED' };
+  const max = pickerConfig.otpMaxVerifyAttempts;
+  const now = new Date();
+  // One atomic increment per guess. Parallel requests cannot all pass a read-then-save cap.
+  const before = await PickerOtp.findOneAndUpdate(
+    { identifier, verified: false, expiresAt: { $gt: now }, attempts: { $lt: max } },
+    { $inc: { attempts: 1 } },
+    { new: false },
+  ).lean() as { otp?: string; attempts?: number } | null;
+  if (!before) {
+    const live = await PickerOtp.findOne({ identifier, verified: false, expiresAt: { $gt: new Date() } }).select('_id').lean();
+    return { ok: false, errorCode: live ? 'OTP_RATE_LIMITED' : 'OTP_EXPIRED' };
   }
-
-  if (record.otp !== String(otp).trim()) {
-    record.attempts += 1;
-    await record.save();
-    if (record.attempts >= pickerConfig.otpMaxVerifyAttempts) return { ok: false, errorCode: 'OTP_RATE_LIMITED' };
+  if (!otpMatches(String(before.otp || ''), otp)) {
+    if ((before.attempts || 0) + 1 >= max) return { ok: false, errorCode: 'OTP_RATE_LIMITED' };
     return { ok: false, errorCode: 'INCORRECT_OTP' };
   }
-
   return { ok: true };
 }
 
@@ -202,9 +270,9 @@ function signToken(userId: string, sessionToken: string, workforceRole?: string 
       ...(role ? { workforceRole: role } : {}),
     },
     JWT_SECRET,
-    { expiresIn: `${TOKEN_TTL_DAYS}d`, audience: PICKER_TOKEN_AUDIENCE },
+    { expiresIn: `${tokenTtlDays()}d`, audience: PICKER_TOKEN_AUDIENCE },
   );
-  return { token, expiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString() };
+  return { token, expiresAt: new Date(Date.now() + tokenTtlDays() * 86400000).toISOString() };
 }
 
 /** Rotates the rider's session and returns a token bound to it. */
@@ -319,7 +387,7 @@ function logDevOtp(target: string, channel: string, otp: string): void {
  * Issue phone OTP using the same SMS/WhatsApp providers as Customer auth.
  * Success is returned only when the provider accepts the message.
  */
-export async function sendOtp(phone: unknown, options: { preferredChannel?: string } = {}): Promise<PickerAuthResult> {
+export async function sendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string } = {}): Promise<PickerAuthResult> {
   const trimmed = normalizePhone(phone);
   if (!trimmed) {
     return { success: false, message: 'Please provide a valid 10-digit mobile number.', errorCode: 'INVALID_PHONE', statusCode: 400 };
@@ -338,8 +406,10 @@ export async function sendOtp(phone: unknown, options: { preferredChannel?: stri
       retryAfterSeconds: slot.retryAfterSeconds,
     };
   }
+  const limited = await guardOtpSend(trimmed, options.ip);
+  if (limited) return limited;
 
-  const otp = generateOtp(4);
+  const otp = generateOtp(pickerConfig.otpLength);
   logDevOtp(trimmed, channel, otp);
 
   // Pass bare 10 digits — same as Customer. sms.service applies +91 for Twilio.
@@ -376,26 +446,30 @@ export async function sendOtp(phone: unknown, options: { preferredChannel?: stri
   };
 }
 
-export async function resendOtp(phone: unknown, options: { preferredChannel?: string } = {}): Promise<PickerAuthResult> {
+export async function resendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string } = {}): Promise<PickerAuthResult> {
   return sendOtp(phone, options);
 }
 
 export async function verifyOtp(
   phone: unknown,
   otp: unknown,
-  options: { preferredChannel?: string; storeId?: string; intent?: string; workforceRole?: WorkforceRole } = {},
+  options: { preferredChannel?: string; storeId?: string; intent?: string; workforceRole?: WorkforceRole; ip?: string } = {},
 ): Promise<PickerAuthResult> {
   const otpStr = String(otp ?? '').trim();
-  if (!/^\d{4}$/.test(otpStr)) {
-    return { success: false, message: 'OTP must be exactly 4 numeric digits', errorCode: 'INCORRECT_OTP', statusCode: 400 };
+  if (!otpPattern().test(otpStr)) {
+    return { success: false, message: `OTP must be exactly ${pickerConfig.otpLength} numeric digits`, errorCode: 'INCORRECT_OTP', statusCode: 400 };
   }
 
   const trimmed = normalizePhone(phone);
   if (!trimmed) return { success: false, message: 'Invalid phone number.', errorCode: 'INVALID_PHONE', statusCode: 400 };
 
+  const limited = await guardOtpVerify(trimmed, options.ip);
+  if (limited) return limited;
+
   const check = await matchOtp(trimmed, otpStr);
   if (!check.ok) {
     if (check.errorCode === 'OTP_RATE_LIMITED') {
+      await recordFailedOtpSession(trimmed, options.ip);
       return { success: false, message: 'Too many incorrect attempts. Please request a new code.', errorCode: 'OTP_RATE_LIMITED', statusCode: 429 };
     }
     if (check.errorCode === 'INCORRECT_OTP') {
@@ -452,7 +526,7 @@ function syntheticPhone(email: string): string {
   return `1${digits.padEnd(9, '0')}`;
 }
 
-export async function sendOtpEmail(email: unknown): Promise<PickerAuthResult> {
+export async function sendOtpEmail(email: unknown, options: { ip?: string } = {}): Promise<PickerAuthResult> {
   const normalizedEmail = normalizeEmail(email);
   if (!normalizedEmail) {
     return { success: false, message: 'Please enter a valid email address.', errorCode: 'INVALID_EMAIL', statusCode: 400 };
@@ -470,7 +544,10 @@ export async function sendOtpEmail(email: unknown): Promise<PickerAuthResult> {
     };
   }
 
-  const otp = generateOtp(4);
+  const limited = await guardOtpSend(identifier, options.ip);
+  if (limited) return limited;
+
+  const otp = generateOtp(pickerConfig.otpLength);
   logDevOtp(normalizedEmail, 'email', otp);
 
   const delivery = await awaitOtpDelivery('Email OTP', normalizedEmail, () =>
@@ -510,27 +587,32 @@ export async function sendOtpEmail(email: unknown): Promise<PickerAuthResult> {
   };
 }
 
-export async function resendOtpEmail(email: unknown): Promise<PickerAuthResult> {
-  return sendOtpEmail(email);
+export async function resendOtpEmail(email: unknown, options: { ip?: string } = {}): Promise<PickerAuthResult> {
+  return sendOtpEmail(email, options);
 }
 
 export async function verifyOtpEmail(
   email: unknown,
   otp: unknown,
-  options: { intent?: string; workforceRole?: WorkforceRole } = {},
+  options: { intent?: string; workforceRole?: WorkforceRole; ip?: string } = {},
 ): Promise<PickerAuthResult> {
   const normalizedEmail = normalizeEmail(email);
   const otpStr = String(otp ?? '').trim();
   if (!normalizedEmail) {
     return { success: false, message: 'Please enter a valid email address.', errorCode: 'INVALID_EMAIL', statusCode: 400 };
   }
-  if (!/^\d{4}$/.test(otpStr)) {
-    return { success: false, message: 'OTP must be exactly 4 numeric digits', errorCode: 'INCORRECT_OTP', statusCode: 400 };
+  if (!otpPattern().test(otpStr)) {
+    return { success: false, message: `OTP must be exactly ${pickerConfig.otpLength} numeric digits`, errorCode: 'INCORRECT_OTP', statusCode: 400 };
   }
 
-  const check = await matchOtp(`email|${normalizedEmail}`, otpStr);
+  const emailId = `email|${normalizedEmail}`;
+  const limited = await guardOtpVerify(emailId, options.ip);
+  if (limited) return limited;
+
+  const check = await matchOtp(emailId, otpStr);
   if (!check.ok) {
     if (check.errorCode === 'OTP_RATE_LIMITED') {
+      await recordFailedOtpSession(emailId, options.ip);
       return { success: false, message: 'Too many incorrect attempts. Please request a new code.', errorCode: 'OTP_RATE_LIMITED', statusCode: 429 };
     }
     if (check.errorCode === 'INCORRECT_OTP') {

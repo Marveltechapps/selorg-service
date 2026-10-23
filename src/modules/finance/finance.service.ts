@@ -274,6 +274,17 @@ export async function getWalletTransactions(filters: Record<string, string> = {}
 
 const PLACEHOLDER_EMAIL = /@selorg\.internal$/i;
 
+/** Bank-refund id Finance can treat as "money was sent". The captured payment id is not that. */
+function payoutReference(refund: Record<string, any>): string {
+  const providerReference = String(refund.providerReference || '').trim();
+  if (providerReference) return providerReference;
+  const txn = String(refund.transactionId || '').trim();
+  const source = String(refund.sourceTxnId || '').trim();
+  if (!txn || txn === source) return '';
+  if (refund.refundMethod === 'original_payment') return '';
+  return txn;
+}
+
 function mapRefundForDashboard(refund: Record<string, any>) {
   const email = String(refund.customerEmail || '');
   return {
@@ -292,7 +303,8 @@ function mapRefundForDashboard(refund: Record<string, any>) {
     provider: refund.provider || '',
     providerReference: refund.providerReference || '',
     providerStatus: refund.providerStatus || '',
-    transactionReference: refund.providerReference || refund.transactionId || '',
+    sourceTransactionId: refund.sourceTxnId || '',
+    transactionReference: payoutReference(refund),
     rejectionReason: refund.rejectionReason || '',
     requestedAt: refund.requestedAt || refund.createdAt,
     createdAt: refund.createdAt || refund.requestedAt,
@@ -504,6 +516,10 @@ export async function initiateRefund(id: string, actorName: string) {
     mongoose.Types.ObjectId.isValid(orderKey) &&
     Boolean(await WorldlinePayment.exists({ orderId: new mongoose.Types.ObjectId(orderKey), status: 'success', purpose: { $ne: 'wallet_topup' } }));
 
+  if (refund.refundMethod === 'original_payment' && !gatewayPaid) {
+    throw AppError.badRequest('No successful Worldline payment on this order, so the bank refund cannot be sent');
+  }
+
   if (refund.refundMethod === 'bank_transfer') {
     if (!refund.bankDetails?.accountNumber) throw AppError.badRequest('Bank account details are missing');
     if (refund.provider === 'manual_bank' && refund.status === 'approved') return mapRefundForDashboard(refund.toObject());
@@ -566,6 +582,9 @@ export async function markRefundCompleted(id: string, actorName = 'dashboard', r
   }
   if (refund.refundMethod === 'bank_transfer' && refund.status === 'pending') {
     throw AppError.badRequest('Initiate the bank transfer before marking it sent');
+  }
+  if (refund.refundMethod === 'original_payment' && !refund.providerReference) {
+    throw AppError.badRequest('Send this refund through Worldline before marking it sent');
   }
   if (refund.status !== 'approved') throw AppError.badRequest('Approve the refund before marking it sent');
   const ref = String(reference || '').trim();

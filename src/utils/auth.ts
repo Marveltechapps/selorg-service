@@ -1,10 +1,32 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import mongoose, { Schema } from 'mongoose';
 import { getRedisClient } from '../database/redis';
 import { logger } from './logger';
 
 function revokedKey(token: string): string {
-  return `auth:revoked:${crypto.createHash('sha256').update(token).digest('hex')}`;
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+interface RevokedTokenDoc {
+  _id: string;
+  expiresAt: Date;
+}
+
+const revokedTokenSchema = new Schema<RevokedTokenDoc>(
+  {
+    _id: { type: String },
+    expiresAt: { type: Date, required: true },
+  },
+  { collection: 'revoked_tokens' },
+);
+revokedTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+const RevokedToken =
+  mongoose.models.RevokedToken || mongoose.model<RevokedTokenDoc>('RevokedToken', revokedTokenSchema);
+
+function revocationStoreReady(): boolean {
+  return mongoose.connection.readyState === 1;
 }
 
 /**
@@ -51,28 +73,52 @@ class TokenBlocklist {
   async persist(token: string, exp: number): Promise<void> {
     const ttl = exp - Math.floor(Date.now() / 1000);
     if (ttl <= 0) return;
+    const key = revokedKey(token);
     const redis = getRedisClient();
-    if (!redis) return;
+    if (redis) {
+      try {
+        await redis.set(`auth:revoked:${key}`, '1', 'EX', ttl);
+        return;
+      } catch (err) {
+        logger.warn('token blocklist redis write failed', { error: (err as Error).message });
+      }
+    }
+    if (!revocationStoreReady()) return;
     try {
-      await redis.set(revokedKey(token), '1', 'EX', ttl);
+      await RevokedToken.updateOne(
+        { _id: key },
+        { $set: { expiresAt: new Date(exp * 1000) } },
+        { upsert: true },
+      );
     } catch (err) {
-      logger.warn('token blocklist redis write failed', { error: (err as Error).message });
+      logger.warn('token blocklist mongo write failed', { error: (err as Error).message });
     }
   }
 
   async has(token: string): Promise<boolean> {
     if (!token) return false;
     if (this.memoryHas(token)) return true;
+    const key = revokedKey(token);
     const redis = getRedisClient();
-    if (!redis) return false;
+    if (redis) {
+      try {
+        const hit = await redis.get(`auth:revoked:${key}`);
+        if (!hit) return false;
+        const ttl = await redis.ttl(`auth:revoked:${key}`);
+        if (ttl > 0) this.remember(token, Math.floor(Date.now() / 1000) + ttl);
+        return true;
+      } catch (err) {
+        logger.warn('token blocklist redis read failed', { error: (err as Error).message });
+      }
+    }
+    if (!revocationStoreReady()) return false;
     try {
-      const hit = await redis.get(revokedKey(token));
-      if (!hit) return false;
-      const ttl = await redis.ttl(revokedKey(token));
-      if (ttl > 0) this.remember(token, Math.floor(Date.now() / 1000) + ttl);
+      const row = await RevokedToken.findById(key).lean<RevokedTokenDoc | null>();
+      if (!row?.expiresAt || row.expiresAt.getTime() <= Date.now()) return false;
+      this.remember(token, Math.floor(row.expiresAt.getTime() / 1000));
       return true;
     } catch (err) {
-      logger.warn('token blocklist redis read failed', { error: (err as Error).message });
+      logger.warn('token blocklist mongo read failed', { error: (err as Error).message });
       return false;
     }
   }

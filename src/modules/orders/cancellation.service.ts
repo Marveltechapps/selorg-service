@@ -102,6 +102,8 @@ async function createCancelRefundRequest(
       ? 'Customer chose a bank transfer and entered account details'
       : 'Auto-created from customer order cancellation';
 
+  const sourceTxnId = refundMethod === 'original_payment' ? await capturedWorldlineTxnId(order._id) : '';
+
   return RefundRequest.create({
     orderId: String(order._id),
     orderNumber: order.orderNumber || '',
@@ -116,6 +118,7 @@ async function createCancelRefundRequest(
     status: 'pending',
     channel: 'self_service',
     refundMethod,
+    ...(sourceTxnId ? { sourceTxnId, provider: 'worldline' } : {}),
     bankDetails: refundMethod === 'bank_transfer' && bankAccount
       ? {
           accountHolder: bankAccount.accountHolder.trim(),
@@ -126,6 +129,19 @@ async function createCancelRefundRequest(
       : undefined,
     timeline: [{ status: 'pending', timestamp: new Date(), actor: 'customer', note }],
   });
+}
+
+/** Captured Paynimo id, stored apart from the bank-refund reference Finance fills in later. */
+async function capturedWorldlineTxnId(orderId: unknown): Promise<string> {
+  const key = String(orderId || '');
+  if (!mongoose.Types.ObjectId.isValid(key)) return '';
+  const { WorldlinePayment } = await import('../payments/worldline-payment.model');
+  const payment = await WorldlinePayment.findOne({
+    orderId: new mongoose.Types.ObjectId(key),
+    status: 'success',
+    purpose: { $ne: 'wallet_topup' },
+  }).sort({ createdAt: -1 }).select('txnId').lean() as { txnId?: string } | null;
+  return String(payment?.txnId || '').trim();
 }
 
 function roundOrderMoney(amount: unknown): number {

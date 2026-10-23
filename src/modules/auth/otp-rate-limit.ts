@@ -124,31 +124,32 @@ function targetKey(target: string): string {
   return String(target || '').trim().toLowerCase();
 }
 
-async function assertNotLocked(target: string): Promise<void> {
-  const id = targetKey(target);
-  if (!id) return;
+async function assertNotLocked(ip?: string): Promise<void> {
+  const caller = String(ip || '').trim();
+  if (!caller) return;
+  const lockId = `ip:${caller}`;
   const redis = getRedisClient();
   let redisAnswered = false;
   if (redis) {
     try {
-      const locked = await redis.get(`otp:lock:${id}`);
+      const locked = await redis.get(`otp:lock:${lockId}`);
       redisAnswered = true;
       if (locked) {
-        throw new AppError('Too many failed codes for this number. Try again later.', 429, 'OTP_TARGET_LOCKED');
+        throw new AppError('Too many failed codes from this network. Try again later.', 429, 'OTP_TARGET_LOCKED');
       }
     } catch (err) {
       if (err instanceof AppError) throw err;
     }
   }
   if (!redisAnswered) {
-    const shared = await mongoLocked(id);
+    const shared = await mongoLocked(lockId);
     if (shared) {
-      throw new AppError('Too many failed codes for this number. Try again later.', 429, 'OTP_TARGET_LOCKED');
+      throw new AppError('Too many failed codes from this network. Try again later.', 429, 'OTP_TARGET_LOCKED');
     }
   }
-  const until = lockedUntil.get(id) || 0;
+  const until = lockedUntil.get(lockId) || 0;
   if (until > Date.now()) {
-    throw new AppError('Too many failed codes for this number. Try again later.', 429, 'OTP_TARGET_LOCKED');
+    throw new AppError('Too many failed codes from this network. Try again later.', 429, 'OTP_TARGET_LOCKED');
   }
 }
 
@@ -156,7 +157,7 @@ async function assertNotLocked(target: string): Promise<void> {
 export async function assertOtpSendAllowed(target: string, ip?: string): Promise<void> {
   const id = targetKey(target);
   if (!id) return;
-  await assertNotLocked(id);
+  await assertNotLocked(ip);
 
   const cooldownSec = Math.max(1, appConfig.otp.resendCooldownSeconds);
   const redis = getRedisClient();
@@ -191,7 +192,7 @@ export async function assertOtpSendAllowed(target: string, ip?: string): Promise
 export async function assertOtpVerifyAllowed(target: string, ip?: string): Promise<void> {
   const id = targetKey(target);
   if (!id) return;
-  await assertNotLocked(id);
+  await assertNotLocked(ip);
   const targetOk = await allow(`verify:target:${id}`, VERIFY_PER_TARGET, WINDOW_MS);
   const ipOk = !ip || (await allow(`verify:ip:${ip}`, VERIFY_PER_IP, WINDOW_MS));
   if (!targetOk || !ipOk) {
@@ -223,21 +224,57 @@ async function failureCount(id: string): Promise<number> {
   return row.count;
 }
 
-/** A session that burned its guesses counts toward a phone/email lock. */
-export async function recordFailedOtpSession(target: string): Promise<void> {
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DAILY_SEND_PER_TARGET = 8;
+const DAILY_SEND_PER_IP = 30;
+const DAILY_VERIFY_PER_TARGET = 40;
+const DAILY_VERIFY_PER_IP = 80;
+
+async function assertDaily(target: string, ip: string | undefined, kind: 'send' | 'verify'): Promise<void> {
   const id = targetKey(target);
   if (!id) return;
-  const count = await failureCount(id);
+  const perTarget = kind === 'send' ? DAILY_SEND_PER_TARGET : DAILY_VERIFY_PER_TARGET;
+  const perIp = kind === 'send' ? DAILY_SEND_PER_IP : DAILY_VERIFY_PER_IP;
+  const targetOk = await allow(`${kind}:day:target:${id}`, perTarget, DAY_MS);
+  const caller = String(ip || '').trim();
+  const ipOk = !caller || (await allow(`${kind}:day:ip:${caller}`, perIp, DAY_MS));
+  if (!targetOk || !ipOk) {
+    throw new AppError(
+      kind === 'send'
+        ? 'Too many OTP requests today. Please try again tomorrow.'
+        : 'Too many OTP attempts today. Please try again tomorrow.',
+      429,
+      'OTP_RATE_LIMIT',
+    );
+  }
+}
+
+/** Per-number and per-IP cap for a calendar day, on top of the 15-minute window. */
+export async function assertOtpDailySendAllowed(target: string, ip?: string): Promise<void> {
+  await assertDaily(target, ip, 'send');
+}
+
+/** Per-number and per-IP verify cap for a calendar day. */
+export async function assertOtpDailyVerifyAllowed(target: string, ip?: string): Promise<void> {
+  await assertDaily(target, ip, 'verify');
+}
+
+/** Locks the caller who burned the codes. The customer's number stays usable from their own network. */
+export async function recordFailedOtpSession(_target: string, ip?: string): Promise<void> {
+  const caller = String(ip || '').trim();
+  if (!caller) return;
+  const lockId = `ip:${caller}`;
+  const count = await failureCount(lockId);
   if (count < FAILED_SESSIONS_BEFORE_LOCK) return;
-  lockedUntil.set(id, Date.now() + LOCK_MS);
+  lockedUntil.set(lockId, Date.now() + LOCK_MS);
   const redis = getRedisClient();
   if (redis) {
     try {
-      await redis.set(`otp:lock:${id}`, '1', 'EX', Math.ceil(LOCK_MS / 1000));
+      await redis.set(`otp:lock:${lockId}`, '1', 'EX', Math.ceil(LOCK_MS / 1000));
       return;
     } catch {
       // Fall through to the shared Mongo lock.
     }
   }
-  await mongoSetLock(id);
+  await mongoSetLock(lockId);
 }

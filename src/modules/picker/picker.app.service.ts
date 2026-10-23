@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import mongoose from 'mongoose';
 import {
   PickerUser, PickerDocument, PickerWorkLocation, PickerShift, PickerShiftAssignment,
@@ -14,7 +13,6 @@ import { AppError } from '../../utils/AppError';
 import { claimPublicId, needsSequentialPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 import { pickerConfig } from './picker.config';
 import { loadPickerPayPolicy, otPayForMinutes } from './picker.pay';
-import { sendOtpSms } from '../../services/sms.service';
 import { storePickerUpload } from './picker.upload.service';
 import { parseBase64Image } from './picker.upload';
 import { ocrKycNumber } from './picker.ocr';
@@ -151,13 +149,27 @@ function hubMinutesNow(date = new Date()): number {
   return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
 }
 
-export function readCoords(body?: Record<string, unknown> | null): { latitude: number; longitude: number } | undefined {
+export type ClockFix = {
+  latitude: number;
+  longitude: number;
+  accuracyM?: number;
+  mocked?: boolean;
+};
+
+export function readCoords(body?: Record<string, unknown> | null): ClockFix | undefined {
   if (!body) return undefined;
-  const nested = body.location as { latitude?: number; longitude?: number } | undefined;
+  const nested = body.location as { latitude?: number; longitude?: number; accuracyM?: number; mocked?: boolean } | undefined;
   const lat = Number(nested?.latitude ?? body.latitude ?? body.lat);
   const lng = Number(nested?.longitude ?? body.longitude ?? body.lng);
   if (!hasCoords(lat, lng)) return undefined;
-  return { latitude: lat, longitude: lng };
+  const accuracyRaw = Number(nested?.accuracyM ?? body.accuracyM ?? body.accuracy);
+  const mockedRaw = nested?.mocked ?? body.mocked ?? body.isMocked ?? body.mockLocation;
+  return {
+    latitude: lat,
+    longitude: lng,
+    ...(Number.isFinite(accuracyRaw) && accuracyRaw >= 0 ? { accuracyM: accuracyRaw } : {}),
+    mocked: mockedRaw === true || mockedRaw === 'true' || mockedRaw === 1 || mockedRaw === '1',
+  };
 }
 
 async function resolveHub(warehouseKey?: string | null) {
@@ -166,6 +178,67 @@ async function resolveHub(warehouseKey?: string | null) {
     warehouseKey: string; name: string; address?: string;
     coordinates?: { latitude?: number; longitude?: number }; geofenceRadius?: number;
   } | null>;
+}
+
+type ClockVerdict = {
+  fix: ClockFix;
+  locationReviewStatus: 'clear' | 'pending_review';
+  locationSource: 'device' | 'recent_fix';
+};
+
+/**
+ * Clock-in and shift start must carry a real fix. A missing fix is refused,
+ * unless a recent on-site reading is still fresh — that punch is flagged for a manager.
+ */
+async function requireClockInFix(
+  pickerId: string,
+  warehouseKey: string | null | undefined,
+  body?: Record<string, unknown> | null,
+): Promise<ClockVerdict> {
+  const sent = readCoords(body);
+  if (sent?.mocked) {
+    throw new AppError('Turn off mock location before clocking in.', 403, 'MOCK_LOCATION');
+  }
+  const hub = await resolveHub(warehouseKey);
+  const radius = hub?.geofenceRadius || pickerConfig.geofenceMeters;
+
+  const reviewFor = (fix: ClockFix): 'clear' | 'pending_review' => {
+    if (!hub || !hasCoords(hub.coordinates?.latitude, hub.coordinates?.longitude)) return 'pending_review';
+    const metres = haversineKm(fix.latitude, fix.longitude, hub.coordinates!.latitude!, hub.coordinates!.longitude!) * 1000;
+    if (metres > radius) {
+      throw new AppError(`You are too far from ${hub.name} to clock in.`, 403, 'OUTSIDE_GEOFENCE');
+    }
+    if (typeof fix.accuracyM === 'number' && fix.accuracyM > radius) return 'pending_review';
+    return 'clear';
+  };
+
+  if (sent) {
+    return { fix: sent, locationReviewStatus: reviewFor(sent), locationSource: 'device' };
+  }
+
+  const user = await PickerUser.findById(pickerId).select('gpsLocation').lean() as {
+    gpsLocation?: { latitude?: number; longitude?: number; timestamp?: Date; accuracyM?: number; mocked?: boolean };
+  } | null;
+  const recent = user?.gpsLocation;
+  const age = recent?.timestamp ? Date.now() - new Date(recent.timestamp).getTime() : Number.POSITIVE_INFINITY;
+  const graceMs = pickerConfig.locationGraceMinutes * 60000;
+  if (
+    recent
+    && hasCoords(recent.latitude, recent.longitude)
+    && !recent.mocked
+    && age >= 0
+    && age <= graceMs
+  ) {
+    const fix: ClockFix = {
+      latitude: recent.latitude as number,
+      longitude: recent.longitude as number,
+      ...(typeof recent.accuracyM === 'number' ? { accuracyM: recent.accuracyM } : {}),
+      mocked: false,
+    };
+    reviewFor(fix);
+    return { fix, locationReviewStatus: 'pending_review', locationSource: 'recent_fix' };
+  }
+  throw new AppError('Location is required to clock in.', 400, 'LOCATION_REQUIRED');
 }
 
 async function getOrCreateWallet(userId: string) {
@@ -782,79 +855,33 @@ export async function submitFaceVerification(pickerId: string, imageUrl?: string
   };
 }
 
-// ─── Manager OTP / devices ────────────────────────────────────────────────────
-
-export async function requestManagerOtp(pickerId: string) {
-  const user = await PickerUser.findById(pickerId);
-  if (!user) throw AppError.notFound('User');
-  const otp = String(crypto.randomInt(0, 10 ** pickerConfig.otpLength)).padStart(pickerConfig.otpLength, '0');
-  user.locationOtp = otp;
-  user.locationOtpExpiresAt = new Date(Date.now() + 5 * 60 * 1000);
-  user.locationOtpAttempts = 0;
-  user.locationOtpForLocationId = user.currentLocationId || null;
-  await user.save();
-
-  const managerPhone = process.env.PICKER_MANAGER_PHONE;
-  const dest = (managerPhone || (!user.phoneIsPlaceholder ? user.phone : '') || '').replace(/\D/g, '').slice(-10);
-  if (dest.length === 10) {
-    await sendOtpSms(`+91${dest}`, otp, 5);
-  }
-  return { sent: true };
-}
-
-export async function verifyManagerOtp(pickerId: string, otpRaw?: string) {
-  const otp = String(otpRaw || '').trim();
-  if (!/^\d{4}$/.test(otp)) throw AppError.badRequest('Enter a valid 4-digit OTP');
-  const user = await PickerUser.findById(pickerId);
-  if (!user) throw AppError.notFound('User');
-  if (!user.locationOtp || !user.locationOtpExpiresAt) throw AppError.badRequest('No OTP has been requested');
-  if (user.locationOtpExpiresAt.getTime() < Date.now()) {
-    throw AppError.badRequest('OTP has expired. Please request a new one.');
-  }
-  const attempts = (user.locationOtpAttempts || 0) + 1;
-  user.locationOtpAttempts = attempts;
-  if (attempts > pickerConfig.otpMaxVerifyAttempts) {
-    await user.save();
-    throw AppError.badRequest('Too many attempts. Please request a new OTP.');
-  }
-  if (user.locationOtp !== otp) {
-    await user.save();
-    throw AppError.badRequest('Invalid OTP. Please try again.');
-  }
-  user.locationOtp = undefined;
-  user.locationOtpExpiresAt = undefined;
-  user.locationOtpAttempts = 0;
-  await user.save();
-  return { verified: true };
-}
+// ─── Devices ──────────────────────────────────────────────────────────────────
 
 export async function confirmDeviceCollection(pickerId: string, deviceIdRaw?: string) {
   const user = await PickerUser.findById(pickerId);
   if (!user) throw AppError.notFound('User');
-  let device = deviceIdRaw
-    ? await PickerDevice.findOne({ deviceId: deviceIdRaw })
-    : await PickerDevice.findOne({ assignedTo: oid(pickerId), status: 'assigned' });
-  if (!device) {
-    device = await PickerDevice.findOne({
-      status: 'available',
-      ...(user.currentLocationId ? { warehouseKey: user.currentLocationId } : {}),
-    });
+  const hub = user.currentLocationId || '';
+
+  const requested = String(deviceIdRaw || '').trim();
+  let device = requested
+    ? await PickerDevice.findOneAndUpdate(
+      { deviceId: requested, status: 'available', warehouseKey: hub },
+      { $set: { assignedTo: user._id, status: 'assigned', assignedAt: new Date() } },
+      { new: true },
+    )
+    : await PickerDevice.findOneAndUpdate(
+      { status: 'available', warehouseKey: hub },
+      { $set: { assignedTo: user._id, status: 'assigned', assignedAt: new Date() } },
+      { new: true },
+    );
+  if (!device && requested) {
+    device = await PickerDevice.findOne({ deviceId: requested, assignedTo: user._id, status: 'assigned' });
+  }
+  if (!device && !requested) {
+    device = await PickerDevice.findOne({ assignedTo: user._id, status: 'assigned', warehouseKey: hub });
   }
   if (!device) {
-    device = await PickerDevice.create({
-      deviceId: `HHD-${String(user._id).slice(-4).toUpperCase()}`,
-      type: 'HHD',
-      deviceModel: 'Zebra TC21',
-      assignedTo: user._id,
-      status: 'assigned',
-      assignedAt: new Date(),
-      warehouseKey: user.currentLocationId,
-    });
-  } else {
-    device.assignedTo = user._id as mongoose.Types.ObjectId;
-    device.status = 'assigned';
-    device.assignedAt = new Date();
-    await device.save();
+    throw new AppError('No handheld is free at your hub.', 409, 'DEVICE_UNAVAILABLE');
   }
   user.activeDeviceId = device.deviceId;
   await user.save();
@@ -1129,7 +1156,11 @@ export async function resolveTodaysAssignment(pickerId: string, now: Date = new 
   return (upcoming[0] ?? timed.sort((a, b) => b.startMs - a.startMs)[0]).r;
 }
 
-async function ensureAttendanceOnStart(pickerId: string, shiftId: string, location?: { latitude: number; longitude: number }) {
+async function ensureAttendanceOnStart(
+  pickerId: string,
+  shiftId: string,
+  location?: ClockFix & { locationReviewStatus?: 'clear' | 'pending_review'; locationSource?: string },
+) {
   const existing = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
   if (existing) return existing;
   const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as any;
@@ -1145,6 +1176,9 @@ async function ensureAttendanceOnStart(pickerId: string, shiftId: string, locati
         expectedPunchOut: expectedPunchOutAt(punchIn, scheduledMinutes(shift)),
         businessDate: attendanceBusinessDate({ punchIn }, shift),
         locationIn: location,
+        locationReviewStatus: location?.locationReviewStatus || null,
+        locationAccuracyM: typeof location?.accuracyM === 'number' ? location.accuracyM : null,
+        locationMocked: Boolean(location?.mocked),
         shiftId,
         warehouseKey: shift?.warehouseKey || user?.currentLocationId,
         status: 'ON_DUTY',
@@ -1412,19 +1446,32 @@ function withAttendanceFields(rec: any, shift: any = null) {
 }
 
 export async function startAppShift(pickerId: string, shiftId?: string, body?: Record<string, unknown>) {
-  const location = readCoords(body);
   let resolved = shiftId;
+  let alreadyStarted = false;
+  let warehouseKey: string | undefined;
   if (!resolved || !mongoose.isValidObjectId(resolved)) {
     const assignment = await resolveTodaysAssignment(pickerId);
     if (!assignment) throw new AppError('You have no shift scheduled today.', 404, 'ASSIGNMENT_NOT_FOUND');
     resolved = String((assignment.shiftId as any)?._id || assignment.shiftId);
-    if ((assignment as any).status === 'STARTED') {
-      await ensureAttendanceOnStart(pickerId, resolved, location);
-      return shiftService.startShift(pickerId, resolved, location);
-    }
+    warehouseKey = (assignment.shiftId as any)?.warehouseKey || (assignment as any).warehouseKey;
+    alreadyStarted = (assignment as any).status === 'STARTED';
   }
-  const result = await shiftService.startShift(pickerId, resolved, location);
-  await ensureAttendanceOnStart(pickerId, resolved, location);
+  if (!warehouseKey && resolved && mongoose.isValidObjectId(resolved)) {
+    const shift = await PickerShift.findById(resolved).select('warehouseKey').lean() as { warehouseKey?: string } | null;
+    warehouseKey = shift?.warehouseKey;
+  }
+  let location: (ClockFix & { locationReviewStatus?: 'clear' | 'pending_review'; locationSource?: string }) | undefined = readCoords(body);
+  if (!alreadyStarted) {
+    const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as { currentLocationId?: string } | null;
+    const clock = await requireClockInFix(pickerId, warehouseKey || user?.currentLocationId, body);
+    location = { ...clock.fix, mocked: false, locationReviewStatus: clock.locationReviewStatus, locationSource: clock.locationSource };
+  }
+  if (alreadyStarted && resolved) {
+    await ensureAttendanceOnStart(pickerId, resolved, location);
+    return shiftService.startShift(pickerId, resolved, location);
+  }
+  const result = await shiftService.startShift(pickerId, resolved as string, location);
+  await ensureAttendanceOnStart(pickerId, resolved as string, location);
   return result;
 }
 
@@ -1447,25 +1494,23 @@ export async function endAppShift(pickerId: string, shiftId?: string, body?: Rec
 }
 
 export async function punchInApp(pickerId: string, body: Record<string, unknown> = {}) {
-  const location = readCoords(body);
   const user = await PickerUser.findById(pickerId).select('currentLocationId').lean() as any;
   const assignment = await resolveTodaysAssignment(pickerId);
-  const warehouseKey = (assignment as any)?.warehouseKey || user?.currentLocationId;
-  const hub = await resolveHub(warehouseKey);
-  if (location && hub && hasCoords(hub.coordinates?.latitude, hub.coordinates?.longitude)) {
-    const metres = haversineKm(location.latitude, location.longitude, hub.coordinates!.latitude!, hub.coordinates!.longitude!) * 1000;
-    const radius = hub.geofenceRadius || pickerConfig.geofenceMeters;
-    if (metres > radius) {
-      throw AppError.forbidden(`You are too far from ${hub.name} to punch in.`, 'OUTSIDE_GEOFENCE');
-    }
-  }
+  const warehouseKey = (assignment as any)?.warehouseKey || (assignment as any)?.shiftId?.warehouseKey || user?.currentLocationId;
+  const clock = await requireClockInFix(pickerId, warehouseKey, body);
+  const location = { ...clock.fix, mocked: false, locationReviewStatus: clock.locationReviewStatus, locationSource: clock.locationSource };
   const shift = (assignment as any)?.shiftId;
   const shiftId = body.shiftId ? String(body.shiftId) : shift ? String(shift._id || shift) : undefined;
   if ((assignment as any)?.status !== 'STARTED' && shiftId && mongoose.isValidObjectId(shiftId)) {
     const target = shift && String(shift._id) === shiftId ? shift : await PickerShift.findById(shiftId).lean();
     shiftService.assertShiftStartWindow(target as any);
   }
-  return withAttendanceFields(await pickerService.punchIn(pickerId, location, shiftId));
+  const attendance = await pickerService.punchIn(pickerId, location, shiftId);
+  attendance.locationReviewStatus = clock.locationReviewStatus;
+  attendance.locationAccuracyM = typeof clock.fix.accuracyM === 'number' ? clock.fix.accuracyM : null;
+  attendance.locationMocked = false;
+  await attendance.save();
+  return withAttendanceFields(attendance);
 }
 
 const NOT_PUNCHED_IN = 'Not punched in';
@@ -1647,7 +1692,10 @@ async function sweepStaleAttendance(pickerId: string) {
   });
 }
 
-export async function registerAtLocation(pickerId: string, body: Record<string, unknown> = {}) {
+export async function registerAtLocation(
+  pickerId: string,
+  body: Record<string, unknown> = {},
+) {
   const hubId = String(body.hubId || body.locationId || body.warehouseKey || body.currentLocationId || '');
   const coords = readCoords(body);
   const updates: Record<string, unknown> = {};
@@ -2341,20 +2389,35 @@ export async function requestAppWithdrawal(
     }
   }
 
-  let account = accountId
+  const account = accountId
     ? await PickerBankAccount.findOne({ _id: accountId, userId: oid(pickerId) })
     : await PickerBankAccount.findOne({ userId: oid(pickerId), isPrimary: true })
       || await PickerBankAccount.findOne({ userId: oid(pickerId) });
   if (!account) throw AppError.forbidden('Add a verified bank account before withdrawing.', 'NO_BANK_ACCOUNT');
-  if (!account.isVerified && process.env.PICKER_REQUIRE_VERIFIED_BANK !== 'false') {
-    // Format-verified accounts may still be unverified; allow withdraw but prefer verified.
+  if (bankVerificationStatus(account) !== 'verified') {
+    throw AppError.forbidden('This bank account is not verified yet.', 'BANK_NOT_VERIFIED');
+  }
+  const addedAt = new Date(account.submittedAt || account.createdAt || 0).getTime();
+  const holdMs = pickerConfig.bankAccountHoldHours * 3600000;
+  if (!addedAt || Date.now() - addedAt < holdMs) {
+    throw AppError.forbidden(
+      `Withdrawals to a bank account added in the last ${pickerConfig.bankAccountHoldHours} hours are on hold.`,
+      'BANK_ACCOUNT_HOLD',
+    );
   }
 
-  const wallet = await getOrCreateWallet(pickerId);
-  if (wallet.availableBalance < amount) throw AppError.badRequest('Insufficient balance');
-  wallet.availableBalance -= amount;
-  wallet.reservedBalance += amount;
-  await wallet.save();
+  await getOrCreateWallet(pickerId);
+  const wallet = await PickerWallet.findOneAndUpdate(
+    { userId: oid(pickerId), availableBalance: { $gte: amount } },
+    { $inc: { availableBalance: -amount, reservedBalance: amount } },
+    { new: true },
+  );
+  if (!wallet) throw AppError.badRequest('Insufficient balance');
+
+  const releaseHold = () => PickerWallet.updateOne(
+    { userId: oid(pickerId), reservedBalance: { $gte: amount } },
+    { $inc: { availableBalance: amount, reservedBalance: -amount } },
+  );
 
   try {
     const request = await PickerWithdrawalRequest.create({
@@ -2372,10 +2435,8 @@ export async function requestAppWithdrawal(
       availableBalance: Math.round(wallet.availableBalance),
     };
   } catch (err: any) {
+    await releaseHold();
     if (err?.code === 11000 && idempotencyKey) {
-      wallet.availableBalance += amount;
-      wallet.reservedBalance -= amount;
-      await wallet.save();
       const existing = await PickerWithdrawalRequest.findOne({ userId: oid(pickerId), idempotencyKey }).lean() as any;
       return {
         id: String(existing._id),
@@ -2385,9 +2446,6 @@ export async function requestAppWithdrawal(
         availableBalance: Math.round((await getOrCreateWallet(pickerId)).availableBalance),
       };
     }
-    wallet.availableBalance += amount;
-    wallet.reservedBalance -= amount;
-    await wallet.save();
     throw err;
   }
 }

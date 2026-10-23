@@ -167,13 +167,6 @@ router.post('/devices/collection-complete', ...authed, ctrl.acknowledgeDeviceCol
 router.post('/devices/upload-condition-photo', ...authed, ctrl.uploadDeviceConditionPhoto);
 router.post('/devices/return', ...authed, ctrl.returnDevice);
 
-// ─── Manager ──────────────────────────────────────────────────────────────────
-router.post('/manager/request-otp', ...authed, ctrl.requestManagerOtp);
-router.post('/manager/verify-otp', ...authed, validate(v.managerOtpSchema), ctrl.verifyManagerOtp);
-
-// ─── Approval ─────────────────────────────────────────────────────────────────
-router.post('/approval/verify-location-otp', ...authed, ctrl.verifyLocationOtp);
-
 // ─── Heartbeat / presence / push ──────────────────────────────────────────────
 router.post('/heartbeat', ...authed, ctrl.postHeartbeat);
 router.post('/presence/ping', ...authed, ctrl.postPresencePing);

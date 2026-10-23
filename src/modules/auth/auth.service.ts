@@ -10,7 +10,7 @@ import { recordAuditLog } from '../../services/audit.service';
 import { sanitizeCustomerEmail } from '../../utils/customerDisplay';
 import { logger } from '../../utils/logger';
 import * as authRepo from './auth.repository';
-import { ICustomerUser, IOtpSession } from './auth.model';
+import { ICustomerUser, IOtpSession, OtpSession } from './auth.model';
 
 /** Matches the webapp session cookie (7 days). Override with JWT_ACCESS_EXPIRES_SECONDS. */
 const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) || 7 * 24 * 60 * 60;
@@ -23,18 +23,33 @@ const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) ||
 async function checkOtpAttempt(session: IOtpSession, otp: string, ip?: string): Promise<void> {
   const target = session.phoneNumber || session.email || '';
   await assertOtpVerifyAllowed(target, ip);
-  if ((session.attemptCount || 0) >= appConfig.otp.maxVerifyAttempts) {
+  const max = appConfig.otp.maxVerifyAttempts;
+  // Increment only while under the cap, and compare the hash stored at that moment.
+  // A full-document save here used to write a stale attempt count back over a resend.
+  const before = await OtpSession.findOneAndUpdate(
+    { _id: session._id, verified: false, attemptCount: { $lt: max } },
+    { $inc: { attemptCount: 1 } },
+    { new: false },
+  );
+  if (!before) {
     throw new AppError('Too many incorrect attempts. Please request a new code.', 429, 'OTP_LOCKED');
   }
-  const ok = verifyOtpHash(otp, session.otpHash);
-  session.attemptCount = (session.attemptCount || 0) + 1;
-  if (!ok && session.attemptCount >= appConfig.otp.maxVerifyAttempts) {
-    await session.save();
-    await recordFailedOtpSession(target);
-    throw new AppError('Too many incorrect attempts. Please request a new code.', 429, 'OTP_LOCKED');
+  const ok = verifyOtpHash(otp, before.otpHash);
+  if (!ok) {
+    if ((before.attemptCount || 0) + 1 >= max) {
+      await recordFailedOtpSession(target, ip);
+      throw new AppError('Too many incorrect attempts. Please request a new code.', 429, 'OTP_LOCKED');
+    }
+    throw AppError.badRequest('Invalid OTP');
   }
-  await session.save();
-  if (!ok) throw AppError.badRequest('Invalid OTP');
+}
+
+async function markOtpVerified(session: IOtpSession): Promise<void> {
+  await OtpSession.updateOne(
+    { _id: session._id, verified: false },
+    { $set: { verified: true, verifiedAt: new Date() } },
+  );
+  session.verified = true;
 }
 
 /** Exported for reuse by modules/user (profile updates must route phone changes through OTP link). */
@@ -413,10 +428,7 @@ export async function verifyOtp(
   }
 
   await checkOtpAttempt(session, otp, context.ip);
-
-  session.verified = true;
-  session.verifiedAt = new Date();
-  await session.save();
+  await markOtpVerified(session);
 
   const { user, isNewUser } = await authRepo.upsertCustomerUser(session);
   const now = new Date();
@@ -500,13 +512,26 @@ export async function resendOtp(sessionId: string, requesterId?: string, ip?: st
       : generateOtp(appConfig.otp.length);
   const devFallback = appConfig.otp.devMode || !appConfig.isProduction;
 
-  // Persist the new code first, then deliver in the background (same as sendOtp)
-  // so a slow gateway can't hang the resend request.
-  session.otpHash = hashOtp(otp);
-  session.otpSentAt = new Date();
-  session.otpExpiresAt = getOtpExpiryDate(appConfig.otp.ttlSeconds);
-  session.resendCount = (session.resendCount || 0) + 1;
-  await session.save();
+  // Persist the new code and clear the attempt counter in one write. A later
+  // verify must not save an older copy of this session over the reset.
+  const reset = await OtpSession.findOneAndUpdate(
+    { _id: session._id, verified: false },
+    {
+      $set: {
+        otpHash: hashOtp(otp),
+        otpSentAt: new Date(),
+        otpExpiresAt: getOtpExpiryDate(appConfig.otp.ttlSeconds),
+        attemptCount: 0,
+      },
+      $inc: { resendCount: 1 },
+    },
+    { new: true },
+  );
+  if (!reset) throw AppError.badRequest('OTP already used');
+  session.otpHash = reset.otpHash;
+  session.attemptCount = 0;
+  session.otpExpiresAt = reset.otpExpiresAt;
+  session.resendCount = reset.resendCount;
 
   const raced = await raceOtpDelivery(
     isEmail ? 'Email OTP (resend)' : 'SMS OTP (resend)',
@@ -516,7 +541,7 @@ export async function resendOtp(sessionId: string, requesterId?: string, ip?: st
   const delivery = resolveDelivery(raced, devFallback, target, 'Failed to resend OTP');
   if (raced.result?.channel && raced.result.channel !== session.channel) {
     session.channel = raced.result.channel;
-    await session.save();
+    await OtpSession.updateOne({ _id: session._id }, { $set: { channel: raced.result.channel } });
   }
 
   const resendDeliveryStatus = !raced.settled ? 'pending' : raced.result?.sent ? 'sent' : 'failed';
@@ -598,9 +623,7 @@ export async function verifyLinkPhoneOtp(customerId: string, sessionId: string, 
   const taken = await authRepo.findCustomerByPhone(digits, customerId);
   if (taken) throw new AppError('This phone number is already linked to another account', 409, 'PHONE_IN_USE');
 
-  session.verified = true;
-  session.verifiedAt = new Date();
-  await session.save();
+  await markOtpVerified(session);
 
   const now = new Date();
   user.phoneNumber = digits;
@@ -719,13 +742,10 @@ export async function confirmDeleteAccount(customerId: string, sessionId: string
 
   await checkOtpAttempt(session, otp);
   await assertAccountCanBeDeleted(customerId);
+  await markOtpVerified(session);
 
   const mongoose = (await import('mongoose')).default;
   const userObjectId = new mongoose.Types.ObjectId(customerId);
-
-  session.verified = true;
-  session.verifiedAt = new Date();
-  await session.save();
 
   const { CustomerUser } = await import('./auth.model');
   await CustomerUser.updateOne(

@@ -39,6 +39,8 @@ export interface IRefundRequest extends Document {
   };
   paymentId?: string;
   transactionId?: string;
+  /** Captured payment id. Not a bank refund reference — Finance fills that in after it sends the refund. */
+  sourceTxnId?: string;
   /** Bank gateway that sends the money. Worldline refunds the captured payment. */
   provider?: string;
   providerReference?: string;
@@ -83,6 +85,7 @@ const refundRequestSchema = new Schema<IRefundRequest>(
     },
     paymentId: { type: String },
     transactionId: { type: String },
+    sourceTxnId: { type: String },
     provider: { type: String, default: '' },
     providerReference: { type: String, default: '' },
     providerStatus: { type: String, default: '' },
@@ -108,8 +111,8 @@ refundRequestSchema.index({ customerId: 1, status: 1 });
 refundRequestSchema.index({ status: 1, requestedAt: -1 });
 refundRequestSchema.index({ ticketId: 1 });
 refundRequestSchema.index(
-  { orderId: 1, transactionId: 1 },
-  { unique: true, partialFilterExpression: { transactionId: { $type: 'string', $gt: '' } } },
+  { orderId: 1, sourceTxnId: 1 },
+  { unique: true, partialFilterExpression: { sourceTxnId: { $type: 'string', $gt: '' } } },
 );
 
 export const RefundRequest =

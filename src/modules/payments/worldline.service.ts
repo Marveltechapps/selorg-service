@@ -1177,7 +1177,7 @@ export async function alertAndRefundPaidCancelledOrder(order: IOrder, txnId: str
   }
   const existing = await RefundRequest.findOne({
     orderId: String(order._id),
-    ...(txn ? { transactionId: txn } : { channel: 'ops_adjustment', reasonText: /Payment captured after the order was cancelled/ }),
+    ...(txn ? { sourceTxnId: txn } : { channel: 'ops_adjustment', reasonText: /Payment captured after the order was cancelled/ }),
     status: { $nin: ['rejected'] },
   }).lean();
   if (existing) return;
@@ -1198,7 +1198,7 @@ export async function alertAndRefundPaidCancelledOrder(order: IOrder, txnId: str
       status: 'pending',
       channel: 'ops_adjustment',
       refundMethod: 'original_payment',
-      ...(txn ? { transactionId: txn, provider: 'worldline', providerReference: txn } : {}),
+      ...(txn ? { sourceTxnId: txn, provider: 'worldline' } : {}),
       timeline: [{ status: 'pending', timestamp: new Date(), note: `Verified Worldline success ${txn || 'unknown'} on a cancelled order` }],
     });
   } catch (err) {

@@ -73,10 +73,6 @@ export const withdrawSchema = z.object({
   idempotencyKey: z.string().optional(),
 });
 
-export const verifyManagerOtpSchema = z.object({
-  otp: z.string().regex(/^\d{4}$/, 'OTP must be exactly 4 numeric digits'),
-});
-
 export const registerPushTokenSchema = z.object({
   token: z.string().min(1, 'Push token is required'),
   platform: z.enum(['ios', 'android', 'web']),

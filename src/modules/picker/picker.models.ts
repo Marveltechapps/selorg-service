@@ -163,12 +163,15 @@ export interface IPickerUser extends Document {
   faceVerificationStatus: 'pending' | 'verified' | 'rejected' | 'overridden_approved' | 'overridden_rejected';
   faceImageUrl?: string;
   onBreak: boolean;
-  gpsLocation?: { latitude: number; longitude: number; timestamp: Date };
+  gpsLocation?: { latitude: number; longitude: number; timestamp: Date; accuracyM?: number; mocked?: boolean };
   sessionToken?: string;
   locationOtp?: string;
   locationOtpForLocationId?: string;
   locationOtpExpiresAt?: Date;
   locationOtpAttempts?: number;
+  /** Set when a store manager's code is accepted. Bound to `managerApprovedLocationId`. */
+  managerApprovedAt?: Date;
+  managerApprovedLocationId?: string;
   deletionRequestedAt?: Date;
   deletionReason: string;
   /** Bulk vehicle operators only. */
@@ -271,12 +274,14 @@ const PickerUserSchema = new Schema<IPickerUser>(
     faceVerificationStatus: { type: String, enum: ['pending', 'verified', 'rejected', 'overridden_approved', 'overridden_rejected'], default: 'pending' },
     faceImageUrl: { type: String },
     onBreak: { type: Boolean, default: false },
-    gpsLocation: { latitude: Number, longitude: Number, timestamp: Date },
+    gpsLocation: { latitude: Number, longitude: Number, timestamp: Date, accuracyM: Number, mocked: Boolean },
     sessionToken: { type: String, default: null },
     locationOtp: { type: String, default: null },
     locationOtpForLocationId: { type: String, default: null },
     locationOtpExpiresAt: { type: Date, default: null },
     locationOtpAttempts: { type: Number, default: 0 },
+    managerApprovedAt: { type: Date, default: null },
+    managerApprovedLocationId: { type: String, default: null },
     deletionRequestedAt: { type: Date, default: null },
     deletionReason: { type: String, default: '' },
     drivingLicence: {
@@ -464,6 +469,10 @@ export interface IPickerAttendance extends Document {
   checkoutType?: 'manual' | 'auto_shift_end' | null;
   /** Hub-local `YYYY-MM-DD` the session's hours count toward (the booked shift's date); set at punch-in. */
   businessDate?: string | null;
+  /** `pending_review` when GPS was missing, weak, or the hub has no pin. Payroll should not treat it as a clean punch. */
+  locationReviewStatus?: 'clear' | 'pending_review' | null;
+  locationAccuracyM?: number | null;
+  locationMocked?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -491,6 +500,9 @@ const PickerAttendanceSchema = new Schema<IPickerAttendance>(
     overtimeHours: { type: Number },
     checkoutType: { type: String, enum: ['manual', 'auto_shift_end', null], default: null },
     businessDate: { type: String, default: null },
+    locationReviewStatus: { type: String, enum: ['clear', 'pending_review', null], default: null },
+    locationAccuracyM: { type: Number, default: null },
+    locationMocked: { type: Boolean, default: false },
   },
   { timestamps: true, collection: 'picker_attendance' },
 );

@@ -562,10 +562,6 @@ export const withdrawSchema = z.object({
   idempotencyKey: z.string().trim().max(100).optional(),
 });
 
-export const managerOtpSchema = z.object({
-  otp: otpCode,
-});
-
 export const faceVerifySchema = z.object({
   imageUrl: z.string().trim().url().optional(),
   url: z.string().trim().url().optional(),

@@ -794,7 +794,7 @@ export interface StartShiftResultDto {
 export async function startShift(
   pickerId: string,
   shiftId: string,
-  location?: { latitude: number; longitude: number },
+  location?: { latitude: number; longitude: number; mocked?: boolean },
 ): Promise<StartShiftResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
 
@@ -886,14 +886,22 @@ function buildStartResult(assignment: any, shift: any, isOnline: boolean): Start
 }
 
 /**
- * Geofence check against the hub. Skipped when the client sends no coordinates or
- * the hub has none, so a missing GPS fix cannot lock a rider out of their shift.
+ * Geofence check against the hub. Missing coordinates are refused. A hub with no
+ * pin still allows the start; the attendance row is flagged for manager review.
  */
 async function assertWithinGeofence(
   warehouseKey?: string | null,
-  location?: { latitude: number; longitude: number },
+  location?: { latitude: number; longitude: number; mocked?: boolean },
 ): Promise<void> {
-  if (!location || !warehouseKey) return;
+  if (!location) {
+    throw new AppError('Location is required to start your shift.', 400, 'LOCATION_REQUIRED');
+  }
+  if (location.mocked) {
+    throw new AppError('Turn off mock location before starting your shift.', 403, 'MOCK_LOCATION');
+  }
+  if (!warehouseKey) {
+    throw new AppError('Your shift is not linked to a hub.', 400, 'HUB_REQUIRED');
+  }
 
   const hub = (await PickerWorkLocation.findOne({ warehouseKey }).select('coordinates geofenceRadius name').lean()) as any;
   const lat = hub?.coordinates?.latitude;
