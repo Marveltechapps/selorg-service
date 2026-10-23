@@ -3,11 +3,17 @@ import { DARKSTORE_SPACING_KM } from '../store/darkstore-network';
 import { getPublishedValue } from '../../services/platformConfig.service';
 import { computeDeliveryFee, getDeliveryPricingConfig } from '../../services/deliveryPricing.service';
 
+function deliveryError(status: number, message: string): Error {
+  const err = new Error(message) as Error & { status: number };
+  err.status = status;
+  return err;
+}
+
 function assertStoreCovers(distanceKm: number, serviceRadius?: number): void {
   const configured = serviceRadius && serviceRadius > 0 ? serviceRadius : DARKSTORE_SPACING_KM;
   const radius = Math.min(configured, DARKSTORE_SPACING_KM);
   if (distanceKm > radius) {
-    throw { status: 400, message: `This location is outside this dark store's ${radius} km area` };
+    throw deliveryError(400, `This location is outside this dark store's ${radius} km area`);
   }
 }
 
@@ -54,7 +60,7 @@ export async function calculateDeliveryEstimate(
   cartItemCount: number,
 ) {
   const store = await DarkStore.findById(storeId).lean();
-  if (!store) throw { status: 404, message: 'Store not found' };
+  if (!store) throw deliveryError(404, 'Store not found');
 
   const cfg = await getEtaConfig();
   const distanceKm = getDistanceKm(latitude, longitude, store.location.coordinates[1], store.location.coordinates[0]);
@@ -89,7 +95,7 @@ export async function calculateDeliveryFee(
   orderTotal: number,
 ) {
   const store = (await DarkStore.findById(storeId).lean()) as any;
-  if (!store) throw { status: 404, message: 'Store not found' };
+  if (!store) throw deliveryError(404, 'Store not found');
 
   const [cfg, feeConfig] = await Promise.all([
     Promise.all([

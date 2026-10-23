@@ -1,3 +1,4 @@
+import mongoose, { Schema } from 'mongoose';
 import { appConfig } from '../../config/env';
 import { getRedisClient } from '../../database/redis';
 import { AppError } from '../../utils/AppError';
@@ -14,6 +15,82 @@ type Bucket = { count: number; resetAt: number };
 
 const buckets = new Map<string, Bucket>();
 const lockedUntil = new Map<string, number>();
+
+interface OtpCounterDoc {
+  _id: string;
+  count: number;
+  resetAt: Date;
+}
+
+const otpCounterSchema = new Schema<OtpCounterDoc>(
+  {
+    _id: { type: String },
+    count: { type: Number, required: true },
+    resetAt: { type: Date, required: true },
+  },
+  { collection: 'otp_counters' },
+);
+
+const OtpCounter =
+  mongoose.models.OtpCounter || mongoose.model<OtpCounterDoc>('OtpCounter', otpCounterSchema);
+
+function mongoReady(): boolean {
+  return mongoose.connection.readyState === 1;
+}
+
+/** Shared counter when Redis is down, so every API process sees the same OTP limits. */
+async function mongoIncr(key: string, windowMs: number, depth = 0): Promise<number | null> {
+  if (!mongoReady() || depth > 2) return null;
+  const now = new Date();
+  const resetAt = new Date(now.getTime() + windowMs);
+  try {
+    const reset = await OtpCounter.findOneAndUpdate(
+      { _id: key, resetAt: { $lte: now } },
+      { $set: { count: 1, resetAt } },
+      { new: true },
+    ).lean<OtpCounterDoc | null>();
+    if (reset) return reset.count;
+    try {
+      const created = await OtpCounter.create({ _id: key, count: 1, resetAt });
+      return created.count;
+    } catch (err) {
+      if ((err as { code?: number }).code !== 11000) throw err;
+    }
+    const bumped = await OtpCounter.findOneAndUpdate(
+      { _id: key, resetAt: { $gt: now } },
+      { $inc: { count: 1 } },
+      { new: true },
+    ).lean<OtpCounterDoc | null>();
+    if (bumped) return bumped.count;
+    return mongoIncr(key, windowMs, depth + 1);
+  } catch {
+    return null;
+  }
+}
+
+async function mongoLocked(id: string): Promise<boolean | null> {
+  if (!mongoReady()) return null;
+  try {
+    const row = await OtpCounter.findById(`lock:${id}`).lean<OtpCounterDoc | null>();
+    if (!row?.resetAt) return false;
+    return row.resetAt.getTime() > Date.now();
+  } catch {
+    return null;
+  }
+}
+
+async function mongoSetLock(id: string): Promise<void> {
+  if (!mongoReady()) return;
+  try {
+    await OtpCounter.updateOne(
+      { _id: `lock:${id}` },
+      { $set: { count: 1, resetAt: new Date(Date.now() + LOCK_MS) } },
+      { upsert: true },
+    );
+  } catch {
+    // This process still keeps the in-memory lock.
+  }
+}
 
 function memoryAllow(key: string, limit: number, windowMs: number): boolean {
   const now = Date.now();
@@ -35,9 +112,11 @@ async function allow(key: string, limit: number, windowMs: number): Promise<bool
       if (count === 1) await redis.expire(redisKey, Math.ceil(windowMs / 1000));
       return count <= limit;
     } catch {
-      // Redis blip: fall through to the process-local bucket.
+      // Redis blip: fall through to the shared Mongo counter.
     }
   }
+  const shared = await mongoIncr(key, windowMs);
+  if (shared !== null) return shared <= limit;
   return memoryAllow(key, limit, windowMs);
 }
 
@@ -49,14 +128,22 @@ async function assertNotLocked(target: string): Promise<void> {
   const id = targetKey(target);
   if (!id) return;
   const redis = getRedisClient();
+  let redisAnswered = false;
   if (redis) {
     try {
       const locked = await redis.get(`otp:lock:${id}`);
+      redisAnswered = true;
       if (locked) {
         throw new AppError('Too many failed codes for this number. Try again later.', 429, 'OTP_TARGET_LOCKED');
       }
     } catch (err) {
       if (err instanceof AppError) throw err;
+    }
+  }
+  if (!redisAnswered) {
+    const shared = await mongoLocked(id);
+    if (shared) {
+      throw new AppError('Too many failed codes for this number. Try again later.', 429, 'OTP_TARGET_LOCKED');
     }
   }
   const until = lockedUntil.get(id) || 0;
@@ -85,8 +172,11 @@ export async function assertOtpSendAllowed(target: string, ip?: string): Promise
       }
     } catch (err) {
       if (err instanceof AppError) throw err;
+      if (!(await allow(`cooldown:${id}`, 1, cooldownSec * 1000))) {
+        throw new AppError(`Please wait ${cooldownSec} seconds before requesting another code.`, 429, 'OTP_COOLDOWN');
+      }
     }
-  } else if (!memoryAllow(`cooldown:${id}`, 1, cooldownSec * 1000)) {
+  } else if (!(await allow(`cooldown:${id}`, 1, cooldownSec * 1000))) {
     throw new AppError(`Please wait ${cooldownSec} seconds before requesting another code.`, 429, 'OTP_COOLDOWN');
   }
 
@@ -117,9 +207,11 @@ async function failureCount(id: string): Promise<number> {
       if (count === 1) await redis.expire(`otp:fail:${id}`, Math.ceil(LOCK_MS / 1000));
       return count;
     } catch {
-      // Fall through to the process-local counter.
+      // Fall through to the shared Mongo counter.
     }
   }
+  const shared = await mongoIncr(`fail:${id}`, LOCK_MS);
+  if (shared !== null) return shared;
   const key = `failcount:${id}`;
   const now = Date.now();
   const row = buckets.get(key);
@@ -139,10 +231,13 @@ export async function recordFailedOtpSession(target: string): Promise<void> {
   if (count < FAILED_SESSIONS_BEFORE_LOCK) return;
   lockedUntil.set(id, Date.now() + LOCK_MS);
   const redis = getRedisClient();
-  if (!redis) return;
-  try {
-    await redis.set(`otp:lock:${id}`, '1', 'EX', Math.ceil(LOCK_MS / 1000));
-  } catch {
-    // The in-memory lock still covers this process.
+  if (redis) {
+    try {
+      await redis.set(`otp:lock:${id}`, '1', 'EX', Math.ceil(LOCK_MS / 1000));
+      return;
+    } catch {
+      // Fall through to the shared Mongo lock.
+    }
   }
+  await mongoSetLock(id);
 }

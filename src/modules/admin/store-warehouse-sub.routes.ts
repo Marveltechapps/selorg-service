@@ -183,9 +183,9 @@ router.post('/warehouse-inventory/mastersheet', uploadMiddleware, async (req: Re
     const { WarehouseLocation } = await import('../warehouse/warehouse.models');
     const warehouse = await WarehouseLocation.findById(warehouseId).select('code type').lean();
     if (!warehouse || warehouse.type !== 'warehouse') throw AppError.notFound('Warehouse');
-    if (!req.file?.buffer?.length) throw AppError.badRequest('Upload a master sheet (.xlsx or .xls).');
+    if (!req.file?.buffer?.length) throw AppError.badRequest('Upload a master sheet (.xlsx).');
     const ext = req.file.originalname.split('.').pop()?.toLowerCase();
-    if (!['xlsx', 'xls'].includes(ext ?? '')) throw AppError.badRequest('Only .xlsx and .xls files are supported.');
+    if (ext !== 'xlsx') throw AppError.badRequest('Only .xlsx files are supported. Save .xls files as .xlsx first.');
     const result = await importSkuMasterForWarehouse(req.file.buffer, warehouseId);
     await auditWarehouseStock(req, 'mastersheet_import', warehouseId, {
       warehouse: warehouse.code,
@@ -292,9 +292,9 @@ router.post('/inventories/mastersheet', uploadMiddleware, async (req: Request, r
     await assertDarkStoreAccess(req, storeId);
     const { DarkStore } = await import('../store/dark-store.model');
     if (!(await DarkStore.exists({ _id: storeId }))) throw AppError.notFound('Dark store');
-    if (!req.file?.buffer?.length) throw AppError.badRequest('Upload a master sheet (.xlsx or .xls).');
+    if (!req.file?.buffer?.length) throw AppError.badRequest('Upload a master sheet (.xlsx).');
     const ext = req.file.originalname.split('.').pop()?.toLowerCase();
-    if (!['xlsx', 'xls'].includes(ext ?? '')) throw AppError.badRequest('Only .xlsx and .xls files are supported.');
+    if (ext !== 'xlsx') throw AppError.badRequest('Only .xlsx files are supported. Save .xls files as .xlsx first.');
     const result = await importSkuMasterForDarkStore(req.file.buffer, storeId);
     emitOpsUpdate('inventory', { event: 'store_mastersheet', storeId });
     emitOpsUpdate('darkstore', { event: 'store_mastersheet', storeId });

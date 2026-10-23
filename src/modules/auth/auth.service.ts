@@ -16,18 +16,19 @@ import { ICustomerUser, IOtpSession } from './auth.model';
 const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) || 7 * 24 * 60 * 60;
 
 /**
- * Verifies `otp` against `session`, tracking attempts and locking the session out (burning it,
- * so a guessed sessionId can't be retried) once `appConfig.otp.maxVerifyAttempts` is exceeded.
- * Throws AppError on wrong/locked OTP; returns silently when correct (caller still marks verified).
+ * Verifies `otp` against `session`. A wrong guess never marks the session verified, so a
+ * lockout cannot be treated as a successful login. Once the attempt cap is reached, further
+ * guesses are rejected until a new code is requested.
  */
 async function checkOtpAttempt(session: IOtpSession, otp: string, ip?: string): Promise<void> {
   const target = session.phoneNumber || session.email || '';
   await assertOtpVerifyAllowed(target, ip);
+  if ((session.attemptCount || 0) >= appConfig.otp.maxVerifyAttempts) {
+    throw new AppError('Too many incorrect attempts. Please request a new code.', 429, 'OTP_LOCKED');
+  }
   const ok = verifyOtpHash(otp, session.otpHash);
   session.attemptCount = (session.attemptCount || 0) + 1;
   if (!ok && session.attemptCount >= appConfig.otp.maxVerifyAttempts) {
-    session.verified = true;
-    session.verifiedAt = new Date();
     await session.save();
     await recordFailedOtpSession(target);
     throw new AppError('Too many incorrect attempts. Please request a new code.', 429, 'OTP_LOCKED');
@@ -221,6 +222,9 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     const normalizedEmail = normalizeEmail(params.email || '');
     if (!normalizedEmail) throw AppError.badRequest('Valid email address required');
 
+    // Rate-limit before the account lookup so a caller cannot enumerate emails faster than they can request codes.
+    await assertOtpSendAllowed(normalizedEmail, params.ip);
+
     // Login is existing accounts only. Signup still rejects emails that already belong to an account.
     if (params.intent === 'login') {
       const existing = await authRepo.findCustomerByEmail(normalizedEmail);
@@ -248,7 +252,6 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
       throw new AppError('Email OTP is not configured on the server. Please use Mobile or WhatsApp login.', 503, 'EMAIL_NOT_CONFIGURED');
     }
 
-    await assertOtpSendAllowed(normalizedEmail, params.ip);
     const otp = generateOtp(appConfig.otp.length);
     logger.info(`[sendOtp] Generated email OTP for ${normalizedEmail}`);
     // Resend/SMTP reporting "sent" only means the provider accepted the message — it can
@@ -286,6 +289,9 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
   const digits = normalizePhone(params.phoneNumber);
   if (digits.length !== 10 || /^0+$/.test(digits)) throw AppError.badRequest('phoneNumber must be exactly 10 digits');
 
+  // Rate-limit before the account lookup so a caller cannot enumerate numbers faster than they can request codes.
+  await assertOtpSendAllowed(digits, params.ip);
+
   // Login is existing accounts only. Signup still rejects phones that already belong to an account.
   if (params.intent === 'login') {
     const existing = await authRepo.findCustomerByPhone(digits);
@@ -309,7 +315,6 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
     }
   }
 
-  await assertOtpSendAllowed(digits, params.ip);
   const otp = pickTestOtp(digits) || generateOtp(appConfig.otp.length);
   logger.info(`[sendOtp] Generated OTP for ${digits}`);
   // Twilio's API only confirms the message was *queued*, not delivered — a WhatsApp

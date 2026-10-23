@@ -307,48 +307,73 @@ export async function releaseInventoryForOrder(order: IOrder): Promise<void> {
 
 /**
  * Reserved units should equal what open, not-yet-picked orders still hold.
- * Corrects rows that drifted high (a payment that never finished) or low
- * (a release that ran twice). Skips rows touched in the last two minutes so
- * an in-flight checkout is not overwritten.
+ * Delivered orders from before `stockConsumedAt` existed must not count.
+ * Skips inventory rows touched in the last two minutes so an in-flight checkout is not overwritten.
  */
+const OPEN_RESERVATION_STATUSES = ['pending', 'confirmed', 'getting-packed'];
+const RESERVATION_BATCH = 400;
+
+export async function backfillDeliveredStockMarkers(): Promise<void> {
+  await Order.updateMany(
+    { status: 'delivered', stockConsumedAt: null },
+    { $set: { stockConsumedAt: new Date() } },
+  );
+}
+
 export async function reconcileStoreReservations(): Promise<void> {
-  const orders = await Order.find({
-    status: { $ne: 'cancelled' },
-    stockConsumedAt: null,
-    inventoryReleasedAt: null,
-    storeId: { $ne: null },
-  })
-    .select('storeId items')
-    .lean();
+  await backfillDeliveredStockMarkers();
 
   const wanted = new Map<string, number>();
-  for (const order of orders) {
-    const storeId = order.storeId ? String(order.storeId) : '';
-    if (!storeId) continue;
-    for (const item of (order.items || []) as Array<{ productId?: unknown; quantity?: unknown }>) {
-      const productId = item.productId ? String(item.productId) : '';
-      const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
-      if (!mongoose.isValidObjectId(productId) || qty < 1) continue;
-      const key = `${storeId}:${productId}`;
-      wanted.set(key, (wanted.get(key) || 0) + qty);
+  let lastOrderId: mongoose.Types.ObjectId | null = null;
+  for (;;) {
+    const filter: Record<string, unknown> = {
+      status: { $in: OPEN_RESERVATION_STATUSES },
+      stockConsumedAt: null,
+      inventoryReleasedAt: null,
+      storeId: { $ne: null },
+    };
+    if (lastOrderId) filter._id = { $gt: lastOrderId };
+    const orders = await Order.find(filter).select('_id storeId items').sort({ _id: 1 }).limit(RESERVATION_BATCH).lean();
+    if (orders.length === 0) break;
+    lastOrderId = orders[orders.length - 1]._id as mongoose.Types.ObjectId;
+    for (const order of orders) {
+      const storeId = order.storeId ? String(order.storeId) : '';
+      if (!storeId) continue;
+      for (const item of (order.items || []) as Array<{ productId?: unknown; quantity?: unknown }>) {
+        const productId = item.productId ? String(item.productId) : '';
+        const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
+        if (!mongoose.isValidObjectId(productId) || qty < 1) continue;
+        const key = `${storeId}:${productId}`;
+        wanted.set(key, (wanted.get(key) || 0) + qty);
+      }
     }
+    if (orders.length < RESERVATION_BATCH) break;
   }
 
   const staleBefore = new Date(Date.now() - 2 * 60 * 1000);
-  const rows = await StoreInventory.find({ updatedAt: { $lte: staleBefore } })
-    .select('_id storeId productId reservedQty')
-    .lean();
-
+  let lastRowId: mongoose.Types.ObjectId | null = null;
   let corrected = 0;
-  for (const row of rows) {
-    const target = wanted.get(`${String(row.storeId)}:${String(row.productId)}`) || 0;
-    const current = Math.max(0, Math.floor(Number(row.reservedQty) || 0));
-    if (current === target) continue;
-    const result = await StoreInventory.updateOne(
-      { _id: row._id, reservedQty: row.reservedQty, updatedAt: { $lte: staleBefore } },
-      { $set: { reservedQty: target } },
-    );
-    if (result.modifiedCount === 1) corrected += 1;
+  for (;;) {
+    const rowFilter: Record<string, unknown> = { updatedAt: { $lte: staleBefore } };
+    if (lastRowId) rowFilter._id = { $gt: lastRowId };
+    const rows = await StoreInventory.find(rowFilter)
+      .select('_id storeId productId reservedQty')
+      .sort({ _id: 1 })
+      .limit(RESERVATION_BATCH)
+      .lean();
+    if (rows.length === 0) break;
+    lastRowId = rows[rows.length - 1]._id as mongoose.Types.ObjectId;
+    for (const row of rows) {
+      const target = wanted.get(`${String(row.storeId)}:${String(row.productId)}`) || 0;
+      const current = Math.max(0, Math.floor(Number(row.reservedQty) || 0));
+      if (current === target) continue;
+      const result = await StoreInventory.updateOne(
+        { _id: row._id, reservedQty: row.reservedQty, updatedAt: { $lte: staleBefore } },
+        { $set: { reservedQty: target } },
+      );
+      if (result.modifiedCount === 1) corrected += 1;
+    }
+    if (rows.length < RESERVATION_BATCH) break;
   }
   if (corrected > 0) {
     logger.info('[fulfillment] reconciled drifted stock reservations', { corrected });

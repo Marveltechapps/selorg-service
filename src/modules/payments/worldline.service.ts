@@ -1156,8 +1156,9 @@ export async function completePayment(
 }
 
 /** Verified capture on an order that is already cancelled: alert ops and queue a refund. Never silent. */
-async function alertAndRefundPaidCancelledOrder(order: IOrder, txnId: string, amountInr: number): Promise<void> {
-  logger.error('Worldline success on cancelled order — refund required', { orderId: String(order._id), txnId });
+export async function alertAndRefundPaidCancelledOrder(order: IOrder, txnId: string, amountInr: number): Promise<void> {
+  const txn = String(txnId || '').trim();
+  logger.error('Worldline success on cancelled order — refund required', { orderId: String(order._id), txnId: txn });
   try {
     await notifyOps({
       eventType: 'PAYMENT_ON_CANCELLED_ORDER',
@@ -1176,29 +1177,34 @@ async function alertAndRefundPaidCancelledOrder(order: IOrder, txnId: string, am
   }
   const existing = await RefundRequest.findOne({
     orderId: String(order._id),
-    channel: 'ops_adjustment',
+    ...(txn ? { transactionId: txn } : { channel: 'ops_adjustment', reasonText: /Payment captured after the order was cancelled/ }),
     status: { $nin: ['rejected'] },
-    reasonText: /Payment captured after the order was cancelled/,
   }).lean();
   if (existing) return;
   const user = await CustomerUser.findById(order.userId).select('name email').lean();
   const amount = Number(amountInr) || Number(order.totalBill) || 0;
   if (!(amount > 0)) return;
-  await RefundRequest.create({
-    orderId: String(order._id),
-    orderNumber: order.orderNumber || '',
-    customerId: String(order.userId),
-    customerName: (user as { name?: string } | null)?.name || order.customerName || 'Customer',
-    customerEmail: (user as { email?: string } | null)?.email || 'no-email@selorg.internal',
-    reasonCode: 'other',
-    reasonText: 'Payment captured after the order was cancelled. Automatic refund request.',
-    amount,
-    currency: 'INR',
-    status: 'pending',
-    channel: 'ops_adjustment',
-    refundMethod: 'original_payment',
-    timeline: [{ status: 'pending', timestamp: new Date(), note: `Verified Worldline success ${txnId} on a cancelled order` }],
-  });
+  try {
+    await RefundRequest.create({
+      orderId: String(order._id),
+      orderNumber: order.orderNumber || '',
+      customerId: String(order.userId),
+      customerName: (user as { name?: string } | null)?.name || order.customerName || 'Customer',
+      customerEmail: (user as { email?: string } | null)?.email || 'no-email@selorg.internal',
+      reasonCode: 'other',
+      reasonText: 'Payment captured after the order was cancelled. Automatic refund request.',
+      amount,
+      currency: 'INR',
+      status: 'pending',
+      channel: 'ops_adjustment',
+      refundMethod: 'original_payment',
+      ...(txn ? { transactionId: txn, provider: 'worldline', providerReference: txn } : {}),
+      timeline: [{ status: 'pending', timestamp: new Date(), note: `Verified Worldline success ${txn || 'unknown'} on a cancelled order` }],
+    });
+  } catch (err) {
+    if ((err as { code?: number }).code === 11000) return;
+    throw err;
+  }
 }
 
 /** Lightweight lookup for redirect routing — no status mutation. */

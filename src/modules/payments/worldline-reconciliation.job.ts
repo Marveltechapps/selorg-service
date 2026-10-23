@@ -4,9 +4,11 @@ import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders
 import { reconcileStoreReservations } from '../orders/fulfillment.service';
 import { matchOrderPayment } from '../orders/order-pricing-guard';
 import { logger } from '../../utils/logger';
+import { withJobLock } from '../../utils/job-lock';
 import { mapStatus } from './worldline.crypto';
-import { inquireWorldlinePayment, refundWorldlinePayment } from './worldline-refund.service';
-import { isEnabled, maybeCreditWalletForSuccessfulPayment, maybeSettleFloatCashForSuccessfulPayment } from './worldline.service';
+import { inquireWorldlinePayment } from './worldline-refund.service';
+import { alertAndRefundPaidCancelledOrder, isEnabled, maybeCreditWalletForSuccessfulPayment, maybeSettleFloatCashForSuccessfulPayment } from './worldline.service';
+import { notifyOps } from '../admin-inbox/admin-inbox.service';
 
 /**
  * Ported from legacy `customer-backend/jobs/worldlineReconciliationJob.js`. Sweeps stale
@@ -43,6 +45,24 @@ export async function runOnce(): Promise<void> {
         ? await inquireWorldlinePayment({ txnId: p.txnId, amountInr: Number(p.amountInr) || 0, at: new Date(createdAt) })
         : null;
       const mapped = inquiry ? mapStatus(inquiry.statusCode) : null;
+      const gatewayUnanswered = !inquiry || mapped === 'pending' || mapped === 'unknown';
+
+      if (isExtremelyStale && gatewayUnanswered && !abandonedBeforeGateway && p.verificationError !== 'amount_mismatch') {
+        await notifyOps({
+          eventType: mapped === 'pending' ? 'PAYMENT_PENDING' : 'PAYMENT_GATEWAY_FAILURE',
+          sourceService: 'worldline',
+          entityId: String(p._id),
+          orderId: String(p.orderId),
+          amount: Number(p.amountInr) || 0,
+          status: mapped || 'unknown',
+          metadata: { txnId: p.txnId || '', reason: inquiry ? 'still_pending_after_24h' : 'gateway_unreachable' },
+        }).catch((err) => logger.warn('[worldlineReconciliationJob] ops alert failed', { error: (err as Error)?.message }));
+        await WorldlinePayment.updateOne(
+          { _id: p._id },
+          { $set: { lastInquiryAt: new Date(), verificationSource: 'reconciliation', statusMessage: inquiry ? 'Still pending at the bank after 24h' : 'Gateway could not be reached after 24h' } },
+        );
+        continue;
+      }
 
       let nextStatus: 'unknown' | 'pending' | 'failed' | 'cancelled' | 'success' = 'unknown';
       let statusMessage = 'Reconciliation: awaiting gateway status';
@@ -55,9 +75,6 @@ export async function runOnce(): Promise<void> {
       } else if (abandonedBeforeGateway) {
         nextStatus = 'failed';
         statusMessage = 'Payment session expired without completion';
-      } else if (isExtremelyStale && p.verificationError !== 'amount_mismatch') {
-        nextStatus = 'failed';
-        statusMessage = 'Reconciliation: timed out after 24h';
       } else if (mapped === 'pending') {
         nextStatus = 'pending';
         statusMessage = inquiry?.statusMessage || 'Payment is still pending at the bank';
@@ -70,6 +87,15 @@ export async function runOnce(): Promise<void> {
           { _id: p._id, status: p.status },
           { $set: { status: 'unknown', statusMessage, verificationError: 'amount_mismatch', verificationSource: 'reconciliation', lastInquiryAt: new Date() } },
         );
+        await notifyOps({
+          eventType: 'PAYMENT_AMOUNT_MISMATCH',
+          sourceService: 'worldline',
+          entityId: String(p._id),
+          orderId: String(p.orderId),
+          amount: Number(p.amountInr) || 0,
+          status: 'unknown',
+          metadata: { txnId: p.txnId || '', gatewayAmount: inquiry?.amount },
+        }).catch((err) => logger.warn('[worldlineReconciliationJob] amount mismatch alert failed', { error: (err as Error)?.message }));
         logger.error('[worldlineReconciliationJob] gateway amount mismatch left unresolved', { orderId: String(p.orderId), txnId: p.txnId });
         continue;
       }
@@ -165,15 +191,7 @@ async function settleCapturedPayment(
   const order = await Order.findById(payment.orderId);
   if (!order) return;
   if (order.status === 'cancelled') {
-    try {
-      await refundWorldlinePayment({ orderId: String(order._id), amountInr: Number(fresh.amountInr) || 0 });
-    } catch (err) {
-      logger.error('[worldlineReconciliationJob] captured payment on cancelled order needs a refund', {
-        orderId: String(order._id),
-        txnId: fresh.txnId,
-        error: (err as Error)?.message,
-      });
-    }
+    await alertAndRefundPaidCancelledOrder(order, String(fresh.txnId || ''), Number(fresh.amountInr) || 0);
     return;
   }
 
@@ -184,6 +202,16 @@ async function settleCapturedPayment(
       { _id: fresh._id },
       { $set: { status: 'unknown', verificationError: 'amount_mismatch', statusMessage: mismatch.error || statusMessage } },
     );
+    await notifyOps({
+      eventType: 'PAYMENT_AMOUNT_MISMATCH',
+      sourceService: 'worldline',
+      entityId: String(fresh._id),
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      amount: charged,
+      status: 'unknown',
+      metadata: { txnId: fresh.txnId || '' },
+    }).catch((err) => logger.warn('[worldlineReconciliationJob] amount mismatch alert failed', { error: (err as Error)?.message }));
     logger.error('[worldlineReconciliationJob] captured amount does not match the order', { orderId: String(order._id), txnId: fresh.txnId });
     return;
   }
@@ -227,7 +255,9 @@ export function startWorldlineReconciliation(): void {
   timer = setInterval(() => {
     if (running) return;
     running = true;
-    Promise.all([runOnce(), voidAbandonedUnpaidOrders(), reconcileStoreReservations()])
+    withJobLock('worldline-reconciliation', SWEEP_INTERVAL_MS, () =>
+      Promise.all([runOnce(), voidAbandonedUnpaidOrders(), reconcileStoreReservations()]).then(() => undefined),
+    )
       .catch((err) => logger.error('[worldlineReconciliationJob] tick failed', { error: (err as Error)?.message }))
       .finally(() => {
         running = false;

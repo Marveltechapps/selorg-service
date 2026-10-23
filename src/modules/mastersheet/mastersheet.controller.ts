@@ -1549,8 +1549,8 @@ export async function prepareUpload(req: Request, res: Response, next: NextFunct
   try {
     if (!req.file) throw AppError.badRequest('No file uploaded');
     const ext = req.file.originalname.split('.').pop()?.toLowerCase();
-    if (!['xlsx', 'xls'].includes(ext ?? '')) {
-      throw AppError.badRequest('Invalid Excel file — only .xlsx and .xls files are supported');
+    if (ext !== 'xlsx') {
+      throw AppError.badRequest('Only .xlsx files are supported. Save .xls files as .xlsx first.');
     }
     if (!req.file.buffer?.length) {
       throw AppError.badRequest('Invalid Excel file — uploaded file is empty');

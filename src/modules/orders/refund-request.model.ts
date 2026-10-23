@@ -107,6 +107,10 @@ const refundRequestSchema = new Schema<IRefundRequest>(
 refundRequestSchema.index({ customerId: 1, status: 1 });
 refundRequestSchema.index({ status: 1, requestedAt: -1 });
 refundRequestSchema.index({ ticketId: 1 });
+refundRequestSchema.index(
+  { orderId: 1, transactionId: 1 },
+  { unique: true, partialFilterExpression: { transactionId: { $type: 'string', $gt: '' } } },
+);
 
 export const RefundRequest =
   (mongoose.models.RefundRequest as mongoose.Model<IRefundRequest>) || mongoose.model<IRefundRequest>('RefundRequest', refundRequestSchema);

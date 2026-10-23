@@ -935,6 +935,9 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   }
 
   await order.save();
+  if (newStatus === 'delivered') {
+    await fulfillment.consumeInventoryForDeliveredOrder(order);
+  }
   if (newStatus === 'cancelled') {
     await fulfillment.onCustomerOrderCancelled(order);
   } else {

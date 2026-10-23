@@ -13,8 +13,16 @@ module.exports = {
     jest: true,
   },
   ignorePatterns: ['dist/**', 'node_modules/**', 'coverage/**'],
-  // The service is a large port. This config exists so `npm run lint` can parse
-  // TypeScript with the installed plugin instead of exiting before it starts.
-  // Type errors are reported by `npm run typecheck`.
-  rules: {},
+  rules: {
+    'no-debugger': 'error',
+    'no-eval': 'error',
+    'no-implied-eval': 'error',
+    'no-new-func': 'error',
+    'no-script-url': 'error',
+    'no-throw-literal': 'error',
+    'no-unsafe-finally': 'error',
+    'no-ex-assign': 'error',
+    'valid-typeof': 'error',
+    eqeqeq: ['error', 'smart'],
+  },
 };

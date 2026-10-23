@@ -12,13 +12,15 @@ function roundMoney(amount: unknown): number {
   return Math.round((Number(amount) || 0) * 100) / 100;
 }
 
-/** Daily cancel cap per user (calendar day). Default 5; override with CUSTOMER_MAX_CANCELLATIONS_PER_DAY. */
-function getEffectiveMaxCancellationsPerDay(): number {
+/** Env overrides the saved policy. Payment timeouts are not customer cancels. */
+function getEffectiveMaxCancellationsPerDay(policyValue?: number): number {
   const raw = process.env.CUSTOMER_MAX_CANCELLATIONS_PER_DAY;
   if (raw !== undefined && raw !== '') {
     const n = Number(raw);
     if (Number.isFinite(n) && n >= 0) return Math.floor(n);
   }
+  const fromPolicy = Number(policyValue);
+  if (Number.isFinite(fromPolicy) && fromPolicy >= 0) return Math.floor(fromPolicy);
   return 5;
 }
 
@@ -42,7 +44,7 @@ async function getActivePolicy(paymentMethod?: string): Promise<EffectivePolicy>
     refundMethod: 'original_payment',
     maxCancellationsPerDay: 5,
   };
-  return { ...base, maxCancellationsPerDay: getEffectiveMaxCancellationsPerDay() };
+  return { ...base, maxCancellationsPerDay: getEffectiveMaxCancellationsPerDay(base.maxCancellationsPerDay) };
 }
 
 /**
@@ -68,7 +70,11 @@ export async function canCustomerCancel(userId: string, orderId: string): Promis
 
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
-  const todaysCancellations = await Order.countDocuments({ userId, status: 'cancelled', updatedAt: { $gte: todayStart } });
+  const todaysCancellations = await Order.countDocuments({
+    userId,
+    status: 'cancelled',
+    timeline: { $elemMatch: { actor: 'customer', status: 'cancelled', timestamp: { $gte: todayStart } } },
+  });
   if (todaysCancellations >= policy.maxCancellationsPerDay) return { allowed: false, reason: 'Daily cancellation limit reached' };
 
   let cancellationFee = 0;
@@ -205,27 +211,19 @@ export async function executeCancellation(userId: string, orderId: string, reaso
 
   let refundAmount = 0;
   let refundMethod = check.policy?.refundMethod || 'original_payment';
+  const walletAlreadyReturned = order.walletRefundedAt ? Math.max(0, Number(order.walletDeduction) || 0) : 0;
+  const grossRefund = Math.max(0, roundMoney(Number(order.totalBill || 0) - (check.cancellationFee || 0)));
+  const refundBudget = Math.max(0, roundMoney(grossRefund - walletAlreadyReturned));
+  const walletStillHeld = order.walletRefundedAt ? 0 : Math.max(0, Number(order.walletDeduction) || 0);
+  const walletPortion = Math.min(refundBudget, walletStillHeld);
+  const externalRefund = Math.max(0, roundMoney(refundBudget - walletPortion));
 
   if (prepaidRefund && choice?.method) {
-    refundAmount = Math.max(0, Number(order.totalBill || 0) - (check.cancellationFee || 0));
+    refundAmount = roundMoney(walletPortion + externalRefund);
     if (refundAmount > 0) {
       order.refundAmount = refundAmount;
       order.refundStatus = 'pending';
-      const refund = await createCancelRefundRequest(order, refundAmount, choice.method, reason, choice.bankAccount);
-      order.refundId = refund._id as mongoose.Types.ObjectId;
-    }
-  } else if ((check.policy?.autoRefundOnCancel || prepaidRefund) && order.paymentMethod?.methodType !== 'cash' && order.paymentStatus === 'paid') {
-    refundAmount = Math.max(0, Number(order.totalBill || 0) - (check.cancellationFee || 0));
-    if (refundAmount > 0) {
-      order.refundAmount = refundAmount;
-      order.refundStatus = 'pending';
-
-      const walletPortion = Math.min(refundAmount, Math.max(0, Number(order.walletDeduction) || 0));
-      const isFullWalletPay = order.paymentMethod?.methodType === 'wallet';
-
-      // Full wallet orders always refund to wallet. Partial wallet: restore wallet portion
-      // immediately; remainder follows the configured refund policy.
-      if (isFullWalletPay || refundMethod === 'wallet') {
+      if (choice.method === 'wallet') {
         await creditWallet(userId, refundAmount, {
           source: 'refund',
           description: `Refund for cancelled order ${order.orderNumber || order._id}`,
@@ -234,6 +232,44 @@ export async function executeCancellation(userId: string, orderId: string, reaso
         });
         order.refundStatus = 'processed';
         refundMethod = 'wallet';
+      } else {
+        if (walletPortion > 0) {
+          await creditWallet(userId, walletPortion, {
+            source: 'refund',
+            description: `Partial wallet refund for cancelled order ${order.orderNumber || order._id}`,
+            referenceId: `cancel-wallet-${order._id}`,
+            referenceType: 'order',
+          });
+        }
+        if (externalRefund > 0) {
+          const refund = await createCancelRefundRequest(order, externalRefund, choice.method, reason, choice.bankAccount);
+          order.refundId = refund._id as mongoose.Types.ObjectId;
+        } else {
+          order.refundStatus = 'processed';
+          refundMethod = 'wallet';
+        }
+      }
+    }
+  } else if ((check.policy?.autoRefundOnCancel || prepaidRefund) && order.paymentMethod?.methodType !== 'cash' && order.paymentStatus === 'paid') {
+    refundAmount = refundBudget;
+    if (refundAmount > 0 || walletPortion > 0) {
+      order.refundAmount = roundMoney(walletPortion + externalRefund);
+      order.refundStatus = 'pending';
+
+      const isFullWalletPay = order.paymentMethod?.methodType === 'wallet';
+
+      if (isFullWalletPay || refundMethod === 'wallet') {
+        const credit = roundMoney(walletPortion + externalRefund);
+        if (credit > 0) {
+          await creditWallet(userId, credit, {
+            source: 'refund',
+            description: `Refund for cancelled order ${order.orderNumber || order._id}`,
+            referenceId: `cancel-${order._id}`,
+            referenceType: 'order',
+          });
+          order.refundStatus = 'processed';
+          refundMethod = 'wallet';
+        }
       } else if (walletPortion > 0) {
         await creditWallet(userId, walletPortion, {
           source: 'refund',
@@ -241,13 +277,12 @@ export async function executeCancellation(userId: string, orderId: string, reaso
           referenceId: `cancel-wallet-${order._id}`,
           referenceType: 'order',
         });
-        const onlineRefund = roundOrderMoney(refundAmount - walletPortion);
-        if (onlineRefund > 0) {
+        if (externalRefund > 0) {
           if (refundMethod === 'manual') {
             order.refundStatus = 'pending';
           } else {
             try {
-              const refund = await createCancelRefundRequest(order, onlineRefund, 'original_payment', reason);
+              const refund = await createCancelRefundRequest(order, externalRefund, 'original_payment', reason);
               order.refundId = refund._id as mongoose.Types.ObjectId;
               order.refundStatus = (refund.status as IOrder['refundStatus']) || 'pending';
             } catch {
@@ -260,10 +295,9 @@ export async function executeCancellation(userId: string, orderId: string, reaso
         }
       } else if (refundMethod === 'manual') {
         order.refundStatus = 'pending';
-      } else {
-        // original_payment — create a finance refund request for ops processing.
+      } else if (externalRefund > 0) {
         try {
-          const refund = await createCancelRefundRequest(order, refundAmount, 'original_payment', reason);
+          const refund = await createCancelRefundRequest(order, externalRefund, 'original_payment', reason);
           order.refundId = refund._id as mongoose.Types.ObjectId;
           order.refundStatus = (refund.status as IOrder['refundStatus']) || 'pending';
         } catch {
