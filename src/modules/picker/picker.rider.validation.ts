@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pickerConfig } from './picker.config';
 import { PICKER_VEHICLE_TYPES, PICKER_UI_LANGUAGES, PICKER_DOCUMENT_TYPES } from './picker.models';
 import { RIDER_CANCEL_REASONS, BULK_EXCEPTION_REASONS } from '../orders/order.model';
 import { KIT_ITEMS, DEPOSIT_METHODS } from './picker.rider.models';
@@ -11,6 +12,11 @@ import { KIT_ITEMS, DEPOSIT_METHODS } from './picker.rider.models';
 const objectId = z.string().trim().regex(/^[a-f\d]{24}$/i, 'Must be a 24-character hex id');
 const isoDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be a date in YYYY-MM-DD format');
 const otpCode = z.string().trim().regex(/^\d{4}$/, 'OTP must be exactly 4 numeric digits');
+/** Login codes follow `pickerConfig.otpLength` (4 digits). Delivery proof uses the same 4-digit rule. */
+const loginOtpCode = z.string().trim().regex(
+  new RegExp(`^\\d{${pickerConfig.otpLength}}$`),
+  `OTP must be exactly ${pickerConfig.otpLength} numeric digits`,
+);
 const latitude = z.coerce.number().min(-90).max(90);
 const longitude = z.coerce.number().min(-180).max(180);
 
@@ -60,7 +66,7 @@ export const sendOtpEmailSchema = z.object({
 
 export const verifyOtpSchema = z.object({
   phone: z.string().trim().min(1, 'phone is required'),
-  otp: otpCode,
+  otp: loginOtpCode,
   preferredChannel: z.enum(['sms', 'whatsapp']).optional(),
   intent: z.enum(['login', 'signup']).optional(),
   storeId: z.string().trim().optional(),
@@ -68,7 +74,7 @@ export const verifyOtpSchema = z.object({
 
 export const verifyOtpEmailSchema = z.object({
   email: z.string().trim().toLowerCase().email('Please enter a valid email address'),
-  otp: otpCode,
+  otp: loginOtpCode,
   intent: z.enum(['login', 'signup']).optional(),
 });
 

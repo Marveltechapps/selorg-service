@@ -366,6 +366,40 @@ export async function getPickerById(req: Request, res: Response, next: NextFunct
   }
 }
 
+export async function listLocationReviews(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const scope = await darkStoreStaffFilter(req, ['warehouseKey']);
+    const role = req.query.role === 'rider' || req.query.role === 'picker' ? req.query.role : undefined;
+    const filter: Record<string, unknown> = { locationReviewStatus: 'pending_review', ...(scope || {}) };
+    const rows = await PickerAttendance.find(filter).sort({ punchIn: -1 }).limit(50).lean();
+    const userIds = [...new Set(rows.map((row) => String(row.userId || '')).filter((id) => mongoose.isValidObjectId(id)))];
+    const users = await PickerUser.find({ _id: { $in: userIds } })
+      .select('name phone workforceRole uniqueId')
+      .lean() as Array<{ _id: unknown; name?: string; phone?: string; workforceRole?: string; uniqueId?: string }>;
+    const byId = new Map(users.map((user) => [String(user._id), user]));
+    const items = rows.flatMap((row) => {
+      const user = byId.get(String(row.userId));
+      const workerRole = user?.workforceRole === 'rider' ? 'rider' : 'picker';
+      if (role && workerRole !== role) return [];
+      return [{
+        id: String(row._id),
+        pickerId: String(row.userId),
+        name: user?.name || 'Worker',
+        uniqueId: user?.uniqueId || '',
+        phone: user?.phone || '',
+        role: workerRole,
+        punchIn: row.punchIn ? new Date(row.punchIn).toISOString() : null,
+        warehouseKey: row.warehouseKey || '',
+        locationSource: row.locationSource || '',
+        locationAccuracyM: row.locationAccuracyM ?? null,
+      }];
+    });
+    res.status(200).json({ success: true, data: items });
+  } catch (error) {
+    next(error);
+  }
+}
+
 export async function getPickerActivity(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const id = String(req.params.id);
@@ -899,7 +933,12 @@ export async function listAttendance(req: Request, res: Response, next: NextFunc
         confirmed: '—',
         gap: '—',
         starts: a.punchIn ? new Date(a.punchIn).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—',
-        status: { label: statusVal, tone },
+        status: {
+          label: a.locationReviewStatus === 'pending_review' ? 'Location review' : statusVal,
+          tone: a.locationReviewStatus === 'pending_review' ? 'amber' : tone,
+        },
+        locationReviewStatus: a.locationReviewStatus || null,
+        locationSource: a.locationSource || null,
         tab: statusVal === 'absent' ? 'Absent' : statusVal === 'present' || statusVal === 'COMPLETED' ? 'Present' : 'Active',
       };
     });

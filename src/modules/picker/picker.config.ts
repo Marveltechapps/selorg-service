@@ -24,8 +24,8 @@ function bool(name: string, fallback: boolean): boolean {
 }
 
 export const pickerConfig = {
-  /** Login codes are 6 digits. A 4-digit code is small enough to guess inside the attempt cap. */
-  otpLength: 6,
+  /** Login codes are 4 digits. Delivery proof codes use the same length. */
+  otpLength: 4,
   get otpResendSeconds() { return num('PICKER_OTP_RESEND_SECONDS', 24); },
   /** Max OTP sends per identifier inside `otpThrottleWindowMinutes`. */
   get otpMaxSendsPerWindow() { return num('PICKER_OTP_MAX_SENDS', 3); },

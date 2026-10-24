@@ -49,6 +49,12 @@ async function bootstrap() {
     } catch (err) {
       logger.error('Sequential public id backfill failed', { error: (err as Error).message });
     }
+    try {
+      const { repairLegacyCancelRefunds } = await import('./modules/orders/refund-legacy.migrate');
+      await repairLegacyCancelRefunds();
+    } catch (err) {
+      logger.error('Legacy refund cleanup failed', { error: (err as Error).message });
+    }
   } catch (dbErr) {
     logger.error('Cannot start server without database', {
       error: (dbErr as Error).message,
@@ -75,6 +81,7 @@ async function bootstrap() {
       startPickerAutoCheckout();
       startPickerShiftTemplateSync();
       startPickerShiftLifecycle();
+      void import('./modules/hhd/hhd.shift-assign').then((mod) => mod.startHhdQueueMaintenance());
     })
     .on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {

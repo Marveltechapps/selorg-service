@@ -8,3 +8,8 @@ logs/
 coverage/
 rbac-endpoint-map.json
 rbac-live-results*.json
+rbac-scope-leak-*.json
+uploads/
+*.tsbuildinfo
+_audit-seed.mjs
+tc_write.js

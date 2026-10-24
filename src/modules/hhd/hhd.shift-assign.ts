@@ -4,6 +4,11 @@ import { PickerShiftAssignment, PickerUser, PickerWorkLocation } from '../picker
 import { HHDAssignmentLog, HHDOrder, HHDUser } from './hhd.models';
 import { notifyHhdOrderAssignment } from './hhd.notification.service';
 import { AppError } from '../../utils/AppError';
+import { logger } from '../../utils/logger';
+
+const HUB_ALIAS_TTL_MS = 60_000;
+const ON_SHIFT_TTL_MS = 15_000;
+const hubAliasCache = new Map<string, { at: number; keys: string[] }>();
 
 const ACTIVE_ASSIGNED = ['received', 'bag_scanned', 'picking', 'photo_verified', 'rack_assigned'];
 
@@ -12,6 +17,13 @@ export type OnShiftPicker = {
   name: string;
   hubKeys: Set<string>;
 };
+
+let onShiftCache: { at: number; pickers: OnShiftPicker[] } | null = null;
+
+export function clearHhdShiftCache(): void {
+  hubAliasCache.clear();
+  onShiftCache = null;
+}
 
 function addAlias(set: Set<string>, value?: unknown): void {
   const text = String(value || '').trim().toLowerCase();
@@ -23,6 +35,9 @@ export async function hubAliasSet(raw?: string | null): Promise<Set<string>> {
   const set = new Set<string>();
   const value = String(raw || '').trim();
   if (!value) return set;
+  const cacheKey = value.toLowerCase();
+  const hit = hubAliasCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < HUB_ALIAS_TTL_MS) return new Set(hit.keys);
   addAlias(set, value);
 
   const idClause = mongoose.isValidObjectId(value) ? [{ _id: value }] : [];
@@ -45,6 +60,7 @@ export async function hubAliasSet(raw?: string | null): Promise<Set<string>> {
     addAlias(set, loc.warehouseKey);
     addAlias(set, loc.name);
   }
+  hubAliasCache.set(cacheKey, { at: Date.now(), keys: [...set] });
   return set;
 }
 
@@ -56,6 +72,13 @@ function hubsOverlap(a: Set<string>, b: Set<string>): boolean {
 }
 
 export async function loadOnShiftPickers(): Promise<OnShiftPicker[]> {
+  if (onShiftCache && Date.now() - onShiftCache.at < ON_SHIFT_TTL_MS) return onShiftCache.pickers;
+  const pickers = await queryOnShiftPickers();
+  onShiftCache = { at: Date.now(), pickers };
+  return pickers;
+}
+
+async function queryOnShiftPickers(): Promise<OnShiftPicker[]> {
   const assignments = await PickerShiftAssignment.find({ status: 'STARTED' })
     .select('userId warehouseKey')
     .lean();
@@ -126,32 +149,107 @@ export async function isHhdUserOnShift(hhdUserId: string): Promise<boolean> {
   return pickers.some((picker) => picker.hhdUserId === String(hhdUserId));
 }
 
+async function releaseTicket(
+  row: { _id: unknown; orderId?: string; userId?: unknown; hubKey?: string | null },
+  note: string,
+): Promise<void> {
+  const updated = await HHDOrder.findOneAndUpdate(
+    { _id: row._id, status: { $in: ['pending', 'received'] }, userId: row.userId },
+    { $set: { userId: null, status: 'pending', assignedAt: null } },
+  );
+  if (!updated || !row.userId) return;
+  await HHDAssignmentLog.create({
+    orderId: String(row.orderId || updated.orderId),
+    hubKey: row.hubKey,
+    action: 'unassigned',
+    fromPickerId: row.userId,
+    note,
+  });
+}
+
 /**
  * Yesterday's unstarted assignments are not live work. Put them back in the
  * pool; the pool only offers the current business day, so they stay off the device.
  */
 export async function releaseStaleAssignedTickets(): Promise<void> {
-  await HHDOrder.updateMany(
-    {
-      status: { $in: ['pending', 'received'] },
-      userId: { $ne: null },
-      createdAt: { $lt: hsdBusinessDayStart() },
-    },
-    { $set: { userId: null, status: 'pending', assignedAt: null } },
-  );
+  const stale = await HHDOrder.find({
+    status: { $in: ['pending', 'received'] },
+    userId: { $ne: null },
+    createdAt: { $lt: hsdBusinessDayStart() },
+  })
+    .select('orderId userId hubKey')
+    .lean();
+  for (const row of stale) {
+    await releaseTicket(row, 'Released: previous business day');
+  }
 }
 
 /** Pending or just-received tickets held by someone who is not on shift go back to the pool. */
 export async function releaseOffShiftPending(): Promise<void> {
   const pickers = await loadOnShiftPickers();
   const onShiftIds = pickers.map((picker) => new mongoose.Types.ObjectId(picker.hhdUserId));
-  await HHDOrder.updateMany(
-    {
-      status: { $in: ['pending', 'received'] },
-      userId: { $ne: null, $nin: onShiftIds },
-    },
-    { $set: { userId: null, status: 'pending', assignedAt: null } },
-  );
+  const held = await HHDOrder.find({
+    status: { $in: ['pending', 'received'] },
+    userId: { $ne: null, $nin: onShiftIds },
+  })
+    .select('orderId userId hubKey')
+    .lean();
+  for (const row of held) {
+    await releaseTicket(row, 'Released: picker is not on shift');
+  }
+}
+
+export async function recentExpiredAssignments(hhdUserId: string): Promise<
+  Array<{ orderId: string; expiredAt: string; step: string | null }>
+> {
+  const since = new Date(Date.now() - 12 * 60 * 60 * 1000);
+  const rows = await HHDAssignmentLog.find({
+    action: 'unassigned',
+    fromPickerId: hhdUserId,
+    createdAt: { $gte: since },
+  })
+    .sort({ createdAt: -1 })
+    .limit(20)
+    .select('orderId createdAt')
+    .lean();
+  return rows.map((row) => ({
+    orderId: String(row.orderId),
+    expiredAt: new Date(row.createdAt).toISOString(),
+    step: null,
+  }));
+}
+
+let maintenanceRunning = false;
+let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Release and auto-assign off the handheld poll. One run at a time. */
+export async function runHhdQueueMaintenance(): Promise<void> {
+  if (maintenanceRunning) return;
+  maintenanceRunning = true;
+  try {
+    clearHhdShiftCache();
+    await releaseStaleAssignedTickets();
+    await releaseOffShiftPending();
+    await assignOpenTicketsToShiftPickers();
+  } catch (err) {
+    logger.warn('[HHD] queue maintenance failed', { error: (err as Error).message });
+  } finally {
+    maintenanceRunning = false;
+  }
+}
+
+export function notifyPickerShiftChanged(): void {
+  clearHhdShiftCache();
+  void runHhdQueueMaintenance();
+}
+
+export function startHhdQueueMaintenance(): void {
+  if (maintenanceTimer) return;
+  void runHhdQueueMaintenance();
+  maintenanceTimer = setInterval(() => {
+    void runHhdQueueMaintenance();
+  }, 30_000);
+  maintenanceTimer.unref?.();
 }
 
 /** Give unassigned tickets to the picker who is actually on shift. */

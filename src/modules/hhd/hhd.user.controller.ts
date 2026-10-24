@@ -35,7 +35,8 @@ export async function getProfile(req: Request, res: Response, next: NextFunction
 
 /**
  * PUT /users/profile
- * Body: { name, email, warehouse, darkstore, mobile, deviceId, shift }
+ * Identity (name, email, mobile, warehouse, darkstore) is set by an admin or by OTP.
+ * The handheld may only update its device id and shift display targets.
  */
 export async function updateProfile(
   req: Request,
@@ -43,12 +44,7 @@ export async function updateProfile(
   next: NextFunction,
 ): Promise<void> {
   try {
-    const { name, email, warehouse, darkstore, mobile, deviceId, shift } = req.body as {
-      name?: string;
-      email?: string;
-      warehouse?: string;
-      darkstore?: string;
-      mobile?: string;
+    const { deviceId, shift } = req.body as {
       deviceId?: string;
       shift?: {
         startTime?: string;
@@ -64,11 +60,6 @@ export async function updateProfile(
       return next(new AppError('User not found', 404, 'NOT_FOUND'));
     }
 
-    if (name !== undefined) user.name = name;
-    if (email !== undefined) user.email = email;
-    if (warehouse !== undefined) user.warehouse = warehouse;
-    if (darkstore !== undefined) user.darkstore = darkstore;
-    if (mobile !== undefined) user.mobile = mobile;
     if (deviceId !== undefined) user.deviceId = deviceId;
     if (shift && typeof shift === 'object') {
       user.shift = {
@@ -201,12 +192,20 @@ export async function postHeartbeat(
       hhdUserId: new mongoose.Types.ObjectId(hhdUserId),
     });
     const mobile = String(hhdUser.mobile || '').replace(/\D/g, '').slice(-10);
+    // Link only an unlinked active picker, and only from the OTP-verified number stored on this account.
     if (!pickerUser && /^\d{10}$/.test(mobile)) {
-      pickerUser = await PickerUser.findOne({
-        phone: { $regex: `${mobile}$` },
-        $or: [{ hhdUserId: null }, { hhdUserId: { $exists: false } }],
-      });
-      if (pickerUser) pickerUser.hhdUserId = hhdUser._id as mongoose.Types.ObjectId;
+      pickerUser = await PickerUser.findOneAndUpdate(
+        {
+          workforceRole: { $ne: 'rider' },
+          status: 'ACTIVE',
+          $and: [
+            { $or: [{ phone: mobile }, { phone: { $regex: `${mobile}$` } }] },
+            { $or: [{ hhdUserId: null }, { hhdUserId: { $exists: false } }] },
+          ],
+        },
+        { $set: { hhdUserId: hhdUser._id } },
+        { new: true },
+      );
     }
 
     if (!pickerUser) {

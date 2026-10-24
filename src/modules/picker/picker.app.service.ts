@@ -1177,6 +1177,7 @@ async function ensureAttendanceOnStart(
         businessDate: attendanceBusinessDate({ punchIn }, shift),
         locationIn: location,
         locationReviewStatus: location?.locationReviewStatus || null,
+        locationSource: location?.locationSource || null,
         locationAccuracyM: typeof location?.accuracyM === 'number' ? location.accuracyM : null,
         locationMocked: Boolean(location?.mocked),
         shiftId,
@@ -1507,6 +1508,7 @@ export async function punchInApp(pickerId: string, body: Record<string, unknown>
   }
   const attendance = await pickerService.punchIn(pickerId, location, shiftId);
   attendance.locationReviewStatus = clock.locationReviewStatus;
+  attendance.locationSource = clock.locationSource;
   attendance.locationAccuracyM = typeof clock.fix.accuracyM === 'number' ? clock.fix.accuracyM : null;
   attendance.locationMocked = false;
   await attendance.save();
@@ -1695,6 +1697,7 @@ async function sweepStaleAttendance(pickerId: string) {
 export async function registerAtLocation(
   pickerId: string,
   body: Record<string, unknown> = {},
+  opts: { requireOnSite?: boolean } = {},
 ) {
   const hubId = String(body.hubId || body.locationId || body.warehouseKey || body.currentLocationId || '');
   const coords = readCoords(body);
@@ -1706,7 +1709,21 @@ export async function registerAtLocation(
     if (!resolved) throw AppError.notFound('Hub', hubId);
     updates.currentLocationId = resolved;
   }
-  if (coords) updates.gpsLocation = { ...coords, timestamp: new Date() };
+  if (opts.requireOnSite) {
+    if (!updates.currentLocationId) throw AppError.badRequest('hubId is required');
+    if (!coords) throw new AppError('Turn on Location/GPS to register at this hub.', 400, 'LOCATION_REQUIRED');
+    if (coords.mocked) throw new AppError('Turn off mock location before registering at this hub.', 403, 'MOCK_LOCATION');
+    const hub = await resolveHub(String(updates.currentLocationId));
+    if (!hub || !hasCoords(hub.coordinates?.latitude, hub.coordinates?.longitude)) {
+      throw new AppError('This hub has no map pin, so on-site login cannot be checked.', 409, 'HUB_LOCATION_MISSING');
+    }
+    const metres = haversineKm(coords.latitude, coords.longitude, hub.coordinates!.latitude!, hub.coordinates!.longitude!) * 1000;
+    const radius = hub.geofenceRadius || pickerConfig.geofenceMeters;
+    if (metres > radius) throw new AppError(`You are too far from ${hub.name} to register here.`, 403, 'OUTSIDE_GEOFENCE');
+  }
+  if (coords) {
+    updates.gpsLocation = { ...coords, timestamp: new Date(), source: opts.requireOnSite ? 'hub_login' : 'device' };
+  }
   if (Object.keys(updates).length === 0) throw AppError.badRequest('hubId is required');
   await PickerUser.findByIdAndUpdate(pickerId, { $set: updates });
   await markOnboardingStep(pickerId, 3);
@@ -1982,6 +1999,8 @@ export async function getAdminPickerActivity(pickerId: string, month?: string) {
         lateByMinutes: r.lateByMinutes || 0,
         ordersCompleted: r.ordersCompleted || 0,
         checkoutType: r.checkoutType || null,
+        locationReviewStatus: r.locationReviewStatus || null,
+        locationSource: r.locationSource || null,
         status: r.status,
         breaks: splits.map((b) => ({
           startTime: b.startTime.toISOString(),

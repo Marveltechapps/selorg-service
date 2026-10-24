@@ -1,5 +1,6 @@
-import { ORDER_STATUS, OrderStatus } from './hhd.constants';
+import { ITEM_STATUS, ORDER_STATUS, OrderStatus } from './hhd.constants';
 import { AppError } from '../../utils/AppError';
+import { HHDItem, HHDPhoto } from './hhd.models';
 
 /**
  * Device flow:
@@ -40,4 +41,38 @@ export function assertOrderTransition(from: string, to: string): void {
 
 export function isValidOrderStatus(status: string): status is OrderStatus {
   return Object.values(ORDER_STATUS).includes(status as OrderStatus);
+}
+
+const RESOLVED_ITEM_STATUSES = new Set<string>([
+  ITEM_STATUS.SCANNED,
+  ITEM_STATUS.NOT_FOUND,
+  ITEM_STATUS.SUBSTITUTED,
+  ITEM_STATUS.COMPLETED,
+]);
+
+/** Same gate the confirm-pick path uses: every line is scanned or explicitly resolved. */
+export async function assertOrderLinesResolved(orderId: string): Promise<void> {
+  const items = await HHDItem.find({ orderId }).select('status').lean();
+  const unresolved = items.filter((it) => !RESOLVED_ITEM_STATUSES.has(String(it.status)));
+  if (unresolved.length > 0) {
+    throw new AppError(
+      'Cannot complete pick until all items are resolved',
+      409,
+      'INVALID_TRANSITION',
+    );
+  }
+}
+
+/** Handover needs a proof photo whose bytes were accepted. The picker cannot self-certify a missing one. */
+export async function assertVerifiedHandoverPhoto(orderId: string, bagId?: string | null): Promise<void> {
+  const filter: Record<string, unknown> = { orderId, verified: true };
+  if (bagId) filter.bagId = bagId;
+  const photo = await HHDPhoto.findOne(filter).select('_id').lean();
+  if (!photo) {
+    throw new AppError(
+      'A verified proof photo is required before handover',
+      409,
+      'PHOTO_NOT_VERIFIED',
+    );
+  }
 }

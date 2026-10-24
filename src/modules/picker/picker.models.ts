@@ -163,7 +163,7 @@ export interface IPickerUser extends Document {
   faceVerificationStatus: 'pending' | 'verified' | 'rejected' | 'overridden_approved' | 'overridden_rejected';
   faceImageUrl?: string;
   onBreak: boolean;
-  gpsLocation?: { latitude: number; longitude: number; timestamp: Date; accuracyM?: number; mocked?: boolean };
+  gpsLocation?: { latitude: number; longitude: number; timestamp: Date; accuracyM?: number; mocked?: boolean; source?: string };
   sessionToken?: string;
   locationOtp?: string;
   locationOtpForLocationId?: string;
@@ -274,7 +274,7 @@ const PickerUserSchema = new Schema<IPickerUser>(
     faceVerificationStatus: { type: String, enum: ['pending', 'verified', 'rejected', 'overridden_approved', 'overridden_rejected'], default: 'pending' },
     faceImageUrl: { type: String },
     onBreak: { type: Boolean, default: false },
-    gpsLocation: { latitude: Number, longitude: Number, timestamp: Date, accuracyM: Number, mocked: Boolean },
+    gpsLocation: { latitude: Number, longitude: Number, timestamp: Date, accuracyM: Number, mocked: Boolean, source: String },
     sessionToken: { type: String, default: null },
     locationOtp: { type: String, default: null },
     locationOtpForLocationId: { type: String, default: null },
@@ -471,6 +471,8 @@ export interface IPickerAttendance extends Document {
   businessDate?: string | null;
   /** `pending_review` when GPS was missing, weak, or the hub has no pin. Payroll should not treat it as a clean punch. */
   locationReviewStatus?: 'clear' | 'pending_review' | null;
+  /** `recent_fix` when the punch reused a location saved earlier, including hub login. */
+  locationSource?: string | null;
   locationAccuracyM?: number | null;
   locationMocked?: boolean;
   createdAt: Date;
@@ -501,6 +503,7 @@ const PickerAttendanceSchema = new Schema<IPickerAttendance>(
     checkoutType: { type: String, enum: ['manual', 'auto_shift_end', null], default: null },
     businessDate: { type: String, default: null },
     locationReviewStatus: { type: String, enum: ['clear', 'pending_review', null], default: null },
+    locationSource: { type: String, default: null },
     locationAccuracyM: { type: Number, default: null },
     locationMocked: { type: Boolean, default: false },
   },
@@ -512,6 +515,7 @@ PickerAttendanceSchema.index({ punchOut: 1, punchIn: 1 });
 // Auto-checkout sweep: open sessions whose expected punch-out has passed.
 PickerAttendanceSchema.index({ punchOut: 1, expectedPunchOut: 1 });
 PickerAttendanceSchema.index({ warehouseKey: 1, punchIn: -1 });
+PickerAttendanceSchema.index({ locationReviewStatus: 1, punchIn: -1 });
 
 export const PickerAttendance = mongoose.models.PickerAttendance || mongoose.model<IPickerAttendance>('PickerAttendance', PickerAttendanceSchema);
 

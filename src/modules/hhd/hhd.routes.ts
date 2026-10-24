@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import multer from 'multer';
-import path from 'path';
 import fs from 'fs';
 
 import { protect, authorize } from './hhd.auth.middleware';
+import { getAvailability, startAvailabilityShift, endAvailabilityShift } from './hhd.availability.controller';
 import { USER_ROLE } from './hhd.constants';
 import { validate } from '../../middleware/validate.middleware';
 import {
@@ -94,26 +94,10 @@ if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (_req, file, cb) => {
-    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    cb(null, `hhd-${uniqueSuffix}${path.extname(file.originalname)}`);
-  },
-});
-
+// Bytes stay in memory until the handler has checked order ownership and the file signature.
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (file.mimetype.startsWith('image/')) {
-      cb(null, true);
-    } else {
-      cb(new Error('Only image files are allowed'));
-    }
-  },
 });
 
 // Optional multipart — allow JSON body without a file
@@ -133,7 +117,7 @@ authRouter.post('/logout', protect, logout);
 // ── Order routes (/orders) ────────────────────────────────────────────────────
 const orderRouter = Router();
 orderRouter.use(protect);
-orderRouter.route('/').get(getOrders).post(createOrder);
+orderRouter.route('/').get(getOrders).post(authorize(USER_ROLE.SUPERVISOR, USER_ROLE.ADMIN), createOrder);
 orderRouter.get('/current', getCurrentOrder);
 orderRouter.get('/queue', getOrderQueue);
 orderRouter.get('/available', getAvailableOrders);
@@ -258,8 +242,16 @@ notificationRouter.get('/', validate(paginationQuerySchema, 'query'), listNotifi
 notificationRouter.put('/read-all', markAllNotificationsRead);
 notificationRouter.put('/:id/read', markNotificationRead);
 
+// ── Availability (linked picker shift) ───────────────────────────────────────
+const availabilityRouter = Router();
+availabilityRouter.use(protect);
+availabilityRouter.get('/', getAvailability);
+availabilityRouter.post('/shift/start', startAvailabilityShift);
+availabilityRouter.post('/shift/end', endAvailabilityShift);
+
 // ─── Mount all sub-routers ────────────────────────────────────────────────────
 router.use('/auth', authRouter);
+router.use('/availability', availabilityRouter);
 router.use('/orders', orderRouter);
 router.use('/items', itemRouter);
 router.use('/bags', bagRouter);

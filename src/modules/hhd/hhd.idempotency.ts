@@ -1,5 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
 import type { Request } from 'express';
+import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 
 export interface IHHDIdempotencyRecord extends Document {
@@ -53,28 +54,39 @@ export async function withHhdIdempotency<T>(
     scope,
     key,
   };
-  const existing = await HHDIdempotencyRecord.findOne(filter).lean();
-  if (existing) {
-    return {
-      body: existing.response as T,
-      statusCode: existing.statusCode || 200,
-      replayed: true,
-    };
-  }
 
-  const result = await handler();
-  const statusCode = result.statusCode ?? 200;
+  // Claim the key before the handler runs so two parallel calls cannot both succeed.
+  try {
+    await HHDIdempotencyRecord.create({
+      ...filter,
+      response: { pending: true },
+      statusCode: 0,
+    });
+  } catch (err) {
+    if ((err as { code?: number }).code !== 11000) throw err;
+    const existing = await HHDIdempotencyRecord.findOne(filter).lean();
+    if (existing && existing.statusCode) {
+      return {
+        body: existing.response as T,
+        statusCode: existing.statusCode,
+        replayed: true,
+      };
+    }
+    throw new AppError('This request is already in progress', 409, 'IDEMPOTENCY_IN_PROGRESS');
+  }
 
   try {
-    await HHDIdempotencyRecord.create({ ...filter, response: result.body, statusCode });
+    const result = await handler();
+    const statusCode = result.statusCode ?? 200;
+    await HHDIdempotencyRecord.updateOne(filter, { $set: { response: result.body, statusCode } });
+    return { body: result.body, statusCode, replayed: false };
   } catch (err) {
-    if ((err as { code?: number }).code !== 11000) {
-      logger.warn('[HHD Idempotency] could not persist record', {
+    await HHDIdempotencyRecord.deleteOne(filter).catch((deleteErr) => {
+      logger.warn('[HHD Idempotency] could not release claim', {
         scope,
-        error: (err as Error).message,
+        error: (deleteErr as Error).message,
       });
-    }
+    });
+    throw err;
   }
-
-  return { body: result.body, statusCode, replayed: false };
 }

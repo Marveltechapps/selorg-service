@@ -14,6 +14,7 @@ import { ORDER_STATUS, OrderStatus } from './hhd.constants';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import * as fulfillment from '../orders/fulfillment.service';
 import { Order } from '../orders/order.model';
+import { PickerShiftAssignment, PickerUser } from '../picker/picker.models';
 import { hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket } from './hhd.shift-assign';
 
 export function effectiveHubKey(raw?: string | null): string {
@@ -26,6 +27,19 @@ export function hubsMatch(a?: string | null, b?: string | null): boolean {
 }
 
 export async function resolveOperatorHub(userId: string): Promise<string> {
+  const picker = (await PickerUser.findOne({ hhdUserId: userId }).select('currentLocationId').lean()) as {
+    _id: mongoose.Types.ObjectId;
+    currentLocationId?: string | null;
+  } | null;
+  if (picker) {
+    const assignment = (await PickerShiftAssignment.findOne({ userId: picker._id, status: 'STARTED' })
+      .select('warehouseKey')
+      .lean()) as { warehouseKey?: string | null } | null;
+    const fromShift = String(assignment?.warehouseKey || '').trim();
+    if (fromShift) return effectiveHubKey(fromShift);
+    const fromLocation = String((picker as { currentLocationId?: string }).currentLocationId || '').trim();
+    if (fromLocation) return effectiveHubKey(fromLocation);
+  }
   const user = await HHDUser.findById(userId).select('warehouse darkstore').lean();
   return effectiveHubKey((user?.warehouse || user?.darkstore || null) as string | null);
 }

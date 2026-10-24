@@ -321,6 +321,7 @@ protectedRouter.use('/orders', adminOrdersRouter);
 
 // ─── Picker Ops ───────────────────────────────────────────────────────────────
 const pickerOpsRouter = Router();
+pickerOpsRouter.get('/location-reviews', pickerOpsCtrl.listLocationReviews);
 pickerOpsRouter.get('/approvals', pickerOpsCtrl.listPickerApprovals);
 pickerOpsRouter.get('/earnings', pickerOpsCtrl.listPickerEarnings);
 pickerOpsRouter.get('/pickers/:id/action-logs', pickerOpsCtrl.getPickerActionLogs);

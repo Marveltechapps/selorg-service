@@ -183,12 +183,35 @@ export async function registerPickScan(
     };
   }
 
-  match.scannedQuantity = scannedQty + 1;
-  match.scannedAt = new Date();
-  if (match.scannedQuantity >= qty) {
-    match.status = ITEM_STATUS.SCANNED;
+  const updated = await HHDItem.findOneAndUpdate(
+    {
+      _id: match._id,
+      status: { $nin: [ITEM_STATUS.NOT_FOUND, ITEM_STATUS.SUBSTITUTED, ITEM_STATUS.COMPLETED] },
+      $expr: {
+        $lt: [{ $ifNull: ['$scannedQuantity', 0] }, { $ifNull: ['$quantity', 1] }],
+      },
+    },
+    { $inc: { scannedQuantity: 1 }, $set: { scannedAt: new Date() } },
+    { new: true },
+  );
+  if (!updated) {
+    await writeAuditRow(userId, input, { verdict: 'duplicate', itemId: String(match._id) });
+    await bumpAccuracy(userId, 'rescans');
+    return {
+      verdict: 'duplicate',
+      message: 'This unit is already in the bag.',
+      item: mapItemView(match),
+      orderProgress: progressBefore,
+      orderStatus: order.status,
+    };
   }
-  await match.save();
+  if (Number(updated.scannedQuantity) >= Number(updated.quantity ?? 1)) {
+    updated.status = ITEM_STATUS.SCANNED;
+    await HHDItem.updateOne({ _id: updated._id }, { $set: { status: ITEM_STATUS.SCANNED } });
+  }
+  match.scannedQuantity = updated.scannedQuantity;
+  match.status = updated.status;
+  match.scannedAt = updated.scannedAt;
 
   if (
     order.status === ORDER_STATUS.BAG_SCANNED ||

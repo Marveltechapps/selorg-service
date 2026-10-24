@@ -791,10 +791,17 @@ export interface StartShiftResultDto {
  * `shiftId` is read from the body (falling back to the path parameter), which is
  * what fixes the previously always-404 `POST /shifts/start` route.
  */
+function syncHhdAssignments(): void {
+  void import('../hhd/hhd.shift-assign')
+    .then((mod) => mod.notifyPickerShiftChanged())
+    .catch(() => undefined);
+}
+
 export async function startShift(
   pickerId: string,
   shiftId: string,
   location?: { latitude: number; longitude: number; mocked?: boolean },
+  options?: { storeDevice?: boolean },
 ): Promise<StartShiftResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
 
@@ -816,6 +823,7 @@ export async function startShift(
   if (alreadyStarted) {
     if (String((alreadyStarted.shiftId as any)?._id) === String(shiftId)) {
       // Idempotent re-tap of the toggle.
+      syncHhdAssignments();
       return buildStartResult(alreadyStarted, alreadyStarted.shiftId as any, true);
     }
     throw AppError.conflict('Another shift is already active. End it before starting a new one.', 'ANOTHER_SHIFT_ACTIVE');
@@ -830,7 +838,9 @@ export async function startShift(
 
   const shift = assignment.shiftId as any;
   assertShiftStartWindow(shift);
-  await assertWithinGeofence(shift?.warehouseKey || user.currentLocationId, location);
+  if (!options?.storeDevice) {
+    await assertWithinGeofence(shift?.warehouseKey || user.currentLocationId, location);
+  }
 
   // ASSIGNED → STARTED only once: a concurrent request for the same booking
   // finds nothing to update and resolves to the idempotent result below.
@@ -842,7 +852,10 @@ export async function startShift(
   );
   if (!started) {
     const current = await PickerShiftAssignment.findById(assignment._id).select('status startedAt shiftId');
-    if (current?.status === 'STARTED') return buildStartResult(current, shift, true);
+    if (current?.status === 'STARTED') {
+      syncHhdAssignments();
+      return buildStartResult(current, shift, true);
+    }
     throw AppError.conflict('This booking can no longer be started.', 'SHIFT_NOT_STARTABLE');
   }
   // Two different bookings started at the same moment: keep the first, undo this one.
@@ -871,6 +884,7 @@ export async function startShift(
 
   emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: String(shift?._id || started.shiftId), shiftStatus: 'STARTED' });
   notifyWorkforcePresence(pickerId, true);
+  syncHhdAssignments();
   return buildStartResult(started, shift, true);
 }
 
@@ -1007,6 +1021,7 @@ export async function endShift(
   ]);
 
   emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: String(assignment.shiftId), shiftStatus: 'COMPLETED' });
+  syncHhdAssignments();
   return {
     assignmentId: String(assignment._id),
     status: 'completed',

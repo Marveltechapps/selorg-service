@@ -922,7 +922,7 @@ export async function getPerformanceHistory(req: Request, res: Response, next: N
 
 export async function registerAtDarkStore(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    res.json(ResponseFormatter.success(await appService.registerAtLocation(requirePickerId(req), req.body || {})));
+    res.json(ResponseFormatter.success(await appService.registerAtLocation(requirePickerId(req), req.body || {}, { requireOnSite: true })));
   } catch (err) { next(err); }
 }
 

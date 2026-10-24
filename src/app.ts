@@ -168,7 +168,23 @@ export function createApp() {
   app.use(cookieParser());
   app.use(express.json({ limit: '12mb' }));
   app.use(express.urlencoded({ extended: true, limit: '12mb' }));
-  app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
+  const uploadRoot = path.join(process.cwd(), 'uploads');
+  app.use('/uploads', (req, res, next) => {
+    if (/\.(html?|svg|xhtml|xml|js|mjs|cjs)$/i.test(req.path)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'attachment');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    next();
+  }, express.static(uploadRoot, {
+    setHeaders(res) {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', 'attachment');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    },
+  }));
 
   // Normalizes any raw `res.json({...})` call to the standard success/error envelope.
   app.use(apiEnvelopeMiddleware);

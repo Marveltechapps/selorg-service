@@ -24,13 +24,14 @@ import {
   OrderStatus,
 } from './hhd.constants';
 import { computeOrderProgress, mapOrderView, mapItemView } from './hhd.mappers';
-import { assertOrderTransition, isValidOrderStatus } from './hhd.order-state';
+import { assertOrderLinesResolved, assertOrderTransition, assertVerifiedHandoverPhoto, isValidOrderStatus } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
 import { alignHhdOrderId, claimHhdOrder, findHhdOrderByRef, listAvailableHhdOrders } from './hhd.claim';
 import { hydrateHhdItemsForOrder } from './hhd.catalog';
 import { notifyHhdOrderAssignment } from './hhd.notification.service';
-import { assertHhdPickerAssignable, assignOpenTicketsToShiftPickers, hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket, releaseOffShiftPending, releaseStaleAssignedTickets } from './hhd.shift-assign';
+import { assertHhdPickerAssignable, hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket, recentExpiredAssignments } from './hhd.shift-assign';
+import { buildHhdAvailability } from './hhd.availability.controller';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 
 const ACTIVE_CURRENT_STATUSES: OrderStatus[] = [
@@ -77,13 +78,6 @@ function assignmentStepForStatus(status: string, pickComplete = false): string {
       return 'assigned';
   }
 }
-
-const RESOLVED_ITEM_STATUSES = new Set<string>([
-  ITEM_STATUS.SCANNED,
-  ITEM_STATUS.NOT_FOUND,
-  ITEM_STATUS.SUBSTITUTED,
-  ITEM_STATUS.COMPLETED,
-]);
 
 function requireUserId(req: Request): string {
   const userId = req.hhdUser?.id;
@@ -451,12 +445,7 @@ export async function getOrderQueue(
 ): Promise<void> {
   try {
     const userId = requireUserId(req);
-    await releaseStaleAssignedTickets();
-    await releaseOffShiftPending();
     const onShift = await isHhdUserOnShift(userId);
-    if (onShift) {
-      await assignOpenTicketsToShiftPickers();
-    }
     const owned = onShift
       ? await HHDOrder.find({
           userId,
@@ -510,8 +499,8 @@ export async function getOrderQueue(
         activeCount: orders.length,
         maxActive: QUEUE_MAX_ACTIVE,
         assignmentTtlMinutes: QUEUE_TTL_MINUTES,
-        recentlyExpired: [],
-        availability: null,
+        recentlyExpired: await recentExpiredAssignments(userId),
+        availability: await buildHhdAvailability(userId),
       }),
     );
   } catch (error) {
@@ -644,13 +633,12 @@ export async function updateOrderStatus(
   try {
     const userId = requireUserId(req);
     const { orderId } = req.params;
-    const { status, bagId, rackLocation, riderName, riderId, pickTime, priority } = req.body as {
+    const { status, bagId, rackLocation, riderName, riderId, priority } = req.body as {
       status?: string;
       bagId?: string;
       rackLocation?: string;
       riderName?: string;
       riderId?: string;
-      pickTime?: number;
       priority?: string;
     };
 
@@ -678,6 +666,15 @@ export async function updateOrderStatus(
 
         assertOrderTransition(owned.status, status);
         await fulfillment.assertCustomerOrderPickable(orderId);
+        if (
+          status === ORDER_STATUS.COMPLETED ||
+          status === ORDER_STATUS.PHOTO_VERIFIED ||
+          status === ORDER_STATUS.RACK_ASSIGNED ||
+          status === ORDER_STATUS.HANDED_OFF
+        ) {
+          await assertOrderLinesResolved(orderId);
+          await assertVerifiedHandoverPhoto(orderId, bagId || owned.bagId);
+        }
 
         owned.status = status as OrderStatus;
         if (bagId) owned.bagId = bagId;
@@ -690,10 +687,6 @@ export async function updateOrderStatus(
           owned.riderId = riderId;
           owned.targetRiderId = riderId;
         }
-        if (pickTime != null) {
-          owned.pickTime = pickTime;
-          owned.pickTimeSeconds = Math.round(Number(pickTime) * 60);
-        }
         if (priority && Object.values(ORDER_PRIORITY).includes(priority as never)) {
           owned.priority = priority as (typeof owned.priority);
         }
@@ -705,6 +698,13 @@ export async function updateOrderStatus(
           status === ORDER_STATUS.PHOTO_VERIFIED
         ) {
           if (!owned.completedAt) owned.completedAt = new Date();
+          if (owned.startedAt) {
+            const completedAt = owned.completedAt || new Date();
+            owned.pickTimeSeconds = Math.round(
+              (new Date(completedAt).getTime() - new Date(owned.startedAt).getTime()) / 1000,
+            );
+            owned.pickTime = Math.round((owned.pickTimeSeconds / 60) * 100) / 100;
+          }
         }
 
         await owned.save();
@@ -760,15 +760,7 @@ export async function updateAssignOrderStatus(
         }
 
         if (status === ORDER_STATUS.COMPLETED || status === ORDER_STATUS.PHOTO_VERIFIED) {
-          const items = await HHDItem.find({ orderId });
-          const unresolved = items.filter((it) => !RESOLVED_ITEM_STATUSES.has(String(it.status)));
-          if (unresolved.length > 0) {
-            throw new AppError(
-              'Cannot complete pick until all items are resolved',
-              409,
-              'INVALID_TRANSITION',
-            );
-          }
+          await assertOrderLinesResolved(orderId);
         }
 
         // Frontend sends "completed" for confirm-to-photo; allow picking → completed

@@ -8,6 +8,28 @@ const RESEND_COOLDOWN_SECONDS = 30;
 const MAX_SENDS_PER_HOUR = 5;
 const LOCKOUT_MINUTES = 15;
 
+function otpSecret(): string {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new AppError('Authentication service misconfigured', 500, 'INTERNAL_ERROR');
+  }
+  return secret;
+}
+
+function hashHhdOtp(otp: string): string {
+  return crypto.createHmac('sha256', otpSecret()).update(`hhd-otp:${String(otp).trim()}`).digest('hex');
+}
+
+/** Hashed codes compare in constant time. Plaintext rows from before hashing still match until they expire. */
+function otpMatches(stored: string, otp: string): boolean {
+  const hashed = hashHhdOtp(otp);
+  const a = Buffer.from(hashed);
+  const b = Buffer.from(String(stored || ''));
+  if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  const plain = String(stored || '');
+  return plain.length > 0 && plain.length <= 8 && plain === String(otp).trim();
+}
+
 function generateOTP(retryCount = 0): string {
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
   if (otp.length !== 4) {
@@ -90,7 +112,7 @@ export async function createOTP(
       identifier: normalized,
       channel,
       mobile: channel === 'sms' ? normalized : undefined,
-      otp: otpString,
+      otp: hashHhdOtp(otpString),
       expiresAt,
       lastSentAt: new Date(),
       attemptCount: 0,
@@ -116,50 +138,57 @@ export async function verifyOTP(identifier: string, otp: string): Promise<boolea
   logger.info(`[OTP Service] Verifying OTP: identifier=${normalized}`);
 
   const currentTime = new Date();
+  const identity = { $or: [{ identifier: normalized }, { mobile: normalized }] };
+  const unlocked = {
+    $or: [{ lockedUntil: null }, { lockedUntil: { $exists: false } }, { lockedUntil: { $lte: currentTime } }],
+  };
 
-  // Prefer new identifier key; fall back to legacy mobile field
-  let otpRecord = await Promise.race([
-    HHDOTP.findOne({
-      $or: [{ identifier: normalized }, { mobile: normalized }],
-      otp: normalizedOtp,
-      isUsed: false,
-      expiresAt: { $gt: currentTime },
-    }).sort({ createdAt: -1 }),
-    new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Verify OTP timeout')), 5000)),
-  ]);
+  // One atomic increment per guess. Parallel requests cannot all pass a read-then-save cap.
+  const before = await HHDOTP.findOneAndUpdate(
+    {
+      $and: [
+        identity,
+        unlocked,
+        { isUsed: false, expiresAt: { $gt: currentTime } },
+        { $expr: { $lt: [{ $ifNull: ['$attemptCount', 0] }, MAX_VERIFY_ATTEMPTS] } },
+      ],
+    },
+    { $inc: { attemptCount: 1 } },
+    { new: false, sort: { createdAt: -1 } },
+  ).lean();
 
-  if (!otpRecord) {
-    const latest = await HHDOTP.findOne({
-      $or: [{ identifier: normalized }, { mobile: normalized }],
-      isUsed: false,
-      expiresAt: { $gt: currentTime },
-    }).sort({ createdAt: -1 });
-
-    if (latest) {
-      if (latest.lockedUntil && latest.lockedUntil > currentTime) {
-        throw new AppError('Too many OTP attempts. Please try again later.', 429, 'RATE_LIMITED');
-      }
-      latest.attemptCount = (latest.attemptCount || 0) + 1;
-      if (latest.attemptCount >= MAX_VERIFY_ATTEMPTS) {
-        latest.lockedUntil = new Date(currentTime.getTime() + LOCKOUT_MINUTES * 60 * 1000);
-      }
-      await latest.save().catch(() => {});
+  if (!before) {
+    const live = await HHDOTP.findOne({
+      $and: [identity, { isUsed: false, expiresAt: { $gt: new Date() } }],
+    })
+      .sort({ createdAt: -1 })
+      .select('attemptCount lockedUntil')
+      .lean();
+    if (
+      live &&
+      ((live.lockedUntil && live.lockedUntil > new Date()) ||
+        (live.attemptCount || 0) >= MAX_VERIFY_ATTEMPTS)
+    ) {
+      throw new AppError('Too many OTP attempts. Please try again later.', 429, 'RATE_LIMITED');
     }
-
     logger.warn(`[OTP Service] Verification failed for identifier=${normalized}`);
     return false;
   }
 
-  if (otpRecord.lockedUntil && otpRecord.lockedUntil > currentTime) {
-    throw new AppError('Too many OTP attempts. Please try again later.', 429, 'RATE_LIMITED');
+  if (!otpMatches(String(before.otp || ''), normalizedOtp)) {
+    if ((before.attemptCount || 0) + 1 >= MAX_VERIFY_ATTEMPTS) {
+      await HHDOTP.updateOne(
+        { _id: before._id },
+        { $set: { lockedUntil: new Date(currentTime.getTime() + LOCKOUT_MINUTES * 60 * 1000) } },
+      ).catch(() => {});
+      throw new AppError('Too many OTP attempts. Please try again later.', 429, 'RATE_LIMITED');
+    }
+    logger.warn(`[OTP Service] Verification failed for identifier=${normalized}`);
+    return false;
   }
 
-  // Exact string match already enforced by the query
   logger.info(`[OTP Service] OTP match found, marking as used`);
-  await Promise.race([
-    HHDOTP.updateOne({ _id: otpRecord._id, isUsed: false }, { $set: { isUsed: true } }),
-    new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Mark OTP timeout')), 5000)),
-  ]);
+  await HHDOTP.updateOne({ _id: before._id, isUsed: false }, { $set: { isUsed: true } });
   return true;
 }
 

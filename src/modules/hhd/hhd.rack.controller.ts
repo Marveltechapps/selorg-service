@@ -7,13 +7,12 @@ import { EVENT_TYPES } from '../../events/eventTypes';
 import {
   HHDRack,
   HHDCompletedOrder,
-  HHDPhoto,
   HHDAssignOrder,
   ensurePerStoreRackSlots,
 } from './hhd.models';
 import { ORDER_STATUS } from './hhd.constants';
 import { deriveZoneFromRackIdentifier, formatRackSlot } from './hhd.mappers';
-import { assertOrderTransition } from './hhd.order-state';
+import { assertOrderLinesResolved, assertOrderTransition, assertVerifiedHandoverPhoto } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
@@ -143,11 +142,10 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
       return next(new AppError('User ID is required', 401, 'AUTH_REQUIRED'));
     }
 
-    const { qrCode, orderId, riderId, pickTime } = req.body as {
+    const { qrCode, orderId, riderId } = req.body as {
       qrCode?: string;
       orderId?: string;
       riderId?: string;
-      pickTime?: number;
     };
 
     if (!qrCode || !orderId) {
@@ -219,6 +217,14 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
             );
           }
           storeCode = String(staging.darkStoreCode || '').toUpperCase();
+          const orderStore = await storeCodeForHub(String(order.hubKey || ''));
+          if (!orderStore || storeCode !== orderStore.toUpperCase()) {
+            throw new AppError(
+              'This rack belongs to a different store.',
+              403,
+              'WRONG_HUB',
+            );
+          }
           rackIdentifier = String(staging.rackIdentifier).toUpperCase();
           stagingBarcode = String(staging.barcode || parsed.barcodeValue).toUpperCase();
           const bagSlots = Math.max(1, Number(staging.bagSlots) || 1);
@@ -247,16 +253,8 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
             String(order.riderName || order.targetRiderName || '').trim() || 'Packing';
         }
 
-        if (order.bagId) {
-          const photo = await HHDPhoto.findOne({ orderId: ticketId, bagId: order.bagId });
-          if (photo && !photo.verified) {
-            throw new AppError(
-              'Proof photo must be verified before handover',
-              409,
-              'PHOTO_NOT_VERIFIED',
-            );
-          }
-        }
+        await assertOrderLinesResolved(ticketId);
+        await assertVerifiedHandoverPhoto(ticketId, order.bagId);
 
         const hub = await fulfillment.resolveHhdHub(userId);
         await fulfillment.assertReadyForHandover(ticketId, hub);
@@ -292,10 +290,7 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
 
         const completedAt = new Date();
         let pickTimeSeconds: number;
-        if (typeof pickTime === 'number' && Number.isFinite(pickTime) && pickTime > 0) {
-          // Client may send seconds; treat as seconds when large, else accept as seconds explicitly per contract
-          pickTimeSeconds = Math.round(pickTime);
-        } else if (order.startedAt) {
+        if (order.startedAt) {
           pickTimeSeconds = Math.max(
             0,
             Math.round((completedAt.getTime() - new Date(order.startedAt).getTime()) / 1000),

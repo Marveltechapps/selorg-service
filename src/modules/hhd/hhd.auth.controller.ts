@@ -5,6 +5,13 @@ import { logger } from '../../utils/logger';
 import { ResponseFormatter } from '../../utils/response';
 import { generateOtp } from '../../utils/auth';
 import {
+  assertOtpDailySendAllowed,
+  assertOtpDailyVerifyAllowed,
+  assertOtpSendAllowed,
+  assertOtpVerifyAllowed,
+  recordFailedOtpSession,
+} from '../auth/otp-rate-limit';
+import {
   awaitOtpDelivery,
   deliverOtpToEmail,
   deliverOtpToPhone,
@@ -12,36 +19,6 @@ import {
 import { HHDUser, HHDRefreshToken } from './hhd.models';
 import { emitOpsUpdate } from '../../services/realtime.service';
 import { PickerUser } from '../picker/picker.models';
-
-/**
- * Links the picker-app account of the same person (same mobile, or same email)
- * to this handheld login. Without the link the picker's device status could
- * not see the HSD session and HSD auto-assignment skipped the picker, so it is
- * done automatically on every HSD sign-in instead of relying on an admin.
- */
-async function linkPickerAccountOnHsdLogin(user: { _id: unknown; mobile?: string | null; email?: string | null; name?: string | null; save?: () => Promise<unknown> }): Promise<void> {
-  try {
-    const last10 = String(user.mobile || '').replace(/D/g, '').slice(-10);
-    const email = String(user.email || '').trim().toLowerCase();
-    const or: Record<string, unknown>[] = [];
-    if (/^d{10}$/.test(last10)) or.push({ phone: { $regex: `${last10}$` } });
-    if (email) or.push({ email });
-    if (!or.length) return;
-    const picker = (await PickerUser.findOne({ $or: or, workforceRole: { $ne: 'rider' } })
-      .select('_id name hhdUserId')
-      .lean()) as { _id: unknown; name?: string; hhdUserId?: unknown } | null;
-    if (!picker) return;
-    if (String(picker.hhdUserId || '') !== String(user._id)) {
-      await PickerUser.updateOne({ _id: picker._id }, { $set: { hhdUserId: user._id } });
-    }
-    if (!user.name && picker.name && user.save) {
-      user.name = picker.name;
-      await user.save();
-    }
-  } catch (err) {
-    logger.warn('[HHD auth] picker account link failed', { error: (err as Error).message });
-  }
-}
 import {
   createOTP,
   ensureCanSendOtp,
@@ -51,6 +28,91 @@ import {
   OtpChannel,
 } from './hhd.otp.service';
 import { mapUserView } from './hhd.mappers';
+
+function clientIp(req: Request): string | undefined {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
+  return req.ip || req.socket?.remoteAddress || forwarded || undefined;
+}
+
+type VerifiedIdentity = { channel: OtpChannel; identifier: string };
+
+/**
+ * Links the picker whose phone or email was just proved by OTP.
+ * An existing link is never overwritten, and profile fields are not consulted.
+ */
+async function linkPickerAccountOnHsdLogin(
+  user: { _id: unknown; name?: string | null; save?: () => Promise<unknown> },
+  verified: VerifiedIdentity,
+): Promise<void> {
+  try {
+    const picker = await findActivePicker(verified);
+    if (!picker) return;
+    const linkedTo = picker.hhdUserId ? String(picker.hhdUserId) : '';
+    if (linkedTo && linkedTo !== String(user._id)) return;
+    if (!linkedTo) {
+      await PickerUser.updateOne(
+        { _id: picker._id, $or: [{ hhdUserId: null }, { hhdUserId: { $exists: false } }] },
+        { $set: { hhdUserId: user._id } },
+      );
+    }
+    if (!user.name && picker.name && user.save) {
+      user.name = picker.name;
+      await user.save();
+    }
+  } catch (err) {
+    logger.warn('[HHD auth] picker account link failed', { error: (err as Error).message });
+  }
+}
+
+async function findActivePicker(verified: VerifiedIdentity): Promise<{ _id: unknown; name?: string; hhdUserId?: unknown } | null> {
+  const clause =
+    verified.channel === 'sms'
+      ? { $or: [{ phone: verified.identifier }, { phone: { $regex: `${verified.identifier}$` } }] }
+      : { email: verified.identifier };
+  return PickerUser.findOne({
+    ...clause,
+    workforceRole: { $ne: 'rider' },
+    status: 'ACTIVE',
+  })
+    .select('_id name hhdUserId')
+    .lean() as Promise<{ _id: unknown; name?: string; hhdUserId?: unknown } | null>;
+}
+
+/**
+ * An existing handheld account may sign in. A brand-new account is created only
+ * for an active picker who is not already linked to a different handheld.
+ */
+async function resolveHhdUser(verified: VerifiedIdentity) {
+  const existing =
+    verified.channel === 'sms'
+      ? await HHDUser.findOne({ mobile: verified.identifier })
+      : await HHDUser.findOne({ email: verified.identifier });
+  if (existing) return existing;
+
+  const picker = await findActivePicker(verified);
+  if (!picker) return null;
+
+  if (picker.hhdUserId) {
+    const linked = await HHDUser.findById(picker.hhdUserId);
+    if (!linked || linked.isActive === false) return null;
+    const same =
+      verified.channel === 'sms'
+        ? normalizeMobile(String(linked.mobile || '')) === verified.identifier
+        : String(linked.email || '').trim().toLowerCase() === verified.identifier;
+    return same ? linked : null;
+  }
+
+  const created = await HHDUser.create(
+    verified.channel === 'sms'
+      ? { mobile: verified.identifier, name: picker.name || undefined, isActive: true }
+      : { email: verified.identifier, name: picker.name || undefined, isActive: true },
+  );
+  await PickerUser.updateOne(
+    { _id: picker._id, $or: [{ hhdUserId: null }, { hhdUserId: { $exists: false } }] },
+    { $set: { hhdUserId: created._id } },
+  );
+  return created;
+}
 
 const REFRESH_TTL_DAYS = Math.max(1, parseInt(process.env.HHD_REFRESH_EXPIRE_DAYS || '30', 10));
 const ACCESS_EXPIRE_SECONDS = (() => {
@@ -171,6 +233,8 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
 
     try {
       await ensureCanSendOtp(identifier);
+      await assertOtpSendAllowed(identifier, clientIp(req));
+      await assertOtpDailySendAllowed(identifier, clientIp(req));
     } catch (e) {
       if (e instanceof AppError) return next(e);
       return next(new AppError('Unable to send OTP. Please try again.', 500, 'OTP_RATE_CHECK_FAILED'));
@@ -311,6 +375,15 @@ export async function verifyOTPHandler(
       channel = 'email';
     }
 
+    const callerIp = clientIp(req);
+    try {
+      await assertOtpVerifyAllowed(identifier, callerIp);
+      await assertOtpDailyVerifyAllowed(identifier, callerIp);
+    } catch (e) {
+      if (e instanceof AppError) return next(e);
+      return next(new AppError('Unable to verify OTP. Please try again.', 500, 'OTP_RATE_CHECK_FAILED'));
+    }
+
     let isValid: boolean;
     try {
       isValid = await Promise.race([
@@ -320,7 +393,12 @@ export async function verifyOTPHandler(
         ),
       ]);
     } catch (verifyError) {
-      if (verifyError instanceof AppError) return next(verifyError);
+      if (verifyError instanceof AppError) {
+        if (verifyError.code === 'RATE_LIMITED' || verifyError.statusCode === 429) {
+          await recordFailedOtpSession(identifier, callerIp);
+        }
+        return next(verifyError);
+      }
       const msg = (verifyError as Error).message;
       const errMessage =
         msg.includes('timeout') || msg.includes('Database')
@@ -330,20 +408,18 @@ export async function verifyOTPHandler(
     }
 
     if (!isValid) {
+      await recordFailedOtpSession(identifier, callerIp);
       return next(new AppError('Invalid or expired OTP. Please try again.', 400, 'OTP_INVALID'));
     }
 
-    let user =
-      channel === 'sms'
-        ? await HHDUser.findOne({ mobile: identifier })
-        : await HHDUser.findOne({ email: identifier });
-
+    const user = await resolveHhdUser({ channel, identifier });
     if (!user) {
-      // Auto-create picker on first successful OTP (existing behaviour for phone).
-      user = await HHDUser.create(
-        channel === 'sms'
-          ? { mobile: identifier, isActive: true }
-          : { email: identifier, isActive: true },
+      return next(
+        new AppError(
+          'No handheld account exists for this number. Ask a supervisor to create one.',
+          403,
+          'ACCOUNT_NOT_FOUND',
+        ),
       );
     }
 
@@ -356,7 +432,7 @@ export async function verifyOTPHandler(
     user.sessionToken = randomUUID();
     await user.save();
     emitOpsUpdate('darkstore', { event: 'handheld_online' });
-    await linkPickerAccountOnHsdLogin(user as never);
+    await linkPickerAccountOnHsdLogin(user as never, { channel, identifier });
 
     const tokens = await issueTokens(user, deviceId);
 
@@ -451,12 +527,20 @@ export async function refreshSession(
     }
 
     const tokenHash = hashToken(refreshToken);
-    const stored = await HHDRefreshToken.findOne({ tokenHash });
-    if (!stored || stored.revokedAt || stored.expiresAt <= new Date()) {
-      if (stored && !stored.revokedAt) {
-        // Reuse of an already-rotated / expired token → revoke family
+    const now = new Date();
+    const newRefresh = generateRefreshToken();
+    const newHash = hashToken(newRefresh);
+    // Claim the unused token in one write. A second refresh with the same token finds it already revoked.
+    const stored = await HHDRefreshToken.findOneAndUpdate(
+      { tokenHash, revokedAt: null, expiresAt: { $gt: now } },
+      { $set: { revokedAt: now, replacedBy: newHash } },
+      { new: false },
+    );
+    if (!stored) {
+      const replayed = await HHDRefreshToken.findOne({ tokenHash }).select('userId revokedAt').lean();
+      if (replayed?.revokedAt) {
         await HHDRefreshToken.updateMany(
-          { userId: stored.userId, revokedAt: null },
+          { userId: replayed.userId, revokedAt: null },
           { $set: { revokedAt: new Date() } },
         );
       }
@@ -464,6 +548,10 @@ export async function refreshSession(
     }
 
     if (deviceId && stored.deviceId && stored.deviceId !== deviceId) {
+      await HHDRefreshToken.updateMany(
+        { userId: stored.userId, revokedAt: null },
+        { $set: { revokedAt: new Date() } },
+      );
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
 
@@ -478,29 +566,21 @@ export async function refreshSession(
       return next(new AppError('Session expired. Please sign in again.', 401, 'AUTH_SESSION_EXPIRED'));
     }
 
-    // Rotate
-    stored.revokedAt = new Date();
-    const newRefresh = generateRefreshToken();
-    stored.replacedBy = hashToken(newRefresh);
-    await stored.save();
-
-    const tokens = await issueTokens(user, deviceId || stored.deviceId);
-    // Replace the auto-created refresh from issueTokens with our rotated value for clarity
-    await HHDRefreshToken.deleteOne({ tokenHash: hashToken(tokens.refreshToken) }).catch(() => {});
+    const token = user.getSignedJwtToken();
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + REFRESH_TTL_DAYS);
     await HHDRefreshToken.create({
       userId: user._id,
-      tokenHash: hashToken(newRefresh),
+      tokenHash: newHash,
       deviceId: deviceId || stored.deviceId,
       expiresAt,
     });
 
     res.status(200).json(
       ResponseFormatter.success({
-        token: tokens.token,
+        token,
         refreshToken: newRefresh,
-        expiresInSeconds: tokens.expiresInSeconds,
+        expiresInSeconds: ACCESS_EXPIRE_SECONDS,
       }),
     );
   } catch (error) {
