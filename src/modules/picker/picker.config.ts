@@ -127,6 +127,17 @@ export const PICKER_LANGUAGE_CATALOG = [
 
 export { VEHICLE_LABELS } from './picker.format';
 
+/**
+ * After approval a worker cannot pick a new hub from the profile screen.
+ * On-site GPS (`/dark-store-login`) or an admin change is required.
+ */
+export function workerHubIsLocked(user: { status?: string | null; approvedAt?: Date | string | null } | null | undefined): boolean {
+  if (!user) return false;
+  if (user.approvedAt) return true;
+  const status = String(user.status || '').toUpperCase();
+  return status === 'ACTIVE' || status === 'INACTIVE' || status === 'SUSPENDED';
+}
+
 /** Maps `PickerUser.status` (SCREAMING_CASE) to the lowercase enum the contract exposes. */
 export function toApiAccountStatus(status?: string | null): 'pending' | 'active' | 'inactive' | 'rejected' | 'suspended' {
   switch (String(status || '').toUpperCase()) {

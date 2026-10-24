@@ -11,7 +11,7 @@ import {
 } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
 import { claimPublicId, needsSequentialPublicId } from '../../utils/publicUserId';
-import { pickerConfig, toApiAccountStatus, VEHICLE_LABELS } from './picker.config';
+import { pickerConfig, toApiAccountStatus, VEHICLE_LABELS, workerHubIsLocked } from './picker.config';
 import { distanceDisplay, haversineKm, hasCoords, maskDocumentNumber } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
 import { storeKycDocument } from './picker.upload.service';
@@ -168,6 +168,16 @@ export async function updateRiderProfile(
   }
 
   if (input.hubId !== undefined) {
+    const existing = await PickerUser.findById(pickerId).select('status approvedAt').lean() as
+      | { status?: string; approvedAt?: Date | null }
+      | null;
+    if (workerHubIsLocked(existing)) {
+      throw new AppError(
+        'After approval, your hub can only be changed on site with location on, or by an admin.',
+        403,
+        'HUB_CHANGE_LOCKED',
+      );
+    }
     await ensureOperationalHubs();
     const hubKey = await resolveWarehouseKey(input.hubId, { fallbackToDefault: false });
     if (!hubKey) throw AppError.notFound('Hub', input.hubId);

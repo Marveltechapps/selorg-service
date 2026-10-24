@@ -680,7 +680,13 @@ export async function deliverStop(
   }
   if (claimedStop.payout) {
     try {
-      await creditEarnings(pickerId, claimedStop.payout, `Bulk stop ${claimed.batchId} · ${claimedStop.bagCode}`, String(order._id));
+      await creditEarnings(
+        pickerId,
+        claimedStop.payout,
+        `Bulk stop ${claimed.batchId} · ${claimedStop.bagCode}`,
+        String(order._id),
+        { pending: proof.pendingReview },
+      );
     } catch (err) {
       logger.warn('[PickerBulk] stop claimed but earnings credit failed', {
         stopId,

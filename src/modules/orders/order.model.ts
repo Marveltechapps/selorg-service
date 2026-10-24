@@ -123,11 +123,14 @@ export interface IOrder extends Document {
   estimatedDelivery?: Date;
   deliveredAt?: Date;
   deliveryProof?: {
-    status?: 'confirmed' | 'pending_review';
+    status?: 'confirmed' | 'pending_review' | 'rejected';
     reason?: string;
     latitude?: number;
     longitude?: number;
     checkedAt?: Date;
+    reviewedAt?: Date | null;
+    reviewedBy?: string;
+    reviewNote?: string;
   };
   deliveryOtp?: string;
   otpVerified: boolean;
@@ -260,11 +263,14 @@ const orderSchema = new Schema<IOrder>(
     estimatedDelivery: { type: Date },
     deliveredAt: { type: Date },
     deliveryProof: {
-      status: { type: String, enum: ['confirmed', 'pending_review'] },
+      status: { type: String, enum: ['confirmed', 'pending_review', 'rejected'] },
       reason: { type: String, default: '' },
       latitude: { type: Number },
       longitude: { type: Number },
       checkedAt: { type: Date },
+      reviewedAt: { type: Date, default: null },
+      reviewedBy: { type: String, default: '' },
+      reviewNote: { type: String, default: '' },
     },
     deliveryOtp: { type: String },
     otpVerified: { type: Boolean, default: false },
@@ -345,6 +351,7 @@ orderSchema.index({ riderId: 1, status: 1 });
 orderSchema.index({ pickerId: 1, riderStage: 1 });
 orderSchema.index({ pickerId: 1, deliveredAt: -1 });
 orderSchema.index({ offerHubKey: 1, riderStage: 1, status: 1 });
+orderSchema.index({ 'deliveryProof.status': 1, deliveredAt: -1 });
 orderSchema.index({ bagCode: 1 });
 
 export const Order =

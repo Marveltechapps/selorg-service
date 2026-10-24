@@ -1,4 +1,4 @@
-import { breakOverrunSecondsOf, breakStatusOf, splitBreaks } from './picker.break.service';
+import { breakOverrunSecondsOf, breakStatusOf, breaksOnHubDay, splitBreaks } from './picker.break.service';
 
 const at = (min: number) => new Date(Date.UTC(2026, 9, 2, 6, min, 0));
 
@@ -52,5 +52,29 @@ describe('picker breaks', () => {
 
   it('treats a missing session as no break', () => {
     expect(breakStatusOf(null).onBreak).toBe(false);
+  });
+
+  it('counts only the current hub day, so yesterday does not use up today', () => {
+    const now = new Date('2026-10-24T10:00:00+05:30');
+    const yesterday = new Date('2026-10-23T09:00:00+05:30');
+    const today = new Date('2026-10-24T04:00:00+05:30');
+    const counted = breaksOnHubDay([
+      { startTime: yesterday, endTime: new Date(yesterday.getTime() + 40 * 60 * 1000) },
+      { startTime: today, endTime: new Date(today.getTime() + 10 * 60 * 1000) },
+    ], now);
+    const status = breakStatusOf({ breaks: counted, breakAllowanceMinutes: 30 }, now);
+    expect(status.usedSeconds).toBe(10 * 60);
+    expect(status.remainingSeconds).toBe(20 * 60);
+    expect(status.breaksTaken).toBe(1);
+  });
+
+  it('counts an overnight break only from today\'s midnight', () => {
+    const now = new Date('2026-10-24T01:00:00+05:30');
+    const started = new Date('2026-10-23T22:00:00+05:30');
+    const counted = breaksOnHubDay([{ startTime: started }], now);
+    const status = breakStatusOf({ breaks: counted, breakAllowanceMinutes: 30 }, now);
+    expect(status.onBreak).toBe(true);
+    expect(status.usedSeconds).toBe(30 * 60);
+    expect(status.overrunSeconds).toBe(30 * 60);
   });
 });

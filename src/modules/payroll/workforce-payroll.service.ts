@@ -248,9 +248,9 @@ export async function computeForWorkers(
     WorkforcePayroll.find({ userId: { $in: ids }, month }).lean() as Promise<IWorkforcePayroll[]>,
     workforce === 'rider'
       ? (Order.find({ pickerId: { $in: ids }, status: 'delivered', deliveredAt: { $gte: start, $lt: end } })
-          .select('pickerId riderPayout deliveredAt acceptedAt etaMinutes')
-          .lean() as Promise<Array<{ pickerId: mongoose.Types.ObjectId; riderPayout?: number; deliveredAt?: Date; acceptedAt?: Date | null; etaMinutes?: number }>>)
-      : Promise.resolve([] as Array<{ pickerId: mongoose.Types.ObjectId; riderPayout?: number; deliveredAt?: Date; acceptedAt?: Date | null; etaMinutes?: number }>),
+          .select('pickerId riderPayout deliveredAt acceptedAt etaMinutes deliveryProof.status')
+          .lean() as Promise<Array<{ pickerId: mongoose.Types.ObjectId; riderPayout?: number; deliveredAt?: Date; acceptedAt?: Date | null; etaMinutes?: number; deliveryProof?: { status?: string } | null }>>)
+      : Promise.resolve([] as Array<{ pickerId: mongoose.Types.ObjectId; riderPayout?: number; deliveredAt?: Date; acceptedAt?: Date | null; etaMinutes?: number; deliveryProof?: { status?: string } | null }>),
   ]);
 
   // Best attendance class per business day; OT summed over all sessions.
@@ -285,6 +285,9 @@ export async function computeForWorkers(
 
   const ordersByUser = new Map<string, typeof delivered>();
   for (const o of delivered) {
+    // Held and rejected proofs are not pay until a supervisor confirms them.
+    const proof = o.deliveryProof?.status;
+    if (proof === 'pending_review' || proof === 'rejected') continue;
     const uid = String(o.pickerId);
     const list = ordersByUser.get(uid) ?? [];
     list.push(o);

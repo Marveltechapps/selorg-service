@@ -110,6 +110,8 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/order-chat(\/|$)/, modules: ['rider-support', 'support', 'orders'] },
 
   // Orders
+  { pattern: /^\/admin\/orders\/delivery-reviews$/, modules: ['orders', 'ds-orders'], read: ORDER_READERS },
+  { pattern: /^\/admin\/orders\/[^/]+\/delivery-review$/, modules: ['orders', 'ds-orders'], action: 'edit' },
   { pattern: /^\/admin\/orders\/[^/]+\/(notes|update-status|contact)$/, modules: ['orders', 'ds-orders'], action: 'edit' },
   { pattern: /^\/customer\/orders\/[^/]+\/update-status$/, modules: ['orders', 'ds-orders'], action: 'edit' },
   { pattern: /^\/admin\/orders(\/|$)/, modules: ['orders', 'ds-orders'], read: ORDER_READERS },

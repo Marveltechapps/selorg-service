@@ -1,7 +1,7 @@
 import type { ZodType } from 'zod';
 import { verifyOtpEmailSchema, verifyOtpSchema } from './picker.rider.validation';
 import { validate } from '../../middleware/validate.middleware';
-import { pickerConfig } from './picker.config';
+import { pickerConfig, workerHubIsLocked } from './picker.config';
 
 function postOtp(schema: ZodType, body: Record<string, unknown>) {
   const req = { body, originalUrl: '/api/v1/picker/auth/verify-otp' };
@@ -49,5 +49,14 @@ describe('picker login OTP route', () => {
     expect(email.reachedHandler).toBe(false);
     expect(verifyOtpSchema.safeParse({ phone: '9876543210', otp: '1234' }).success).toBe(true);
     expect(verifyOtpSchema.safeParse({ phone: '9876543210', otp: '123456' }).success).toBe(false);
+  });
+});
+
+describe('hub changes after approval', () => {
+  it('stays open during onboarding and locks once the worker is approved', () => {
+    expect(workerHubIsLocked(null)).toBe(false);
+    expect(workerHubIsLocked({ status: 'PENDING' })).toBe(false);
+    expect(workerHubIsLocked({ status: 'ACTIVE' })).toBe(true);
+    expect(workerHubIsLocked({ status: 'PENDING', approvedAt: new Date() })).toBe(true);
   });
 });

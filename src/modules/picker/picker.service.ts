@@ -31,23 +31,49 @@ export async function updateProfile(userId: string, updates: Record<string, unkn
   return PickerUser.findByIdAndUpdate(userId, safe, { new: true }).lean();
 }
 
-/** Credits a completed delivery onto the rider's payout wallet. */
+export interface CreditEarningsOptions {
+  /** Keep the amount out of the withdrawable balance until a supervisor releases it. */
+  pending?: boolean;
+}
+
+/**
+ * Credits a delivery onto the rider's payout wallet.
+ * A pending credit lands in `pendingBalance` and cannot be withdrawn.
+ */
 export async function creditEarnings(
   userId: string,
   amount: number,
   description: string,
   referenceId?: string,
+  options?: CreditEarningsOptions,
 ): Promise<void> {
   if (!amount || amount <= 0) return;
   const oid = new mongoose.Types.ObjectId(userId);
+  const pending = options?.pending === true;
   if (referenceId) {
     const existing = await PickerTransaction.findOne({
       userId: oid,
       type: 'credit',
       referenceId,
-      status: 'completed',
+      status: { $in: ['pending', 'completed'] },
     }).select('_id').lean();
     if (existing) return;
+  }
+  if (pending) {
+    await PickerWallet.findOneAndUpdate(
+      { userId: oid },
+      { $inc: { pendingBalance: amount }, $setOnInsert: { userId: oid, currency: 'INR' } },
+      { upsert: true },
+    );
+    await PickerTransaction.create({
+      userId: oid,
+      type: 'credit',
+      amount,
+      description,
+      referenceId,
+      status: 'pending',
+    });
+    return;
   }
   await PickerWallet.findOneAndUpdate(
     { userId: oid },
@@ -60,6 +86,80 @@ export async function creditEarnings(
     amount,
     description,
     referenceId,
+    status: 'completed',
+  });
+}
+
+export type HeldEarningsResult = 'released' | 'already_paid' | 'none';
+
+/** Moves a held delivery credit into the withdrawable balance. Idempotent. */
+export async function releaseHeldEarnings(userId: string, referenceId: string): Promise<HeldEarningsResult> {
+  if (!referenceId || !mongoose.isValidObjectId(userId)) return 'none';
+  const oid = new mongoose.Types.ObjectId(userId);
+  const pending = await PickerTransaction.findOneAndUpdate(
+    { userId: oid, type: 'credit', referenceId, status: 'pending' },
+    { $set: { status: 'completed' } },
+  );
+  if (pending) {
+    const held = Math.round(pending.amount || 0);
+    if (held > 0) {
+      await PickerWallet.updateOne(
+        { userId: oid },
+        { $inc: { pendingBalance: -held, availableBalance: held, totalEarnings: held } },
+      );
+    }
+    return 'released';
+  }
+  const paid = await PickerTransaction.findOne({
+    userId: oid,
+    type: 'credit',
+    referenceId,
+    status: 'completed',
+  }).select('_id').lean();
+  return paid ? 'already_paid' : 'none';
+}
+
+/** Drops a held credit, or reverses one that was already paid. Idempotent. */
+export async function clawBackEarnings(userId: string, referenceId: string, description: string): Promise<void> {
+  if (!referenceId || !mongoose.isValidObjectId(userId)) return;
+  const oid = new mongoose.Types.ObjectId(userId);
+  const pending = await PickerTransaction.findOneAndUpdate(
+    { userId: oid, type: 'credit', referenceId, status: 'pending' },
+    { $set: { status: 'failed' } },
+  );
+  if (pending) {
+    const held = Math.round(pending.amount || 0);
+    if (held > 0) {
+      await PickerWallet.updateOne({ userId: oid }, { $inc: { pendingBalance: -held } });
+    }
+    return;
+  }
+  const paid = await PickerTransaction.findOne({
+    userId: oid,
+    type: 'credit',
+    referenceId,
+    status: 'completed',
+  });
+  if (!paid?.amount) return;
+  const clawRef = `clawback:${referenceId}`;
+  const existing = await PickerTransaction.findOne({
+    userId: oid,
+    type: 'debit',
+    referenceId: clawRef,
+    status: 'completed',
+  }).select('_id').lean();
+  if (existing) return;
+  const amount = Math.round(paid.amount);
+  await PickerWallet.updateOne(
+    { userId: oid },
+    { $inc: { availableBalance: -amount, totalEarnings: -amount } },
+  );
+  await PickerTransaction.create({
+    userId: oid,
+    type: 'debit',
+    amount,
+    description,
+    referenceId: clawRef,
     status: 'completed',
   });
 }
@@ -708,6 +808,18 @@ export async function updateUserLocation(userId: string, latitude: number, longi
 }
 
 export async function setUserLocation(userId: string, locationId: string) {
+  const { workerHubIsLocked } = await import('./picker.config');
+  const { AppError } = await import('../../utils/AppError');
+  const existing = await PickerUser.findById(userId).select('status approvedAt').lean() as
+    | { status?: string; approvedAt?: Date | null }
+    | null;
+  if (workerHubIsLocked(existing)) {
+    throw new AppError(
+      'After approval, your hub can only be changed on site with location on, or by an admin.',
+      403,
+      'HUB_CHANGE_LOCKED',
+    );
+  }
   return PickerUser.findByIdAndUpdate(userId, { currentLocationId: locationId, lastSeenAt: new Date() }, { new: true }).select('currentLocationId').lean();
 }
 

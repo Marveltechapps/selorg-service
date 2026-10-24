@@ -879,8 +879,11 @@ export async function setUserLocation(req: Request, res: Response, next: NextFun
       res.status(400).json(ResponseFormatter.error('hubId is required', 400, null, { appCode: 'VALIDATION_ERROR' }));
       return;
     }
-    const profile = await profileService.updateRiderProfile(requirePickerId(req), { hubId: String(hubId) });
-    res.json(ResponseFormatter.success({ set: true, hub: profile.hub }));
+    const result = await appService.registerAtLocation(
+      requirePickerId(req),
+      { ...(req.body || {}), hubId: String(hubId) },
+    );
+    res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
 

@@ -11,7 +11,7 @@ import { Order } from '../orders/order.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { AppError } from '../../utils/AppError';
 import { claimPublicId, needsSequentialPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
-import { pickerConfig } from './picker.config';
+import { pickerConfig, workerHubIsLocked } from './picker.config';
 import { loadPickerPayPolicy, otPayForMinutes } from './picker.pay';
 import { storePickerUpload } from './picker.upload.service';
 import { parseBase64Image } from './picker.upload';
@@ -1701,6 +1701,13 @@ export async function registerAtLocation(
 ) {
   const hubId = String(body.hubId || body.locationId || body.warehouseKey || body.currentLocationId || '');
   const coords = readCoords(body);
+  let requireOnSite = opts.requireOnSite === true;
+  if (hubId && !requireOnSite) {
+    const existing = await PickerUser.findById(pickerId).select('status approvedAt').lean() as
+      | { status?: string; approvedAt?: Date | null }
+      | null;
+    requireOnSite = workerHubIsLocked(existing);
+  }
   const updates: Record<string, unknown> = {};
   if (hubId) {
     const { resolveWarehouseKey, ensureOperationalHubs } = await import('./picker.hub');
@@ -1709,7 +1716,7 @@ export async function registerAtLocation(
     if (!resolved) throw AppError.notFound('Hub', hubId);
     updates.currentLocationId = resolved;
   }
-  if (opts.requireOnSite) {
+  if (requireOnSite) {
     if (!updates.currentLocationId) throw AppError.badRequest('hubId is required');
     if (!coords) throw new AppError('Turn on Location/GPS to register at this hub.', 400, 'LOCATION_REQUIRED');
     if (coords.mocked) throw new AppError('Turn off mock location before registering at this hub.', 403, 'MOCK_LOCATION');
@@ -1722,7 +1729,7 @@ export async function registerAtLocation(
     if (metres > radius) throw new AppError(`You are too far from ${hub.name} to register here.`, 403, 'OUTSIDE_GEOFENCE');
   }
   if (coords) {
-    updates.gpsLocation = { ...coords, timestamp: new Date(), source: opts.requireOnSite ? 'hub_login' : 'device' };
+    updates.gpsLocation = { ...coords, timestamp: new Date(), source: requireOnSite ? 'hub_login' : 'device' };
   }
   if (Object.keys(updates).length === 0) throw AppError.badRequest('hubId is required');
   await PickerUser.findByIdAndUpdate(pickerId, { $set: updates });

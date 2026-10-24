@@ -21,6 +21,7 @@ import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { scopeKeys } from '../../middleware/scope.middleware';
 import { identifiersForKeys } from '../locations/location-registry.service';
 import { assertDarkStoreAccess } from './staff-scope';
+import { decideDeliveryReview as decideDeliveryReviewRecord, listDeliveryReviews as listDeliveryReviewRecords } from '../picker/picker.delivery-review.service';
 
 /**
  * Constrain an order filter to the caller's own stores.
@@ -129,6 +130,32 @@ export async function getAdminOrder(req: Request, res: Response, next: NextFunct
       customer_phone: user?.phoneNumber || user?.savedCheckoutContact?.phone || '',
     };
     res.status(200).json({ success: true, data: enriched });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function listDeliveryReviews(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const data = await listDeliveryReviewRecords(req);
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function decideDeliveryReview(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const parsed = z.object({
+      decision: z.enum(['approve', 'reject']),
+      note: z.string().trim().max(500).optional(),
+    }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: 'Choose approve or reject.' });
+      return;
+    }
+    const data = await decideDeliveryReviewRecord(req, String(req.params.id), parsed.data.decision, parsed.data.note);
+    res.status(200).json({ success: true, data });
   } catch (err) {
     next(err);
   }

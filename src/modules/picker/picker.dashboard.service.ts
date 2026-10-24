@@ -15,6 +15,15 @@ import { getCashInHand } from './picker.cash.service';
 import { getActiveAssignment } from './picker.shift.service';
 import { getWallet } from './picker.service';
 
+/** A delivery under review or rejected is not withdrawable pay. */
+const confirmedPayout = {
+  $cond: [
+    { $in: [{ $ifNull: ['$deliveryProof.status', ''] }, ['pending_review', 'rejected']] },
+    0,
+    { $ifNull: ['$riderPayout', 0] },
+  ],
+};
+
 /**
  * Dashboard, incentives, earnings and wallet reads (APIs 24, 25, 41–43).
  */
@@ -95,7 +104,7 @@ export async function getTodayDashboard(pickerId: string, date?: string) {
     ]),
     Order.aggregate<{ count: number; earnings: number }>([
       { $match: deliveredByRider(pickerId, from, to) },
-      { $group: { _id: null, count: { $sum: 1 }, earnings: { $sum: '$riderPayout' } } },
+      { $group: { _id: null, count: { $sum: 1 }, earnings: { $sum: confirmedPayout } } },
     ]),
     onlineHoursInRange(pickerId, from, to, liveMinutes),
     PickerShiftAssignment.countDocuments({ userId, status: 'COMPLETED', completedAt: { $gte: from, $lte: to } }),
@@ -241,7 +250,7 @@ export async function getEarningsSummary(
   const [byType, hours, wallet] = await Promise.all([
     Order.aggregate<{ _id: string; amount: number; count: number }>([
       { $match: deliveredByRider(pickerId, from, to) },
-      { $group: { _id: { $ifNull: ['$deliveryType', 'standard'] }, amount: { $sum: '$riderPayout' }, count: { $sum: 1 } } },
+      { $group: { _id: { $ifNull: ['$deliveryType', 'standard'] }, amount: { $sum: confirmedPayout }, count: { $sum: 1 } } },
     ]),
     onlineHoursInRange(pickerId, from, to),
     getWallet(pickerId),
@@ -298,7 +307,7 @@ export async function getDailyEarnings(
         $group: {
           _id: { $dateToString: { format: '%Y-%m-%d', date: { $add: [{ $ifNull: ['$deliveredAt', '$updatedAt'] }, 330 * 60 * 1000] } } },
           orders: { $sum: 1 },
-          amount: { $sum: { $ifNull: ['$riderPayout', 0] } },
+          amount: { $sum: confirmedPayout },
         },
       },
     ]),

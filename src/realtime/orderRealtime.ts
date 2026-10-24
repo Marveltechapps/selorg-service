@@ -10,6 +10,7 @@ import { DEFAULT_HUB_KEY } from '../modules/orders/fulfillment.service';
 import mongoose from 'mongoose';
 import { isAllowedOrigin } from '../config/cors';
 import { Order } from '../modules/orders/order.model';
+import { PickerUser } from '../modules/picker/picker.models';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
 
@@ -89,6 +90,12 @@ async function authHhd(socket: Socket): Promise<AuthedSocketData> {
   return { role: 'hhd', userId: String(decoded.id), hubKey };
 }
 
+async function riderOwnHub(userId: string): Promise<string> {
+  if (!mongoose.isValidObjectId(userId) || mongoose.connection.readyState !== 1) return '';
+  const user = await PickerUser.findById(userId).select('currentLocationId').lean() as { currentLocationId?: string | null } | null;
+  return String(user?.currentLocationId || '').trim();
+}
+
 async function authPicker(socket: Socket): Promise<AuthedSocketData> {
   const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
   if (!token) throw new Error('AUTH_REQUIRED');
@@ -100,7 +107,8 @@ async function authPicker(socket: Socket): Promise<AuthedSocketData> {
   }
   const userId = String(decoded.sub || decoded.id || '');
   if (!userId) throw new Error('AUTH_REQUIRED');
-  const hubKey = String(socket.handshake.auth?.hubKey || socket.handshake.query?.hubKey || DEFAULT_HUB_KEY);
+  // The handshake hub is client-supplied. Rooms follow the rider's stored hub only.
+  const hubKey = await riderOwnHub(userId);
   return { role: 'rider', userId, hubKey };
 }
 
@@ -251,10 +259,12 @@ export function initOrderRealtime(httpServer: HttpServer): void {
   });
 
   attachAuth(pickerIo, authPicker, (socket, data) => {
-    socket.join(hubRoom(data.hubKey));
+    if (data.hubKey) socket.join(hubRoom(data.hubKey));
     socket.join(riderRoom(data.userId));
     socket.on('subscribe:hub', (hubKey: string) => {
-      if (hubKey) socket.join(hubRoom(hubKey));
+      const own = String(data.hubKey || '');
+      if (typeof hubKey !== 'string' || !own || hubKey !== own) return;
+      socket.join(hubRoom(own));
     });
   });
 

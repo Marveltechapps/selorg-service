@@ -1018,7 +1018,19 @@ export async function endShift(
 
   const [delivered] = await Order.aggregate<{ count: number; earnings: number }>([
     { $match: { pickerId: userId, riderStage: 'delivered', deliveredAt: { $gte: startedAt, $lte: completedAt } } },
-    { $group: { _id: null, count: { $sum: 1 }, earnings: { $sum: '$riderPayout' } } },
+    { $group: {
+      _id: null,
+      count: { $sum: 1 },
+      earnings: {
+        $sum: {
+          $cond: [
+            { $in: [{ $ifNull: ['$deliveryProof.status', ''] }, ['pending_review', 'rejected']] },
+            0,
+            { $ifNull: ['$riderPayout', 0] },
+          ],
+        },
+      },
+    } },
     { $project: { _id: 0, count: 1, earnings: 1 } },
   ]);
 

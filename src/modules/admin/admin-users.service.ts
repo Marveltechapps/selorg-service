@@ -752,7 +752,7 @@ export async function sendCreateUserOtp(email: string, requestedByUserId?: strin
   const existing = await repo.findDirectoryUserByEmail(normalizedEmail);
   if (existing) throw AppError.conflict('User with this email already exists', 'USER_EXISTS');
 
-  const otp = String(crypto.randomInt(100000, 1000000));
+  const otp = String(crypto.randomInt(1000, 10000));
   const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
   const otpHash = crypto
     .createHash('sha256')

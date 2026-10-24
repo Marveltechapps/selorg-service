@@ -102,7 +102,7 @@ export async function sendOtp(req: Request, res: Response, next: NextFunction): 
   try {
     const input = parseOrThrow(otpLogin.sendOtpSchema, req.body ?? {});
     const data = await otpLogin.sendLoginOtp(input, metaOf(req));
-    res.status(200).json(ResponseFormatter.success(data, 'If this number is registered, a 6-digit code is on its way.'));
+    res.status(200).json(ResponseFormatter.success(data, 'If this number is registered, a 4-digit code is on its way.'));
   } catch (err) {
     next(err);
   }

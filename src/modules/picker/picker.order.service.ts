@@ -1380,7 +1380,13 @@ export async function completeDelivery(
 
   if (claimed.riderPayout) {
     try {
-      await creditEarnings(pickerId, Math.round(claimed.riderPayout), `Delivery ${claimed.orderNumber || orderId}`, String(claimed._id));
+      await creditEarnings(
+        pickerId,
+        Math.round(claimed.riderPayout),
+        `Delivery ${claimed.orderNumber || orderId}`,
+        String(claimed._id),
+        { pending: proof.pendingReview },
+      );
     } catch (err) {
       logger.warn('[PickerOrder] delivery saved but earnings credit failed', {
         orderId,

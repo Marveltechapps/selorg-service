@@ -67,8 +67,15 @@ const challengeId = z.string().regex(/^[a-f0-9]{48}$/, 'This code request is inv
 
 export const sendOtpSchema = z.object({ phone: mobile }).strict();
 export const resendOtpSchema = z.object({ challengeId }).strict();
+export const ADMIN_OTP_LENGTH = 4;
+
+export function generateAdminOtp(): string {
+  const min = 10 ** (ADMIN_OTP_LENGTH - 1);
+  return String(crypto.randomInt(min, 10 ** ADMIN_OTP_LENGTH));
+}
+
 export const verifyOtpSchema = z
-  .object({ challengeId, otp: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code') })
+  .object({ challengeId, otp: z.string().trim().regex(/^\d{4}$/, 'Enter the 4-digit code') })
   .strict();
 
 export interface OtpChallengeView {
@@ -166,7 +173,7 @@ export async function sendLoginOtp(
 
   const login = await findLoginByPhone(digits);
   const challenge = crypto.randomBytes(24).toString('hex');
-  const otp = String(crypto.randomInt(100000, 1000000));
+  const otp = generateAdminOtp();
   const now = new Date();
   const row = await AdminLoginOtp.create({
     challengeId: challenge,
@@ -208,7 +215,7 @@ export async function resendLoginOtp(
     throw new AppError('Too many resends. Go back and request a new code.', 429, 'OTP_RESEND_LIMIT');
   }
 
-  const otp = String(crypto.randomInt(100000, 1000000));
+  const otp = generateAdminOtp();
   const now = new Date();
   const login = row.loginId ? await DashboardLoginUser.findById(row.loginId).select('email').lean() : null;
   const digits = login ? await phoneOfLogin(String(login.email)) : '';

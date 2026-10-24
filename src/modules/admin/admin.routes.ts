@@ -310,6 +310,8 @@ protectedRouter.use('/customers', customersRouter);
 // ─── Admin Orders ─────────────────────────────────────────────────────────────
 const adminOrdersRouter = Router();
 adminOrdersRouter.get('/', adminOrdersCtrl.listAdminOrders);
+adminOrdersRouter.get('/delivery-reviews', adminOrdersCtrl.listDeliveryReviews);
+adminOrdersRouter.post('/:id/delivery-review', adminOrdersCtrl.decideDeliveryReview);
 adminOrdersRouter.get('/:id/logs', adminOrdersCtrl.getAdminOrderLogs);
 adminOrdersRouter.get('/:id', adminOrdersCtrl.getAdminOrder);
 adminOrdersRouter.post('/', adminOrdersCtrl.placeOrderOnBehalf);

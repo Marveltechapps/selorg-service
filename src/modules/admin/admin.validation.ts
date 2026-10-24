@@ -193,7 +193,7 @@ export type SendCreateUserOtpInput = z.infer<typeof sendCreateUserOtpSchema>;
 
 export const verifyCreateUserOtpSchema = z.object({
   email: z.string().trim().email(),
-  otp: z.string().trim().min(1),
+  otp: z.string().trim().regex(/^\d{4}$/, 'Enter the 4-digit code'),
   verificationRequestId: z.string().trim().min(1),
 });
 export type VerifyCreateUserOtpInput = z.infer<typeof verifyCreateUserOtpSchema>;

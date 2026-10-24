@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { PickerAttendance, PickerShift, PickerUser } from './picker.models';
 import { pickerConfig } from './picker.config';
+import { hubDayEnd, hubDayStart } from './picker.format';
 import { AppError } from '../../utils/AppError';
 import { emitOpsUpdate } from '../../services/realtime.service';
 
@@ -95,12 +96,37 @@ export async function breakAllowanceMinutesFor(shiftId?: string | null): Promise
   return pickerConfig.defaultBreakMinutes;
 }
 
-function unscheduledStatus(user: { onBreak?: boolean; unscheduledBreaks?: BreakRow[] } | null): BreakStatus {
+/**
+ * Breaks that count against today's hub-day allowance.
+ * A break that started yesterday and is still open (or ended today) counts only from today's midnight.
+ */
+export function breaksOnHubDay(breaks: BreakRow[], now = new Date()): BreakRow[] {
+  const start = hubDayStart(now).getTime();
+  const end = hubDayEnd(now).getTime();
+  const todays: BreakRow[] = [];
+  for (const row of breaks) {
+    const began = new Date(row.startTime).getTime();
+    if (!Number.isFinite(began)) continue;
+    const ended = row.endTime ? new Date(row.endTime).getTime() : null;
+    if (began >= start && began <= end) {
+      todays.push(row);
+      continue;
+    }
+    const stillOpen = ended == null;
+    const endedToday = ended != null && ended >= start && ended <= end;
+    if (began < start && (stillOpen || endedToday)) {
+      todays.push({ startTime: new Date(start), endTime: stillOpen ? null : row.endTime });
+    }
+  }
+  return todays;
+}
+
+function unscheduledStatus(user: { onBreak?: boolean; unscheduledBreaks?: BreakRow[] } | null, now = new Date()): BreakStatus {
   const status = breakStatusOf({
-    breaks: user?.unscheduledBreaks || [],
+    breaks: breaksOnHubDay(user?.unscheduledBreaks || [], now),
     punchOut: null,
     breakAllowanceMinutes: pickerConfig.defaultBreakMinutes,
-  });
+  }, now);
   return { ...status, onBreak: Boolean(user?.onBreak) || status.onBreak };
 }
 

@@ -19,11 +19,12 @@ describe('admin OTP login schemas', () => {
     expect(sendOtpSchema.safeParse({ phone: '9876543210', role: 'super_admin' }).success).toBe(false);
   });
 
-  it('requires a 6-digit code and a well-formed challenge', () => {
-    expect(verifyOtpSchema.safeParse({ challengeId: challenge, otp: '123456' }).success).toBe(true);
+  it('requires a 4-digit code and a well-formed challenge', () => {
+    expect(verifyOtpSchema.safeParse({ challengeId: challenge, otp: '1234' }).success).toBe(true);
     expect(verifyOtpSchema.safeParse({ challengeId: challenge, otp: '12345' }).success).toBe(false);
-    expect(verifyOtpSchema.safeParse({ challengeId: challenge, otp: '12a456' }).success).toBe(false);
-    expect(verifyOtpSchema.safeParse({ challengeId: 'xyz', otp: '123456' }).success).toBe(false);
+    expect(verifyOtpSchema.safeParse({ challengeId: challenge, otp: '123456' }).success).toBe(false);
+    expect(verifyOtpSchema.safeParse({ challengeId: challenge, otp: '12a4' }).success).toBe(false);
+    expect(verifyOtpSchema.safeParse({ challengeId: 'xyz', otp: '1234' }).success).toBe(false);
     expect(resendOtpSchema.safeParse({ challengeId: challenge }).success).toBe(true);
     expect(resendOtpSchema.safeParse({ challengeId: challenge.toUpperCase() }).success).toBe(false);
   });

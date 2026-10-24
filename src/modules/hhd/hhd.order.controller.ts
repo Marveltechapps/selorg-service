@@ -57,13 +57,12 @@ const QUEUE_MAX_ACTIVE = 10;
 const QUEUE_TTL_MINUTES = 20;
 
 function assignmentStepForStatus(status: string, pickComplete = false): string {
-  // Barcode picking is finished. The next device step is the rack scan, not a
-  // "pick complete" stop. Rack assignment is what closes the order.
+  // Lines are done, but the rack scan is refused until a verified bag photo exists.
   if (
     pickComplete &&
     (status === ORDER_STATUS.BAG_SCANNED || status === ORDER_STATUS.PICKING)
   ) {
-    return 'rack_scan';
+    return 'photo';
   }
   switch (status) {
     case ORDER_STATUS.RECEIVED:
