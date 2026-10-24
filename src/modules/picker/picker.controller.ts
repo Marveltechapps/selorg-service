@@ -1201,15 +1201,14 @@ export async function callCustomer(req: Request, res: Response, next: NextFuncti
     const { orderId } = req.params;
     const pickerId = requirePickerId(req);
 
-    // Verify this rider is assigned to the order and fetch customer phone.
     const { Order } = await import('../orders/order.model');
-    // Both clauses must hold: the right order AND assigned to this rider.
-    // These were two `$or` keys in one object literal, so the second silently
-    // replaced the first — the orderId was ignored entirely and the query
-    // matched any order belonging to the rider.
+    const mongoose = await import('mongoose');
+    const idFilter = mongoose.isValidObjectId(orderId)
+      ? { $or: [{ _id: orderId }, { orderNumber: orderId }] }
+      : { orderNumber: orderId };
     const order = await Order.findOne({
       $and: [
-        { $or: [{ _id: orderId }, { orderNumber: orderId }] },
+        idFilter,
         { $or: [{ pickerId }, { riderId: pickerId }] },
       ],
     })
@@ -1221,6 +1220,17 @@ export async function callCustomer(req: Request, res: Response, next: NextFuncti
 
     if (!order) {
       res.status(404).json(ResponseFormatter.error('Order not found or not assigned to you', 404));
+      return;
+    }
+
+    const stage = String((order as { riderStage?: string }).riderStage || '');
+    if (!['accepted', 'at_store', 'picked_up'].includes(stage)) {
+      res.status(409).json(ResponseFormatter.error(
+        'You can call the customer only while this delivery is in progress.',
+        409,
+        null,
+        { appCode: 'CALL_NOT_ALLOWED' },
+      ));
       return;
     }
 

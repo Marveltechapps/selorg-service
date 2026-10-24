@@ -40,6 +40,15 @@ export async function creditEarnings(
 ): Promise<void> {
   if (!amount || amount <= 0) return;
   const oid = new mongoose.Types.ObjectId(userId);
+  if (referenceId) {
+    const existing = await PickerTransaction.findOne({
+      userId: oid,
+      type: 'credit',
+      referenceId,
+      status: 'completed',
+    }).select('_id').lean();
+    if (existing) return;
+  }
   await PickerWallet.findOneAndUpdate(
     { userId: oid },
     { $inc: { availableBalance: amount, totalEarnings: amount }, $setOnInsert: { userId: oid, currency: 'INR' } },

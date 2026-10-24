@@ -9,7 +9,6 @@ import {
   assertOtpDailyVerifyAllowed,
   assertOtpSendAllowed,
   assertOtpVerifyAllowed,
-  recordFailedOtpSession,
 } from '../auth/otp-rate-limit';
 import {
   awaitOtpDelivery,
@@ -28,11 +27,6 @@ import {
   OtpChannel,
 } from './hhd.otp.service';
 import { mapUserView } from './hhd.mappers';
-
-function clientIp(req: Request): string | undefined {
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
-  return req.ip || req.socket?.remoteAddress || forwarded || undefined;
-}
 
 type VerifiedIdentity = { channel: OtpChannel; identifier: string };
 
@@ -233,8 +227,9 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
 
     try {
       await ensureCanSendOtp(identifier);
-      await assertOtpSendAllowed(identifier, clientIp(req));
-      await assertOtpDailySendAllowed(identifier, clientIp(req));
+      // The store Wi-Fi is shared. Count this phone, not the network address.
+      await assertOtpSendAllowed(identifier);
+      await assertOtpDailySendAllowed(identifier);
     } catch (e) {
       if (e instanceof AppError) return next(e);
       return next(new AppError('Unable to send OTP. Please try again.', 500, 'OTP_RATE_CHECK_FAILED'));
@@ -375,10 +370,9 @@ export async function verifyOTPHandler(
       channel = 'email';
     }
 
-    const callerIp = clientIp(req);
     try {
-      await assertOtpVerifyAllowed(identifier, callerIp);
-      await assertOtpDailyVerifyAllowed(identifier, callerIp);
+      await assertOtpVerifyAllowed(identifier);
+      await assertOtpDailyVerifyAllowed(identifier);
     } catch (e) {
       if (e instanceof AppError) return next(e);
       return next(new AppError('Unable to verify OTP. Please try again.', 500, 'OTP_RATE_CHECK_FAILED'));
@@ -394,9 +388,6 @@ export async function verifyOTPHandler(
       ]);
     } catch (verifyError) {
       if (verifyError instanceof AppError) {
-        if (verifyError.code === 'RATE_LIMITED' || verifyError.statusCode === 429) {
-          await recordFailedOtpSession(identifier, callerIp);
-        }
         return next(verifyError);
       }
       const msg = (verifyError as Error).message;
@@ -408,7 +399,6 @@ export async function verifyOTPHandler(
     }
 
     if (!isValid) {
-      await recordFailedOtpSession(identifier, callerIp);
       return next(new AppError('Invalid or expired OTP. Please try again.', 400, 'OTP_INVALID'));
     }
 
@@ -543,6 +533,7 @@ export async function refreshSession(
           { userId: replayed.userId, revokedAt: null },
           { $set: { revokedAt: new Date() } },
         );
+        await HHDUser.updateOne({ _id: replayed.userId }, { $set: { sessionToken: null } });
       }
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
@@ -552,6 +543,7 @@ export async function refreshSession(
         { userId: stored.userId, revokedAt: null },
         { $set: { revokedAt: new Date() } },
       );
+      await HHDUser.updateOne({ _id: stored.userId }, { $set: { sessionToken: null } });
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
 

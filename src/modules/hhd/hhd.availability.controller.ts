@@ -4,7 +4,7 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { PickerShiftAssignment, PickerUser } from '../picker/picker.models';
 import { endShift, startShift } from '../picker/picker.shift.service';
-import { isHhdUserOnShift, notifyPickerShiftChanged } from './hhd.shift-assign';
+import { isHhdUserOnShift } from './hhd.shift-assign';
 
 type ShiftRow = {
   _id?: unknown;
@@ -127,28 +127,30 @@ export async function startAvailabilityShift(req: Request, res: Response, next: 
       return next(new AppError('This handheld is not linked to an active picker.', 403, 'NOT_LINKED'));
     }
 
-    const started = (await PickerShiftAssignment.findOne({ userId: picker._id, status: 'STARTED' }).select('shiftId').lean()) as ShiftAssignmentRow | null;
-    if (started) {
-      if (!picker.isOnline) {
-        await PickerUser.updateOne(
-          { _id: picker._id },
-          { $set: { isOnline: true, onBreak: false, lastSeenAt: new Date(), activeShiftId: started.shiftId } },
-        );
-        notifyPickerShiftChanged();
-      }
-    } else {
-      const assigned = (await PickerShiftAssignment.findOne({ userId: picker._id, status: 'ASSIGNED' })
-        .sort({ date: 1 })
-        .select('shiftId')
-        .lean()) as ShiftAssignmentRow | null;
-      if (!assigned?.shiftId) {
-        return next(
-          new AppError('No shift is booked. Book a shift in the picker app, then start it here.', 404, 'NO_SHIFT'),
-        );
-      }
-      // The hub comes from the booking. The handheld cannot choose a different store.
-      await startShift(String(picker._id), String(assigned.shiftId), undefined, { storeDevice: true });
+    const body = req.body as { latitude?: unknown; longitude?: unknown; mocked?: unknown };
+    const latitude = Number(body.latitude);
+    const longitude = Number(body.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      return next(new AppError('Location is required to start your shift.', 400, 'LOCATION_REQUIRED'));
     }
+    const location = { latitude, longitude, mocked: body.mocked === true };
+
+    const started = (await PickerShiftAssignment.findOne({ userId: picker._id, status: 'STARTED' }).select('shiftId').lean()) as ShiftAssignmentRow | null;
+    const shiftId = started?.shiftId
+      ? String(started.shiftId)
+      : String(
+          ((await PickerShiftAssignment.findOne({ userId: picker._id, status: 'ASSIGNED' })
+            .sort({ date: 1 })
+            .select('shiftId')
+            .lean()) as ShiftAssignmentRow | null)?.shiftId || '',
+        );
+    if (!shiftId) {
+      return next(
+        new AppError('No shift is booked. Book a shift in the picker app, then start it here.', 404, 'NO_SHIFT'),
+      );
+    }
+    // The hub comes from the booking. The handheld's GPS has to be inside that store.
+    await startShift(String(picker._id), shiftId, location);
 
     const availability = await buildHhdAvailability(hhdUserId);
     res.status(200).json(ResponseFormatter.success(availability, 'Shift started'));

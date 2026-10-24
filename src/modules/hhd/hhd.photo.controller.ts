@@ -5,7 +5,7 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { HHDPhoto, HHDOrder, HHDBag } from './hhd.models';
 import { ORDER_STATUS, BAG_STATUS, USER_ROLE } from './hhd.constants';
-import { assertOrderLinesResolved, assertOrderTransition } from './hhd.order-state';
+import { assertOrderLinesResolved, assertOrderTransition, resolvePhotoBagId } from './hhd.order-state';
 import { readIdempotencyKey, withHhdIdempotency } from './hhd.idempotency';
 import { alignHhdOrderId, findHhdOrderByRef } from './hhd.claim';
 
@@ -104,10 +104,8 @@ export async function uploadPhoto(
       base64?: string;
     };
     const orderId = body.orderId?.trim();
-    const bagId = body.bagId?.trim();
-
-    if (!orderId || !bagId) {
-      return next(new AppError('Please provide orderId and bagId', 400, 'VALIDATION_ERROR'));
+    if (!orderId) {
+      return next(new AppError('Please provide orderId', 400, 'VALIDATION_ERROR'));
     }
 
     const idempotencyKey = readIdempotencyKey(req);
@@ -125,6 +123,7 @@ export async function uploadPhoto(
         }
         const order = await alignHhdOrderId(found);
         const ticketId = String(order.orderId);
+        const bagId = resolvePhotoBagId(body.bagId, order.bagId, ticketId);
 
         const raw = body.dataUrl || body.base64;
         const buffer = req.file?.buffer?.length ? req.file.buffer : raw ? parseDataUrl(raw) : null;

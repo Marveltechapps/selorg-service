@@ -12,9 +12,10 @@ import {
   distanceDisplay, durationDisplay, formatAddressLine, haversineKm, hasCoords,
   maskPhone, dialablePhone, orderDisplayNumbers, relativeDateTimeDisplay, parseHubDate, hubDayEnd,
 } from './picker.format';
-import { computeRiderPayout, consumePodPhoto } from './picker.order.service';
+import { computeRiderPayout, consumePodPhoto, assertRiderAtDeliveryDrop } from './picker.order.service';
 import { getCashInHand, recordCodCollection } from './picker.cash.service';
 import { storeProofOfDeliveryPhoto } from './picker.upload.service';
+import { logger } from '../../utils/logger';
 import { creditEarnings } from './picker.service';
 
 /**
@@ -417,6 +418,11 @@ export async function arriveAtStop(
     if (stop.phase === 'to_nav') {
       throw new AppError('Start navigation before marking arrived.', 409, 'INVALID_PHASE_TRANSITION');
     }
+    await assertRiderAtDeliveryDrop(
+      input.location,
+      { latitude: stop.latitude, longitude: stop.longitude },
+      stop.address,
+    );
     stop.phase = 'arrived';
     stop.arrivedAt = now;
   }
@@ -546,67 +552,139 @@ export async function deliverStop(
     }
   }
 
-  const podPhotoId = await consumePodPhoto({
-    pickerId,
-    photoId: input.photoId,
-    legacyPhotoFlag: input.photo,
-    orderId: order._id,
-    batchId: batch.batchId,
-    stopId: stop.stopId,
+  if (!input.photoId) {
+    throw new AppError('A proof photo is required to complete this stop.', 400, 'PHOTO_REQUIRED');
+  }
+  const photo = await PickerPodPhoto.findOne({
+    _id: input.photoId,
+    pickerId: new mongoose.Types.ObjectId(pickerId),
   });
+  if (!photo) throw AppError.badRequest('The proof-of-delivery photo could not be found. Please retake it.');
+  if (photo.stopId && photo.stopId !== stop.stopId) {
+    throw AppError.badRequest('That proof-of-delivery photo belongs to a different stop.');
+  }
+
+  await assertRiderAtDeliveryDrop(
+    input.location,
+    { latitude: stop.latitude, longitude: stop.longitude },
+    stop.address,
+  );
 
   const deliveredAt = new Date();
   const onTime = !order.slaDeadline || deliveredAt <= new Date(order.slaDeadline);
+  const claimed = await PickerBulkBatch.findOneAndUpdate(
+    {
+      _id: batch._id,
+      stops: { $elemMatch: { stopId: stop.stopId, status: 'pending' } },
+    },
+    {
+      $set: {
+        'stops.$.status': 'delivered',
+        'stops.$.deliveredAt': deliveredAt,
+        'stops.$.podPhotoId': photo._id,
+        ...(expectedCod != null ? { 'stops.$.codCollected': expectedCod } : {}),
+      },
+    },
+    { new: true },
+  );
+  if (!claimed) {
+    const fresh = await PickerBulkBatch.findById(batch._id);
+    const current = fresh ? resolveStop(fresh, stopId) : null;
+    if (fresh && current?.status === 'delivered') {
+      const totals = stopTotals(fresh.stops);
+      return {
+        stopId: current.stopId,
+        status: 'delivered' as const,
+        deliveredAt: (current.deliveredAt || deliveredAt).toISOString(),
+        batch: { status: fresh.status, ...totals, nextStopId: nextPendingStop(fresh.stops)?.stopId || null },
+        cash: { collected: current.codCollected ?? null, cashInHand: await getCashInHand(pickerId) },
+      };
+    }
+    throw new AppError('This stop has already been resolved.', 409, 'STOP_ALREADY_RESOLVED');
+  }
 
-  stop.status = 'delivered';
-  stop.deliveredAt = deliveredAt;
-  stop.podPhotoId = podPhotoId || undefined;
-  if (expectedCod != null) stop.codCollected = expectedCod;
-
+  const claimedStop = resolveStop(claimed, stopId) || stop;
   order.riderStage = 'delivered';
   order.status = 'delivered';
   order.deliveredAt = deliveredAt;
-  order.podPhotoId = podPhotoId;
+  order.podPhotoId = photo._id;
   order.deliveryType = 'bulk';
-  order.bulkBatchId = batch.batchId;
+  order.bulkBatchId = claimed.batchId;
   if (expectedCod != null && expectedCod > 0) {
     order.codCollectedAmount = expectedCod;
     order.paymentStatus = 'cod_pending';
   } else if (order.paymentStatus !== 'paid') {
     order.paymentStatus = 'paid';
   }
-  order.timeline.push({ status: 'delivered', timestamp: deliveredAt, actor: 'rider', note: `Bulk stop ${stop.stopId} delivered` });
+  const lat = input.location?.latitude;
+  const lng = input.location?.longitude;
+  const where = lat != null && lng != null ? ` (${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)})` : '';
+  order.timeline.push({
+    status: 'delivered',
+    timestamp: deliveredAt,
+    actor: 'rider',
+    note: `Bulk stop ${stop.stopId} delivered${where}`,
+  });
   if (order.adminFulfillment) order.set('adminFulfillment.stage', 8);
   await order.save();
 
-  if (expectedCod != null && expectedCod > 0) {
-    await recordCodCollection({
+  try {
+    await consumePodPhoto({
       pickerId,
-      amount: expectedCod,
+      photoId: input.photoId,
       orderId: order._id,
-      orderNumber: order.orderNumber,
-      batchId: batch.batchId,
-      hubKey: batch.hubKey,
+      batchId: claimed.batchId,
+      stopId: stop.stopId,
+    });
+  } catch (err) {
+    logger.warn('[PickerBulk] stop claimed but photo consume failed', {
+      stopId,
+      error: (err as Error).message,
     });
   }
-  if (stop.payout) {
-    await creditEarnings(pickerId, stop.payout, `Bulk stop ${batch.batchId} · ${stop.bagCode}`, String(order._id));
+
+  if (expectedCod != null && expectedCod > 0) {
+    try {
+      await recordCodCollection({
+        pickerId,
+        amount: expectedCod,
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        batchId: claimed.batchId,
+        hubKey: claimed.hubKey,
+      });
+    } catch (err) {
+      logger.warn('[PickerBulk] stop claimed but COD ledger write failed', {
+        stopId,
+        error: (err as Error).message,
+      });
+    }
+  }
+  if (claimedStop.payout) {
+    try {
+      await creditEarnings(pickerId, claimedStop.payout, `Bulk stop ${claimed.batchId} · ${claimedStop.bagCode}`, String(order._id));
+    } catch (err) {
+      logger.warn('[PickerBulk] stop claimed but earnings credit failed', {
+        stopId,
+        error: (err as Error).message,
+      });
+    }
   }
   await PickerUser.updateOne(
     { _id: pickerId },
     { $inc: { totalTrips: 1, ...(onTime ? { onTimeDeliveries: 1 } : { lateDeliveries: 1 }) }, $set: { lastSeenAt: deliveredAt } },
   );
 
-  const completion = await maybeCompleteBatch(batch);
-  const totals = stopTotals(batch.stops);
+  const completion = await maybeCompleteBatch(claimed);
+  const totals = stopTotals(claimed.stops);
   return {
     stopId: stop.stopId,
     status: 'delivered' as const,
     deliveredAt: deliveredAt.toISOString(),
     batch: {
-      status: batch.status,
+      status: claimed.status,
       ...totals,
-      nextStopId: nextPendingStop(batch.stops)?.stopId || null,
+      nextStopId: nextPendingStop(claimed.stops)?.stopId || null,
       ...(completion.completed ? { summary: completion.summary } : {}),
     },
     cash: { collected: expectedCod, cashInHand: await getCashInHand(pickerId) },

@@ -801,7 +801,6 @@ export async function startShift(
   pickerId: string,
   shiftId: string,
   location?: { latitude: number; longitude: number; mocked?: boolean },
-  options?: { storeDevice?: boolean },
 ): Promise<StartShiftResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
 
@@ -822,9 +821,14 @@ export async function startShift(
   const alreadyStarted = await PickerShiftAssignment.findOne({ userId, status: 'STARTED' }).populate('shiftId');
   if (alreadyStarted) {
     if (String((alreadyStarted.shiftId as any)?._id) === String(shiftId)) {
-      // Idempotent re-tap of the toggle.
+      const shift = alreadyStarted.shiftId as any;
+      await assertWithinGeofence(shift?.warehouseKey || user.currentLocationId, location);
+      await PickerUser.updateOne(
+        { _id: userId },
+        { $set: { isOnline: true, onBreak: false, lastSeenAt: new Date() } },
+      );
       syncHhdAssignments();
-      return buildStartResult(alreadyStarted, alreadyStarted.shiftId as any, true);
+      return buildStartResult(alreadyStarted, shift, true);
     }
     throw AppError.conflict('Another shift is already active. End it before starting a new one.', 'ANOTHER_SHIFT_ACTIVE');
   }
@@ -838,9 +842,7 @@ export async function startShift(
 
   const shift = assignment.shiftId as any;
   assertShiftStartWindow(shift);
-  if (!options?.storeDevice) {
-    await assertWithinGeofence(shift?.warehouseKey || user.currentLocationId, location);
-  }
+  await assertWithinGeofence(shift?.warehouseKey || user.currentLocationId, location);
 
   // ASSIGNED → STARTED only once: a concurrent request for the same booking
   // finds nothing to update and resolves to the idempotent result below.

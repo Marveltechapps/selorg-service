@@ -20,8 +20,12 @@ export async function repairLegacyCancelRefunds(): Promise<void> {
     logger.warn('[Refunds] Could not drop legacy unique index', { error: (err as Error).message });
   }
 
+  const LEGACY_BUILD_CUTOFF = new Date('2026-10-23T14:21:00+05:30');
+
   const rows = await RefundRequest.find({
     refundMethod: 'original_payment',
+    status: { $nin: ['completed', 'processed'] },
+    createdAt: { $lte: LEGACY_BUILD_CUTOFF },
     providerReference: { $type: 'string', $gt: '' },
   })
     .select('providerReference transactionId sourceTxnId')

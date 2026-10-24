@@ -293,24 +293,13 @@ export const proofPhotoSchema = z.object({
   longitude: longitude.optional(),
 });
 
-export const completeOrderSchema = z
-  .object({
-    otp: otpCode.optional(),
-    photoId: objectId.optional(),
-    /**
-     * Transitional: the shipped app sends `photo: true` instead of a `photoId`.
-     * Accepted for one release and recorded as "no verifiable proof".
-     */
-    photo: flexibleBoolean.optional(),
-    /** Package left at the door. Cash is not collected. */
-    noContactDelivery: flexibleBoolean.optional(),
-    codCollected: z.coerce.number().min(0).optional(),
-    location: locationPoint,
-  })
-  .refine((value) => Boolean(value.photoId) || value.photo !== undefined, {
-    message: 'photoId is required (upload the proof-of-delivery photo first)',
-    path: ['photoId'],
-  });
+export const completeOrderSchema = z.object({
+  otp: otpCode.optional(),
+  photoId: objectId,
+  noContactDelivery: flexibleBoolean.optional(),
+  codCollected: z.coerce.number().min(0).optional(),
+  location: z.object({ latitude, longitude }),
+});
 
 export const trackLocationSchema = z.object({
   latitude,
@@ -359,17 +348,21 @@ export const stopIdParamSchema = z.object({
   stopId: z.string().trim().min(1, 'stopId is required').max(50),
 });
 
-export const arriveStopSchema = z.object({
-  phase: z.enum(['navigating', 'arrived']),
-  location: locationPoint,
-});
+export const arriveStopSchema = z
+  .object({
+    phase: z.enum(['navigating', 'arrived']),
+    location: locationPoint,
+  })
+  .refine((value) => value.phase !== 'arrived' || Boolean(value.location), {
+    message: 'location is required when marking arrived',
+    path: ['location'],
+  });
 
 export const deliverStopSchema = z.object({
-  photoId: objectId.optional(),
-  photo: flexibleBoolean.optional(),
+  photoId: objectId,
   otp: otpCode.optional(),
   codCollected: z.coerce.number().min(0).optional(),
-  location: locationPoint,
+  location: z.object({ latitude, longitude }),
 });
 
 export const failStopSchema = z
@@ -624,6 +617,17 @@ export const sendChatMessageSchema = z.object({
 
 export const legalQuerySchema = z.object({
   version: z.string().trim().max(50).optional(),
+});
+
+const latLng = z.object({ latitude, longitude });
+
+export const directionsSchema = z.object({
+  origin: latLng,
+  destination: latLng,
+});
+
+export const geocodeQuerySchema = z.object({
+  address: z.string().trim().min(3).max(300),
 });
 
 export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;

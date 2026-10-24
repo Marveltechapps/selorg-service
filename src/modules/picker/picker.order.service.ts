@@ -14,7 +14,8 @@ import { storeProofOfDeliveryPhoto } from './picker.upload.service';
 import { logger } from '../../utils/logger';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
-import { normalizeRiderHubKey } from './picker.hub';
+import { normalizeRiderHubKey, resolveWarehouseKey } from './picker.hub';
+import { dropProximityProblem, riderMayTakeHub } from './picker.delivery-proof';
 import { DarkStore } from '../store/dark-store.model';
 import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../services/realtime.service';
 import { notifyRiderAssigned, withdrawOffer } from '../../services/riderAssignment.notifier';
@@ -444,8 +445,66 @@ async function loadOrderForRider(orderId: string, pickerId: string, opts: { must
   return order;
 }
 
+function offerIsOpen(order: { pickerId?: unknown; riderStage?: string | null; status?: string; offerExpiresAt?: Date | null }): boolean {
+  if (order.pickerId) return false;
+  if ((order.riderStage || 'offered') !== 'offered') return false;
+  if (!OFFERABLE_ORDER_STATUSES.includes(String(order.status || ''))) return false;
+  if (order.offerExpiresAt && new Date(order.offerExpiresAt).getTime() < Date.now()) return false;
+  return true;
+}
+
+async function assertRiderCanTakeHub(
+  pickerId: string,
+  currentLocationId: string | null | undefined,
+  offerHubKey: string | null | undefined,
+): Promise<void> {
+  const riderHub = await normalizeRiderHubKey(pickerId, currentLocationId);
+  const raw = String(offerHubKey || '').trim();
+  const offerHub = raw
+    ? (await resolveWarehouseKey(raw, { fallbackToDefault: false })) || raw
+    : '';
+  if (!riderMayTakeHub(riderHub, offerHub || null, DEFAULT_HUB_KEY)) {
+    throw new AppError('This order belongs to another hub.', 403, 'WRONG_HUB');
+  }
+}
+
+/**
+ * Proof is a photo plus the rider's GPS. The delivery code is not shown to the
+ * customer, so it is not accepted as proof.
+ */
+export async function assertRiderAtDeliveryDrop(
+  location: { latitude?: number; longitude?: number } | null | undefined,
+  drop: { latitude?: number | null; longitude?: number | null } | null | undefined,
+  label?: string | null,
+): Promise<void> {
+  const known = drop && hasCoords(drop.latitude, drop.longitude)
+    ? { latitude: Number(drop.latitude), longitude: Number(drop.longitude) }
+    : null;
+  const pin = await ensureLatLng(String(label || ''), known);
+  const problem = dropProximityProblem(location, pin);
+  if (problem) throw new AppError(problem.message, problem.status, problem.code);
+}
+
+function proofLocationNote(prefix: string, location?: { latitude?: number; longitude?: number } | null): string {
+  if (!location || !hasCoords(location.latitude, location.longitude)) return prefix;
+  return `${prefix} (${Number(location.latitude).toFixed(5)}, ${Number(location.longitude).toFixed(5)})`;
+}
+
 export async function getOrderDetail(orderId: string, pickerId: string) {
   const order = await loadOrderForRider(orderId, pickerId);
+  const isMine = String(order.pickerId || '') === pickerId;
+  if (!isMine) {
+    if (!offerIsOpen(order)) {
+      throw new AppError('This offer is no longer available.', 403, 'OFFER_CLOSED');
+    }
+    const viewer = (await PickerUser.findById(pickerId).select('currentLocationId workforceRole').lean()) as
+      | { currentLocationId?: string | null; workforceRole?: string | null }
+      | null;
+    if (viewer?.workforceRole === 'picker') {
+      throw new AppError('This account cannot take deliveries.', 403, 'ROLE_MISMATCH');
+    }
+    await assertRiderCanTakeHub(pickerId, viewer?.currentLocationId, order.offerHubKey);
+  }
   const hub = await resolveHubForOrder(order);
   const dropPin = await ensureLatLng(
     formatAddressLine(order.deliveryAddress),
@@ -656,8 +715,11 @@ const MAX_CONCURRENT_ORDERS = Math.max(
 async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStatusResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
 
-  const user = (await PickerUser.findById(pickerId).select('isOnline status currentLocationId').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('isOnline status currentLocationId workforceRole').lean()) as any;
   if (!user?.isOnline) throw new AppError('Go online before accepting orders.', 403, 'RIDER_OFFLINE');
+  if (user.workforceRole === 'picker') {
+    throw new AppError('This account cannot take deliveries.', 403, 'ROLE_MISMATCH');
+  }
 
   // A rider may hold several orders at once, but not without limit — an
   // unbounded queue means orders sit with someone who cannot deliver them.
@@ -673,7 +735,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
     );
   }
 
-  const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey distanceKm deliveryAddress deliveryType').lean();
+  const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey offerExpiresAt distanceKm deliveryAddress deliveryType').lean();
   if (!existing) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   if ((existing as any).status === 'cancelled') {
     throw new AppError('This order has been cancelled', 409, 'ORDER_CANCELLED');
@@ -701,6 +763,10 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   if (!OFFERABLE_ORDER_STATUSES.includes((existing as any).status)) {
     throw AppError.conflict('This order is no longer available.', 'INVALID_TRANSITION');
   }
+  if ((existing as any).offerExpiresAt && new Date((existing as any).offerExpiresAt).getTime() < Date.now()) {
+    throw AppError.conflict('This offer has expired.', 'OFFER_CLOSED');
+  }
+  await assertRiderCanTakeHub(pickerId, user.currentLocationId, (existing as any).offerHubKey);
 
   const hub = await resolveHubForOrder(existing as any);
   const distanceKm = (existing as any).distanceKm ?? computeDistanceKm(hub, (existing as any).deliveryAddress);
@@ -1073,27 +1139,21 @@ export async function uploadProofPhoto(
 }
 
 /**
- * Resolves and consumes a POD photo for an order or stop.
- *
- * Returns null when the caller used the transitional `photo: boolean` form, which
- * the contract permits for one release; that case is logged so the migration can
- * be tracked.
+ * Resolves and consumes a proof photo. A missing photo is refused: the legacy
+ * `photo: true` flag is not proof.
  */
 export async function consumePodPhoto(params: {
   pickerId: string;
   photoId?: string;
-  legacyPhotoFlag?: boolean;
   orderId?: mongoose.Types.ObjectId | string | null;
   batchId?: string | null;
   stopId?: string | null;
+  /** Failure photos stay optional. Delivery completion must pass a photo id. */
+  required?: boolean;
 }): Promise<mongoose.Types.ObjectId | null> {
   if (!params.photoId) {
-    logger.warn('[PickerOrder] delivery completed without a proof-of-delivery photo', {
-      pickerId: params.pickerId,
-      orderId: params.orderId ? String(params.orderId) : null,
-      legacyPhotoFlag: params.legacyPhotoFlag ?? null,
-    });
-    return null;
+    if (params.required === false) return null;
+    throw new AppError('A proof photo is required.', 400, 'PHOTO_REQUIRED');
   }
 
   const photo = await PickerPodPhoto.findOne({
@@ -1130,7 +1190,9 @@ export interface CompleteDeliveryDto {
 }
 
 /**
- * Rider delivery completion. Proof is the delivery photo. A customer code is not required.
+ * Rider delivery completion. Proof is the delivery photo and a GPS fix within
+ * 200 m of the drop. The customer code is not shown in the customer app, so it
+ * is not accepted in place of that proof.
  */
 export async function completeDelivery(
   pickerId: string,
@@ -1145,7 +1207,6 @@ export async function completeDelivery(
   const order = await loadOrderForRider(orderId, pickerId, { mustOwn: true });
 
   if (order.riderStage === 'delivered') {
-    // Idempotent replay: report the stored outcome rather than failing.
     return buildCompletionSummary(order, pickerId, order.codCollectedAmount ?? null);
   }
   if (order.riderStage !== 'picked_up') {
@@ -1157,9 +1218,6 @@ export async function completeDelivery(
     throw new AppError('Cash on delivery orders cannot be left at the door. Collect the cash or report the customer unavailable.', 409, 'NO_CONTACT_COD_NOT_ALLOWED', { codAmount: orderCod });
   }
 
-  // Delivery is confirmed with the proof photo. The customer code is not required.
-  const otpVerified = false;
-
   const expectedCod = orderCod;
   if (expectedCod != null && expectedCod > 0) {
     if (input.codCollected == null) {
@@ -1170,50 +1228,95 @@ export async function completeDelivery(
     }
   }
 
-  const podPhotoId = await consumePodPhoto({
-    pickerId, photoId: input.photoId, legacyPhotoFlag: input.photo, orderId: order._id,
+  if (!input.photoId) {
+    throw new AppError('A proof photo is required to complete this delivery.', 400, 'PHOTO_REQUIRED');
+  }
+  const photo = await PickerPodPhoto.findOne({
+    _id: input.photoId,
+    pickerId: userId,
   });
+  if (!photo) throw AppError.badRequest('The proof-of-delivery photo could not be found. Please retake it.');
+  if (photo.orderId && String(photo.orderId) !== String(order._id)) {
+    throw AppError.badRequest('That proof-of-delivery photo belongs to a different order.');
+  }
+
+  await assertRiderAtDeliveryDrop(input.location, addressLatLng(order.deliveryAddress), formatAddressLine(order.deliveryAddress));
 
   const deliveredAt = new Date();
   const onTime = !order.slaDeadline || deliveredAt <= new Date(order.slaDeadline);
-
-  order.riderStage = 'delivered';
-  order.status = 'delivered';
-  order.deliveredAt = deliveredAt;
-  order.otpVerified = otpVerified;
-  order.podPhotoId = podPhotoId;
-  if (expectedCod != null && expectedCod > 0) {
-    order.codCollectedAmount = Math.round(input.codCollected as number);
-    // COD stays `cod_pending` until the rider deposits the cash (API 48).
-    order.paymentStatus = 'cod_pending';
-  } else if (order.paymentStatus !== 'paid') {
-    order.paymentStatus = 'paid';
-  }
-  for (const item of order.items || []) {
-    if (item && typeof item === 'object') item.itemStatus = 'delivered';
-  }
-  order.markModified('items');
-  order.timeline.push({
-    status: 'delivered',
-    timestamp: deliveredAt,
-    actor: 'rider',
-    note: input.noContactDelivery ? 'Delivered — left at the door' : 'Delivered',
+  const deliveredItems = (order.items || []).map((item: { toObject?: () => Record<string, unknown> }) => {
+    const plain = typeof item.toObject === 'function' ? item.toObject() : { ...(item as Record<string, unknown>) };
+    return { ...plain, itemStatus: 'delivered' };
   });
-  await order.save();
+  const paymentStatus = expectedCod != null && expectedCod > 0
+    ? 'cod_pending'
+    : (order.paymentStatus === 'paid' ? order.paymentStatus : 'paid');
 
-  if (expectedCod != null && expectedCod > 0) {
-    await recordCodCollection({
-      pickerId,
-      amount: order.codCollectedAmount as number,
-      orderId: order._id,
-      orderNumber: order.orderNumber,
-      hubKey: order.offerHubKey,
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, pickerId: userId, riderStage: 'picked_up' },
+    {
+      $set: {
+        riderStage: 'delivered',
+        status: 'delivered',
+        deliveredAt,
+        otpVerified: false,
+        podPhotoId: photo._id,
+        paymentStatus,
+        items: deliveredItems,
+        ...(expectedCod != null && expectedCod > 0 ? { codCollectedAmount: Math.round(input.codCollected as number) } : {}),
+      },
+      $push: {
+        timeline: {
+          status: 'delivered',
+          timestamp: deliveredAt,
+          actor: 'rider',
+          note: proofLocationNote(
+            input.noContactDelivery ? 'Delivered — left at the door' : 'Delivered',
+            input.location,
+          ),
+        },
+      },
+    },
+    { new: true },
+  );
+
+  if (!claimed) {
+    const current = await Order.findById(orderId);
+    if (current && String(current.pickerId || '') === pickerId && current.riderStage === 'delivered') {
+      return buildCompletionSummary(current, pickerId, current.codCollectedAmount ?? null);
+    }
+    throw AppError.conflict('Complete pickup before delivering this order.', 'INVALID_ORDER_STAGE');
+  }
+
+  try {
+    await consumePodPhoto({ pickerId, photoId: input.photoId, orderId: claimed._id });
+  } catch (err) {
+    logger.warn('[PickerOrder] delivery claimed but photo consume failed', {
+      orderId,
+      error: (err as Error).message,
     });
   }
 
-  if (order.riderPayout) {
+  if (expectedCod != null && expectedCod > 0) {
     try {
-      await creditEarnings(pickerId, Math.round(order.riderPayout), `Delivery ${order.orderNumber || orderId}`, String(order._id));
+      await recordCodCollection({
+        pickerId,
+        amount: claimed.codCollectedAmount as number,
+        orderId: claimed._id,
+        orderNumber: claimed.orderNumber,
+        hubKey: claimed.offerHubKey,
+      });
+    } catch (err) {
+      logger.warn('[PickerOrder] delivery saved but COD ledger write failed', {
+        orderId,
+        error: (err as Error).message,
+      });
+    }
+  }
+
+  if (claimed.riderPayout) {
+    try {
+      await creditEarnings(pickerId, Math.round(claimed.riderPayout), `Delivery ${claimed.orderNumber || orderId}`, String(claimed._id));
     } catch (err) {
       logger.warn('[PickerOrder] delivery saved but earnings credit failed', {
         orderId,
@@ -1230,9 +1333,9 @@ export async function completeDelivery(
     },
   );
 
-  void fulfillment.notifyDelivered(order);
+  void fulfillment.notifyDelivered(claimed);
 
-  return buildCompletionSummary(order, pickerId, order.codCollectedAmount ?? null);
+  return buildCompletionSummary(claimed, pickerId, claimed.codCollectedAmount ?? null);
 }
 
 async function buildCompletionSummary(order: any, pickerId: string, codCollected: number | null): Promise<CompleteDeliveryDto> {

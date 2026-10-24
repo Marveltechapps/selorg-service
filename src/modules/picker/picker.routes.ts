@@ -1,14 +1,16 @@
 import { Router } from 'express';
 import { authenticateAdmin } from '../../middleware/auth.middleware';
 import { validate } from '../../middleware/validate.middleware';
-import { authenticatePicker, authenticatePickerAllowSuspended, authenticatePickerForRefresh, requireActivePicker } from './picker.auth.middleware';
+import { authenticatePicker, authenticatePickerAllowSuspended, authenticatePickerForRefresh, requireActivePicker, requireRider } from './picker.auth.middleware';
 import { pickerDocumentUpload, pickerPhotoUpload, pickerUploadErrorHandler } from './picker.upload.middleware';
 import * as v from './picker.rider.validation';
 import * as ctrl from './picker.controller';
+import * as mapsCtrl from './picker.maps.controller';
 
 const router = Router();
 const authed = [authenticatePicker];
 const active = [authenticatePicker, requireActivePicker];
+const rider = [authenticatePicker, requireActivePicker, requireRider];
 
 // ─── Auth (public) ────────────────────────────────────────────────────────────
 router.post('/auth/send-otp', validate(v.sendOtpSchema), ctrl.sendOtp);
@@ -186,25 +188,29 @@ router.post('/samples', ctrl.createSample);
 // POST /wallet/deposit (above), and /bulk/* block below with validation + active gate.
 
 
-// ─── Shared Orders ────────────────────────────────────────────────────────────
-router.get('/shared-orders/completed', ...active, validate(v.deliveryHistoryQuerySchema, 'query'), ctrl.getCompletedSharedOrders);
-router.get('/shared-orders/assignorders', ...active, validate(v.listAvailableOrdersQuerySchema, 'query'), ctrl.getAssignOrders);
-router.post('/shared-orders/:orderId/proof-photo', ...active, pickerPhotoUpload, pickerUploadErrorHandler, validate(v.orderIdParamSchema, 'params'), validate(v.proofPhotoSchema), ctrl.uploadOrderProofPhoto);
-router.get('/shared-orders/:orderId', ...active, validate(v.orderIdParamSchema, 'params'), ctrl.getSharedOrder);
-router.put('/shared-orders/:orderId/status', ...active, validate(v.orderIdParamSchema, 'params'), validate(v.updateOrderStatusSchema), ctrl.updateSharedOrderStatus);
-router.post('/shared-orders/:orderId/complete', ...active, validate(v.orderIdParamSchema, 'params'), validate(v.completeOrderSchema), ctrl.completeSharedOrder);
-router.get('/shared-orders', ...active, validate(v.listAvailableOrdersQuerySchema, 'query'), ctrl.getSharedOrders);
+// ─── Maps (server key; the app must not call Google web services) ─────────────
+router.post('/maps/directions', ...rider, validate(v.directionsSchema), mapsCtrl.drivingDirections);
+router.get('/maps/geocode', ...rider, validate(v.geocodeQuerySchema, 'query'), mapsCtrl.geocodePlace);
+
+// ─── Shared Orders (rider deliveries) ─────────────────────────────────────────
+router.get('/shared-orders/completed', ...rider, validate(v.deliveryHistoryQuerySchema, 'query'), ctrl.getCompletedSharedOrders);
+router.get('/shared-orders/assignorders', ...rider, validate(v.listAvailableOrdersQuerySchema, 'query'), ctrl.getAssignOrders);
+router.post('/shared-orders/:orderId/proof-photo', ...rider, pickerPhotoUpload, pickerUploadErrorHandler, validate(v.orderIdParamSchema, 'params'), validate(v.proofPhotoSchema), ctrl.uploadOrderProofPhoto);
+router.get('/shared-orders/:orderId', ...rider, validate(v.orderIdParamSchema, 'params'), ctrl.getSharedOrder);
+router.put('/shared-orders/:orderId/status', ...rider, validate(v.orderIdParamSchema, 'params'), validate(v.updateOrderStatusSchema), ctrl.updateSharedOrderStatus);
+router.post('/shared-orders/:orderId/complete', ...rider, validate(v.orderIdParamSchema, 'params'), validate(v.completeOrderSchema), ctrl.completeSharedOrder);
+router.get('/shared-orders', ...rider, validate(v.listAvailableOrdersQuerySchema, 'query'), ctrl.getSharedOrders);
 
 // ─── Bulk delivery ────────────────────────────────────────────────────────────
-router.get('/bulk/batch', ...active, validate(v.bulkBatchQuerySchema, 'query'), ctrl.getBulkBatch);
-router.post('/bulk/bag/load', ...active, validate(v.loadBagSchema), ctrl.loadBulkBag);
-router.post('/bulk/start', ...active, validate(v.startBulkSchema), ctrl.startBulkBatch);
-router.post('/bulk/stops/:stopId/arrive', ...active, validate(v.stopIdParamSchema, 'params'), validate(v.arriveStopSchema), ctrl.arriveBulkStop);
-router.post('/bulk/stops/:stopId/proof-photo', ...active, pickerPhotoUpload, pickerUploadErrorHandler, validate(v.stopIdParamSchema, 'params'), validate(v.proofPhotoSchema), ctrl.uploadBulkStopPhoto);
-router.post('/bulk/stops/:stopId/deliver', ...active, validate(v.stopIdParamSchema, 'params'), validate(v.deliverStopSchema), ctrl.deliverBulkStop);
-router.post('/bulk/stops/:stopId/fail', ...active, validate(v.stopIdParamSchema, 'params'), validate(v.failStopSchema), ctrl.failBulkStop);
-router.get('/bulk/batches/:batchId', ...active, validate(v.batchIdParamSchema, 'params'), ctrl.getBulkBatchDetail);
-router.get('/bulk/batches', ...active, validate(v.listBulkBatchesQuerySchema, 'query'), ctrl.listBulkBatches);
+router.get('/bulk/batch', ...rider, validate(v.bulkBatchQuerySchema, 'query'), ctrl.getBulkBatch);
+router.post('/bulk/bag/load', ...rider, validate(v.loadBagSchema), ctrl.loadBulkBag);
+router.post('/bulk/start', ...rider, validate(v.startBulkSchema), ctrl.startBulkBatch);
+router.post('/bulk/stops/:stopId/arrive', ...rider, validate(v.stopIdParamSchema, 'params'), validate(v.arriveStopSchema), ctrl.arriveBulkStop);
+router.post('/bulk/stops/:stopId/proof-photo', ...rider, pickerPhotoUpload, pickerUploadErrorHandler, validate(v.stopIdParamSchema, 'params'), validate(v.proofPhotoSchema), ctrl.uploadBulkStopPhoto);
+router.post('/bulk/stops/:stopId/deliver', ...rider, validate(v.stopIdParamSchema, 'params'), validate(v.deliverStopSchema), ctrl.deliverBulkStop);
+router.post('/bulk/stops/:stopId/fail', ...rider, validate(v.stopIdParamSchema, 'params'), validate(v.failStopSchema), ctrl.failBulkStop);
+router.get('/bulk/batches/:batchId', ...rider, validate(v.batchIdParamSchema, 'params'), ctrl.getBulkBatchDetail);
+router.get('/bulk/batches', ...rider, validate(v.listBulkBatchesQuerySchema, 'query'), ctrl.listBulkBatches);
 
 // ─── Issues ───────────────────────────────────────────────────────────────────
 router.post('/issues', ...authed, validate(v.reportIssueSchema), ctrl.reportIssue);
@@ -224,9 +230,9 @@ router.get('/support/chat/messages', ...authed, validate(v.chatMessagesQuerySche
 router.post('/support/chat/messages', ...authed, validate(v.sendChatMessageSchema), ctrl.sendChatMessage);
 
 // ─── Delivery Chat (rider ↔ customer) ─────────────────────────────────────────
-router.get('/shared-orders/:orderId/chat', ...active, ctrl.getDeliveryChatMessages);
-router.post('/shared-orders/:orderId/chat', ...active, ctrl.sendDeliveryChatMessage);
-router.post('/shared-orders/:orderId/call-customer', ...active, validate(v.orderIdParamSchema, 'params'), ctrl.callCustomer);
+router.get('/shared-orders/:orderId/chat', ...rider, ctrl.getDeliveryChatMessages);
+router.post('/shared-orders/:orderId/chat', ...rider, ctrl.sendDeliveryChatMessage);
+router.post('/shared-orders/:orderId/call-customer', ...rider, validate(v.orderIdParamSchema, 'params'), ctrl.callCustomer);
 
 export const pickerRouter = router;
 

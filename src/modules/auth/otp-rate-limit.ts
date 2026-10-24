@@ -11,6 +11,14 @@ const VERIFY_PER_IP = 30;
 const FAILED_SESSIONS_BEFORE_LOCK = 5;
 const LOCK_MS = 60 * 60 * 1000;
 
+/** Rider, picker, and handheld sign-in share a hub network. Their counters stay separate from customers. */
+export type OtpAudience = 'customer' | 'workforce';
+
+const WORKFORCE_SEND_PER_IP = 80;
+const WORKFORCE_VERIFY_PER_IP = 200;
+const WORKFORCE_DAILY_SEND_PER_IP = 400;
+const WORKFORCE_DAILY_VERIFY_PER_IP = 800;
+
 type Bucket = { count: number; resetAt: number };
 
 const buckets = new Map<string, Bucket>();
@@ -124,40 +132,70 @@ function targetKey(target: string): string {
   return String(target || '').trim().toLowerCase();
 }
 
-async function assertNotLocked(ip?: string): Promise<void> {
-  const caller = String(ip || '').trim();
-  if (!caller) return;
-  const lockId = `ip:${caller}`;
+async function assertNotLocked(lockId: string, message: string): Promise<void> {
+  if (!lockId || lockId.endsWith(':')) return;
   const redis = getRedisClient();
   let redisAnswered = false;
   if (redis) {
     try {
       const locked = await redis.get(`otp:lock:${lockId}`);
       redisAnswered = true;
-      if (locked) {
-        throw new AppError('Too many failed codes from this network. Try again later.', 429, 'OTP_TARGET_LOCKED');
-      }
+      if (locked) throw new AppError(message, 429, 'OTP_TARGET_LOCKED');
     } catch (err) {
       if (err instanceof AppError) throw err;
     }
   }
   if (!redisAnswered) {
     const shared = await mongoLocked(lockId);
-    if (shared) {
-      throw new AppError('Too many failed codes from this network. Try again later.', 429, 'OTP_TARGET_LOCKED');
-    }
+    if (shared) throw new AppError(message, 429, 'OTP_TARGET_LOCKED');
   }
   const until = lockedUntil.get(lockId) || 0;
-  if (until > Date.now()) {
-    throw new AppError('Too many failed codes from this network. Try again later.', 429, 'OTP_TARGET_LOCKED');
+  if (until > Date.now()) throw new AppError(message, 429, 'OTP_TARGET_LOCKED');
+}
+
+function networkLockMessage(): string {
+  return 'Too many failed codes from this network. Try again later.';
+}
+
+function phoneLockMessage(): string {
+  return 'Too many failed codes for this number. Try again later.';
+}
+
+function ipAllowance(audience: OtpAudience, kind: 'send' | 'verify', daily: boolean): { prefix: string; limit: number } {
+  if (audience === 'workforce') {
+    if (kind === 'send') {
+      return daily
+        ? { prefix: 'send:day:ip:workforce:', limit: WORKFORCE_DAILY_SEND_PER_IP }
+        : { prefix: 'send:ip:workforce:', limit: WORKFORCE_SEND_PER_IP };
+    }
+    return daily
+      ? { prefix: 'verify:day:ip:workforce:', limit: WORKFORCE_DAILY_VERIFY_PER_IP }
+      : { prefix: 'verify:ip:workforce:', limit: WORKFORCE_VERIFY_PER_IP };
   }
+  if (kind === 'send') {
+    return daily
+      ? { prefix: 'send:day:ip:', limit: DAILY_SEND_PER_IP }
+      : { prefix: 'send:ip:', limit: SEND_PER_IP };
+  }
+  return daily
+    ? { prefix: 'verify:day:ip:', limit: DAILY_VERIFY_PER_IP }
+    : { prefix: 'verify:ip:', limit: VERIFY_PER_IP };
 }
 
 /** Per-phone and per-IP send limit, plus the resend cooldown. Call before an OTP is issued. */
-export async function assertOtpSendAllowed(target: string, ip?: string): Promise<void> {
+export async function assertOtpSendAllowed(
+  target: string,
+  ip?: string,
+  audience: OtpAudience = 'customer',
+): Promise<void> {
   const id = targetKey(target);
   if (!id) return;
-  await assertNotLocked(ip);
+  if (audience === 'workforce') {
+    await assertNotLocked(`phone:${id}`, phoneLockMessage());
+  } else {
+    const caller = String(ip || '').trim();
+    if (caller) await assertNotLocked(`ip:${caller}`, networkLockMessage());
+  }
 
   const cooldownSec = Math.max(1, appConfig.otp.resendCooldownSeconds);
   const redis = getRedisClient();
@@ -182,19 +220,30 @@ export async function assertOtpSendAllowed(target: string, ip?: string): Promise
   }
 
   const targetOk = await allow(`send:target:${id}`, SEND_PER_TARGET, WINDOW_MS);
-  const ipOk = !ip || (await allow(`send:ip:${ip}`, SEND_PER_IP, WINDOW_MS));
+  const sendIp = ipAllowance(audience, 'send', false);
+  const ipOk = !ip || (await allow(`${sendIp.prefix}${ip}`, sendIp.limit, WINDOW_MS));
   if (!targetOk || !ipOk) {
     throw new AppError('Too many OTP requests. Please try again later.', 429, 'OTP_RATE_LIMIT');
   }
 }
 
 /** Per-phone and per-IP verify limit. Call before a code is checked. */
-export async function assertOtpVerifyAllowed(target: string, ip?: string): Promise<void> {
+export async function assertOtpVerifyAllowed(
+  target: string,
+  ip?: string,
+  audience: OtpAudience = 'customer',
+): Promise<void> {
   const id = targetKey(target);
   if (!id) return;
-  await assertNotLocked(ip);
+  if (audience === 'workforce') {
+    await assertNotLocked(`phone:${id}`, phoneLockMessage());
+  } else {
+    const caller = String(ip || '').trim();
+    if (caller) await assertNotLocked(`ip:${caller}`, networkLockMessage());
+  }
   const targetOk = await allow(`verify:target:${id}`, VERIFY_PER_TARGET, WINDOW_MS);
-  const ipOk = !ip || (await allow(`verify:ip:${ip}`, VERIFY_PER_IP, WINDOW_MS));
+  const verifyIp = ipAllowance(audience, 'verify', false);
+  const ipOk = !ip || (await allow(`${verifyIp.prefix}${ip}`, verifyIp.limit, WINDOW_MS));
   if (!targetOk || !ipOk) {
     throw new AppError('Too many OTP attempts. Please try again later.', 429, 'OTP_RATE_LIMIT');
   }
@@ -230,14 +279,19 @@ const DAILY_SEND_PER_IP = 30;
 const DAILY_VERIFY_PER_TARGET = 40;
 const DAILY_VERIFY_PER_IP = 80;
 
-async function assertDaily(target: string, ip: string | undefined, kind: 'send' | 'verify'): Promise<void> {
+async function assertDaily(
+  target: string,
+  ip: string | undefined,
+  kind: 'send' | 'verify',
+  audience: OtpAudience,
+): Promise<void> {
   const id = targetKey(target);
   if (!id) return;
   const perTarget = kind === 'send' ? DAILY_SEND_PER_TARGET : DAILY_VERIFY_PER_TARGET;
-  const perIp = kind === 'send' ? DAILY_SEND_PER_IP : DAILY_VERIFY_PER_IP;
   const targetOk = await allow(`${kind}:day:target:${id}`, perTarget, DAY_MS);
   const caller = String(ip || '').trim();
-  const ipOk = !caller || (await allow(`${kind}:day:ip:${caller}`, perIp, DAY_MS));
+  const dailyIp = ipAllowance(audience, kind, true);
+  const ipOk = !caller || (await allow(`${dailyIp.prefix}${caller}`, dailyIp.limit, DAY_MS));
   if (!targetOk || !ipOk) {
     throw new AppError(
       kind === 'send'
@@ -250,20 +304,36 @@ async function assertDaily(target: string, ip: string | undefined, kind: 'send' 
 }
 
 /** Per-number and per-IP cap for a calendar day, on top of the 15-minute window. */
-export async function assertOtpDailySendAllowed(target: string, ip?: string): Promise<void> {
-  await assertDaily(target, ip, 'send');
+export async function assertOtpDailySendAllowed(
+  target: string,
+  ip?: string,
+  audience: OtpAudience = 'customer',
+): Promise<void> {
+  await assertDaily(target, ip, 'send', audience);
 }
 
 /** Per-number and per-IP verify cap for a calendar day. */
-export async function assertOtpDailyVerifyAllowed(target: string, ip?: string): Promise<void> {
-  await assertDaily(target, ip, 'verify');
+export async function assertOtpDailyVerifyAllowed(
+  target: string,
+  ip?: string,
+  audience: OtpAudience = 'customer',
+): Promise<void> {
+  await assertDaily(target, ip, 'verify', audience);
 }
 
-/** Locks the caller who burned the codes. The customer's number stays usable from their own network. */
-export async function recordFailedOtpSession(_target: string, ip?: string): Promise<void> {
-  const caller = String(ip || '').trim();
-  if (!caller) return;
-  const lockId = `ip:${caller}`;
+/**
+ * Locks the caller who burned the codes.
+ * Customers are locked by network. Riders and pickers are locked by phone, so one person at a hub cannot block the Wi-Fi.
+ */
+export async function recordFailedOtpSession(
+  target: string,
+  ip?: string,
+  audience: OtpAudience = 'customer',
+): Promise<void> {
+  const lockId = audience === 'workforce'
+    ? `phone:${targetKey(target)}`
+    : `ip:${String(ip || '').trim()}`;
+  if (!lockId || lockId.endsWith(':')) return;
   const count = await failureCount(lockId);
   if (count < FAILED_SESSIONS_BEFORE_LOCK) return;
   lockedUntil.set(lockId, Date.now() + LOCK_MS);

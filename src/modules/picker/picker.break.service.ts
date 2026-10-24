@@ -95,23 +95,37 @@ export async function breakAllowanceMinutesFor(shiftId?: string | null): Promise
   return pickerConfig.defaultBreakMinutes;
 }
 
-async function loadOpenSession(pickerId: string) {
-  const rec = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
-  if (!rec) throw new AppError('Start your shift before taking a break.', 409, 'SHIFT_NOT_STARTED');
-  if (rec.breakAllowanceMinutes == null) {
-    rec.breakAllowanceMinutes = await breakAllowanceMinutesFor(rec.shiftId);
-    await rec.save();
-  }
-  return rec;
-}
-
 export async function getBreakStatus(pickerId: string): Promise<BreakStatus | null> {
   const rec = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null }).lean() as any;
   return rec ? breakStatusOf(rec) : null;
 }
 
 export async function startBreak(pickerId: string): Promise<BreakStatus> {
-  const rec = await loadOpenSession(pickerId);
+  const user = await PickerUser.findById(pickerId).select('isOnline').lean() as { isOnline?: boolean } | null;
+  if (!user) throw AppError.notFound('Picker');
+  if (!user.isOnline) throw new AppError('Go online before taking a break.', 409, 'RIDER_OFFLINE');
+
+  const rec = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
+  if (!rec) {
+    const now = new Date();
+    await PickerUser.updateOne({ _id: oid(pickerId) }, { $set: { onBreak: true } });
+    emitOpsUpdate('darkstore', { event: 'workforce_break' });
+    const allowanceSeconds = Math.round(pickerConfig.defaultBreakMinutes * 60);
+    return {
+      onBreak: true,
+      allowanceSeconds,
+      totalSeconds: 0,
+      usedSeconds: 0,
+      remainingSeconds: allowanceSeconds,
+      overrunSeconds: 0,
+      currentBreakStartedAt: now.toISOString(),
+      breaksTaken: 1,
+    };
+  }
+  if (rec.breakAllowanceMinutes == null) {
+    rec.breakAllowanceMinutes = await breakAllowanceMinutesFor(rec.shiftId);
+    await rec.save();
+  }
   if (rec.status === 'ON_BREAK' || openBreak(rec.breaks as BreakRow[])) return breakStatusOf(rec);
   if (breakStatusOf(rec).remainingSeconds <= 0) {
     throw new AppError('You have used your full break time for this shift.', 409, 'BREAK_LIMIT_REACHED');
@@ -129,7 +143,26 @@ export async function startBreak(pickerId: string): Promise<BreakStatus> {
 }
 
 export async function endBreak(pickerId: string): Promise<BreakStatus> {
-  const rec = await loadOpenSession(pickerId);
+  const rec = await PickerAttendance.findOne({ userId: oid(pickerId), punchOut: null });
+  if (!rec) {
+    await PickerUser.updateOne({ _id: oid(pickerId) }, { $set: { onBreak: false } });
+    emitOpsUpdate('darkstore', { event: 'workforce_break' });
+    const allowanceSeconds = Math.round(pickerConfig.defaultBreakMinutes * 60);
+    return {
+      onBreak: false,
+      allowanceSeconds,
+      totalSeconds: 0,
+      usedSeconds: 0,
+      remainingSeconds: allowanceSeconds,
+      overrunSeconds: 0,
+      currentBreakStartedAt: null,
+      breaksTaken: 0,
+    };
+  }
+  if (rec.breakAllowanceMinutes == null) {
+    rec.breakAllowanceMinutes = await breakAllowanceMinutesFor(rec.shiftId);
+    await rec.save();
+  }
   const brk = openBreak(rec.breaks as BreakRow[]);
   if (rec.status === 'ON_BREAK' || brk) {
     if (brk) brk.endTime = new Date();

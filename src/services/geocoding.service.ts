@@ -519,3 +519,54 @@ export async function getApproximateLocation(): Promise<{
     return null;
   }
 }
+
+export interface DrivingRoute {
+  distanceText: string;
+  durationText: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  encodedPolyline: string;
+}
+
+/** Server-side Directions call so the rider app never ships a web-service key. */
+export async function fetchDrivingRoute(
+  origin: { latitude: number; longitude: number },
+  destination: { latitude: number; longitude: number },
+): Promise<DrivingRoute | null> {
+  const key = await getGoogleMapsApiKey();
+  if (!key) return null;
+  try {
+    const url = new URL('https://maps.googleapis.com/maps/api/directions/json');
+    url.searchParams.set('origin', `${origin.latitude},${origin.longitude}`);
+    url.searchParams.set('destination', `${destination.latitude},${destination.longitude}`);
+    url.searchParams.set('mode', 'driving');
+    url.searchParams.set('key', key);
+    const res = await fetch(url.toString());
+    const data = (await res.json()) as {
+      status?: string;
+      routes?: Array<{
+        overview_polyline?: { points?: string };
+        legs?: Array<{
+          distance?: { text?: string; value?: number };
+          duration?: { text?: string; value?: number };
+        }>;
+      }>;
+    };
+    const route = data.routes?.[0];
+    const encoded = route?.overview_polyline?.points;
+    if (data.status !== 'OK' || !route || !encoded) return null;
+    const legs = route.legs || [];
+    const distanceMeters = legs.reduce((sum, leg) => sum + (leg.distance?.value || 0), 0);
+    const durationSeconds = legs.reduce((sum, leg) => sum + (leg.duration?.value || 0), 0);
+    return {
+      encodedPolyline: encoded,
+      distanceMeters,
+      durationSeconds,
+      distanceText: legs[0]?.distance?.text || `${(distanceMeters / 1000).toFixed(1)} km`,
+      durationText: legs[0]?.duration?.text || `${Math.max(1, Math.round(durationSeconds / 60))} min`,
+    };
+  } catch (err) {
+    logger.warn('Directions lookup failed', { error: (err as Error).message });
+    return null;
+  }
+}

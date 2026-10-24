@@ -63,10 +63,27 @@ export async function assertOrderLinesResolved(orderId: string): Promise<void> {
   }
 }
 
+/**
+ * Orders are not bag-scanned. A proof photo is stored on the bag when the order
+ * already has one, otherwise on the ticket itself.
+ */
+export function resolvePhotoBagId(
+  requested: string | null | undefined,
+  orderBagId: string | null | undefined,
+  ticketId: string,
+): string {
+  const fromClient = String(requested || '').trim();
+  if (fromClient) return fromClient;
+  const fromOrder = String(orderBagId || '').trim();
+  if (fromOrder) return fromOrder;
+  return ticketId;
+}
+
 /** Handover needs a proof photo whose bytes were accepted. The picker cannot self-certify a missing one. */
 export async function assertVerifiedHandoverPhoto(orderId: string, bagId?: string | null): Promise<void> {
   const filter: Record<string, unknown> = { orderId, verified: true };
-  if (bagId) filter.bagId = bagId;
+  const bag = String(bagId ?? '').trim();
+  if (bag) filter.bagId = bag;
   const photo = await HHDPhoto.findOne(filter).select('_id').lean();
   if (!photo) {
     throw new AppError(

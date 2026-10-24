@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import type { Request } from 'express';
 import { PickerIdempotencyRecord } from './picker.rider.models';
+import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 
 /**
@@ -8,8 +9,9 @@ import { logger } from '../../utils/logger';
  * flaky mobile connection must not double-apply: order accept/complete, bulk
  * deliver/fail and cash deposits.
  *
- * The first successful call stores its response body; a replay with the same key
- * returns that stored body instead of re-running the handler.
+ * The key is claimed before the handler runs. A replay with the same key returns
+ * the stored body. A second call that arrives while the first is still running
+ * is refused, so it cannot apply the delivery twice.
  */
 
 export function readIdempotencyKey(req: Request): string | null {
@@ -32,20 +34,35 @@ export async function withIdempotency<T>(
   if (!key) return { result: await handler(), replayed: false };
 
   const filter = { pickerId: new mongoose.Types.ObjectId(pickerId), scope, key };
-  const existing = await PickerIdempotencyRecord.findOne(filter).lean();
-  if (existing) return { result: existing.response as T, replayed: true };
 
-  const result = await handler();
-
+  // Claim the key before the handler runs. Check-then-run let two retries of
+  // the same delivery both credit the rider.
   try {
-    await PickerIdempotencyRecord.create({ ...filter, response: result, statusCode: 200 });
+    await PickerIdempotencyRecord.create({
+      ...filter,
+      response: { pending: true },
+      statusCode: 0,
+    });
   } catch (err) {
-    // A concurrent duplicate won the race. The handler already ran, so return
-    // its result rather than failing a request the client sees as successful.
-    if ((err as { code?: number }).code !== 11000) {
-      logger.warn('[PickerIdempotency] could not persist record', { scope, error: (err as Error).message });
+    if ((err as { code?: number }).code !== 11000) throw err;
+    const existing = await PickerIdempotencyRecord.findOne(filter).lean();
+    if (existing && existing.statusCode) {
+      return { result: existing.response as T, replayed: true };
     }
+    throw new AppError('This request is already in progress', 409, 'IDEMPOTENCY_IN_PROGRESS');
   }
 
-  return { result, replayed: false };
+  try {
+    const result = await handler();
+    await PickerIdempotencyRecord.updateOne(filter, { $set: { response: result, statusCode: 200 } });
+    return { result, replayed: false };
+  } catch (err) {
+    await PickerIdempotencyRecord.deleteOne(filter).catch((deleteErr) => {
+      logger.warn('[PickerIdempotency] could not release claim', {
+        scope,
+        error: (deleteErr as Error).message,
+      });
+    });
+    throw err;
+  }
 }

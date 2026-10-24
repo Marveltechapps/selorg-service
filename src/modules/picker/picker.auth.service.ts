@@ -94,8 +94,8 @@ function otpPattern(): RegExp {
 
 async function guardOtpSend(identifier: string, ip?: string): Promise<PickerAuthResult | null> {
   try {
-    await assertOtpSendAllowed(identifier, ip);
-    await assertOtpDailySendAllowed(identifier, ip);
+    await assertOtpSendAllowed(identifier, ip, 'workforce');
+    await assertOtpDailySendAllowed(identifier, ip, 'workforce');
   } catch (err) {
     if (err instanceof AppError) {
       return {
@@ -112,8 +112,8 @@ async function guardOtpSend(identifier: string, ip?: string): Promise<PickerAuth
 
 async function guardOtpVerify(identifier: string, ip?: string): Promise<PickerAuthResult | null> {
   try {
-    await assertOtpVerifyAllowed(identifier, ip);
-    await assertOtpDailyVerifyAllowed(identifier, ip);
+    await assertOtpVerifyAllowed(identifier, ip, 'workforce');
+    await assertOtpDailyVerifyAllowed(identifier, ip, 'workforce');
   } catch (err) {
     if (err instanceof AppError) {
       return {
@@ -469,7 +469,7 @@ export async function verifyOtp(
   const check = await matchOtp(trimmed, otpStr);
   if (!check.ok) {
     if (check.errorCode === 'OTP_RATE_LIMITED') {
-      await recordFailedOtpSession(trimmed, options.ip);
+      await recordFailedOtpSession(trimmed, options.ip, 'workforce');
       return { success: false, message: 'Too many incorrect attempts. Please request a new code.', errorCode: 'OTP_RATE_LIMITED', statusCode: 429 };
     }
     if (check.errorCode === 'INCORRECT_OTP') {
@@ -612,7 +612,7 @@ export async function verifyOtpEmail(
   const check = await matchOtp(emailId, otpStr);
   if (!check.ok) {
     if (check.errorCode === 'OTP_RATE_LIMITED') {
-      await recordFailedOtpSession(emailId, options.ip);
+      await recordFailedOtpSession(emailId, options.ip, 'workforce');
       return { success: false, message: 'Too many incorrect attempts. Please request a new code.', errorCode: 'OTP_RATE_LIMITED', statusCode: 429 };
     }
     if (check.errorCode === 'INCORRECT_OTP') {
