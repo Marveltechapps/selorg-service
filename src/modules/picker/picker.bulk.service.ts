@@ -12,7 +12,7 @@ import {
   distanceDisplay, durationDisplay, formatAddressLine, haversineKm, hasCoords,
   maskPhone, dialablePhone, orderDisplayNumbers, relativeDateTimeDisplay, parseHubDate, hubDayEnd,
 } from './picker.format';
-import { computeRiderPayout, consumePodPhoto, assertRiderAtDeliveryDrop } from './picker.order.service';
+import { computeRiderPayout, consumePodPhoto, assertRiderAtDeliveryDrop, alertCodLedgerFailure, alertDeliveryReview } from './picker.order.service';
 import { getCashInHand, recordCodCollection } from './picker.cash.service';
 import { storeProofOfDeliveryPhoto } from './picker.upload.service';
 import { logger } from '../../utils/logger';
@@ -564,7 +564,7 @@ export async function deliverStop(
     throw AppError.badRequest('That proof-of-delivery photo belongs to a different stop.');
   }
 
-  await assertRiderAtDeliveryDrop(
+  const proof = await assertRiderAtDeliveryDrop(
     input.location,
     { latitude: stop.latitude, longitude: stop.longitude },
     stop.address,
@@ -583,6 +583,7 @@ export async function deliverStop(
         'stops.$.deliveredAt': deliveredAt,
         'stops.$.podPhotoId': photo._id,
         ...(expectedCod != null ? { 'stops.$.codCollected': expectedCod } : {}),
+        'stops.$.proofStatus': proof.pendingReview ? 'pending_review' : 'confirmed',
       },
     },
     { new: true },
@@ -619,11 +620,19 @@ export async function deliverStop(
   const lat = input.location?.latitude;
   const lng = input.location?.longitude;
   const where = lat != null && lng != null ? ` (${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)})` : '';
+  const reviewNote = proof.pendingReview ? ` — pending review: ${proof.reason}` : '';
+  order.set('deliveryProof', {
+    status: proof.pendingReview ? 'pending_review' : 'confirmed',
+    reason: proof.reason,
+    latitude: lat,
+    longitude: lng,
+    checkedAt: deliveredAt,
+  });
   order.timeline.push({
     status: 'delivered',
     timestamp: deliveredAt,
     actor: 'rider',
-    note: `Bulk stop ${stop.stopId} delivered${where}`,
+    note: `Bulk stop ${stop.stopId} delivered${where}${reviewNote}`,
   });
   if (order.adminFulfillment) order.set('adminFulfillment.stage', 8);
   await order.save();
@@ -654,11 +663,20 @@ export async function deliverStop(
         hubKey: claimed.hubKey,
       });
     } catch (err) {
+      const message = (err as Error).message;
       logger.warn('[PickerBulk] stop claimed but COD ledger write failed', {
         stopId,
-        error: (err as Error).message,
+        error: message,
       });
+      alertCodLedgerFailure(
+        { _id: order._id, orderNumber: order.orderNumber, offerHubKey: claimed.hubKey },
+        expectedCod,
+        message,
+      );
     }
+  }
+  if (proof.pendingReview) {
+    alertDeliveryReview(order, proof.reason);
   }
   if (claimedStop.payout) {
     try {

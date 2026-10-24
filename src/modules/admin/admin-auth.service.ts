@@ -288,6 +288,12 @@ export async function changePassword(actor: SelfActor, input: ChangePasswordInpu
 /** Revoke a raw JWT (adds it to the blocklist until its own expiry). */
 export async function logout(token?: string): Promise<void> {
   if (!token) throw AppError.badRequest('Authorization Bearer token required for logout.');
+  const decoded = jwt.decode(token) as jwt.JwtPayload | null;
   await revokeToken(token);
+  const userId = String(decoded?.userId || decoded?.id || '');
+  if (userId) {
+    const { disconnectDashboardUser } = await import('../../services/admin-realtime');
+    disconnectDashboardUser(userId);
+  }
   logger.info('Admin logout', { hasToken: true });
 }

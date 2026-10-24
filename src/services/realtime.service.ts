@@ -1,7 +1,6 @@
 import type { Server as HttpServer } from 'http';
 import mongoose, { Schema } from 'mongoose';
 import { Server as IOServer, Socket } from 'socket.io';
-import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
 import { isAllowedOrigin } from '../config/cors';
 import { getRedisClient } from '../database/redis';
@@ -48,19 +47,33 @@ import { City, Zone } from '../modules/admin/master-data.model';
 import { AdminDirectoryUser } from '../modules/admin/admin-directory.model';
 import { DashboardLoginUser } from '../modules/admin/admin-login.model';
 import { Role } from '../modules/admin/role.model';
+import {
+  authenticateSocket,
+  bindRealtimeServer,
+  dashboardMayFollowOrder,
+  emitAdmin,
+  emitScopedOps,
+  locationHints,
+  orderLocationKeys,
+  readHandshakeToken,
+  rememberRiderHub,
+  riderHub,
+  roomsFor,
+  type RealtimeIdentity,
+} from './admin-realtime';
+import { riderMayTakeHub } from '../modules/picker/picker.delivery-proof';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'insecure-default';
-// Picker tokens may use a separate secret — fall back to the shared JWT_SECRET.
-const PICKER_JWT_SECRET = process.env.PICKER_JWT_SECRET || JWT_SECRET;
 const RIDER_GPS_TTL_SECONDS = 60;
 
-// Rooms:
-//   admin              — all admin sockets
-//   order:{orderId}    — anyone subscribed to a specific order (customer, admin, rider)
-//   rider:{riderId}    — the rider's own personal channel
+// Rooms are permission + location, not one shared admin channel:
+//   admin-user:{id}                 — that dashboard login, so logout can disconnect it
+//   admin:{topic}                   — network-wide roles with that module
+//   admin:{topic}:store:{code}      — a location-scoped role's own store
+//   order:{orderId}                 — an order the caller is allowed to follow
+//   rider:{riderId}                 — the rider's own personal channel
 
 interface AuthedSocket extends Socket {
-  data: { userId: string; role: 'customer' | 'picker' | 'admin'; workforceRole?: string };
+  data: RealtimeIdentity;
 }
 
 let io: IOServer | null = null;
@@ -76,49 +89,20 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       credentials: true,
     },
   });
+  bindRealtimeServer(io);
 
-  // JWT handshake: tries the shared secret first, then the picker-specific secret.
-  // Role is inferred from JWT payload shape (picker tokens carry `aud: 'picker'`).
+  // Handshake uses the same revocation, audience, role and scope checks as authenticateAdmin.
   io.use((socket: Socket, next) => {
-    const cookie = String(socket.handshake.headers.cookie || '');
-    const session = cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('selorg_admin_token='));
-    const cookieToken = session ? decodeURIComponent(session.slice('selorg_admin_token='.length)) : '';
-    const token = (socket.handshake.auth?.token || socket.handshake.query?.token || cookieToken) as string | undefined;
-    if (!token) return next(new Error('Missing auth token'));
-    let payload: Record<string, unknown> | null = null;
-    for (const secret of [JWT_SECRET, PICKER_JWT_SECRET]) {
+    void (async () => {
       try {
-        payload = jwt.verify(token, secret) as Record<string, unknown>;
-        break;
-      } catch {
-        // try next secret
+        const token = readHandshakeToken(socket.handshake);
+        const identity = await authenticateSocket(token);
+        (socket as AuthedSocket).data = identity;
+        next();
+      } catch (err) {
+        next(err instanceof Error ? err : new Error('Auth failed'));
       }
-    }
-    if (!payload) return next(new Error('Auth failed: invalid token'));
-    const userId = String(payload.sub || payload.userId || payload.id || '');
-    if (!userId) return next(new Error('Invalid token: no user id'));
-    const aud = payload.aud;
-    const isPickerAud = aud === 'picker' || (Array.isArray(aud) && aud.includes('picker'));
-    const rawRole = String(payload.role || '').toLowerCase();
-    const workforceRole = String(payload.workforceRole || '');
-    const workforce = workforceRole.toLowerCase();
-    const isPicker =
-      isPickerAud ||
-      Boolean(payload.sid) ||
-      rawRole === 'picker' ||
-      // A dashboard Rider Manager's login role is also 'rider'; dashboard tokens carry an email.
-      (rawRole === 'rider' && !payload.email) ||
-      workforce === 'picker' ||
-      workforce === 'rider';
-    // Dashboard JWTs use directory roles ("store manager", "finance", "super admin"),
-    // not the literal string "admin". Those sockets still belong in the admin room.
-    const isDashboard =
-      !isPicker &&
-      rawRole !== 'customer' &&
-      (rawRole.length > 0 || Array.isArray(payload.permissions) || Boolean(payload.adminId));
-    const role: AuthedSocket['data']['role'] = isPicker ? 'picker' : isDashboard ? 'admin' : 'customer';
-    (socket as AuthedSocket).data = { userId, role, workforceRole };
-    return next();
+    })();
   });
 
   io.on('connection', (socket: Socket) => {
@@ -127,8 +111,7 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     logger.info(`[realtime] connected role=${role} user=${userId} sid=${s.id}`);
 
     if (role === 'admin') {
-      s.join('admin');
-      s.join(`admin-user:${userId}`);
+      for (const room of roomsFor(s.data)) s.join(room);
       s.emit('realtime:ready', { role: 'admin', userId });
       void import('../modules/admin-inbox/admin-inbox.service')
         .then(async (inbox) => {
@@ -139,28 +122,45 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     }
     if (role === 'picker') {
       s.join(`rider:${userId}`);
+      if (s.data.hubKey) s.join(`hub:${s.data.hubKey}`);
       // Emit the actual workforce role ('rider' or 'picker') so the app and
       // debug panel see the correct label instead of the JWT audience name.
       const displayRole = s.data.workforceRole || role;
       s.emit('realtime:ready', { role: displayRole, userId });
     }
 
-    // Customers may only join rooms for orders they own. Staff can follow any order.
+    // Customers follow their own orders. Workers follow orders assigned to them,
+    // or an open offer at their hub. Dashboard users follow orders inside their scope.
     s.on('order:subscribe', (orderId: string) => {
       if (typeof orderId !== 'string' || !orderId) return;
-      if (role !== 'customer') {
-        s.join(`order:${orderId}`);
-        return;
-      }
       const key = orderId.trim();
-      if (!mongoose.isValidObjectId(userId) || !key) return;
+      if (!key) return;
       const or: Record<string, unknown>[] = [{ orderNumber: key }];
       if (mongoose.isValidObjectId(key)) or.push({ _id: key });
-      void Order.findOne({ $or: or, userId }).select('_id orderNumber').lean()
-        .then((owned) => {
-          if (!owned) return;
-          s.join(`order:${String(owned._id)}`);
-          if (owned.orderNumber) s.join(`order:${String(owned.orderNumber)}`);
+      void Order.findOne({ $or: or })
+        .select('_id orderNumber userId pickerId riderId offerHubKey storeId riderStage offerExpiresAt')
+        .lean()
+        .then(async (order) => {
+          if (!order) return;
+          if (role === 'customer') {
+            if (!mongoose.isValidObjectId(userId) || String(order.userId || '') !== userId) return;
+          } else if (role === 'picker') {
+            const mine = String(order.pickerId || '') === userId || String(order.riderId || '') === userId;
+            const open =
+              !order.pickerId &&
+              order.riderStage === 'offered' &&
+              (!order.offerExpiresAt || new Date(order.offerExpiresAt).getTime() > Date.now());
+            const { DEFAULT_HUB_KEY } = await import('../modules/orders/fulfillment.service');
+            const atHub =
+              open &&
+              Boolean(s.data.hubKey) &&
+              riderMayTakeHub(s.data.hubKey || '', order.offerHubKey || null, DEFAULT_HUB_KEY);
+            if (!mine && !atHub) return;
+          } else if (!dashboardMayFollowOrder(s.data, order)) {
+            return;
+          }
+          s.join(`order:${String(order._id)}`);
+          if (order.orderNumber) s.join(`order:${String(order.orderNumber)}`);
         })
         .catch((err) => logger.warn('[realtime] order:subscribe rejected', { error: (err as Error).message }));
     });
@@ -168,31 +168,25 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       if (typeof orderId === 'string' && orderId) s.leave(`order:${orderId}`);
     });
 
-    // Riders subscribe to a hub room to receive broadcast order events.
+    // Riders may only listen to their own hub.
     s.on('subscribe:hub', (hubKey: string) => {
-      if (role === 'picker' && typeof hubKey === 'string' && hubKey) {
-        s.join(`hub:${hubKey}`);
-      }
+      if (role !== 'picker' || typeof hubKey !== 'string' || !hubKey) return;
+      const own = String(s.data.hubKey || '');
+      if (!own || hubKey !== own) return;
+      s.join(`hub:${own}`);
     });
 
     // Application-level heartbeat — rider app sends ping, expects pong within 8s.
     s.on('ping', () => s.emit('pong'));
-
-    // Dev/script helper: admin sockets can push order:assigned directly to a rider room.
-    if (role === 'admin') {
-      s.on('admin:push_order', (data: { riderId: string; payload: Record<string, unknown> }) => {
-        if (!data?.riderId) return;
-        logger.info(`[realtime] admin:push_order riderId=${data.riderId}`);
-        io!.to(`rider:${data.riderId}`).emit('order:assigned', { ...data.payload, ts: Date.now() });
-      });
-    }
 
     // Rider live GPS push (alternative to HTTP heartbeat).
     s.on('rider:gps', async (payload: { lat: number; lng: number }) => {
       if (role !== 'picker') return;
       if (!payload || typeof payload.lat !== 'number' || typeof payload.lng !== 'number') return;
       await storeRiderPosition(userId, payload.lat, payload.lng);
-      io?.to('admin').emit('rider:location', { riderId: userId, lat: payload.lat, lng: payload.lng, ts: Date.now() });
+      const hub = s.data.hubKey || (await riderHub(userId));
+      if (hub) rememberRiderHub(userId, hub);
+      emitAdmin(io, 'riders', 'rider:location', { riderId: userId, lat: payload.lat, lng: payload.lng, ts: Date.now() }, hub ? [hub] : []);
     });
 
     s.on('disconnect', () => {
@@ -286,7 +280,8 @@ export function getIO(): IOServer | null {
 /** Push a customer-support chat event to every open dashboard. */
 export function publishCustomerSupportChat(payload: { ticketId: string; channel?: string; from: 'customer' | 'agent' }): void {
   if (!io) return;
-  io.to('admin').emit('customer:chat', { ...payload, ts: Date.now() });
+  // Customer tickets are network-wide records. Location-scoped roles are not in this room.
+  emitAdmin(io, 'support', 'customer:chat', { ...payload, ts: Date.now() }, [], true);
   if (payload.from === 'customer') {
     void import('../modules/admin-inbox/admin-inbox.service')
       .then(({ safeNotify }) => {
@@ -306,7 +301,7 @@ export function publishCustomerSupportChat(payload: { ticketId: string; channel?
 /** Tell every connected dashboard to refresh coupons, promotions, banners, and analytics. */
 export function publishPromotionsUpdate(payload: { section: 'coupons' | 'banners'; action: string }): void {
   if (!io) return;
-  io.to('admin').emit('promotions:update', { ...payload, ts: Date.now() });
+  emitAdmin(io, 'catalog', 'promotions:update', { ...payload, ts: Date.now() }, [], true);
 }
 
 export type AdminNoticeKind = 'order' | 'rider' | 'picker' | 'support' | 'ops';
@@ -322,7 +317,7 @@ export function publishAdminNotice(notice: {
   const title = notice.title.trim();
   const body = notice.body.trim();
   if (!title) return;
-  io.to('admin').emit('admin:notice', {
+  emitAdmin(io, 'ops', 'admin:notice', {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     kind: notice.kind,
     title,
@@ -380,8 +375,7 @@ export function emitOpsUpdate(scope: OpsScope, detail: Record<string, unknown> =
     scope,
     setTimeout(() => {
       opsTimers.delete(scope);
-      if (!io) return;
-      io.to('admin').emit('ops:update', { scope, ...detail, ts: Date.now() });
+      void deliverOpsUpdate(scope, detail);
     }, throttle ?? 300),
   );
 }
@@ -504,10 +498,24 @@ function bindOpsModelHooks(): void {
 // These are safe to call even when Socket.IO hasn't been initialized (unit tests,
 // worker processes) — they no-op instead of throwing.
 
+async function deliverOpsUpdate(scope: OpsScope, detail: Record<string, unknown>): Promise<void> {
+  if (!io) return;
+  const hinted = locationHints(detail);
+  const orderId = detail.orderId ? String(detail.orderId) : '';
+  const fromOrder = hinted.length === 0 && orderId ? await orderLocationKeys(orderId) : [];
+  emitScopedOps(io, scope, detail, [...hinted, ...fromOrder]);
+}
+
 export function emitOrderStatus(orderId: string, payload: Record<string, unknown>): void {
   if (!io) return;
-  io.to(`order:${orderId}`).emit('order:status', { orderId, ...payload, ts: Date.now() });
-  io.to('admin').emit('order:status', { orderId, ...payload, ts: Date.now() });
+  const body = { orderId, ...payload, ts: Date.now() };
+  io.to(`order:${orderId}`).emit('order:status', body);
+  const locations = locationHints(payload);
+  if (locations.length === 0) {
+    void orderLocationKeys(orderId).then((keys) => emitAdmin(io, 'orders', 'order:status', body, keys));
+    return;
+  }
+  emitAdmin(io, 'orders', 'order:status', body, locations);
   const status = String(payload.status || '').trim();
   if (status) {
     noticeForOrderStatus(status, String(payload.orderNumber || orderId));
@@ -516,8 +524,14 @@ export function emitOrderStatus(orderId: string, payload: Record<string, unknown
 
 export function emitOrderAssigned(orderId: string, riderId: string, payload: object = {}): void {
   if (!io) return;
-  io.to(`rider:${riderId}`).emit('order:assigned', { orderId, ...payload, ts: Date.now() });
-  io.to('admin').emit('order:assigned', { orderId, riderId, ...payload, ts: Date.now() });
+  const body = { orderId, riderId, ...payload, ts: Date.now() };
+  io.to(`rider:${riderId}`).emit('order:assigned', body);
+  const locations = locationHints(payload as Record<string, unknown>);
+  if (locations.length === 0) {
+    void orderLocationKeys(orderId).then((keys) => emitAdmin(io, 'orders', 'order:assigned', body, keys));
+    return;
+  }
+  emitAdmin(io, 'orders', 'order:assigned', body, locations);
 }
 
 /**
@@ -539,7 +553,7 @@ export function emitOrderTaken(hubKey: string, orderId: string, takenBy: string)
   if (!io) return;
   const body = { orderId, takenBy, ts: Date.now() };
   if (hubKey) io.to(`hub:${hubKey}`).emit('order:taken', body);
-  io.to('admin').emit('order:taken', body);
+  emitAdmin(io, 'orders', 'order:taken', body, hubKey ? [hubKey] : []);
 }
 
 /** Personal event for one picker/rider (`rider:{id}` room, joined by every workforce socket). */
@@ -550,7 +564,8 @@ export function emitToPicker(pickerId: string, event: string, payload: object = 
 
 export function emitRiderLocation(riderId: string, lat: number, lng: number): void {
   if (!io) return;
-  io.to('admin').emit('rider:location', { riderId, lat, lng, ts: Date.now() });
+  const body = { riderId, lat, lng, ts: Date.now() };
+  void riderHub(riderId).then((hub) => emitAdmin(io, 'riders', 'rider:location', body, hub ? [hub] : []));
 }
 
 // ─── Redis-backed rider position store ────────────────────────────────────────

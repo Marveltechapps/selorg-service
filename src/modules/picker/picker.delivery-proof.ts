@@ -48,6 +48,17 @@ export function dropProximityProblem(
 }
 
 /**
+ * A missing pin or a fix beyond 200 m does not trap the rider. The delivery is
+ * saved for a supervisor to review. A missing GPS fix is still refused.
+ */
+export function pendingReviewForDrop(problem: DropProximityProblem | null): { pendingReview: boolean; reason: string } {
+  if (problem?.code === 'DROP_LOCATION_UNKNOWN' || problem?.code === 'TOO_FAR_FROM_DROP') {
+    return { pendingReview: true, reason: problem.message };
+  }
+  return { pendingReview: false, reason: '' };
+}
+
+/**
  * Untagged orders belong to the default hub only. A tagged order belongs to
  * that hub alone, so a rider at another hub cannot claim it.
  */

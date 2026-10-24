@@ -1,4 +1,4 @@
-import { dropProximityProblem, riderMayTakeHub, DROP_RADIUS_METERS } from './picker.delivery-proof';
+import { dropProximityProblem, pendingReviewForDrop, riderMayTakeHub, DROP_RADIUS_METERS } from './picker.delivery-proof';
 
 const drop = { latitude: 13.0067, longitude: 80.2206 };
 
@@ -20,6 +20,14 @@ describe('delivery proof', () => {
     const problem = dropProximityProblem(far, drop);
     expect(problem?.code).toBe('TOO_FAR_FROM_DROP');
     expect(DROP_RADIUS_METERS).toBe(200);
+  });
+
+  it('flags a missing pin or a distant fix for review instead of blocking the rider', () => {
+    expect(pendingReviewForDrop(dropProximityProblem({ latitude: 13.0067, longitude: 80.2206 }, null)).pendingReview).toBe(true);
+    const far = dropProximityProblem({ latitude: drop.latitude + 0.01, longitude: drop.longitude }, drop);
+    expect(pendingReviewForDrop(far).pendingReview).toBe(true);
+    expect(pendingReviewForDrop(dropProximityProblem(undefined, drop)).pendingReview).toBe(false);
+    expect(pendingReviewForDrop(null).pendingReview).toBe(false);
   });
 });
 

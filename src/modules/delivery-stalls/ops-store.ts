@@ -203,11 +203,14 @@ async function audit(route: string, action: string, id: string, by: string, note
 function emit(route: string, record: FlatRecord): void {
   const io = getIO();
   if (!io) return;
-  if (route === 'deliveries') io.to('admin').emit('delivery.updated', record);
-  if (route === 'bd-track') io.to('admin').emit('bulk.vehicle.position', record);
-  if (route === 'bd-stops') io.to('admin').emit('bulk.stop.updated', record);
-  if (route === 'bd-exceptions') io.to('admin').emit('bulk.exception.raised', record);
-  if (route === 'stall-conv') io.to('admin').emit('stall.conversion.updated', record);
+  void import('../../services/admin-realtime').then(({ emitAdmin, locationHints }) => {
+    const locations = locationHints(record as Record<string, unknown>);
+    if (route === 'deliveries') emitAdmin(io, 'fleet', 'delivery.updated', record, locations);
+    if (route === 'bd-track') emitAdmin(io, 'fleet', 'bulk.vehicle.position', record, locations);
+    if (route === 'bd-stops') emitAdmin(io, 'fleet', 'bulk.stop.updated', record, locations);
+    if (route === 'bd-exceptions') emitAdmin(io, 'fleet', 'bulk.exception.raised', record, locations);
+    if (route === 'stall-conv') emitAdmin(io, 'ops', 'stall.conversion.updated', record, locations);
+  });
 }
 
 export interface ListQuery {

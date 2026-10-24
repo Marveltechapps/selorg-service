@@ -180,7 +180,10 @@ async function syncDashboardLogin(user: {
     { upsert: false },
   );
   // Scope lives in the token; the next request of an open session sees the new fingerprint.
+  // The open socket would keep the old room membership until it dropped, so close it now.
   invalidateLiveAccounts();
+  const { disconnectDashboardEmail } = await import('../../services/admin-realtime');
+  await disconnectDashboardEmail(user.email);
 }
 
 /** A user with a dashboard login cannot be moved to a role that has no dashboard access. */
@@ -924,6 +927,8 @@ export async function deleteUser(id: string, actorEmail?: string, actor?: UserAc
   if (meta?.stallId && mongoose.Types.ObjectId.isValid(meta.stallId)) {
     await ContainerStall.updateOne({ _id: meta.stallId, managerUserId: user._id }, { $unset: { managerUserId: 1 } });
   }
+  const { disconnectDashboardEmail } = await import('../../services/admin-realtime');
+  await disconnectDashboardEmail(user.email);
   await repo.deleteDashboardLoginByEmail(user.email);
   await repo.deleteDirectoryUser(id);
   await recordAuditLog({
@@ -1059,6 +1064,10 @@ export async function bulkUserAction(input: BulkUserActionInput, actor?: UserAct
 
       if (input.action !== 'reset_password') await user.save();
       if (input.action === 'assign_role') await syncDashboardLogin(user);
+      if (deactivating) {
+        const { disconnectDashboardEmail } = await import('../../services/admin-realtime');
+        await disconnectDashboardEmail(user.email);
+      }
       results.updated++;
 
       const auditAction = input.action === 'assign_role' ? 'role_assign' : input.action === 'reset_password' ? 'user_password_reset' : 'user_update';

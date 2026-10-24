@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
+import { ResponseFormatter } from '../../utils/response';
 import { authenticateAdmin } from '../../middleware/auth.middleware';
 import { validate } from '../../middleware/validate.middleware';
 import { authenticatePicker, authenticatePickerAllowSuspended, authenticatePickerForRefresh, requireActivePicker, requireRider } from './picker.auth.middleware';
@@ -11,6 +13,21 @@ const router = Router();
 const authed = [authenticatePicker];
 const active = [authenticatePicker, requireActivePicker];
 const rider = [authenticatePicker, requireActivePicker, requireRider];
+const mapsLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.picker?.id || 'maps',
+  handler: (_req, res) => {
+    res.status(429).json(ResponseFormatter.error(
+      'Too many map requests. Try again in a minute.',
+      429,
+      null,
+      { appCode: 'MAPS_RATE_LIMIT' },
+    ));
+  },
+});
 
 // ─── Auth (public) ────────────────────────────────────────────────────────────
 router.post('/auth/send-otp', validate(v.sendOtpSchema), ctrl.sendOtp);
@@ -189,8 +206,8 @@ router.post('/samples', ctrl.createSample);
 
 
 // ─── Maps (server key; the app must not call Google web services) ─────────────
-router.post('/maps/directions', ...rider, validate(v.directionsSchema), mapsCtrl.drivingDirections);
-router.get('/maps/geocode', ...rider, validate(v.geocodeQuerySchema, 'query'), mapsCtrl.geocodePlace);
+router.post('/maps/directions', ...rider, mapsLimiter, validate(v.directionsSchema), mapsCtrl.drivingDirections);
+router.get('/maps/geocode', ...rider, mapsLimiter, validate(v.geocodeQuerySchema, 'query'), mapsCtrl.geocodePlace);
 
 // ─── Shared Orders (rider deliveries) ─────────────────────────────────────────
 router.get('/shared-orders/completed', ...rider, validate(v.deliveryHistoryQuerySchema, 'query'), ctrl.getCompletedSharedOrders);

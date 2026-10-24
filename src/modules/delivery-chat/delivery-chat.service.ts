@@ -119,7 +119,9 @@ export async function sendMessage(params: {
     for (const key of keys) {
       io.to(`order:${key}`).emit('chat:message', payload);
     }
-    io.to('admin').emit('order:chat', { workforceRole: 'rider', orderId, orderIds: keys, message: payload });
+    const { emitAdmin, orderLocationKeys } = await import('../../services/admin-realtime');
+    const locations = await orderLocationKeys(orderId);
+    emitAdmin(io, 'support', 'order:chat', { workforceRole: 'rider', orderId, orderIds: keys, message: payload }, locations);
 
     if (senderType !== 'rider') {
       try {

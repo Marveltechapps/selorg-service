@@ -15,7 +15,8 @@ import { logger } from '../../utils/logger';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { normalizeRiderHubKey, resolveWarehouseKey } from './picker.hub';
-import { dropProximityProblem, riderMayTakeHub } from './picker.delivery-proof';
+import { dropProximityProblem, pendingReviewForDrop, riderMayTakeHub } from './picker.delivery-proof';
+import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { DarkStore } from '../store/dark-store.model';
 import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../services/realtime.service';
 import { notifyRiderAssigned, withdrawOffer } from '../../services/riderAssignment.notifier';
@@ -294,9 +295,7 @@ function riderHubClause(hubKey: string): Record<string, unknown> {
 /**
  * The single definition of "an offer this rider may accept right now".
  *
- * Once a picker accepts, the order stays offered to every online rider until
- * one of them claims it. Hub key and offer expiry are not gates — those used
- * to hide the same order from riders who were online and ready.
+ * An offer is listed only when this rider can accept it: their hub, and not expired.
  */
 /** Bike, scooty and cycle take single orders. Auto takes bulk orders. The vehicle wins over a stored mode. */
 function riderOrderKind(user: { vehicleType?: string | null; deliveryMode?: string | null } | null): 'standard' | 'bulk' {
@@ -305,7 +304,7 @@ function riderOrderKind(user: { vehicleType?: string | null; deliveryMode?: stri
 }
 
 export function availableOrdersFilter(
-  _riderHubKey: string,
+  riderHubKey: string,
   deliveryMode: string | null | undefined,
 ): Record<string, unknown> {
   return {
@@ -313,6 +312,16 @@ export function availableOrdersFilter(
     riderStage: 'offered',
     status: { $in: OFFERABLE_ORDER_STATUSES },
     deliveryType: deliveryMode === 'bulk' ? 'bulk' : 'standard',
+    $and: [
+      riderHubClause(riderHubKey),
+      {
+        $or: [
+          { offerExpiresAt: null },
+          { offerExpiresAt: { $exists: false } },
+          { offerExpiresAt: { $gt: new Date() } },
+        ],
+      },
+    ],
   };
 }
 
@@ -476,13 +485,64 @@ export async function assertRiderAtDeliveryDrop(
   location: { latitude?: number; longitude?: number } | null | undefined,
   drop: { latitude?: number | null; longitude?: number | null } | null | undefined,
   label?: string | null,
-): Promise<void> {
+): Promise<{ pendingReview: boolean; reason: string }> {
   const known = drop && hasCoords(drop.latitude, drop.longitude)
     ? { latitude: Number(drop.latitude), longitude: Number(drop.longitude) }
     : null;
   const pin = await ensureLatLng(String(label || ''), known);
   const problem = dropProximityProblem(location, pin);
-  if (problem) throw new AppError(problem.message, problem.status, problem.code);
+  if (problem?.code === 'LOCATION_REQUIRED') {
+    throw new AppError(problem.message, problem.status, problem.code);
+  }
+  return pendingReviewForDrop(problem);
+}
+
+function deliveryProofFields(
+  review: { pendingReview: boolean; reason: string },
+  location: { latitude?: number; longitude?: number } | null | undefined,
+  checkedAt: Date,
+) {
+  return {
+    status: review.pendingReview ? 'pending_review' : 'confirmed',
+    reason: review.reason,
+    latitude: location?.latitude,
+    longitude: location?.longitude,
+    checkedAt,
+  };
+}
+
+export function alertDeliveryReview(order: { _id: unknown; orderNumber?: string; offerHubKey?: string | null }, reason: string): void {
+  void notifyOps({
+    eventType: 'DELIVERY_PENDING_REVIEW',
+    sourceService: 'picker',
+    entityId: String(order._id),
+    entityType: 'order',
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    storeId: order.offerHubKey || undefined,
+    status: 'pending_review',
+    title: 'Delivery needs a supervisor check',
+    message: reason,
+    metadata: { reason },
+    idempotencyKey: `delivery-review:${String(order._id)}`,
+  });
+}
+
+export function alertCodLedgerFailure(order: { _id: unknown; orderNumber?: string; offerHubKey?: string | null }, amount: number, error: string): void {
+  void notifyOps({
+    eventType: 'COD_LEDGER_FAILED',
+    sourceService: 'picker',
+    entityId: String(order._id),
+    entityType: 'order',
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    storeId: order.offerHubKey || undefined,
+    amount,
+    status: 'ledger_failed',
+    title: 'COD cash was not recorded',
+    message: `Order ${order.orderNumber || order._id} was delivered, but ₹${amount} did not reach the cash ledger. ${error}`,
+    idempotencyKey: `cod-ledger:${String(order._id)}`,
+  });
 }
 
 function proofLocationNote(prefix: string, location?: { latitude?: number; longitude?: number } | null): string {
@@ -1240,7 +1300,7 @@ export async function completeDelivery(
     throw AppError.badRequest('That proof-of-delivery photo belongs to a different order.');
   }
 
-  await assertRiderAtDeliveryDrop(input.location, addressLatLng(order.deliveryAddress), formatAddressLine(order.deliveryAddress));
+  const proof = await assertRiderAtDeliveryDrop(input.location, addressLatLng(order.deliveryAddress), formatAddressLine(order.deliveryAddress));
 
   const deliveredAt = new Date();
   const onTime = !order.slaDeadline || deliveredAt <= new Date(order.slaDeadline);
@@ -1264,6 +1324,7 @@ export async function completeDelivery(
         paymentStatus,
         items: deliveredItems,
         ...(expectedCod != null && expectedCod > 0 ? { codCollectedAmount: Math.round(input.codCollected as number) } : {}),
+        deliveryProof: deliveryProofFields(proof, input.location, deliveredAt),
       },
       $push: {
         timeline: {
@@ -1271,7 +1332,9 @@ export async function completeDelivery(
           timestamp: deliveredAt,
           actor: 'rider',
           note: proofLocationNote(
-            input.noContactDelivery ? 'Delivered — left at the door' : 'Delivered',
+            proof.pendingReview
+              ? `Delivered — pending review: ${proof.reason}`
+              : input.noContactDelivery ? 'Delivered — left at the door' : 'Delivered',
             input.location,
           ),
         },
@@ -1307,12 +1370,13 @@ export async function completeDelivery(
         hubKey: claimed.offerHubKey,
       });
     } catch (err) {
-      logger.warn('[PickerOrder] delivery saved but COD ledger write failed', {
-        orderId,
-        error: (err as Error).message,
-      });
+      const message = (err as Error).message;
+      logger.warn('[PickerOrder] delivery saved but COD ledger write failed', { orderId, error: message });
+      alertCodLedgerFailure(claimed, claimed.codCollectedAmount as number, message);
     }
   }
+
+  if (proof.pendingReview) alertDeliveryReview(claimed, proof.reason);
 
   if (claimed.riderPayout) {
     try {

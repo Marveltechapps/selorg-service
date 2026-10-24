@@ -355,7 +355,10 @@ function notifySupportChat(conversation: ConversationDto | null, message: Messag
     workforceRole: conversation.workforceRole,
     message,
   };
-  io.to('admin').emit('support:chat', payload);
+  void import('../../services/admin-realtime').then(async ({ emitAdmin, riderHub }) => {
+    const hub = conversation.riderId ? await riderHub(conversation.riderId) : '';
+    emitAdmin(io, 'support', 'support:chat', payload, hub ? [hub] : []);
+  });
   if (conversation.riderId) {
     io.to(`rider:${conversation.riderId}`).emit('support:chat', payload);
   }

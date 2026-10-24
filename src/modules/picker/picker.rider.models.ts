@@ -53,6 +53,7 @@ export interface IBulkBatchStop {
   paymentMode: 'cod' | 'prepaid';
   codAmount?: number;
   codCollected?: number;
+  proofStatus?: 'confirmed' | 'pending_review' | null;
   requiresOtp: boolean;
   payout: number;
   /** Admin-planned B2B stops: bags this order fills on the vehicle. */
@@ -92,6 +93,7 @@ const bulkBatchStopSchema = new Schema<IBulkBatchStop>(
     paymentMode: { type: String, enum: ['cod', 'prepaid'], default: 'prepaid' },
     codAmount: { type: Number, default: null },
     codCollected: { type: Number, default: null },
+    proofStatus: { type: String, enum: ['confirmed', 'pending_review', null], default: null },
     requiresOtp: { type: Boolean, default: false },
     payout: { type: Number, default: 0 },
     bags: { type: Number },

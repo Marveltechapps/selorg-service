@@ -52,6 +52,8 @@ async function bootstrap() {
     try {
       const { repairLegacyCancelRefunds } = await import('./modules/orders/refund-legacy.migrate');
       await repairLegacyCancelRefunds();
+      const { backfillWorkforceRoles } = await import('./modules/picker/picker.role-backfill');
+      await backfillWorkforceRoles();
     } catch (err) {
       logger.error('Legacy refund cleanup failed', { error: (err as Error).message });
     }

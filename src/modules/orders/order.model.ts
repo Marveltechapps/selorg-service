@@ -122,6 +122,13 @@ export interface IOrder extends Document {
   pricingSnapshot: unknown;
   estimatedDelivery?: Date;
   deliveredAt?: Date;
+  deliveryProof?: {
+    status?: 'confirmed' | 'pending_review';
+    reason?: string;
+    latitude?: number;
+    longitude?: number;
+    checkedAt?: Date;
+  };
   deliveryOtp?: string;
   otpVerified: boolean;
   otpAttempts: number;
@@ -252,6 +259,13 @@ const orderSchema = new Schema<IOrder>(
     pricingSnapshot: { type: Schema.Types.Mixed, default: null },
     estimatedDelivery: { type: Date },
     deliveredAt: { type: Date },
+    deliveryProof: {
+      status: { type: String, enum: ['confirmed', 'pending_review'] },
+      reason: { type: String, default: '' },
+      latitude: { type: Number },
+      longitude: { type: Number },
+      checkedAt: { type: Date },
+    },
     deliveryOtp: { type: String },
     otpVerified: { type: Boolean, default: false },
     otpAttempts: { type: Number, default: 0 },

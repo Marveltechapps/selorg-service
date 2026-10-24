@@ -163,6 +163,8 @@ export interface IPickerUser extends Document {
   faceVerificationStatus: 'pending' | 'verified' | 'rejected' | 'overridden_approved' | 'overridden_rejected';
   faceImageUrl?: string;
   onBreak: boolean;
+  /** Breaks taken without an open attendance session, so payroll can still see them. */
+  unscheduledBreaks?: Array<{ startTime: Date; endTime?: Date | null }>;
   gpsLocation?: { latitude: number; longitude: number; timestamp: Date; accuracyM?: number; mocked?: boolean; source?: string };
   sessionToken?: string;
   locationOtp?: string;
@@ -274,6 +276,7 @@ const PickerUserSchema = new Schema<IPickerUser>(
     faceVerificationStatus: { type: String, enum: ['pending', 'verified', 'rejected', 'overridden_approved', 'overridden_rejected'], default: 'pending' },
     faceImageUrl: { type: String },
     onBreak: { type: Boolean, default: false },
+    unscheduledBreaks: [{ startTime: { type: Date, required: true }, endTime: { type: Date, default: null } }],
     gpsLocation: { latitude: Number, longitude: Number, timestamp: Date, accuracyM: Number, mocked: Boolean, source: String },
     sessionToken: { type: String, default: null },
     locationOtp: { type: String, default: null },

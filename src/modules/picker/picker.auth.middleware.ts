@@ -240,22 +240,13 @@ export function requireActivePicker(req: Request, res: Response, next: NextFunct
 }
 
 /**
- * Delivery routes are for rider accounts. A warehouse picker account is refused.
- * Older rider accounts that never stored a role are accepted when the rider app
- * identifies itself, and a picker app cannot pass that check.
+ * Delivery routes are for accounts stored as riders. The client header is not
+ * a role: any app can send it.
  */
 export function requireRider(req: Request, res: Response, next: NextFunction): void {
-  const role = req.picker?.workforceRole;
-  if (role === 'picker') {
-    sendAuthError(res, 403, 'ROLE_MISMATCH', 'This account cannot take deliveries.');
+  if (req.picker?.workforceRole !== 'rider') {
+    sendAuthError(res, 403, 'ROLE_MISMATCH', 'Only rider accounts can take deliveries.');
     return;
-  }
-  if (role !== 'rider') {
-    const client = String(req.headers['x-selorg-client'] || '').trim().toLowerCase();
-    if (client !== 'rider') {
-      sendAuthError(res, 403, 'ROLE_MISMATCH', 'Only rider accounts can take deliveries.');
-      return;
-    }
   }
   next();
 }

@@ -151,6 +151,8 @@ const ROWS: Row[] = [
   // Finance extras
   ['COD_ORDER', 'payments', PAY, 'INFO', 'NORMAL', 'order'],
   ['COD_COLLECTED', 'payments', 'payments,rider-earn', 'SUCCESS', 'NORMAL', 'order'],
+  ['COD_LEDGER_FAILED', 'payments', 'payments,rider-earn', 'ERROR', 'HIGH', 'order', true],
+  ['DELIVERY_PENDING_REVIEW', 'delivery', 'deliveries,rider-earn', 'WARNING', 'HIGH', 'order', true],
   ['COD_SETTLEMENT', 'payments', 'payments,rider-earn', 'SUCCESS', 'NORMAL', 'settlement'],
   ['PICKER_SALARY', 'payments', 'picker-earn,payments', 'INFO', 'LOW', 'payroll'],
   ['PICKER_INCENTIVE', 'payments', 'picker-earn,payments', 'SUCCESS', 'LOW', 'earning'],

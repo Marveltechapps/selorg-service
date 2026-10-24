@@ -440,7 +440,8 @@ export async function hydrateLiveRoute(route: string): Promise<OpsRouteState> {
     const state = await s.ensureRoute('bd-track');
     try {
       const { getIO } = await import('../../services/realtime.service');
-      getIO()?.to('admin').emit('bulk.vehicle.position', { refreshedAt: new Date().toISOString(), source: 'ops-live' });
+      const { emitAdmin } = await import('../../services/admin-realtime');
+      emitAdmin(getIO(), 'fleet', 'bulk.vehicle.position', { refreshedAt: new Date().toISOString(), source: 'ops-live' }, [], true);
     } catch {
       /* optional */
     }
@@ -629,7 +630,9 @@ export async function raiseExceptionFromDelivery(
   );
   try {
     const { getIO } = await import('../../services/realtime.service');
-    getIO()?.to('admin').emit('bulk.exception.raised', s.toRecord('bd-exceptions', excRow, exceptions));
+    const { emitAdmin, locationHints } = await import('../../services/admin-realtime');
+    const record = s.toRecord('bd-exceptions', excRow, exceptions);
+    emitAdmin(getIO(), 'fleet', 'bulk.exception.raised', record, locationHints(record as Record<string, unknown>));
   } catch {
     /* optional */
   }
