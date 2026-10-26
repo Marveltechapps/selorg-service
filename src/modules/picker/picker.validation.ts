@@ -11,7 +11,7 @@ export const updatePickerProfileSchema = z
     locationType: z.string().optional(),
     upiId: z.string().optional(),
     upiName: z.string().optional(),
-    gpsLocation: z.record(z.unknown()).optional(),
+    gpsLocation: z.record(z.string(), z.unknown()).optional(),
     dateOfBirth: z.union([z.string(), z.coerce.date()]).optional(),
     dob: z.string().optional(),
     altPhone: z.string().optional(),

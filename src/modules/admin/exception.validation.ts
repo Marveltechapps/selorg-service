@@ -25,7 +25,7 @@ const keys = <T extends Record<string, string>>(o: T) => Object.keys(o) as [keyo
 
 export const exceptionIdParamsSchema = z.object({
   id: z
-    .string({ required_error: 'Exception id is required' })
+    .string({ error: 'Exception id is required' })
     .trim()
     .min(1, 'Exception id is required')
     .max(120, 'Exception id is too long')
@@ -39,16 +39,16 @@ export const acknowledgeExceptionSchema = z
 export const assignExceptionSchema = z
   .object({
     ownerId: z
-      .string({ required_error: 'Choose an owner' })
+      .string({ error: 'Choose an owner' })
       .regex(/^[a-f\d]{24}$/i, 'Choose an owner from the list'),
   })
   .strict();
 
 export const resolveExceptionSchema = z
   .object({
-    resolution: z.enum(keys(RESOLUTION_CODES), { errorMap: () => ({ message: 'Choose how it was resolved' }) }),
+    resolution: z.enum(keys(RESOLUTION_CODES), { error: 'Choose how it was resolved' }),
     note: z
-      .string({ required_error: 'Describe what was done' })
+      .string({ error: 'Describe what was done' })
       .trim()
       .min(5, 'Describe what was done (at least 5 characters)')
       .max(500, 'Resolution note must be 500 characters or fewer'),
@@ -57,9 +57,9 @@ export const resolveExceptionSchema = z
 
 export const escalateExceptionSchema = z
   .object({
-    escalateTo: z.enum(keys(ESCALATION_TARGETS), { errorMap: () => ({ message: 'Choose who to escalate to' }) }),
+    escalateTo: z.enum(keys(ESCALATION_TARGETS), { error: 'Choose who to escalate to' }),
     reason: z
-      .string({ required_error: 'Give a reason for escalating' })
+      .string({ error: 'Give a reason for escalating' })
       .trim()
       .min(10, 'Give a reason for escalating (at least 10 characters)')
       .max(300, 'Reason must be 300 characters or fewer'),

@@ -18,7 +18,7 @@ const reason = (min: number, max: number, label = 'Reason') =>
 
 const rupees = (max: number) =>
   z.coerce
-    .number({ invalid_type_error: 'Amount must be a number' })
+    .number({ error: 'Amount must be a number' })
     .positive('Amount must be greater than 0')
     .max(max, `Amount cannot exceed ₹${max.toLocaleString('en-IN')}`)
     .refine((v) => Math.round(v * 100) === v * 100, 'Amount can have at most 2 decimal places');
@@ -31,7 +31,7 @@ export const CUSTOMER_STATUSES = ['active', 'inactive', 'blocked'] as const;
 const customerStatus = z.preprocess((raw) => {
   const label = typeof raw === 'string' ? raw : (raw as { label?: unknown } | null)?.label;
   return typeof label === 'string' ? label.trim().toLowerCase() : raw;
-}, z.enum(CUSTOMER_STATUSES, { errorMap: () => ({ message: 'Status must be active, inactive or blocked' }) }));
+}, z.enum(CUSTOMER_STATUSES, { error: 'Status must be active, inactive or blocked' }));
 
 export const updateCustomerSchema = z
   .object({
@@ -78,7 +78,7 @@ export const workforceStatusSchema = z
   .object({
     status: z.preprocess(
       (v) => (typeof v === 'string' ? v.trim().toUpperCase().replace(/[\s-]+/g, '_') : v),
-      z.enum(['ACTIVE', 'SUSPENDED'], { errorMap: () => ({ message: 'Status must be ACTIVE or SUSPENDED' }) }),
+      z.enum(['ACTIVE', 'SUSPENDED'], { error: 'Status must be ACTIVE or SUSPENDED' }),
     ),
     note: z.string().trim().max(500, 'Reason must be at most 500 characters').optional(),
   })
@@ -96,7 +96,7 @@ export const updateRiderProfileSchema = z
   .object({
     name: personName.optional(),
     email: z.string().trim().toLowerCase().email('Enter a valid email address').max(120).or(z.literal('')).optional(),
-    vehicleType: z.enum(RIDER_VEHICLE_TYPES, { errorMap: () => ({ message: 'Choose a valid vehicle type' }) }).optional(),
+    vehicleType: z.enum(RIDER_VEHICLE_TYPES, { error: 'Choose a valid vehicle type' }).optional(),
     vehicleRegistrationNumber: z
       .string()
       .trim()
@@ -119,7 +119,7 @@ export type UpdateRiderProfileInput = z.infer<typeof updateRiderProfileSchema>;
 
 export const adjustEarningsSchema = z
   .object({
-    type: z.enum(['credit', 'debit'], { errorMap: () => ({ message: 'Type must be credit or debit' }) }),
+    type: z.enum(['credit', 'debit'], { error: 'Type must be credit or debit' }),
     amount: rupees(MAX_EARNINGS_ADJUSTMENT),
     reason: reason(5, 200),
   })
@@ -140,7 +140,7 @@ export const generatePayoutRunSchema = z
         const d = new Date(`${v}T00:00:00Z`);
         return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v && d.getUTCDay() === 1;
       }, 'weekStart must be a Monday'),
-    workforce: z.enum(PAYOUT_WORKFORCES, { errorMap: () => ({ message: 'Workforce must be rider or picker' }) }),
+    workforce: z.enum(PAYOUT_WORKFORCES, { error: 'Workforce must be rider or picker' }),
   })
   .strict();
 export type GeneratePayoutRunInput = z.infer<typeof generatePayoutRunSchema>;

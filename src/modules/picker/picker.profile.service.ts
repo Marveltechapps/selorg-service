@@ -565,11 +565,33 @@ export async function acknowledgeKit(
 ): Promise<{ acknowledged: boolean; items: string[]; acknowledgedAt: string; hubId: string | null; complete: boolean; alreadyAcknowledged: boolean }> {
   const userId = new mongoose.Types.ObjectId(pickerId);
   const existing = await PickerKitAcknowledgement.findOne({ pickerId: userId });
+  const user = await PickerUser.findById(pickerId).select('status approvedAt currentLocationId').lean() as
+    | { status?: string; approvedAt?: Date | null; currentLocationId?: string | null }
+    | null;
+  const storedRaw = String(user?.currentLocationId || '').trim();
+  let hubId = String(input.hubId || '').trim() || undefined;
 
-  let hubId = input.hubId;
-  if (!hubId) {
-    const user = await PickerUser.findById(pickerId).select('currentLocationId').lean();
-    hubId = (user as any)?.currentLocationId || undefined;
+  // Same lock as profile hub updates: an approved worker cannot move hubs through kit-ack.
+  if (workerHubIsLocked(user)) {
+    if (hubId) {
+      await ensureOperationalHubs();
+      const requestedKey = (await resolveWarehouseKey(hubId, { fallbackToDefault: false })) || '';
+      const storedKey = storedRaw
+        ? ((await resolveWarehouseKey(storedRaw, { fallbackToDefault: false })) || storedRaw)
+        : '';
+      if (!requestedKey || requestedKey !== storedKey) {
+        throw new AppError(
+          'After approval, your hub can only be changed on site with location on, or by an admin.',
+          403,
+          'HUB_CHANGE_LOCKED',
+        );
+      }
+      hubId = storedKey;
+    } else {
+      hubId = storedRaw || undefined;
+    }
+  } else if (!hubId) {
+    hubId = storedRaw || undefined;
   }
 
   // Re-posting is treated as an update rather than a conflict: the rider may tick

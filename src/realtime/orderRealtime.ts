@@ -81,12 +81,24 @@ function corsOriginCheck(origin: string | undefined, callback: (err: Error | nul
   callback(null, false);
 }
 
+/** Hub for an HHD socket. The handshake value is ignored; the stored assignment wins. */
+async function hhdOwnHub(userId: string): Promise<string> {
+  if (!userId || mongoose.connection.readyState !== 1) return '';
+  try {
+    const { resolveOperatorHub } = await import('../modules/hhd/hhd.claim');
+    return String((await resolveOperatorHub(userId)) || '').trim();
+  } catch (err) {
+    logger.warn('[realtime] hhd hub lookup failed', { error: (err as Error).message });
+    return '';
+  }
+}
+
 async function authHhd(socket: Socket): Promise<AuthedSocketData> {
   const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
   if (!token) throw new Error('AUTH_REQUIRED');
   const decoded = jwt.verify(token, requireJwtSecret()) as { id?: string };
   if (!decoded?.id) throw new Error('AUTH_REQUIRED');
-  const hubKey = String(socket.handshake.auth?.hubKey || socket.handshake.query?.hubKey || DEFAULT_HUB_KEY);
+  const hubKey = await hhdOwnHub(String(decoded.id));
   return { role: 'hhd', userId: String(decoded.id), hubKey };
 }
 
@@ -254,8 +266,13 @@ export function initOrderRealtime(httpServer: HttpServer): void {
   customerIo = new Server(httpServer, { ...common, path: '/customer-socket.io' });
 
   attachAuth(hhdIo, authHhd, (socket, data) => {
-    socket.join(hubRoom(data.hubKey));
+    if (data.hubKey) socket.join(hubRoom(data.hubKey));
     socket.join(`hhd:${data.userId}`);
+    socket.on('subscribe:hub', (hubKey: string) => {
+      const own = String(data.hubKey || '');
+      if (typeof hubKey !== 'string' || !own || hubKey !== own) return;
+      socket.join(hubRoom(own));
+    });
   });
 
   attachAuth(pickerIo, authPicker, (socket, data) => {

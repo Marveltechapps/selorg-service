@@ -3,7 +3,7 @@ import { z } from 'zod';
 export const validateCouponSchema = z.object({
   coupon_code: z.string().min(1),
   user_id: z.string().optional(),
-  cart_items: z.array(z.record(z.any())).optional(),
+  cart_items: z.array(z.record(z.string(), z.any())).optional(),
   cart_value: z.union([z.number(), z.string()]).optional(),
   payment_method: z.string().optional(),
   zone: z.string().optional(),
@@ -15,7 +15,7 @@ export const redeemCouponSchema = z.object({
   coupon_code: z.string().min(1),
   user_id: z.string().optional(),
   order_id: z.string().min(1),
-  cart_items: z.array(z.record(z.any())).optional(),
+  cart_items: z.array(z.record(z.string(), z.any())).optional(),
   cart_value: z.union([z.number(), z.string()]).optional(),
   payment_method: z.string().optional(),
   zone: z.string().optional(),
@@ -39,5 +39,5 @@ export const createCouponSchema = z.object({
 });
 export type CreateCouponInput = z.infer<typeof createCouponSchema>;
 
-export const updateCouponSchema = z.record(z.any());
+export const updateCouponSchema = z.record(z.string(), z.any());
 export type UpdateCouponInput = z.infer<typeof updateCouponSchema>;

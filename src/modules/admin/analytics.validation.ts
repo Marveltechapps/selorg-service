@@ -15,7 +15,7 @@ export type ExportQuery = z.infer<typeof exportQuerySchema>;
 export const customReportSchema = z.object({
   dimensions: z.array(z.enum(['hour', 'day', 'month', 'year', 'city'])).optional(),
   metrics: z.array(z.enum(['revenue', 'orders'])).optional(),
-  filters: z.record(z.unknown()).optional(),
+  filters: z.record(z.string(), z.unknown()).optional(),
   dateFrom: z.string().optional(),
   dateTo: z.string().optional(),
 });

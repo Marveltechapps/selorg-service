@@ -21,7 +21,7 @@ export type UpdatePaymentMethodInput = z.infer<typeof updatePaymentMethodSchema>
 
 export const createWorldlineSessionSchema = z.object({
   orderId: z.string().trim().min(1, 'orderId is required'),
-  platform: z.enum(['android', 'ios', 'web'], { errorMap: () => ({ message: 'platform must be android, ios, or web' }) }),
+  platform: z.enum(['android', 'ios', 'web'], { error: 'platform must be android, ios, or web' }),
   algo: z.string().trim().optional(),
   consumerEmailId: z.string().trim().optional(),
   consumerMobileNo: z.string().trim().optional(),
@@ -33,7 +33,7 @@ export type CreateWorldlineSessionInput = z.infer<typeof createWorldlineSessionS
 export const completeWorldlinePaymentSchema = z.object({
   orderId: z.string().trim().optional(),
   txnId: z.string().trim().optional(),
-  response: z.record(z.unknown(), { required_error: 'response object is required' }),
+  response: z.record(z.string(), z.unknown(), { error: 'response object is required' }),
   debug: z.unknown().optional(),
 });
 export type CompleteWorldlinePaymentInput = z.infer<typeof completeWorldlinePaymentSchema>;

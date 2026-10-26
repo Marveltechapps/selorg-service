@@ -48,8 +48,8 @@ export const createBulkOrderSchema = z
     address: text(10, 300, 'Delivery address'),
     storeId: z.string().trim().refine((v) => mongoose.isValidObjectId(v), 'Choose the fulfilling dark store'),
     deliveryDate,
-    slot: z.enum(BULK_SLOTS, { errorMap: () => ({ message: 'Choose a delivery slot' }) }),
-    paymentMethod: z.enum(BULK_PAYMENT_METHODS, { errorMap: () => ({ message: 'Choose a payment method' }) }),
+    slot: z.enum(BULK_SLOTS, { error: 'Choose a delivery slot' }),
+    paymentMethod: z.enum(BULK_PAYMENT_METHODS, { error: 'Choose a payment method' }),
     items: lines,
   })
   .strict();

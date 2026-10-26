@@ -50,7 +50,7 @@ export const queueQuerySchema = z.object({
   limit,
 });
 
-export const holdOrderSchema = z.object({ reason: z.enum(HOLD_REASONS, { errorMap: () => ({ message: 'Choose why the order is held' }) }), note: note(5) }).strict();
+export const holdOrderSchema = z.object({ reason: z.enum(HOLD_REASONS, { error: 'Choose why the order is held' }), note: note(5) }).strict();
 export const releaseHoldSchema = z.object({ note: z.string().trim().max(300).optional() }).strict();
 
 export const batchQuerySchema = z.object({
@@ -130,7 +130,7 @@ export const deliverStopSchema = z
 
 export const failStopSchema = z
   .object({
-    reason: z.enum(EXCEPTION_TYPES, { errorMap: () => ({ message: 'Choose why the delivery failed' }) }),
+    reason: z.enum(EXCEPTION_TYPES, { error: 'Choose why the delivery failed' }),
     note: note(5),
   })
   .strict();
@@ -144,7 +144,7 @@ export const exceptionQuerySchema = z.object({
 
 export const resolveExceptionSchema = z
   .object({
-    resolution: z.enum(RESOLUTION_CODES, { errorMap: () => ({ message: 'Choose how it was resolved' }) }),
+    resolution: z.enum(RESOLUTION_CODES, { error: 'Choose how it was resolved' }),
     note: note(5),
   })
   .strict();
@@ -157,7 +157,7 @@ export const rescheduleSchema = z
       .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a valid date')
       .refine((v) => v >= todayIst(), "New date can't be in the past")
       .refine((v) => v <= addDays(todayIst(), RESCHEDULE_MAX_DAYS), `Reschedule within ${RESCHEDULE_MAX_DAYS} days`),
-    slot: z.enum(BULK_SLOTS, { errorMap: () => ({ message: 'Choose a delivery slot' }) }),
+    slot: z.enum(BULK_SLOTS, { error: 'Choose a delivery slot' }),
     note: z.string().trim().max(300).optional(),
   })
   .strict();
@@ -180,7 +180,7 @@ const licenceNumber = z
 const operatorFields = {
   name: z.string().trim().min(2, 'Name must be at least 2 characters').max(80),
   storeId: objectId('home dark store'),
-  vehicleType: z.enum(OPERATOR_VEHICLE_TYPES, { errorMap: () => ({ message: 'Choose the vehicle class' }) }),
+  vehicleType: z.enum(OPERATOR_VEHICLE_TYPES, { error: 'Choose the vehicle class' }),
   licenceNumber,
   licenceValidTill: z
     .string()

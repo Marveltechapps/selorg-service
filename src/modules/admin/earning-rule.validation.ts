@@ -4,7 +4,7 @@ export const PICKER_COMPONENTS = ['Fixed salary', 'Overtime', 'Incentive', 'Dedu
 
 const text = (label: string, min: number, max: number) =>
   z
-    .string({ required_error: `${label} is required` })
+    .string({ error: `${label} is required` })
     .trim()
     .min(min, `${label} must be at least ${min} characters`)
     .max(max, `${label} can be at most ${max} characters`);
@@ -37,7 +37,7 @@ export function amountProblem(appliesTo: string, component: string, amount: stri
 
 const ruleFields = {
   name: text('Rule name', 3, 80),
-  appliesTo: z.enum(['Rider', 'Picker'], { errorMap: () => ({ message: 'Applies to must be Rider or Picker' }) }),
+  appliesTo: z.enum(['Rider', 'Picker'], { error: 'Applies to must be Rider or Picker' }),
   component: text('Component', 2, 60),
   condition: text('Condition', 3, 200),
   amount: text('Amount', 1, 60),

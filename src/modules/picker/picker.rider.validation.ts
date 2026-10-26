@@ -482,7 +482,7 @@ export const appConfigQuerySchema = z.object({
 });
 
 export const cancelReasonsQuerySchema = z.object({
-  context: z.enum(['standard', 'bulk'], { errorMap: () => ({ message: 'context must be "standard" or "bulk"' }) }),
+  context: z.enum(['standard', 'bulk'], { error: 'context must be "standard" or "bulk"' }),
 });
 
 export const listFaqQuerySchema = z.object({

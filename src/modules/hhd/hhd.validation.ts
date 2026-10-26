@@ -110,7 +110,7 @@ export const scannedItemBodySchema = z.object({
     .optional(),
   orderId: z.string().optional(),
   deviceId: z.string().max(128).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const scanBagBodySchema = z.object({

@@ -14,7 +14,7 @@ const password = z
 
 const stallRef = z.string().trim().regex(/^[a-f\d]{24}$/i, 'Choose a container stall');
 const stallIds = z
-  .array(stallRef, { required_error: 'Choose at least one stall', invalid_type_error: 'Choose at least one stall' })
+  .array(stallRef, { error: 'Choose at least one stall' })
   .min(1, 'Choose at least one stall')
   .max(20, 'A manager can run at most 20 stalls')
   .refine((ids) => new Set(ids.map((id) => id.toLowerCase())).size === ids.length, 'Each stall can only be picked once');
@@ -32,12 +32,12 @@ export const updateStallSchema = z.object({
 export const createManagerSchema = z
   .object({
     name: z
-      .string({ required_error: 'Manager name is required' })
+      .string({ error: 'Manager name is required' })
       .trim()
       .min(2, 'Manager name is required')
       .max(80)
       .regex(/^[\p{L} .'-]+$/u, 'Name can only contain letters, spaces, dots and hyphens'),
-    email: z.string({ required_error: 'Work email is required' }).trim().toLowerCase().email('Enter a valid work email'),
+    email: z.string({ error: 'Work email is required' }).trim().toLowerCase().email('Enter a valid work email'),
     password,
     phone,
     stallIds: stallIds.optional(),

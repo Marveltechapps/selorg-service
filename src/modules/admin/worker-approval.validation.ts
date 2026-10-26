@@ -3,7 +3,7 @@ import { z } from 'zod';
 export const WORKER_INFO_ITEMS = ['face_photo', 'aadhar_front', 'aadhar_back', 'pan_front', 'pan_back', 'dl', 'bank_details'] as const;
 
 const note = z.string().trim().max(500, 'Note can be at most 500 characters').optional();
-const reason = z.string({ required_error: 'Give a reason (at least 3 characters)' }).trim().min(3, 'Give a reason (at least 3 characters)').max(300, 'Reason can be at most 300 characters');
+const reason = z.string({ error: 'Give a reason (at least 3 characters)' }).trim().min(3, 'Give a reason (at least 3 characters)').max(300, 'Reason can be at most 300 characters');
 
 export const workerIdParamsSchema = z.object({ id: z.string().regex(/^[a-f0-9]{24}$/i, 'Invalid application id') });
 
@@ -13,8 +13,8 @@ export const rejectWorkerSchema = z.object({ reason, note });
 
 export const requestWorkerInfoSchema = z.object({
   items: z
-    .array(z.enum(WORKER_INFO_ITEMS, { errorMap: () => ({ message: `Items must be one of: ${WORKER_INFO_ITEMS.join(', ')}` }) }), {
-      required_error: 'Pick at least one item to re-upload',
+    .array(z.enum(WORKER_INFO_ITEMS, { error: `Items must be one of: ${WORKER_INFO_ITEMS.join(', ')}` }), {
+      error: 'Pick at least one item to re-upload',
     })
     .min(1, 'Pick at least one item to re-upload')
     .refine((items) => new Set(items).size === items.length, 'Each item can only be requested once'),

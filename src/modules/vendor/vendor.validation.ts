@@ -32,7 +32,7 @@ const optionalUpper = (re: RegExp, message: string) =>
 
 const vendorBody = z.object({
   vendorName: z.string().trim().min(2, 'Vendor name must be at least 2 characters').max(100),
-  category: z.enum(VENDOR_CATEGORIES, { errorMap: () => ({ message: 'Choose a category' }) }),
+  category: z.enum(VENDOR_CATEGORIES, { error: 'Choose a category' }),
   contact: z.object({
     name: z.string().trim().min(2, 'Contact name is required').max(80),
     phone: z.string().trim().regex(MOBILE, 'Enter a valid 10-digit Indian mobile number'),
@@ -49,7 +49,7 @@ const vendorBody = z.object({
       gstin: optionalUpper(GSTIN, 'Enter a valid 15-character GSTIN'),
       pan: optionalUpper(PAN, 'Enter a valid PAN, e.g. ABCDE1234F'),
     })
-    .default({}),
+    .default({ gstin: '', pan: '' }),
   paymentTerms: z.enum(VENDOR_PAYMENT_TERMS).default('net15'),
   leadTimeDays: z.coerce.number().int().min(0).max(60).default(2),
 });

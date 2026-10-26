@@ -6,14 +6,14 @@ const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
 
 const text = (label: string, min: number, max: number) =>
   z
-    .string({ required_error: `${label} is required` })
+    .string({ error: `${label} is required` })
     .trim()
     .min(min, min === 1 ? `${label} is required` : `${label} must be at least ${min} characters`)
     .max(max, `${label} can be at most ${max} characters`);
 
 /** `"6:00-14:00"`, `"06:00 – 14:00"` → `"06:00 – 14:00"`; overnight shifts allowed. */
 const hours = z
-  .string({ required_error: 'Hours are required' })
+  .string({ error: 'Hours are required' })
   .trim()
   .transform((v, ctx) => {
     const m = v.match(/^(\d{1,2}):(\d{2})\s*(?:-|–|—|to)\s*(\d{1,2}):(\d{2})$/i);
@@ -74,7 +74,7 @@ const fields = {
 };
 
 export const createShiftTemplateSchema = z
-  .object({ ...fields, appliesTo: z.literal('Picker', { errorMap: () => ({ message: 'Riders do not use shift templates. They work while the store is open.' }) }).optional(), statusLabel: z.enum(['Active', 'Draft']).optional() })
+  .object({ ...fields, appliesTo: z.literal('Picker', { error: 'Riders do not use shift templates. They work while the store is open.' }).optional(), statusLabel: z.enum(['Active', 'Draft']).optional() })
   .strict()
   .refine((v) => (v.dates?.length ?? 0) > 0 || (v.days && v.days.toLowerCase() !== 'selected dates'), { message: 'Pick at least one date, or a weekly pattern like Mon–Sun', path: ['dates'] });
 export type CreateShiftTemplateInput = z.infer<typeof createShiftTemplateSchema>;

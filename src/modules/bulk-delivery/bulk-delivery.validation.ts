@@ -94,7 +94,7 @@ export const updateVehicleSchema = z
 
 export const retireVehicleSchema = z
   .object({
-    reason: z.enum(RETIRE_REASONS, { errorMap: () => ({ message: 'Choose why the vehicle is retired' }) }),
+    reason: z.enum(RETIRE_REASONS, { error: 'Choose why the vehicle is retired' }),
     note: z.string().trim().min(5, 'Add a note (at least 5 characters)').max(300),
   })
   .strict();

@@ -511,7 +511,7 @@ export const createCustomRoleSchema = z
       .regex(ROLE_NAME, 'Use letters, numbers, spaces and & ( ) / . - only, starting with a letter')
       .transform((v) => v.replace(/\s+/g, ' ')),
     description: z.string().trim().max(200, 'Description must be at most 200 characters').optional().default(''),
-    baseRole: z.enum(CUSTOM_ROLE_BASES, { errorMap: () => ({ message: 'Choose the role this one is based on' }) }),
+    baseRole: z.enum(CUSTOM_ROLE_BASES, { error: 'Choose the role this one is based on' }),
     permissions: z.array(z.string().trim().min(1)).max(1000).optional(),
   })
   .strict();
