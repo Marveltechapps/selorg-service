@@ -335,6 +335,7 @@ pickerOpsRouter.get('/pickers/:id/available-reviewers', pickerOpsCtrl.getPickerA
 pickerOpsRouter.patch('/pickers/:id/reviewer', pickerOpsCtrl.assignPickerReviewer);
 pickerOpsRouter.post('/pickers/:id/request-info', pickerOpsCtrl.requestPickerInformation);
 pickerOpsRouter.post('/pickers/:id/resubmit', pickerOpsCtrl.resubmitForReview);
+pickerOpsRouter.get('/hhd-operators', pickerOpsCtrl.listLinkableHhdOperators);
 pickerOpsRouter.post('/pickers/:id/link-hhd', pickerOpsCtrl.linkPickerHhd);
 pickerOpsRouter.delete('/pickers/:id/link-hhd', pickerOpsCtrl.unlinkPickerHhd);
 pickerOpsRouter.patch('/pickers/:id/documents/:docId/review', pickerOpsCtrl.reviewPickerDocument);

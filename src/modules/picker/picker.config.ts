@@ -33,6 +33,14 @@ export const pickerConfig = {
   get otpMaxVerifyAttempts() { return num('PICKER_OTP_MAX_VERIFY_ATTEMPTS', 5); },
   /** Access-token lifetime. Refresh rotates it; a year-long token stays valid on a lost phone. */
   get tokenTtlDays() { return num('PICKER_TOKEN_TTL_DAYS', 7); },
+  /**
+   * Absolute session lifetime measured from JWT `iat`, independent of access-token renewal.
+   * Aligns with HSD refresh TTL (30d). Override with PICKER_SESSION_MAX_AGE_DAYS.
+   */
+  get sessionMaxAgeDays() {
+    const days = num('PICKER_SESSION_MAX_AGE_DAYS', 30);
+    return Number.isFinite(days) && days >= 1 && days <= 365 ? Math.floor(days) : 30;
+  },
   /** Newly added bank accounts cannot be paid out until this many hours have passed. */
   get bankAccountHoldHours() { return num('PICKER_BANK_HOLD_HOURS', 24); },
   /** A recent on-site GPS fix may stand in for a missing one, and the punch is flagged for review. */

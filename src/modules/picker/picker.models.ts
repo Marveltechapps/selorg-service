@@ -167,6 +167,8 @@ export interface IPickerUser extends Document {
   unscheduledBreaks?: Array<{ startTime: Date; endTime?: Date | null }>;
   gpsLocation?: { latitude: number; longitude: number; timestamp: Date; accuracyM?: number; mocked?: boolean; source?: string };
   sessionToken?: string;
+  /** Wall-clock start of the current app session; used to cap refresh renewal. */
+  sessionStartedAt?: Date | null;
   locationOtp?: string;
   locationOtpForLocationId?: string;
   locationOtpExpiresAt?: Date;
@@ -279,6 +281,7 @@ const PickerUserSchema = new Schema<IPickerUser>(
     unscheduledBreaks: [{ startTime: { type: Date, required: true }, endTime: { type: Date, default: null } }],
     gpsLocation: { latitude: Number, longitude: Number, timestamp: Date, accuracyM: Number, mocked: Boolean, source: String },
     sessionToken: { type: String, default: null },
+    sessionStartedAt: { type: Date, default: null },
     locationOtp: { type: String, default: null },
     locationOtpForLocationId: { type: String, default: null },
     locationOtpExpiresAt: { type: Date, default: null },

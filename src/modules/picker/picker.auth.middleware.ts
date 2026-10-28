@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { PickerUser } from './picker.models';
 import { PICKER_JWT_SECRET, PICKER_TOKEN_AUDIENCE } from './picker.auth.service';
+import { pickerConfig } from './picker.config';
 import { ResponseFormatter } from '../../utils/response';
 
 /**
@@ -134,7 +135,8 @@ export async function authenticatePickerAllowSuspended(req: Request, res: Respon
  * Middleware for the /auth/refresh endpoint only.
  * Accepts expired JWTs (ignoreExpiration) so a token that expired while the
  * app was backgrounded can still be refreshed — the signature + sid check
- * against the DB still provides the same security guarantee.
+ * against the DB still provides the same security guarantee. Absolute session
+ * age (from `iat`) is capped independently so stolen tokens cannot renew forever.
  */
 export async function authenticatePickerForRefresh(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -179,7 +181,7 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
     }
 
     const user = (await PickerUser.findById(userId)
-      .select('_id sessionToken status deliveryMode currentLocationId activeShiftId isOnline workforceRole')
+      .select('_id sessionToken sessionStartedAt status deliveryMode currentLocationId activeShiftId isOnline workforceRole')
       .lean()) as any;
     if (!user) {
       sendAuthError(res, 401, 'AUTH_USER_NOT_FOUND', 'User not found.');
@@ -192,6 +194,18 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
         return;
       }
     } else if (user.sessionToken) {
+      sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
+      return;
+    }
+
+    // Absolute session age: prefer persisted sessionStartedAt; fall back to JWT iat for legacy rows.
+    const startedMs = user.sessionStartedAt
+      ? new Date(user.sessionStartedAt).getTime()
+      : typeof decoded.iat === 'number'
+        ? decoded.iat * 1000
+        : NaN;
+    const maxAgeMs = pickerConfig.sessionMaxAgeDays * 24 * 60 * 60 * 1000;
+    if (!Number.isFinite(startedMs) || Date.now() - startedMs > maxAgeMs) {
       sendAuthError(res, 401, 'AUTH_SESSION_EXPIRED', 'Session expired. Please log in again.');
       return;
     }

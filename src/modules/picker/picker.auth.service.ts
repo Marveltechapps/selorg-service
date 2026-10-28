@@ -295,16 +295,24 @@ export async function activeWorkSession(pickerId: string): Promise<{ since: Date
   return { since: assignment?.startedAt || attendance?.punchIn || new Date() };
 }
 
-async function issueSession(user: {
-  _id: unknown;
-  sessionToken?: string | null;
-  workforceRole?: string | null;
-  isOnline?: boolean;
-  onlineSince?: Date | null;
-  save: () => Promise<unknown>;
-}): Promise<{ token: string; expiresAt: string }> {
+async function issueSession(
+  user: {
+    _id: unknown;
+    sessionToken?: string | null;
+    sessionStartedAt?: Date | null;
+    workforceRole?: string | null;
+    isOnline?: boolean;
+    onlineSince?: Date | null;
+    save: () => Promise<unknown>;
+  },
+  opts: { renew?: boolean } = {},
+): Promise<{ token: string; expiresAt: string }> {
   const sessionToken = crypto.randomUUID();
   user.sessionToken = sessionToken;
+  // Login starts a new absolute session clock; refresh keeps the original start.
+  if (!opts.renew || !user.sessionStartedAt) {
+    user.sessionStartedAt = new Date();
+  }
   // Re-login / refresh while a shift is still running: restore the on-duty
   // state from the backend work session (repairs older logouts that cleared it).
   const work = await activeWorkSession(String(user._id));
@@ -677,7 +685,7 @@ export async function logout(pickerId: string): Promise<{ loggedOut: boolean; wo
     // Logging out of the app is not a checkout: the shift, attendance and
     // on-duty status stay exactly as they are until the picker checks out or
     // the backend auto-checks them out at shift end.
-    await PickerUser.updateOne({ _id: pickerId }, { $set: { sessionToken: null, lastSeenAt: new Date() } });
+    await PickerUser.updateOne({ _id: pickerId }, { $set: { sessionToken: null, sessionStartedAt: null, lastSeenAt: new Date() } });
     PickerActionLog.create({
       userId: new mongoose.Types.ObjectId(pickerId),
       action: 'APP_LOGOUT_DURING_SHIFT',
@@ -688,7 +696,7 @@ export async function logout(pickerId: string): Promise<{ loggedOut: boolean; wo
   }
   await PickerUser.updateOne(
     { _id: pickerId },
-    { $set: { sessionToken: null, isOnline: false, onlineSince: null } },
+    { $set: { sessionToken: null, sessionStartedAt: null, isOnline: false, onlineSince: null } },
   );
   emitOpsUpdate('darkstore', { event: 'workforce_offline' });
   emitOpsUpdate('riders', { event: 'workforce_offline' });
@@ -703,7 +711,7 @@ export async function refreshSession(pickerId: string): Promise<PickerAuthResult
     return { success: false, message: 'Your account has been suspended. Please contact support.', errorCode: 'ACCOUNT_SUSPENDED', statusCode: 403 };
   }
 
-  const { token, expiresAt } = await issueSession(user);
+  const { token, expiresAt } = await issueSession(user, { renew: true });
   const { user: dto, nextScreen } = await buildAuthUserDto(user);
   return { success: true, message: 'Token refreshed', token, expiresAt, user: dto, nextScreen };
 }

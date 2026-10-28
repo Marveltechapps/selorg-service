@@ -3,6 +3,13 @@ import { logger } from '../../utils/logger';
 import { orderRealtime } from '../../realtime/orderRealtime';
 import { HHDNotification, IHHDNotification, HHDNotificationType } from './hhd.models';
 
+export type HhdAssignmentEventKind =
+  | 'assigned'
+  | 'expired'
+  | 'released'
+  | 'cancelled'
+  | 'completed';
+
 export interface HhdNotificationView {
   id: string;
   type: HHDNotificationType;
@@ -25,6 +32,35 @@ export function mapNotificationView(n: Pick<IHHDNotification, 'type' | 'title' |
     read: Boolean(n.readAt),
     at: new Date(n.createdAt).toISOString(),
   };
+}
+
+/**
+ * Targeted assignment lifecycle event for one HSD user room (`hhd:<userId>`).
+ * Safe no-op when realtime is not initialised or the user id is invalid.
+ */
+export function emitHhdAssignmentEvent(
+  userId: unknown,
+  kind: HhdAssignmentEventKind,
+  body: { orderId: string; orderNumber?: string; reason?: string; status?: string },
+): void {
+  if (!userId || !body?.orderId) return;
+  const id = String(userId);
+  if (!mongoose.isValidObjectId(id)) return;
+  try {
+    orderRealtime.notifyHhdUser(id, `assignment:${kind}`, {
+      orderId: body.orderId,
+      orderNumber: body.orderNumber || body.orderId,
+      reason: body.reason || null,
+      status: body.status || kind,
+      at: new Date().toISOString(),
+    });
+  } catch (err) {
+    logger.warn('[HHD] assignment socket emit failed', {
+      error: (err as Error).message,
+      kind,
+      orderId: body.orderId,
+    });
+  }
 }
 
 /**
@@ -56,6 +92,7 @@ export async function notifyHhdOrderAssignment(
   toUserId: unknown,
   fromUserId?: unknown,
 ): Promise<void> {
+  emitHhdAssignmentEvent(toUserId, 'assigned', { orderId, status: 'assigned' });
   await notifyHhdUser(toUserId, {
     type: 'order_assigned',
     title: 'New order to pick',
@@ -63,6 +100,11 @@ export async function notifyHhdOrderAssignment(
     orderId,
   });
   if (fromUserId && String(fromUserId) !== String(toUserId)) {
+    emitHhdAssignmentEvent(fromUserId, 'released', {
+      orderId,
+      reason: 'reassigned',
+      status: 'released',
+    });
     await notifyHhdUser(fromUserId, {
       type: 'order_reassigned',
       title: 'Order reassigned',

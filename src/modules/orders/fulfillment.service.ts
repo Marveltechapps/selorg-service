@@ -158,6 +158,7 @@ export async function findOrdersOffHsdLive(orderNumbers: string[]): Promise<Set<
 /**
  * Dashboard (or rider) completion leaves the handheld ticket in a live status.
  * Close those tickets and tell the assigned device so the order leaves the live list.
+ * Cancelled customer orders emit `assignment:cancelled`; other off-live statuses emit `assignment:completed`.
  */
 export async function closeHhdTicketsOffLive(orderNumbers: string[]): Promise<void> {
   const { keys, objectIds } = orderKeys(orderNumbers);
@@ -165,8 +166,14 @@ export async function closeHhdTicketsOffLive(orderNumbers: string[]): Promise<vo
   const customers = await Order.find({
     $or: [{ orderNumber: { $in: keys } }, ...(objectIds.length ? [{ _id: { $in: objectIds } }] : [])],
   })
-    .select('orderNumber')
+    .select('orderNumber status')
     .lean();
+  const statusByKey = new Map<string, string>();
+  for (const order of customers) {
+    const status = String(order.status || '');
+    if (order.orderNumber) statusByKey.set(String(order.orderNumber), status);
+    statusByKey.set(String(order._id), status);
+  }
   const ticketIds = [
     ...new Set([...keys, ...customers.flatMap((order) => [String(order.orderNumber || ''), String(order._id)].filter(Boolean))]),
   ];
@@ -182,12 +189,17 @@ export async function closeHhdTicketsOffLive(orderNumbers: string[]): Promise<vo
   );
   for (const ticket of tickets) {
     if (!ticket.userId) continue;
-    if (typeof orderRealtime.notifyHhdUser === 'function') {
-      orderRealtime.notifyHhdUser(String(ticket.userId), 'assignment:completed', {
-        orderId: ticket.orderId,
-        status: 'completed',
-      });
-    }
+    if (typeof orderRealtime.notifyHhdUser !== 'function') continue;
+    const customerStatus = statusByKey.get(String(ticket.orderId)) || '';
+    const event =
+      customerStatus === 'cancelled' ? 'assignment:cancelled' : 'assignment:completed';
+    orderRealtime.notifyHhdUser(String(ticket.userId), event, {
+      orderId: ticket.orderId,
+      orderNumber: ticket.orderId,
+      status: customerStatus === 'cancelled' ? 'cancelled' : 'completed',
+      reason: customerStatus === 'cancelled' ? 'Order cancelled' : null,
+      at: now.toISOString(),
+    });
   }
 }
 
@@ -1063,8 +1075,18 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
   if (hhdOrderId) {
     const hhd = await HHDOrder.findOne({ orderId: hhdOrderId });
     if (hhd && ![ORDER_STATUS.COMPLETED, ORDER_STATUS.HANDED_OFF].includes(hhd.status as never)) {
+      const assignedUserId = hhd.userId ? String(hhd.userId) : null;
       await HHDItem.deleteMany({ orderId: hhdOrderId });
       await HHDOrder.deleteOne({ orderId: hhdOrderId });
+      if (assignedUserId && typeof orderRealtime.notifyHhdUser === 'function') {
+        orderRealtime.notifyHhdUser(assignedUserId, 'assignment:cancelled', {
+          orderId: hhdOrderId,
+          orderNumber: hhdOrderId,
+          status: 'cancelled',
+          reason: 'Order cancelled',
+          at: new Date().toISOString(),
+        });
+      }
     }
   }
 

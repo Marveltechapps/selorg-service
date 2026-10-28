@@ -89,11 +89,10 @@ async function hhdOwnHub(userId: string): Promise<string> {
 
 async function authHhd(socket: Socket): Promise<AuthedSocketData> {
   const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
-  if (!token) throw new Error('AUTH_REQUIRED');
-  const decoded = jwt.verify(token, requireJwtSecret()) as { id?: string };
-  if (!decoded?.id) throw new Error('AUTH_REQUIRED');
-  const hubKey = await hhdOwnHub(String(decoded.id));
-  return { role: 'hhd', userId: String(decoded.id), hubKey };
+  const { verifyHhdAccessToken } = await import('../modules/hhd/hhd.socket-auth');
+  const claims = await verifyHhdAccessToken(token, requireJwtSecret());
+  const hubKey = await hhdOwnHub(claims.id);
+  return { role: 'hhd', userId: claims.id, hubKey };
 }
 
 async function riderOwnHub(userId: string): Promise<string> {
@@ -317,6 +316,12 @@ export function initOrderRealtime(httpServer: HttpServer): void {
 export function disconnectCustomerSockets(userId: string): void {
   if (!customerIo || !userId) return;
   customerIo.in(customerRoom(String(userId))).disconnectSockets(true);
+}
+
+/** Drop live HSD sockets after logout, session rotation, or account deactivation. */
+export function disconnectHhdSockets(userId: string): void {
+  if (!hhdIo || !userId) return;
+  hhdIo.in(`hhd:${String(userId)}`).disconnectSockets(true);
 }
 
 /** Direct emit helpers for services that already know the audience. */

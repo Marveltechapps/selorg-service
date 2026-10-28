@@ -488,6 +488,8 @@ export async function logout(req: Request, res: Response, next: NextFunction): P
     }
     if (req.hhdUser?.id) {
       await HHDUser.updateOne({ _id: req.hhdUser.id }, { $set: { sessionToken: null } });
+      const { disconnectHhdSockets } = await import('../../realtime/orderRealtime');
+      disconnectHhdSockets(req.hhdUser.id);
       emitOpsUpdate('darkstore', { event: 'handheld_offline' });
     }
     logger.info('[HHD Auth] User logged out', { userId: req.hhdUser?.id });
@@ -534,6 +536,8 @@ export async function refreshSession(
           { $set: { revokedAt: new Date() } },
         );
         await HHDUser.updateOne({ _id: replayed.userId }, { $set: { sessionToken: null } });
+        const { disconnectHhdSockets } = await import('../../realtime/orderRealtime');
+        disconnectHhdSockets(String(replayed.userId));
       }
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
@@ -544,6 +548,8 @@ export async function refreshSession(
         { $set: { revokedAt: new Date() } },
       );
       await HHDUser.updateOne({ _id: stored.userId }, { $set: { sessionToken: null } });
+      const { disconnectHhdSockets } = await import('../../realtime/orderRealtime');
+      disconnectHhdSockets(String(stored.userId));
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
 

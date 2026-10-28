@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { DarkStore } from '../store/dark-store.model';
 import { PickerShiftAssignment, PickerUser, PickerWorkLocation } from '../picker/picker.models';
 import { HHDAssignmentLog, HHDOrder, HHDUser } from './hhd.models';
-import { notifyHhdOrderAssignment } from './hhd.notification.service';
+import { emitHhdAssignmentEvent, notifyHhdOrderAssignment } from './hhd.notification.service';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 
@@ -152,18 +152,25 @@ export async function isHhdUserOnShift(hhdUserId: string): Promise<boolean> {
 async function releaseTicket(
   row: { _id: unknown; orderId?: string; userId?: unknown; hubKey?: string | null },
   note: string,
+  eventKind: 'expired' | 'released' = 'released',
 ): Promise<void> {
   const updated = await HHDOrder.findOneAndUpdate(
     { _id: row._id, status: { $in: ['pending', 'received'] }, userId: row.userId },
     { $set: { userId: null, status: 'pending', assignedAt: null } },
   );
   if (!updated || !row.userId) return;
+  const orderId = String(row.orderId || updated.orderId);
   await HHDAssignmentLog.create({
-    orderId: String(row.orderId || updated.orderId),
+    orderId,
     hubKey: row.hubKey,
     action: 'unassigned',
     fromPickerId: row.userId,
     note,
+  });
+  emitHhdAssignmentEvent(row.userId, eventKind, {
+    orderId,
+    reason: note,
+    status: eventKind,
   });
 }
 
@@ -180,7 +187,7 @@ export async function releaseStaleAssignedTickets(): Promise<void> {
     .select('orderId userId hubKey')
     .lean();
   for (const row of stale) {
-    await releaseTicket(row, 'Released: previous business day');
+    await releaseTicket(row, 'Released: previous business day', 'expired');
   }
 }
 
@@ -195,7 +202,7 @@ export async function releaseOffShiftPending(): Promise<void> {
     .select('orderId userId hubKey')
     .lean();
   for (const row of held) {
-    await releaseTicket(row, 'Released: picker is not on shift');
+    await releaseTicket(row, 'Released: picker is not on shift', 'released');
   }
 }
 
