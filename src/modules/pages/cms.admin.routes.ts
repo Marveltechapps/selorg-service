@@ -2,6 +2,8 @@ import { Router } from 'express';
 import multer from 'multer';
 import type { NextFunction, Request, Response } from 'express';
 import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
+import { validate } from '../../middleware/validate.middleware';
+import { bannerWriteSchema } from '../banners/banners.validation';
 import * as cmsAdminController from './cms.admin.controller';
 
 const mediaUpload = multer({
@@ -58,8 +60,8 @@ router.delete('/media/:id', cmsAdminController.deleteMedia);
 
 // Banners
 router.get('/banners', cmsAdminController.listBanners);
-router.post('/banners', cmsAdminController.createBanner);
-router.put('/banners/:id', cmsAdminController.updateBanner);
+router.post('/banners', validate(bannerWriteSchema), cmsAdminController.createBanner);
+router.put('/banners/:id', validate(bannerWriteSchema), cmsAdminController.updateBanner);
 router.delete('/banners/:id', cmsAdminController.deleteBanner);
 
 // Home Sections

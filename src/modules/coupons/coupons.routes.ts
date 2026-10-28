@@ -9,7 +9,7 @@ import {
 } from '../../middleware/auth.middleware';
 import { PERMISSIONS } from '../../config/permissions';
 import * as couponsController from './coupons.controller';
-import { validateCouponSchema, redeemCouponSchema, createCouponSchema } from './coupons.validation';
+import { validateCouponSchema, redeemCouponSchema, createCouponSchema, updateCouponSchema } from './coupons.validation';
 
 const router = Router();
 
@@ -27,7 +27,7 @@ adminRouter.get('/', ...pricingRead, couponsController.adminList);
 adminRouter.get('/stats', ...pricingRead, couponsController.adminStats);
 adminRouter.get('/:id', ...pricingRead, couponsController.adminGetById);
 adminRouter.post('/', ...pricingWrite, validate(createCouponSchema), couponsController.adminCreate);
-adminRouter.put('/:id', ...pricingWrite, couponsController.adminUpdate);
+adminRouter.put('/:id', ...pricingWrite, validate(updateCouponSchema), couponsController.adminUpdate);
 adminRouter.delete('/:id', ...pricingWrite, couponsController.adminRemove);
 
 export default router;

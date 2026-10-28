@@ -49,16 +49,13 @@ src/
   shared AuditLog collection). Staff CRUD and rider master-data are deliberately deferred to
   the future warehouse/rider sub-app phases (depend on models that don't exist yet). tsc-clean, smoke-tested.
 
-## Not yet ported
+## Mounted modules
 
-- **Rest of admin sub-app**: compliance, fraud, notification campaigns, picker approvals/ops
-  (deferred to picker phase), analytics, admin support-center, system tools/config,
-  applications, app-settings, training-video admin, warehouse Staff CRUD (deferred to
-  warehouse phase), rider master-data (deferred to rider_v2 phase).
-- Customer-backend gaps: paymentRetry, search (~1150 lines), home/bootstrap/sections/pages,
-  support-chat (Socket.IO).
-- Every other legacy sub-app: darkstore, picker, rider, rider_v2_backend, warehouse, finance,
-  logistics, merch, production, vendor, staff, hhd.
+The admin, customer, darkstore, picker, rider, warehouse, finance, logistics, merch,
+production, vendor, and HHD routers are mounted from `src/app.ts`. Search, home,
+support chat, and the customer payment routes are mounted there as well. Treat an
+older "not yet ported" list as obsolete; confirm a route in `src/app.ts` before
+assuming it is missing.
 
 ## Notable deliberate differences from the legacy backend
 
@@ -68,9 +65,7 @@ src/
   config was dropped in favor of env vars (see `.env.example`).
 - Validation is centralized via Zod schemas (`<feature>.validation.ts`) + `middleware/validate.middleware.ts`,
   replacing ad-hoc inline checks.
-- WebSocket broadcast (Socket.IO admin notifications) and the admin System Logs ring-buffer
-  transport were not ported yet — they're infrastructure pieces that belong with the admin
-  module, not the auth module.
+- Socket.IO is mounted for admin notifications and for customer, rider, and HHD order events.
 
 ## Local development
 

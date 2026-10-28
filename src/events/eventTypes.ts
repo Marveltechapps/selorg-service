@@ -8,6 +8,7 @@ export const EVENT_TYPES = Object.freeze({
   ORDER_HANDED_OVER: 'order.handed_over',
   ORDER_RIDER_ACCEPTED: 'order.rider_accepted',
   ORDER_OUT_FOR_DELIVERY: 'order.out_for_delivery',
+  ORDER_ARRIVED: 'order.arrived',
   ORDER_DISPATCHED: 'order.dispatched',
   ORDER_DELIVERED: 'order.delivered',
   INVENTORY_UPDATED: 'inventory.updated',

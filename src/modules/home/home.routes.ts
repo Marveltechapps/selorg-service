@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { authenticateAdmin, optionalCustomerAuth } from '../../middleware/auth.middleware';
+import { validate } from '../../middleware/validate.middleware';
+import { bannerWriteSchema } from '../banners/banners.validation';
 import * as homeController from './home.controller';
 
 const bannerUpload = multer({
@@ -83,9 +85,9 @@ adminRouter.delete('/categories/:id', homeController.deleteCategoryAdmin);
 
 // Banners management
 adminRouter.get('/banners', homeController.listBannersAdmin);
-adminRouter.post('/banners', homeController.createBannerAdmin);
+adminRouter.post('/banners', validate(bannerWriteSchema), homeController.createBannerAdmin);
 adminRouter.post('/banners/reorder', homeController.reorderBannersAdmin);
-adminRouter.put('/banners/:id', homeController.updateBannerAdmin);
+adminRouter.put('/banners/:id', validate(bannerWriteSchema), homeController.updateBannerAdmin);
 adminRouter.delete('/banners/:id', homeController.deleteBannerAdmin);
 
 // Upload

@@ -4,13 +4,15 @@ import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
 import { eventBus } from '../events/eventBus';
 import { EVENT_TYPES } from '../events/eventTypes';
-import { getCustomerJwtSecret } from '../utils/auth';
+import { tokenBlocklist } from '../utils/auth';
 import { PICKER_JWT_SECRET, PICKER_TOKEN_AUDIENCE } from '../modules/picker/picker.auth.service';
 import { DEFAULT_HUB_KEY } from '../modules/orders/fulfillment.service';
 import mongoose from 'mongoose';
 import { isAllowedOrigin } from '../config/cors';
 import { Order } from '../modules/orders/order.model';
 import { PickerUser } from '../modules/picker/picker.models';
+import { resolveCustomerFromToken } from '../middleware/auth.middleware';
+import { customerEmitRooms, customerRoom, orderRoom } from './customer-emit-rooms';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
 
@@ -50,16 +52,8 @@ function hubRoom(hubKey?: string | null): string {
   return `hub:${String(hubKey || DEFAULT_HUB_KEY).trim() || DEFAULT_HUB_KEY}`;
 }
 
-function customerRoom(userId: string): string {
-  return `customer:${userId}`;
-}
-
 function riderRoom(pickerId: string): string {
   return `rider:${pickerId}`;
-}
-
-function orderRoom(orderId: string): string {
-  return `order:${orderId}`;
 }
 
 async function customerOwnsOrder(userId: string, orderId: string): Promise<{ id: string; orderNumber: string } | null> {
@@ -127,9 +121,17 @@ async function authPicker(socket: Socket): Promise<AuthedSocketData> {
 async function authCustomer(socket: Socket): Promise<AuthedSocketData> {
   const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
   if (!token) throw new Error('AUTH_REQUIRED');
-  const decoded = jwt.verify(token, getCustomerJwtSecret()) as { sub?: string };
-  if (!decoded?.sub) throw new Error('AUTH_REQUIRED');
-  return { role: 'customer', userId: String(decoded.sub) };
+  if (await tokenBlocklist.has(token)) throw new Error('AUTH_REQUIRED');
+  let resolved;
+  try {
+    resolved = await resolveCustomerFromToken(token);
+  } catch {
+    throw new Error('AUTH_REQUIRED');
+  }
+  if (!resolved || resolved === 'blocked' || resolved === 'inactive' || resolved === 'wrong_audience') {
+    throw new Error('AUTH_REQUIRED');
+  }
+  return { role: 'customer', userId: resolved._id };
 }
 
 function attachAuth(
@@ -198,10 +200,8 @@ function emitToRiders(hubKey: string | null | undefined, event: string, payload:
 
 function emitToCustomer(userId: string | null | undefined, event: string, payload: OrderEventPayload): void {
   if (!customerIo || !userId) return;
-  customerIo.to(customerRoom(String(userId))).emit(event, publicPayload(event, payload));
-  if (payload.orderId) {
-    customerIo.to(orderRoom(String(payload.orderId))).emit(event, publicPayload(event, payload));
-  }
+  const body = publicPayload(event, payload);
+  customerIo.to(customerEmitRooms(String(userId), payload.orderId)).emit(event, body);
 }
 
 function bindEventBridge(): void {
@@ -235,6 +235,7 @@ function bindEventBridge(): void {
           event === EVENT_TYPES.ORDER_HANDED_OVER ||
           event === EVENT_TYPES.ORDER_RIDER_ACCEPTED ||
           event === EVENT_TYPES.ORDER_OUT_FOR_DELIVERY ||
+          event === EVENT_TYPES.ORDER_ARRIVED ||
           event === EVENT_TYPES.ORDER_DELIVERED ||
           event === EVENT_TYPES.ORDER_CANCELLED
         ) {
@@ -312,6 +313,12 @@ export function initOrderRealtime(httpServer: HttpServer): void {
   });
 }
 
+/** Drop live sockets when an admin blocks or deactivates the customer. */
+export function disconnectCustomerSockets(userId: string): void {
+  if (!customerIo || !userId) return;
+  customerIo.in(customerRoom(String(userId))).disconnectSockets(true);
+}
+
 /** Direct emit helpers for services that already know the audience. */
 export const orderRealtime = {
   notifyHhdHub(hubKey: string | null | undefined, event: string, payload: OrderEventPayload): void {
@@ -372,7 +379,9 @@ export const orderRealtime = {
       heading: input.heading ?? null,
       at: new Date().toISOString(),
     };
-    customerIo.to(orderRoom(input.orderId)).emit('rider:location', body);
-    if (input.userId) customerIo.to(customerRoom(String(input.userId))).emit('rider:location', body);
+    const rooms = input.userId
+      ? customerEmitRooms(String(input.userId), input.orderId)
+      : [orderRoom(input.orderId)];
+    customerIo.to(rooms).emit('rider:location', body);
   },
 };

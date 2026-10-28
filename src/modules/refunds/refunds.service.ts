@@ -5,6 +5,11 @@ import { CustomerUser } from '../auth/auth.model';
 import * as walletService from '../wallet/wallet.service';
 import * as refundsRepository from './refunds.repository';
 import type { CreateRefundRequestInput } from './refunds.validation';
+import {
+  approvedRefundAmount,
+  customerRefundStatus,
+  customerRefundStatusText,
+} from './refunds.customer-view';
 
 /**
  * Ported from legacy `customer-backend/services/refundsService.js`. RefundRequest itself is
@@ -16,32 +21,20 @@ import type { CreateRefundRequestInput } from './refunds.validation';
 
 const AUTO_APPROVE_THRESHOLD = 500;
 
-function mapStatusForCustomer(status: string): 'completed' | 'rejected' | 'pending' {
-  if (status === 'processed' || status === 'approved') return 'completed';
-  if (status === 'rejected') return 'rejected';
-  return 'pending';
-}
-
-function getStatusText(status: string): string {
-  const map: Record<string, string> = {
-    pending: 'Refund pending',
-    approved: 'Refund approved',
-    processed: 'Refund completed',
-    rejected: 'Refund rejected',
-    escalated: 'Refund under review',
-  };
-  return map[status] || 'Refund pending';
-}
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapRefundForCustomer(refund: any) {
+  const when = refund.requestedAt || refund.createdAt;
+  const iso = when ? new Date(when).toISOString() : null;
+  const id = String(refund._id);
   return {
-    id: String(refund._id),
+    id,
+    _id: id,
     orderId: refund.orderId,
     orderNumber: refund.orderNumber || `Order #${refund.orderId}`,
-    date: refund.requestedAt ? new Date(refund.requestedAt).toISOString() : null,
-    status: mapStatusForCustomer(refund.status),
-    statusText: getStatusText(refund.status),
+    date: iso,
+    createdAt: iso,
+    status: customerRefundStatus(refund.status),
+    statusText: customerRefundStatusText(refund.status),
     amount: refund.amount,
     currency: refund.currency,
     reasonCode: refund.reasonCode,
@@ -89,7 +82,7 @@ export async function getRefundDetailsForCustomer(customerId: string, refundId: 
   }));
 
   const requestedAt = refund.requestedAt ? new Date(refund.requestedAt) : new Date();
-  const approvedAmount = ['processed', 'approved'].includes(refund.status) ? refund.amount : 0;
+  const approvedAmount = approvedRefundAmount(refund.status, refund.amount);
 
   return {
     id: String(refund._id),
@@ -98,7 +91,7 @@ export async function getRefundDetailsForCustomer(customerId: string, refundId: 
     totalItems: `${items.length} item${items.length !== 1 ? 's' : ''}`,
     refundAmountRequested: `₹${refund.amount}`,
     refundAmountApproved: `₹${approvedAmount}`,
-    status: mapStatusForCustomer(refund.status),
+    status: customerRefundStatus(refund.status),
     products: items,
   };
 }

@@ -3,6 +3,7 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import * as refundsService from './refunds.service';
 import type { CreateRefundRequestInput } from './refunds.validation';
+import { parseRefundListQuery } from './refunds.customer-view';
 
 function requireCustomerId(req: Request): string {
   if (!req.customer?._id) throw AppError.unauthorized();
@@ -12,8 +13,7 @@ function requireCustomerId(req: Request): string {
 export async function list(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const customerId = requireCustomerId(req);
-    const page = parseInt(String(req.query.page || ''), 10) || 1;
-    const pageSize = Math.min(parseInt(String(req.query.pageSize || ''), 10) || 20, 100);
+    const { page, pageSize } = parseRefundListQuery(req.query);
     const result = await refundsService.listRefunds(customerId, page, pageSize);
     res.status(200).json(ResponseFormatter.success(result));
   } catch (err) {

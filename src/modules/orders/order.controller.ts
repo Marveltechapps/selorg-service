@@ -11,9 +11,10 @@ import { applyStoreScope } from '../admin/admin-orders.controller';
 import { assertDarkStoreAccess } from '../admin/staff-scope';
 import type { CreateOrderInput, RateOrderInput, UpdateOrderStatusInput } from './order.validation';
 import {
-  persistCustomerOrderIdempotency,
+  claimCustomerOrderIdempotency,
+  completeCustomerOrderIdempotency,
   readCustomerIdempotencyKey,
-  replayCustomerOrderIdempotency,
+  releaseCustomerOrderIdempotency,
 } from './order.idempotency';
 
 /** A dark-store-scoped admin may only touch orders that belong to one of their stores. */
@@ -63,22 +64,33 @@ export async function create(req: Request, res: Response, next: NextFunction): P
     const userId = requireCustomerId(req);
     const idempotencyKey = readCustomerIdempotencyKey(req);
     if (idempotencyKey) {
-      const replay = await replayCustomerOrderIdempotency(userId, idempotencyKey);
-      if (replay) {
-        res.status(replay.statusCode).json(ResponseFormatter.success(replay.body));
+      const claim = await claimCustomerOrderIdempotency(userId, idempotencyKey);
+      if (claim.kind === 'replay') {
+        res.status(claim.statusCode).json(ResponseFormatter.success(claim.body));
+        return;
+      }
+      if (claim.kind === 'in_progress') {
+        res.status(409).json(ResponseFormatter.error('This order is already being placed', 409, null, { appCode: 'IDEMPOTENCY_IN_PROGRESS' }));
         return;
       }
     }
 
-    const order = await ordersService.createOrder(userId, req.body as CreateOrderInput);
+    let order: Awaited<ReturnType<typeof ordersService.createOrder>>;
+    try {
+      order = await ordersService.createOrder(userId, req.body as CreateOrderInput);
+    } catch (err) {
+      if (idempotencyKey) await releaseCustomerOrderIdempotency(userId, idempotencyKey);
+      throw err;
+    }
     const err = errorOf(order);
     if (err) {
+      if (idempotencyKey) await releaseCustomerOrderIdempotency(userId, idempotencyKey);
       const statusCode = statusCodeOf(order, 400);
       res.status(statusCode).json(ResponseFormatter.error(err, statusCode));
       return;
     }
     if (idempotencyKey) {
-      await persistCustomerOrderIdempotency(userId, idempotencyKey, order, 201);
+      await completeCustomerOrderIdempotency(userId, idempotencyKey, order, 201);
     }
     res.status(201).json(ResponseFormatter.success(order));
   } catch (err) {

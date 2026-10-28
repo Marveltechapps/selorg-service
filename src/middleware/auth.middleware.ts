@@ -38,9 +38,13 @@ function hasForeignAudience(payload: jwt.JwtPayload): boolean {
 }
 
 function sendAuthError(res: Response, req: Request, status: number, code: string, message: string) {
+  // Keep the string `error.code` admin clients already branch on, and also send
+  // `appCode` plus a numeric status so this matches ResponseFormatter errors.
   res.status(status).json({
     success: false,
-    error: { code, message },
+    message,
+    data: null,
+    error: { code, appCode: code, statusCode: status, message },
     meta: { requestId: req.id, timestamp: new Date().toISOString() },
   });
 }
@@ -230,7 +234,15 @@ export function requirePermission(...requiredPermissions: string[]) {
 
 // --- Customer (storefront) auth --------------------------------------------
 
-async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'inactive' | 'wrong_audience'> {
+/** What a loaded customer profile means for a token. A missing row is not a valid session. */
+export function customerAuthDecision(profile: { status?: string } | null | undefined): 'ok' | 'missing' | 'blocked' | 'inactive' {
+  if (!profile) return 'missing';
+  if (profile.status === 'blocked') return 'blocked';
+  if (profile.status === 'inactive') return 'inactive';
+  return 'ok';
+}
+
+export async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'inactive' | 'wrong_audience'> {
   const payload = jwt.verify(token, getCustomerJwtSecret()) as jwt.JwtPayload;
   const typ = String(payload.typ || payload.tokenType || '').toLowerCase();
   const role = String(payload.role || payload.roleId || '').toLowerCase();
@@ -239,14 +251,12 @@ async function resolveCustomerFromToken(token: string): Promise<{ _id: string; p
   }
   if (!payload?.sub || !mongoose.Types.ObjectId.isValid(String(payload.sub))) return null;
 
-  const result: { _id: string; profile?: Record<string, unknown> } = { _id: String(payload.sub) };
   const profile = await CustomerUser.findById(payload.sub).lean();
-  if (profile) {
-    if (profile.status === 'blocked') return 'blocked';
-    if (profile.status === 'inactive') return 'inactive';
-    result.profile = profile as unknown as Record<string, unknown>;
-  }
-  return result;
+  const decision = customerAuthDecision(profile);
+  if (decision === 'missing') return null;
+  if (decision === 'blocked') return 'blocked';
+  if (decision === 'inactive') return 'inactive';
+  return { _id: String(payload.sub), profile: profile as unknown as Record<string, unknown> };
 }
 
 /** Required customer auth: verifies the Bearer JWT and attaches `req.customer`. */

@@ -15,6 +15,9 @@ import { claimPublicId, ensurePublicIds } from '../../utils/publicUserId';
 import { CustomerNote } from './customer-note.model';
 import { auditAdminAction, diffFields } from './admin-audit';
 import type { CustomerNoteInput, CustomerWalletCreditInput, UpdateCustomerInput } from './admin-people.validation';
+import { disconnectCustomerSockets } from '../../realtime/orderRealtime';
+import { parseCustomerListQuery } from './admin-customers.query';
+import { ResponseFormatter } from '../../utils/response';
 
 type CustomerDoc = {
   _id: mongoose.Types.ObjectId;
@@ -132,17 +135,19 @@ export async function createCustomer(req: Request, res: Response, next: NextFunc
 
 export async function listCustomers(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const search = String(req.query.search || req.query.q || '').trim();
-    const limit = Math.min(parseInt(String(req.query.limit || ''), 10) || 200, 200);
+    const { page, limit, search, skip } = parseCustomerListQuery(req.query);
     const query: Record<string, unknown> = {};
     if (search) {
       const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       query.$or = [{ name: rx }, { phoneNumber: rx }, { email: rx }, { uniqueId: rx }];
     }
-    const customers = await CustomerUser.find(query).sort({ createdAt: -1 }).limit(limit).lean();
+    const [customers, total] = await Promise.all([
+      CustomerUser.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      CustomerUser.countDocuments(query),
+    ]);
     await ensurePublicIds(CustomerUser, customers, () => 'CUS');
     const shaped = await enrichCustomers(customers as unknown as CustomerDoc[]);
-    res.status(200).json({ success: true, data: shaped, total: shaped.length });
+    res.status(200).json({ ...ResponseFormatter.paginated(shaped, total, page, limit), total });
   } catch (error) {
     next(error);
   }
@@ -214,6 +219,10 @@ export async function updateCustomer(req: Request, res: Response, next: NextFunc
     if (!Object.keys(changes).length) throw new AppError('No changes to save', 400, 'NO_CHANGES');
 
     await CustomerUser.updateOne({ _id: customer._id }, { $set: patch, ...(Object.keys(unset).length ? { $unset: unset } : {}) });
+
+    if (input.status === 'blocked' || input.status === 'inactive') {
+      disconnectCustomerSockets(String(customer._id));
+    }
 
     const statusChange = changes.status;
     const action = statusChange
