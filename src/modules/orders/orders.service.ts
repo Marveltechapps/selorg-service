@@ -11,8 +11,7 @@ import { DARKSTORE_SPACING_KM, matchServingDarkStore } from '../store/darkstore-
 import { HHDItem, HHDOrder, HHDUser } from '../hhd/hhd.models';
 import { PickerUser } from '../picker/picker.models';
 import { emitOrderStatus } from '../../services/realtime.service';
-import { eventBus } from '../../events/eventBus';
-import { customerTrackingEvent } from './order-status-events';
+import { emitAdminStatusToCustomer } from './admin-status-customer-notify';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { notifyRiderAssigned } from '../../services/riderAssignment.notifier';
 import { geocodeAddress } from '../../services/geocoding.service';
@@ -949,15 +948,7 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
     notifyOrderStatus(order, newStatus, { actor: actor || STATUS_ACTOR_MAP[newStatus] || 'system' });
   }
   emitOrderStatus(String(order._id), { status: newStatus, orderNumber: order.orderNumber, note: note || '' });
-  const trackingEvent = customerTrackingEvent(newStatus);
-  if (trackingEvent) {
-    eventBus.emit(trackingEvent, {
-      orderId: String(order._id),
-      orderNumber: order.orderNumber,
-      userId: String(order.userId),
-      status: newStatus,
-    });
-  }
+  emitAdminStatusToCustomer(order, newStatus);
   // Manual assignment (admin sets riderId on a status change) must notify the
   // rider on both channels, exactly like auto-assign does.
   if (riderId) {
