@@ -27,13 +27,14 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { assertChecksPassed, DECISION_COPY, logApproval, notifyWorker, openApprovalChecks, parseOrThrow } from './worker-approval.service';
 import { approveWorkerSchema, rejectWorkerSchema, requestWorkerInfoSchema, workerIdParamsSchema } from './worker-approval.validation';
+import { actorAdminId } from '../hhd/hhd-picker-link.service';
 
 function logAdminAction(pickerId: string, action: string, details: Record<string, unknown>, req: Request) {
-  const adminId = (req as any).admin?._id || (req as any).user?._id;
+  const adminId = actorAdminId(req);
   PickerActionLog.create({
     userId: new mongoose.Types.ObjectId(pickerId),
     action,
-    details: { ...details, adminId: adminId ? String(adminId) : undefined },
+    details: { ...details, adminId: adminId || undefined },
     ip: req.ip,
     userAgent: req.headers['user-agent'],
   }).catch(() => { /* non-blocking */ });
@@ -388,7 +389,7 @@ export async function reviewPickerDocument(req: Request, res: Response, next: Ne
       return;
     }
     const status = action === 'approve' ? 'approved' : 'rejected';
-    const adminId = (req as any).admin?._id || (req as any).user?._id;
+    const adminId = actorAdminId(req);
     const updated = await PickerDocument.findByIdAndUpdate(
       docId,
       { $set: { status, rejectionReason: rejectionReason || null, reviewedAt: new Date(), ...(adminId ? { reviewedBy: adminId } : {}) } },

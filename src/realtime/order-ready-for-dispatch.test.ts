@@ -18,18 +18,24 @@ describe('RID-05 order:ready_for_dispatch', () => {
   it('main-server RIDER_EVENTS bridge emits order:ready_for_dispatch on handover', () => {
     expect(mainRealtime).toContain("ORDER_HANDED_OVER");
     expect(mainRealtime).toContain("'order:ready_for_dispatch'");
-    // Must target both hub and personal rider rooms when pickerId is present.
     const idx = mainRealtime.indexOf("'order:ready_for_dispatch'");
     expect(idx).toBeGreaterThan(-1);
-    const window = mainRealtime.slice(Math.max(0, idx - 400), idx + 400);
+    const window = mainRealtime.slice(Math.max(0, idx - 500), idx + 500);
     expect(window).toContain('hub:');
     expect(window).toContain('rider:');
+    // INFO-02: assigned path uses personal room; hub only when unassigned.
+    expect(window).toMatch(/if \(payload\.pickerId\)/);
+    expect(window).toMatch(/else if \(hubKey\)/);
   });
 
-  it('picker-socket alias still emits once per handover (hub + assigned rider)', () => {
+  it('picker-socket alias emits once per handover (personal XOR hub)', () => {
     expect(orderRealtime).toContain("'order:ready_for_dispatch'");
     expect(orderRealtime).toContain('ORDER_HANDED_OVER');
     expect(orderRealtime).toContain('riderRoom');
+    const idx = orderRealtime.indexOf("'order:ready_for_dispatch'");
+    const window = orderRealtime.slice(Math.max(0, idx - 450), idx + 350);
+    expect(window).toMatch(/if \(payload\.pickerId\)/);
+    expect(window).toMatch(/} else \{/);
   });
 
   it('does not invent a second socket Server for the alias', () => {

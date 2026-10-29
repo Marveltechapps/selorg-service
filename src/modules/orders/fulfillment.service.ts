@@ -14,7 +14,12 @@ import { ORDER_STATUS, ORDER_PRIORITY, ZONE, ITEM_STATUS } from '../hhd/hhd.cons
 import { isCustomerOrderOffHsdLive } from '../hhd/hhd.shift-assign';
 import { PickerUser, PickerNotification } from '../picker/picker.models';
 import { PickerLocationPing } from '../picker/picker.rider.models';
-import { notifyRiderAssigned, broadcastOfferToHub, listOnlineRiderIds } from '../../services/riderAssignment.notifier';
+import {
+  notifyRiderAssigned,
+  notifyRiderOrderCancelled,
+  broadcastOfferToHub,
+  listOnlineRiderIds,
+} from '../../services/riderAssignment.notifier';
 import { Notification, PushToken } from '../notifications/notifications.model';
 import { NotificationHistory } from '../admin/notification-campaign.model';
 import { emitOpsUpdate } from '../../services/realtime.service';
@@ -1090,6 +1095,13 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
     }
   }
 
+  // Capture before clearing — ORDER_CANCELLED must not rely on post-clear pickerId,
+  // and the rider notification must target only this rider (never the hub room).
+  const assignedRiderId =
+    order.pickerId && ['offered', 'accepted', 'at_store'].includes(String(order.riderStage || ''))
+      ? String(order.pickerId)
+      : null;
+
   if (order.riderStage && ['offered', 'accepted', 'at_store'].includes(order.riderStage) && order.riderStage !== 'picked_up') {
     await Order.updateOne(
       { _id: order._id },
@@ -1110,7 +1122,19 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
     orderId: String(order._id),
     orderNumber: order.orderNumber,
     userId: String(order.userId),
+    // Informational only — rider delivery uses notifyRiderOrderCancelled below,
+    // not the RIDER_EVENTS hub bridge (avoids leaking cancels to unrelated riders).
+    pickerId: assignedRiderId || undefined,
   });
+
+  if (assignedRiderId) {
+    fireAndForget('notify-rider-cancelled', () =>
+      notifyRiderOrderCancelled(assignedRiderId, String(order._id), {
+        orderNum: order.orderNumber ? String(order.orderNumber) : undefined,
+      }),
+    );
+  }
+
   fireAndForget('notify-cancelled', () =>
     notifyCustomerOrderLifecycle(order, 'cancelled', { actor: 'customer' }),
   );

@@ -192,10 +192,13 @@ function emitToRiders(hubKey: string | null | undefined, event: string, payload:
   if (payload.pickerId) {
     pickerIo.to(riderRoom(String(payload.pickerId))).emit(event, body);
   }
+  // INFO-02: one ready-for-dispatch delivery per logical handover — personal room
+  // when assigned, otherwise hub broadcast for open offers.
   if (event === EVENT_TYPES.ORDER_HANDED_OVER) {
-    pickerIo.to(hubRoom(hubKey)).emit('order:ready_for_dispatch', body);
     if (payload.pickerId) {
       pickerIo.to(riderRoom(String(payload.pickerId))).emit('order:ready_for_dispatch', body);
+    } else {
+      pickerIo.to(hubRoom(hubKey)).emit('order:ready_for_dispatch', body);
     }
   }
 }

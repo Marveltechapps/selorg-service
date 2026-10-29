@@ -19,7 +19,7 @@
 import { PickerPushToken } from '../modules/picker/picker.rider.models';
 import { PickerUser } from '../modules/picker/picker.models';
 import { Rider, RiderHR } from '../modules/rider/rider.models';
-import { emitOrderAssigned, emitToHubRiders, emitOrderTaken } from './realtime.service';
+import { emitOrderAssigned, emitToHubRiders, emitOrderTaken, emitToPicker } from './realtime.service';
 import { sendToTokens } from './fcm.service';
 import { logger } from '../utils/logger';
 
@@ -340,5 +340,60 @@ export async function withdrawOffer(
     logger.info('[offer] withdrawal pushed', { orderId, riders: others.length, tokens: tokens.length });
   } catch (err) {
     logger.warn('[offer] withdraw push failed', { orderId, error: (err as Error).message });
+  }
+}
+
+/**
+ * XAPP-01: tell the assigned rider that the customer cancelled before pickup.
+ *
+ * Captured rider id is required — assignment fields are cleared before this
+ * runs, so the event must be aimed at `rider:{id}` (never the hub room).
+ * Never throws: cancel persistence must not roll back because a push failed.
+ */
+export async function notifyRiderOrderCancelled(
+  riderId: string,
+  orderId: string,
+  opts: { orderNum?: string } = {},
+): Promise<void> {
+  if (!riderId || !orderId) return;
+
+  const body = {
+    orderId,
+    orderNum: opts.orderNum,
+    status: 'cancelled',
+    riderStage: 'cancelled',
+  };
+
+  try {
+    emitToPicker(riderId, 'order:status', body);
+  } catch (err) {
+    logger.warn('[cancel] rider socket emit failed', {
+      riderId,
+      orderId,
+      error: (err as Error).message,
+    });
+  }
+
+  try {
+    const tokens = await getRiderTokens(riderId);
+    if (tokens.length === 0) {
+      logger.warn('[cancel] rider has no push token', { riderId, orderId });
+      return;
+    }
+    const orderLabel = opts.orderNum ? `Order ${opts.orderNum}` : 'Your order';
+    await sendToTokens(tokens, {
+      title: 'Order cancelled',
+      body: `${orderLabel} was cancelled by the customer.`,
+      data: toDataStrings({
+        type: 'order:cancelled',
+        orderId,
+        orderNum: opts.orderNum,
+        status: 'cancelled',
+        riderStage: 'cancelled',
+      }),
+    });
+    logger.info('[cancel] rider notified', { riderId, orderId, tokens: tokens.length });
+  } catch (err) {
+    logger.error('[cancel] rider push failed', { riderId, orderId, error: (err as Error).message });
   }
 }

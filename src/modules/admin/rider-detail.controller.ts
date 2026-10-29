@@ -23,6 +23,7 @@ import { deriveDeliveryMode } from '../picker/picker.models';
 import { notifyWorker, parseOrThrow } from './worker-approval.service';
 import { auditAdminAction, diffFields } from './admin-audit';
 import { workforceStatusSchema, type AdjustEarningsInput, type UpdateRiderProfileInput } from './admin-people.validation';
+import { actorAdminId } from '../hhd/hhd-picker-link.service';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -76,12 +77,12 @@ function maskAccount(num?: string): string {
 }
 
 function logAdminAction(riderId: string, action: string, details: Record<string, unknown>, req: Request): void {
-  const adminId = (req as any).admin?._id || (req as any).user?._id;
+  const adminId = actorAdminId(req);
   PickerActionLog.create({
     userId: new mongoose.Types.ObjectId(riderId),
     action,
     entityType: 'admin',
-    details: { ...details, adminId: adminId ? String(adminId) : undefined },
+    details: { ...details, adminId: adminId || undefined },
     ip: req.ip,
     userAgent: req.headers['user-agent'],
   }).catch(() => { /* non-blocking */ });
@@ -753,7 +754,7 @@ export async function reviewRiderAccountDocument(req: Request, res: Response, ne
     if (!body.success) throw AppError.badRequest('action must be approve or reject');
     if (body.data.action === 'reject' && !body.data.rejectionReason) throw AppError.badRequest('rejectionReason is required to reject');
 
-    const adminId = (req as any).admin?._id || (req as any).user?._id;
+    const adminId = actorAdminId(req);
     const doc = await PickerDocument.findOneAndUpdate(
       { _id: docId, userId: rider._id },
       {
@@ -792,13 +793,13 @@ export async function addRiderNote(req: Request, res: Response, next: NextFuncti
     const rider = await loadRider(req, '_id currentLocationId');
     const body = noteSchema.safeParse(req.body);
     if (!body.success) throw AppError.badRequest('note is required (max 1000 chars)');
-    const adminId = (req as any).admin?._id || (req as any).user?._id;
+    const adminId = actorAdminId(req);
     const adminName = (req as any).admin?.name || (req as any).user?.name || null;
     const log = await PickerActionLog.create({
       userId: rider._id,
       action: 'ADMIN_NOTE',
       entityType: 'admin',
-      details: { note: body.data.note, adminId: adminId ? String(adminId) : undefined, adminName },
+      details: { note: body.data.note, adminId: adminId || undefined, adminName },
       ip: req.ip,
       userAgent: req.headers['user-agent'],
     });

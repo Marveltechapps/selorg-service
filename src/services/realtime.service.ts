@@ -213,9 +213,15 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       if (hubKey) io.to(`hub:${hubKey}`).emit(event, body);
       if (payload.pickerId) io.to(`rider:${String(payload.pickerId)}`).emit(event, body);
       // Alias used by the Rider App (main /socket.io connection — not /picker-socket.io).
+      // INFO-02: when a rider is already assigned, emit only to their personal room.
+      // Hub broadcast is for unassigned ready-for-dispatch offers. Emitting both
+      // would duplicate for riders who joined hub + rider:{id}.
       if (event === EVENT_TYPES.ORDER_HANDED_OVER) {
-        if (hubKey) io.to(`hub:${hubKey}`).emit('order:ready_for_dispatch', body);
-        if (payload.pickerId) io.to(`rider:${String(payload.pickerId)}`).emit('order:ready_for_dispatch', body);
+        if (payload.pickerId) {
+          io.to(`rider:${String(payload.pickerId)}`).emit('order:ready_for_dispatch', body);
+        } else if (hubKey) {
+          io.to(`hub:${hubKey}`).emit('order:ready_for_dispatch', body);
+        }
       }
       // Also emit as order:status so the app's generic status handler fires.
       if (payload.orderId) {
