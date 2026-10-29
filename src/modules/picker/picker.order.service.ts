@@ -664,7 +664,7 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
 
 /**
  * Legal rider-stage transitions. `delivered` is intentionally absent: it is only
- * reachable through the OTP-verified completion endpoint (API 30).
+ * reachable through proof-photo + GPS completion (`completeDelivery`), not status PATCH.
  */
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
   offered: ['accepted'],

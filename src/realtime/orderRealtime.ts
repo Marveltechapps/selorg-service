@@ -194,6 +194,9 @@ function emitToRiders(hubKey: string | null | undefined, event: string, payload:
   }
   if (event === EVENT_TYPES.ORDER_HANDED_OVER) {
     pickerIo.to(hubRoom(hubKey)).emit('order:ready_for_dispatch', body);
+    if (payload.pickerId) {
+      pickerIo.to(riderRoom(String(payload.pickerId))).emit('order:ready_for_dispatch', body);
+    }
   }
 }
 

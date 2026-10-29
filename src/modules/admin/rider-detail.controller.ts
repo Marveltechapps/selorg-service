@@ -20,7 +20,7 @@ import { ensurePublicIds } from '../../utils/publicUserId';
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 import { updateRiderStatus } from './rider-master-data.controller';
 import { deriveDeliveryMode } from '../picker/picker.models';
-import { parseOrThrow } from './worker-approval.service';
+import { notifyWorker, parseOrThrow } from './worker-approval.service';
 import { auditAdminAction, diffFields } from './admin-audit';
 import { workforceStatusSchema, type AdjustEarningsInput, type UpdateRiderProfileInput } from './admin-people.validation';
 
@@ -715,6 +715,23 @@ export async function updateRiderAccountStatus(req: Request, res: Response, next
       severity: status === 'ACTIVE' ? 'info' : 'warning',
       details: { changes: { status: { from, to: status } }, reason: note ?? null, forcedOffline: status !== 'ACTIVE' && Boolean(rider.isOnline) },
     });
+
+    // Realtime after DB commit — offline riders still see the new status on next auth.
+    notifyWorker(id, status === 'ACTIVE'
+      ? {
+          type: 'status_update',
+          title: 'Account reactivated',
+          body: 'Your rider account is active again. You can go online and take deliveries.',
+          data: { status: 'active', accountStatus: 'ACTIVE' },
+        }
+      : {
+          type: 'status_update',
+          title: 'Account suspended',
+          body: note
+            ? `Your rider account has been suspended: ${note}`
+            : 'Your rider account has been suspended. Contact support.',
+          data: { status: 'suspended', accountStatus: status, note: note ?? null },
+        });
 
     res.status(200).json(ResponseFormatter.success({
       id: String(updated._id),

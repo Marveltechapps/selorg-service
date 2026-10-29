@@ -282,10 +282,10 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/darkstore\/utilities\/audit-logs(\/|$)/, modules: ['scanner', 'ds-audit'], action: 'view' },
   { pattern: /^\/darkstore(\/|$)/, modules: DARKSTORE },
 
-  // Rider ops API. Public legal pages, the rider app's chat and a rider's own shift selection
-  // authenticate themselves and are left alone.
+  // Rider ops API. Public legal pages and legacy rider-support chat (picker JWT at
+  // the route) skip dashboard RBAC. Legacy `/rider/shifts/*` self-service paths are
+  // admin-gated at the router and require shifts/roster/riders modules below.
   { pattern: /^\/rider\/(health|legal|support-chat)(\/|$)/, skip: true },
-  { pattern: /^\/rider\/shifts\/(available|my|select|cancel|start|end)(\/|$)/, skip: true },
   { pattern: /^\/rider\/(dispatch\/(assign|batch-assign|batch-assign-by-store|auto-assign)|orders\/[^/]+\/assign)$/, modules: ['riders', 'deliveries', 'orders'], action: 'assign' },
   { pattern: /^\/rider\/dispatch\/riders\/[^/]+\/(break|incident|settlement)$/, modules: ['riders', 'deliveries'], action: 'assign' },
   { pattern: /^\/rider\/(hr|compliance|contracts|training|kit)(\/|$)/, modules: ['rider-dir', 'rider-approvals', 'riders'], read: ['rider-support'] },

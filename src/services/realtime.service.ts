@@ -212,6 +212,11 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       const hubKey = String(payload.hubKey || payload.offerHubKey || '');
       if (hubKey) io.to(`hub:${hubKey}`).emit(event, body);
       if (payload.pickerId) io.to(`rider:${String(payload.pickerId)}`).emit(event, body);
+      // Alias used by the Rider App (main /socket.io connection — not /picker-socket.io).
+      if (event === EVENT_TYPES.ORDER_HANDED_OVER) {
+        if (hubKey) io.to(`hub:${hubKey}`).emit('order:ready_for_dispatch', body);
+        if (payload.pickerId) io.to(`rider:${String(payload.pickerId)}`).emit('order:ready_for_dispatch', body);
+      }
       // Also emit as order:status so the app's generic status handler fires.
       if (payload.orderId) {
         io.to(`order:${String(payload.orderId)}`).emit('order:status', body);

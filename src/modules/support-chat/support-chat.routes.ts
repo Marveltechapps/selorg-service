@@ -1,14 +1,19 @@
 import { Router } from 'express';
-import { authenticateAdmin, authenticateCustomer } from '../../middleware/auth.middleware';
+import { authenticateAdmin } from '../../middleware/auth.middleware';
+import { authenticatePicker, requireRider } from '../picker/picker.auth.middleware';
 import * as controller from './support-chat.controller';
 
-// ─── Rider routes (authenticated via customer JWT) ────────────────────────────
+// ─── Legacy rider routes (workforce JWT only — never customer auth) ───────────
+// Rider App production chat uses `/api/v1/picker/support/chat/*`. These paths
+// remain for older clients but must resolve identity from `req.pickerId`.
 const riderRouter = Router();
 
-riderRouter.get('/conversation', authenticateCustomer, controller.riderGetConversation);
-riderRouter.get('/conversation/messages', authenticateCustomer, controller.riderGetMessages);
-riderRouter.post('/conversation/messages', authenticateCustomer, controller.riderSendMessage);
-riderRouter.post('/conversation/read', authenticateCustomer, controller.riderMarkRead);
+const riderAuthed = [authenticatePicker, requireRider] as const;
+
+riderRouter.get('/conversation', ...riderAuthed, controller.riderGetConversation);
+riderRouter.get('/conversation/messages', ...riderAuthed, controller.riderGetMessages);
+riderRouter.post('/conversation/messages', ...riderAuthed, controller.riderSendMessage);
+riderRouter.post('/conversation/read', ...riderAuthed, controller.riderMarkRead);
 
 // ─── Admin routes (authenticated via admin JWT) ───────────────────────────────
 const adminRouter = Router();

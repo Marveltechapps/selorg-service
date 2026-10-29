@@ -6,8 +6,8 @@ import * as service from './support-chat.service';
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function requireRiderId(req: Request): string {
-  // Rider JWT sets req.customer._id (customer auth) or req.user.userId (admin auth)
-  const id = req.customer?._id || req.user?.userId;
+  // Workforce JWT only — set by authenticatePicker. Never use customer._id here.
+  const id = req.pickerId;
   if (!id) throw AppError.unauthorized();
   return id;
 }
@@ -74,10 +74,7 @@ export async function riderSendMessage(req: Request, res: Response, next: NextFu
       conversationId: convoDoc.conversationId as string,
       senderType: 'rider',
       senderId: riderId,
-      senderName:
-        (req.customer?.profile as Record<string, unknown> | undefined)?.name as string ||
-        req.user?.name ||
-        (convoDoc.riderName as string),
+      senderName: (convoDoc.riderName as string) || 'Rider',
       body: req.body?.body || req.body?.content || req.body?.message,
       clientMessageId: req.body?.clientMessageId ?? null,
     });
