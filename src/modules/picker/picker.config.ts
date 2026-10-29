@@ -34,8 +34,8 @@ export const pickerConfig = {
   /** Access-token lifetime. Refresh rotates it; a year-long token stays valid on a lost phone. */
   get tokenTtlDays() { return num('PICKER_TOKEN_TTL_DAYS', 7); },
   /**
-   * Absolute session lifetime measured from JWT `iat`, independent of access-token renewal.
-   * Aligns with HSD refresh TTL (30d). Override with PICKER_SESSION_MAX_AGE_DAYS.
+   * Sliding session idle limit: max age since the last login/refresh (`sessionStartedAt`).
+   * Aligns with HSD's rotating refresh-token window (30d). Override with PICKER_SESSION_MAX_AGE_DAYS.
    */
   get sessionMaxAgeDays() {
     const days = num('PICKER_SESSION_MAX_AGE_DAYS', 30);

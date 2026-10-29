@@ -295,24 +295,19 @@ export async function activeWorkSession(pickerId: string): Promise<{ since: Date
   return { since: assignment?.startedAt || attendance?.punchIn || new Date() };
 }
 
-async function issueSession(
-  user: {
-    _id: unknown;
-    sessionToken?: string | null;
-    sessionStartedAt?: Date | null;
-    workforceRole?: string | null;
-    isOnline?: boolean;
-    onlineSince?: Date | null;
-    save: () => Promise<unknown>;
-  },
-  opts: { renew?: boolean } = {},
-): Promise<{ token: string; expiresAt: string }> {
+async function issueSession(user: {
+  _id: unknown;
+  sessionToken?: string | null;
+  sessionStartedAt?: Date | null;
+  workforceRole?: string | null;
+  isOnline?: boolean;
+  onlineSince?: Date | null;
+  save: () => Promise<unknown>;
+}): Promise<{ token: string; expiresAt: string }> {
   const sessionToken = crypto.randomUUID();
   user.sessionToken = sessionToken;
-  // Login starts a new absolute session clock; refresh keeps the original start.
-  if (!opts.renew || !user.sessionStartedAt) {
-    user.sessionStartedAt = new Date();
-  }
+  // Sliding window: every login and refresh resets the session clock (like HSD refresh rotation).
+  user.sessionStartedAt = new Date();
   // Re-login / refresh while a shift is still running: restore the on-duty
   // state from the backend work session (repairs older logouts that cleared it).
   const work = await activeWorkSession(String(user._id));
@@ -711,7 +706,7 @@ export async function refreshSession(pickerId: string): Promise<PickerAuthResult
     return { success: false, message: 'Your account has been suspended. Please contact support.', errorCode: 'ACCOUNT_SUSPENDED', statusCode: 403 };
   }
 
-  const { token, expiresAt } = await issueSession(user, { renew: true });
+  const { token, expiresAt } = await issueSession(user);
   const { user: dto, nextScreen } = await buildAuthUserDto(user);
   return { success: true, message: 'Token refreshed', token, expiresAt, user: dto, nextScreen };
 }

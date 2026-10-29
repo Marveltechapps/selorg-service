@@ -135,8 +135,8 @@ export async function authenticatePickerAllowSuspended(req: Request, res: Respon
  * Middleware for the /auth/refresh endpoint only.
  * Accepts expired JWTs (ignoreExpiration) so a token that expired while the
  * app was backgrounded can still be refreshed — the signature + sid check
- * against the DB still provides the same security guarantee. Absolute session
- * age (from `iat`) is capped independently so stolen tokens cannot renew forever.
+ * against the DB still provides the same security guarantee. Session age is a
+ * sliding window from `sessionStartedAt` (reset on each successful login/refresh).
  */
 export async function authenticatePickerForRefresh(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -198,7 +198,7 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
       return;
     }
 
-    // Absolute session age: prefer persisted sessionStartedAt; fall back to JWT iat for legacy rows.
+    // Sliding max age since last login/refresh (sessionStartedAt); fall back to JWT iat for legacy rows.
     const startedMs = user.sessionStartedAt
       ? new Date(user.sessionStartedAt).getTime()
       : typeof decoded.iat === 'number'

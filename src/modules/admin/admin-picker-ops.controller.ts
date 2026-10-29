@@ -274,69 +274,22 @@ export async function linkPickerHhd(req: Request, res: Response, next: NextFunct
   try {
     const pickerId = req.params.id;
     const { hhdUserId } = req.body as { hhdUserId?: string | null };
-    if (!mongoose.isValidObjectId(pickerId)) {
-      return next(new AppError('Invalid picker id', 400, 'BAD_REQUEST'));
-    }
-    if (!hhdUserId || !mongoose.isValidObjectId(hhdUserId)) {
+    if (!hhdUserId) {
       return next(new AppError('hhdUserId must be a valid ObjectId', 400, 'VALIDATION_ERROR'));
     }
-
-    const picker = await PickerUser.findById(pickerId).select('workforceRole currentLocationId hhdUserId name').lean() as {
-      workforceRole?: string;
-      currentLocationId?: string;
-      hhdUserId?: unknown;
-      name?: string;
-    } | null;
-    if (!picker || picker.workforceRole === 'rider') {
-      return next(new AppError('Picker not found', 404, 'NOT_FOUND'));
-    }
-    await assertDarkStoreAccess(req, picker.currentLocationId);
-
-    const hhd = await HHDUser.findById(hhdUserId).select('name mobile isActive').lean() as {
-      name?: string;
-      mobile?: string;
-      isActive?: boolean;
-    } | null;
-    if (!hhd) {
-      return next(new AppError('HSD operator not found', 404, 'NOT_FOUND'));
-    }
-    if (hhd.isActive === false) {
-      return next(new AppError('HSD operator account is inactive', 409, 'USER_INACTIVE'));
-    }
-
-    const conflict = await PickerUser.findOne({
-      _id: { $ne: pickerId },
-      hhdUserId: new mongoose.Types.ObjectId(hhdUserId),
-    })
-      .select('_id name')
-      .lean() as { _id: unknown; name?: string } | null;
-    if (conflict) {
-      return next(
-        new AppError(
-          `This HSD operator is already linked to ${conflict.name || 'another picker'}`,
-          409,
-          'HHD_ALREADY_LINKED',
-        ),
-      );
-    }
-
-    const updated = await PickerUser.findByIdAndUpdate(
-      pickerId,
-      { $set: { hhdUserId: new mongoose.Types.ObjectId(hhdUserId) } },
-      { new: true },
-    ).select('_id hhdUserId').lean();
-    if (!updated) {
-      return next(new AppError('Picker not found', 404, 'NOT_FOUND'));
-    }
-
-    logAdminAction(pickerId, 'HHD_LINKED', { hhdUserId, previousHhdUserId: picker.hhdUserId ? String(picker.hhdUserId) : null }, req);
+    const { applyPickerHhdLink } = await import('../hhd/hhd-picker-link.service');
+    const result = await applyPickerHhdLink(req, pickerId, hhdUserId);
+    logAdminAction(pickerId, 'HHD_LINKED', {
+      hhdUserId: result.hhdUserId,
+      previousHhdUserId: result.previousHhdUserId,
+    }, req);
     res.status(200).json(
       ResponseFormatter.success(
         {
-          pickerId,
-          hhdUserId,
-          hhdName: hhd.name || null,
-          hhdMobile: hhd.mobile || null,
+          pickerId: result.pickerId,
+          hhdUserId: result.hhdUserId,
+          hhdName: result.hhdName,
+          hhdMobile: result.hhdMobile,
         },
         'HHD linked',
       ),
@@ -349,21 +302,10 @@ export async function linkPickerHhd(req: Request, res: Response, next: NextFunct
 export async function unlinkPickerHhd(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const pickerId = req.params.id;
-    if (!mongoose.isValidObjectId(pickerId)) {
-      return next(new AppError('Invalid picker id', 400, 'BAD_REQUEST'));
-    }
-    const picker = await PickerUser.findById(pickerId).select('workforceRole currentLocationId hhdUserId').lean() as {
-      workforceRole?: string;
-      currentLocationId?: string;
-      hhdUserId?: unknown;
-    } | null;
-    if (!picker || picker.workforceRole === 'rider') {
-      return next(new AppError('Picker not found', 404, 'NOT_FOUND'));
-    }
-    await assertDarkStoreAccess(req, picker.currentLocationId);
-    await PickerUser.findByIdAndUpdate(pickerId, { $unset: { hhdUserId: 1 } });
-    logAdminAction(pickerId, 'HHD_UNLINKED', { previousHhdUserId: picker.hhdUserId ? String(picker.hhdUserId) : null }, req);
-    res.status(200).json(ResponseFormatter.success({ pickerId, hhdUserId: null }, 'HHD unlinked'));
+    const { applyPickerHhdLink } = await import('../hhd/hhd-picker-link.service');
+    const result = await applyPickerHhdLink(req, pickerId, null);
+    logAdminAction(pickerId, 'HHD_UNLINKED', { previousHhdUserId: result.previousHhdUserId }, req);
+    res.status(200).json(ResponseFormatter.success({ pickerId: result.pickerId, hhdUserId: null }, 'HHD unlinked'));
   } catch (error) {
     next(error);
   }
@@ -389,16 +331,22 @@ export async function listLinkableHhdOperators(req: Request, res: Response, next
     );
 
     const filter: Record<string, unknown> = { isActive: { $ne: false } };
+    const and: Record<string, unknown>[] = [];
+    const scope = await darkStoreStaffFilter(req, ['hubKey']);
+    if (scope) and.push(scope);
     if (q) {
       const digits = q.replace(/\D/g, '').slice(-10);
-      filter.$or = [
-        { name: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
-        ...(digits.length >= 4 ? [{ mobile: { $regex: `${digits}$` } }] : []),
-      ];
+      and.push({
+        $or: [
+          { name: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+          ...(digits.length >= 4 ? [{ mobile: { $regex: `${digits}$` } }] : []),
+        ],
+      });
     }
+    if (and.length) filter.$and = and;
 
     const operators = await HHDUser.find(filter)
-      .select('name mobile role deviceId lastLogin')
+      .select('name mobile role deviceId lastLogin hubKey')
       .sort({ name: 1 })
       .limit(50)
       .lean();
@@ -412,6 +360,7 @@ export async function listLinkableHhdOperators(req: Request, res: Response, next
         role: op.role || 'picker',
         deviceId: op.deviceId || null,
         lastLogin: op.lastLogin || null,
+        hubKey: (op as { hubKey?: string | null }).hubKey || null,
       }));
 
     res.status(200).json(ResponseFormatter.success(data));

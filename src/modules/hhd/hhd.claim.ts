@@ -16,7 +16,7 @@ import * as fulfillment from '../orders/fulfillment.service';
 import { Order } from '../orders/order.model';
 import { PickerShiftAssignment, PickerUser } from '../picker/picker.models';
 import { hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket } from './hhd.shift-assign';
-import { notifyHhdOrderAssignment } from './hhd.notification.service';
+import { emitHhdAssignmentEvent } from './hhd.notification.service';
 
 export function effectiveHubKey(raw?: string | null): string {
   const v = String(raw || '').trim();
@@ -207,8 +207,8 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
     throw new AppError('Another operator has already accepted this order.', 409, 'ORDER_ALREADY_ASSIGNED');
   }
 
-  // Notify any other open HSD session for this operator (second device / reconnect).
-  await notifyHhdOrderAssignment(claimed.orderId, userId);
+  // Socket only — self-claim must not create an "assigned to you" inbox row.
+  emitHhdAssignmentEvent(userId, 'assigned', { orderId: claimed.orderId, status: 'assigned' });
   await fulfillment.markCustomerPicking(orderId);
   await fulfillment.offerOrderWhenPickerAccepts(orderId);
   return claimed;

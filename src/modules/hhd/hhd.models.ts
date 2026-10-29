@@ -48,6 +48,8 @@ export interface IHHDUser extends Document {
   email?: string;
   warehouse?: string;
   darkstore?: string;
+  /** Dark-store / hub key used for dashboard location scope (alias of store assignment). */
+  hubKey?: string | null;
   role: UserRole;
   password?: string;
   isActive: boolean;
@@ -79,6 +81,7 @@ const HHDUserSchema = new Schema<IHHDUser>(
     email: { type: String, trim: true, lowercase: true, sparse: true, unique: true, index: true },
     warehouse: { type: String, trim: true },
     darkstore: { type: String, trim: true },
+    hubKey: { type: String, trim: true, default: null, index: true },
     role: {
       type: String,
       enum: Object.values(USER_ROLE),
