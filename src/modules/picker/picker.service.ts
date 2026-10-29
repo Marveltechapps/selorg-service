@@ -191,6 +191,13 @@ export async function startShift(userId: string, shiftId: string) {
   assignment.startedAt = new Date();
   await assignment.save();
   await PickerUser.findByIdAndUpdate(userId, { onBreak: false });
+  void import('../../realtime/afterPickerShiftChange')
+    .then((mod) => {
+      mod.scheduleAfterPickerShiftChange(userId);
+    })
+    .catch((err) => {
+      console.error('[picker.service] scheduleAfterPickerShiftChange import failed', userId, (err as Error).message);
+    });
   return assignment;
 }
 
@@ -200,6 +207,13 @@ export async function endShift(userId: string, shiftId: string) {
   assignment.status = 'COMPLETED';
   assignment.completedAt = new Date();
   await assignment.save();
+  void import('../../realtime/afterPickerShiftChange')
+    .then((mod) => {
+      mod.scheduleAfterPickerShiftChange(userId);
+    })
+    .catch((err) => {
+      console.error('[picker.service] scheduleAfterPickerShiftChange import failed', userId, (err as Error).message);
+    });
   return assignment;
 }
 

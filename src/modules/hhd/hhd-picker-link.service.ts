@@ -87,7 +87,7 @@ export async function applyPickerHhdLink(
     await PickerUser.findByIdAndUpdate(pickerId, { $unset: { hhdUserId: 1 } });
     if (previousHhdUserId) {
       const { refreshHhdHub } = await import('../../realtime/orderRealtime');
-      void refreshHhdHub(previousHhdUserId);
+      void refreshHhdHub(previousHhdUserId).catch(() => undefined);
     }
     return {
       pickerId,
@@ -151,9 +151,9 @@ export async function applyPickerHhdLink(
   }
 
   const { refreshHhdHub } = await import('../../realtime/orderRealtime');
-  void refreshHhdHub(hhdUserId);
+  void refreshHhdHub(hhdUserId).catch(() => undefined);
   if (previousHhdUserId && previousHhdUserId !== hhdUserId) {
-    void refreshHhdHub(previousHhdUserId);
+    void refreshHhdHub(previousHhdUserId).catch(() => undefined);
   }
 
   return {

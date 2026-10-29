@@ -150,9 +150,8 @@ export async function startAvailabilityShift(req: Request, res: Response, next: 
       );
     }
     // The hub comes from the booking. The handheld's GPS has to be inside that store.
+    // Hub socket refresh runs inside startShift via afterPickerShiftChange (once).
     await startShift(String(picker._id), shiftId, location);
-    const { refreshHhdHub } = await import('../../realtime/orderRealtime');
-    void refreshHhdHub(hhdUserId);
 
     const availability = await buildHhdAvailability(hhdUserId);
     res.status(200).json(ResponseFormatter.success(availability, 'Shift started'));
@@ -172,9 +171,8 @@ export async function endAvailabilityShift(req: Request, res: Response, next: Ne
     if (!started?.shiftId) {
       return next(new AppError('No shift is running.', 404, 'SHIFT_NOT_STARTED'));
     }
+    // Hub socket refresh runs inside endShift via afterPickerShiftChange (once).
     await endShift(String(picker._id), String(started.shiftId));
-    const { refreshHhdHub } = await import('../../realtime/orderRealtime');
-    void refreshHhdHub(hhdUserId);
     const availability = await buildHhdAvailability(hhdUserId);
     res.status(200).json(ResponseFormatter.success(availability, 'Shift ended'));
   } catch (error) {

@@ -1677,6 +1677,14 @@ export async function autoCheckoutStaleAttendance(pickerId?: string, at: Date = 
         { _id: rec.userId },
         { $set: { isOnline: false, onlineSince: null, activeShiftId: null, onBreak: false } },
       );
+      // Auto-complete bypasses endShift — await hub refresh so a failed move is
+      // retried/logged before the job moves on (avoids silently stale HSD rooms).
+      try {
+        const { afterPickerShiftChange } = await import('../../realtime/afterPickerShiftChange');
+        await afterPickerShiftChange(uid);
+      } catch (hubErr) {
+        console.error('[autoCheckoutStaleAttendance] hub refresh', uid, (hubErr as Error).message);
+      }
       closed += 1;
     } catch (err) {
       // Punched out manually between the read and the close.

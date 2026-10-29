@@ -770,7 +770,7 @@ export async function updatePickerAssignment(req: Request, res: Response, next: 
       .lean() as { hhdUserId?: unknown } | null;
     if (storeId && picker?.hhdUserId) {
       const { refreshHhdHub } = await import('../../realtime/orderRealtime');
-      void refreshHhdHub(String(picker.hhdUserId));
+      void refreshHhdHub(String(picker.hhdUserId)).catch(() => undefined);
     }
     res.status(200).json({ success: true, data: { pickerId: req.params.pickerId }, message: 'Assignment updated' });
   } catch (error) {

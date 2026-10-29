@@ -1,6 +1,6 @@
 /**
  * HSD hub room moves must leave the old hub and join the new one without
- * leaking events across stores.
+ * leaking events across stores. Picker shift writes refresh the linked operator.
  */
 import { applyHhdHubRoomMove } from './orderRealtime';
 
@@ -46,6 +46,8 @@ describe('applyHhdHubRoomMove', () => {
     expect(sock.leaves).toEqual([]);
     expect(sock.joins).toEqual(['hub:hub-B']);
     expect(sock.data.hubKey).toBe('hub-B');
+    expect(sock.emits).toHaveLength(1);
+    expect(sock.emits[0].event).toBe('hub:changed');
   });
 
   it('leaves the active hub on shift end when hub clears', async () => {
@@ -54,15 +56,16 @@ describe('applyHhdHubRoomMove', () => {
     expect(sock.leaves).toEqual(['hub:hub-B']);
     expect(sock.joins).toEqual([]);
     expect(sock.data.hubKey).toBeNull();
+    expect(sock.emits).toHaveLength(1);
   });
 
-  it('is a no-op room move on reconnection to the same hub', async () => {
+  it('skips hub:changed when reconnecting to the same hub', async () => {
     const sock = recordingSocket('hub-B');
     await applyHhdHubRoomMove([sock], 'hub-B');
     expect(sock.leaves).toEqual([]);
     expect(sock.joins).toEqual([]);
     expect(sock.data.hubKey).toBe('hub-B');
-    expect(sock.emits[0].event).toBe('hub:changed');
+    expect(sock.emits).toEqual([]);
   });
 
   it('isolates other hubs — only the moved socket leaves/joins', async () => {
@@ -80,13 +83,43 @@ describe('refresh call sites', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
 
-  it('availability shift start/end call refreshHhdHub', () => {
+  it('availability controller does not refresh directly (delegates to shift service)', () => {
     const src = fs.readFileSync(
       path.join(__dirname, '../modules/hhd/hhd.availability.controller.ts'),
       'utf8',
     );
-    expect(src).toContain('refreshHhdHub');
-    expect(src.match(/refreshHhdHub/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(src).not.toContain('refreshHhdHub');
+    expect(src).toContain('startShift');
+    expect(src).toContain('endShift');
+  });
+
+  it('picker shift start/end and already-STARTED paths refresh the linked hub', () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, '../modules/picker/picker.shift.service.ts'),
+      'utf8',
+    );
+    expect(src).toContain('scheduleAfterPickerShiftChange');
+    expect(src).toContain('refreshLinkedHhdHub');
+    expect(src).toContain('Idempotent re-start');
+    expect((src.match(/refreshLinkedHhdHub\(/g) || []).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('picker app auto-checkout awaits afterPickerShiftChange', () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, '../modules/picker/picker.app.service.ts'),
+      'utf8',
+    );
+    expect(src).toContain('await afterPickerShiftChange');
+    expect(src).toContain('auto_shift_end');
+  });
+
+  it('legacy picker.service start/end schedule hub refresh', () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, '../modules/picker/picker.service.ts'),
+      'utf8',
+    );
+    expect(src).toContain('scheduleAfterPickerShiftChange');
+    expect((src.match(/scheduleAfterPickerShiftChange/g) || []).length).toBeGreaterThanOrEqual(2);
   });
 
   it('picker↔HSD link/unlink calls refreshHhdHub', () => {

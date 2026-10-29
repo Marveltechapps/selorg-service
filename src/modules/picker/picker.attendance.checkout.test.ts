@@ -115,6 +115,10 @@ jest.mock('./picker.ocr', () => ({}));
 jest.mock('./picker.shift.service', () => ({}));
 jest.mock('./picker.support.service', () => ({}));
 jest.mock('../../utils/publicUserId', () => ({}));
+jest.mock('../../realtime/afterPickerShiftChange', () => ({
+  afterPickerShiftChange: jest.fn(async () => undefined),
+  scheduleAfterPickerShiftChange: jest.fn(),
+}));
 
 import { autoCheckoutStaleAttendance, punchOutApp } from './picker.app.service';
 import { attendanceBusinessDate, expectedPunchOutAt, shiftDurationMinutes } from './picker.attendance.rules';

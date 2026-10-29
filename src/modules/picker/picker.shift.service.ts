@@ -23,6 +23,25 @@ import { logger } from '../../utils/logger';
  * lines — is derived here so the app renders without further computation.
  */
 
+/** Refresh the linked HSD operator hub rooms after a STARTED/COMPLETED write. */
+function refreshLinkedHhdHub(pickerId: string): void {
+  void import('../../realtime/afterPickerShiftChange')
+    .then((mod) => {
+      mod.scheduleAfterPickerShiftChange(pickerId);
+    })
+    .catch((err) => {
+      // Dynamic import failure is rare; log so a stale hub is not silent.
+      void import('../../utils/logger')
+        .then(({ logger }) => {
+          logger.warn('[shift] scheduleAfterPickerShiftChange import failed', {
+            pickerId,
+            error: (err as Error).message,
+          });
+        })
+        .catch(() => undefined);
+    });
+}
+
 function notifyWorkforcePresence(pickerId: string, online: boolean): void {
   emitOpsUpdate('darkstore', { event: online ? 'workforce_online' : 'workforce_offline' });
   emitOpsUpdate('riders', { event: online ? 'workforce_online' : 'workforce_offline' });
@@ -296,7 +315,28 @@ export async function reconcileShiftLifecycle(shifts: any[], now: Date = new Dat
   }
   if (ops.length === 0) return 0;
   await PickerShift.bulkWrite(ops, { ordered: false });
-  if (changed.length > 0) await notifyBookedPickers(changed);
+  if (changed.length > 0) {
+    await notifyBookedPickers(changed);
+    // Only STARTED holders can drive resolveOperatorHub. Slot COMPLETED alone
+    // does not clear the hub (assignment stays STARTED until end/auto-checkout),
+    // so skip ASSIGNED rows to avoid duplicate no-op refreshes.
+    const completedIds = changed.filter((s) => String(s.status).toUpperCase() === 'COMPLETED').map((s) => s._id);
+    if (completedIds.length > 0) {
+      const holders = (await PickerShiftAssignment.find({
+        shiftId: { $in: completedIds },
+        status: 'STARTED',
+      })
+        .select('userId')
+        .lean()) as Array<{ userId: mongoose.Types.ObjectId }>;
+      const seen = new Set<string>();
+      for (const h of holders) {
+        const id = String(h.userId);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        refreshLinkedHhdHub(id);
+      }
+    }
+  }
   return changed.length;
 }
 
@@ -828,6 +868,9 @@ export async function startShift(
         { $set: { isOnline: true, onBreak: false, lastSeenAt: new Date() } },
       );
       syncHhdAssignments();
+      // Idempotent re-start: recover HSD sockets that missed the first hub:changed
+      // (connected with no hub, or still on a stale room).
+      refreshLinkedHhdHub(pickerId);
       return buildStartResult(alreadyStarted, shift, true);
     }
     throw AppError.conflict('Another shift is already active. End it before starting a new one.', 'ANOTHER_SHIFT_ACTIVE');
@@ -856,6 +899,9 @@ export async function startShift(
     const current = await PickerShiftAssignment.findById(assignment._id).select('status startedAt shiftId');
     if (current?.status === 'STARTED') {
       syncHhdAssignments();
+      // Concurrent start lost the race — still refresh so a lagging HSD socket catches up.
+      // Coalesce in afterPickerShiftChange collapses duplicate work with the winner.
+      refreshLinkedHhdHub(pickerId);
       return buildStartResult(current, shift, true);
     }
     throw AppError.conflict('This booking can no longer be started.', 'SHIFT_NOT_STARTABLE');
@@ -887,6 +933,7 @@ export async function startShift(
   emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: String(shift?._id || started.shiftId), shiftStatus: 'STARTED' });
   notifyWorkforcePresence(pickerId, true);
   syncHhdAssignments();
+  refreshLinkedHhdHub(pickerId);
   return buildStartResult(started, shift, true);
 }
 
@@ -1036,6 +1083,7 @@ export async function endShift(
 
   emitToPicker(pickerId, SHIFT_STATUS_EVENT, { shiftId: String(assignment.shiftId), shiftStatus: 'COMPLETED' });
   syncHhdAssignments();
+  refreshLinkedHhdHub(pickerId);
   return {
     assignmentId: String(assignment._id),
     status: 'completed',

@@ -42,6 +42,21 @@ let pickerIo: Server | null = null;
 let customerIo: Server | null = null;
 let listenersBound = false;
 
+/** Test-only hub resolver override (skips Mongo). */
+let hhdHubResolverForTests: ((userId: string) => Promise<string>) | null = null;
+
+/** Test-only: inject / clear the HSD Socket.IO server. */
+export function __setHhdIoForTests(io: Server | null): void {
+  hhdIo = io;
+}
+
+/** Test-only: override hub resolution used by refreshHhdHub. */
+export function __setHhdHubResolverForTests(
+  resolver: ((userId: string) => Promise<string>) | null,
+): void {
+  hhdHubResolverForTests = resolver;
+}
+
 function requireJwtSecret(): string {
   const secret = process.env.JWT_SECRET;
   if (!secret) throw new Error('JWT_SECRET is required for realtime auth');
@@ -77,7 +92,11 @@ function corsOriginCheck(origin: string | undefined, callback: (err: Error | nul
 
 /** Hub for an HHD socket. The handshake value is ignored; the stored assignment wins. */
 async function hhdOwnHub(userId: string): Promise<string> {
-  if (!userId || mongoose.connection.readyState !== 1) return '';
+  if (!userId) return '';
+  if (hhdHubResolverForTests) {
+    return String((await hhdHubResolverForTests(userId)) || '').trim();
+  }
+  if (mongoose.connection.readyState !== 1) return '';
   try {
     const { resolveOperatorHub } = await import('../modules/hhd/hhd.claim');
     return String((await resolveOperatorHub(userId)) || '').trim();
@@ -359,6 +378,8 @@ export async function applyHhdHubRoomMove(
       await socket.join(hubRoom(next));
     }
     data.hubKey = next || null;
+    // Skip redundant client reloads when the hub did not change.
+    if (oldHub === next) continue;
     socket.emit('hub:changed', {
       hubKey: next || null,
       previousHubKey: oldHub || null,
@@ -374,14 +395,12 @@ export async function applyHhdHubRoomMove(
  */
 export async function refreshHhdHub(userId: string): Promise<void> {
   if (!hhdIo || !userId) return;
-  try {
-    const newHub = await hhdOwnHub(userId);
-    const sockets = (await hhdIo.in(`hhd:${String(userId)}`).fetchSockets()) as unknown as HhdHubSocket[];
-    if (!sockets.length) return;
-    await applyHhdHubRoomMove(sockets, newHub);
-  } catch (err) {
-    logger.warn('[realtime] hhd hub refresh failed', { userId, error: (err as Error).message });
-  }
+  // Errors propagate so callers (afterPickerShiftChange) can retry. No-op when
+  // the namespace is down or the operator has no live sockets.
+  const newHub = await hhdOwnHub(userId);
+  const sockets = (await hhdIo.in(`hhd:${String(userId)}`).fetchSockets()) as unknown as HhdHubSocket[];
+  if (!sockets.length) return;
+  await applyHhdHubRoomMove(sockets, newHub);
 }
 
 /** Direct emit helpers for services that already know the audience. */
