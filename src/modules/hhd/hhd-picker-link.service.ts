@@ -85,6 +85,10 @@ export async function applyPickerHhdLink(
 
   if (hhdUserId === null || hhdUserId === undefined || hhdUserId === '') {
     await PickerUser.findByIdAndUpdate(pickerId, { $unset: { hhdUserId: 1 } });
+    if (previousHhdUserId) {
+      const { refreshHhdHub } = await import('../../realtime/orderRealtime');
+      void refreshHhdHub(previousHhdUserId);
+    }
     return {
       pickerId,
       hhdUserId: null,
@@ -144,6 +148,12 @@ export async function applyPickerHhdLink(
 
   if (!updated) {
     throw new AppError('Picker not found', 404, 'NOT_FOUND');
+  }
+
+  const { refreshHhdHub } = await import('../../realtime/orderRealtime');
+  void refreshHhdHub(hhdUserId);
+  if (previousHhdUserId && previousHhdUserId !== hhdUserId) {
+    void refreshHhdHub(previousHhdUserId);
   }
 
   return {

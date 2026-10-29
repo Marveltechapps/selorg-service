@@ -274,8 +274,9 @@ export function initOrderRealtime(httpServer: HttpServer): void {
   attachAuth(hhdIo, authHhd, (socket, data) => {
     if (data.hubKey) socket.join(hubRoom(data.hubKey));
     socket.join(`hhd:${data.userId}`);
+    // Read live socket.data — hub may move after shift start / store reassignment.
     socket.on('subscribe:hub', (hubKey: string) => {
-      const own = String(data.hubKey || '');
+      const own = String((socket.data as AuthedSocketData).hubKey || '');
       if (typeof hubKey !== 'string' || !own || hubKey !== own) return;
       socket.join(hubRoom(own));
     });
@@ -330,8 +331,62 @@ export function disconnectHhdSockets(userId: string): void {
   hhdIo.in(`hhd:${String(userId)}`).disconnectSockets(true);
 }
 
+type HhdHubSocket = {
+  data: AuthedSocketData;
+  leave: (room: string) => void | Promise<void>;
+  join: (room: string) => void | Promise<void>;
+  emit: (event: string, payload: unknown) => void;
+};
+
+/**
+ * Move recording sockets from their stored hub room to `newHub`.
+ * Exported for unit tests with mock/recording sockets.
+ */
+export async function applyHhdHubRoomMove(
+  sockets: HhdHubSocket[],
+  newHub: string,
+): Promise<{ previousHubKey: string | null; hubKey: string | null }> {
+  const next = String(newHub || '').trim();
+  let previousHubKey: string | null = null;
+  for (const socket of sockets) {
+    const data = socket.data;
+    const oldHub = String(data.hubKey || '').trim();
+    if (previousHubKey === null && oldHub) previousHubKey = oldHub;
+    if (oldHub && oldHub !== next) {
+      await socket.leave(hubRoom(oldHub));
+    }
+    if (next && next !== oldHub) {
+      await socket.join(hubRoom(next));
+    }
+    data.hubKey = next || null;
+    socket.emit('hub:changed', {
+      hubKey: next || null,
+      previousHubKey: oldHub || null,
+      at: new Date().toISOString(),
+    });
+  }
+  return { previousHubKey, hubKey: next || null };
+}
+
+/**
+ * Re-resolve the operator hub and move every live HSD socket for that user.
+ * Call after shift start/end, picker↔HSD link/unlink, and store reassignment.
+ */
+export async function refreshHhdHub(userId: string): Promise<void> {
+  if (!hhdIo || !userId) return;
+  try {
+    const newHub = await hhdOwnHub(userId);
+    const sockets = (await hhdIo.in(`hhd:${String(userId)}`).fetchSockets()) as unknown as HhdHubSocket[];
+    if (!sockets.length) return;
+    await applyHhdHubRoomMove(sockets, newHub);
+  } catch (err) {
+    logger.warn('[realtime] hhd hub refresh failed', { userId, error: (err as Error).message });
+  }
+}
+
 /** Direct emit helpers for services that already know the audience. */
 export const orderRealtime = {
+  refreshHhdHub,
   notifyHhdHub(hubKey: string | null | undefined, event: string, payload: OrderEventPayload): void {
     emitToHhd(hubKey, event, payload);
   },

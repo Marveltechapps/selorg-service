@@ -765,7 +765,13 @@ export async function updatePickerAssignment(req: Request, res: Response, next: 
     if (storeId) update.currentLocationId = storeId;
     if (shiftId) update.activeShiftId = new mongoose.Types.ObjectId(shiftId);
     if (action === 'fill-gap' && storeId) update.currentLocationId = storeId;
-    await PickerUser.findByIdAndUpdate(req.params.pickerId, { $set: update });
+    const picker = await PickerUser.findByIdAndUpdate(req.params.pickerId, { $set: update }, { new: true })
+      .select('hhdUserId')
+      .lean() as { hhdUserId?: unknown } | null;
+    if (storeId && picker?.hhdUserId) {
+      const { refreshHhdHub } = await import('../../realtime/orderRealtime');
+      void refreshHhdHub(String(picker.hhdUserId));
+    }
     res.status(200).json({ success: true, data: { pickerId: req.params.pickerId }, message: 'Assignment updated' });
   } catch (error) {
     next(error);

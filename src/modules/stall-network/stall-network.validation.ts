@@ -199,6 +199,13 @@ const adWindowMsg = { message: 'End date must be on or after the start date', pa
 
 export const createAdSchema = z.object(adCore).strict().refine(adWindowOk, adWindowMsg).refine(adTargetOk, adTargetMsg);
 
+/** Budget without `.default(0)` — Zod 4 would otherwise wipe budget on every partial update. */
+const adBudgetUpdate = z.coerce
+  .number({ error: 'Budget must be a number' })
+  .int('Budget must be whole rupees')
+  .min(0, 'Budget can’t be negative')
+  .max(10_00_000, 'Budget must be at most ₹10,00,000');
+
 export const updateAdSchema = z
   .object({
     title: adCore.title.optional(),
@@ -210,7 +217,7 @@ export const updateAdSchema = z
     stallIds: z.array(objectId('a stall')).max(200).optional(),
     startDate: isoDate.optional(),
     endDate: isoDate.optional(),
-    budget: adCore.budget.optional(),
+    budget: adBudgetUpdate.optional(),
     updatedAt: z.string().optional(),
   })
   .strict()

@@ -21,16 +21,25 @@ const GSTIN = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const PAN = /^[A-Z]{5}\d{4}[A-Z]$/;
 const MOBILE = /^(\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}$/;
 
+/** Defaults-free optional uppercased string — safe for partial updates under Zod 4. */
 const optionalUpper = (re: RegExp, message: string) =>
   z
     .string()
     .trim()
     .toUpperCase()
     .refine((v) => v === '' || re.test(v), message)
-    .optional()
-    .default('');
+    .optional();
 
-const vendorBody = z.object({
+const taxInfoFields = z.object({
+  gstin: optionalUpper(GSTIN, 'Enter a valid 15-character GSTIN'),
+  pan: optionalUpper(PAN, 'Enter a valid PAN, e.g. ABCDE1234F'),
+});
+
+/**
+ * Field definitions without `.default()`. Zod 4 applies defaults even through
+ * `.optional()` / `.partial()`, so update schemas must use this base.
+ */
+const vendorFields = z.object({
   vendorName: z.string().trim().min(2, 'Vendor name must be at least 2 characters').max(100),
   category: z.enum(VENDOR_CATEGORIES, { error: 'Choose a category' }),
   contact: z.object({
@@ -44,26 +53,32 @@ const vendorBody = z.object({
     state: z.string().trim().min(2, 'State is required').max(60),
     pincode: z.string().trim().regex(/^[1-9]\d{5}$/, 'Enter a valid 6-digit pincode'),
   }),
-  taxInfo: z
-    .object({
-      gstin: optionalUpper(GSTIN, 'Enter a valid 15-character GSTIN'),
-      pan: optionalUpper(PAN, 'Enter a valid PAN, e.g. ABCDE1234F'),
-    })
-    .default({ gstin: '', pan: '' }),
-  paymentTerms: z.enum(VENDOR_PAYMENT_TERMS).default('net15'),
-  leadTimeDays: z.coerce.number().int().min(0).max(60).default(2),
+  taxInfo: taxInfoFields,
+  paymentTerms: z.enum(VENDOR_PAYMENT_TERMS),
+  leadTimeDays: z.coerce.number().int().min(0).max(60),
 });
 
 const gstinMatchesPan = (v: { taxInfo?: { gstin?: string; pan?: string } }) =>
   !v.taxInfo?.gstin || !v.taxInfo?.pan || v.taxInfo.gstin.slice(2, 12) === v.taxInfo.pan;
 
-export const createVendorSchema = vendorBody.refine(gstinMatchesPan, {
-  message: 'PAN must match characters 3–12 of the GSTIN',
-  path: ['taxInfo', 'pan'],
-});
+export const createVendorSchema = vendorFields
+  .extend({
+    taxInfo: taxInfoFields
+      .extend({
+        gstin: optionalUpper(GSTIN, 'Enter a valid 15-character GSTIN').default(''),
+        pan: optionalUpper(PAN, 'Enter a valid PAN, e.g. ABCDE1234F').default(''),
+      })
+      .default({ gstin: '', pan: '' }),
+    paymentTerms: z.enum(VENDOR_PAYMENT_TERMS).default('net15'),
+    leadTimeDays: z.coerce.number().int().min(0).max(60).default(2),
+  })
+  .refine(gstinMatchesPan, {
+    message: 'PAN must match characters 3–12 of the GSTIN',
+    path: ['taxInfo', 'pan'],
+  });
 export type CreateVendorInput = z.infer<typeof createVendorSchema>;
 
-export const updateVendorSchema = vendorBody
+export const updateVendorSchema = vendorFields
   .partial()
   .strip()
   .refine((v) => Object.keys(v).length > 0, 'Nothing to update')
