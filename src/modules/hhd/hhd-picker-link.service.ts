@@ -2,7 +2,7 @@ import type { Request } from 'express';
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { PickerActionLog, PickerUser } from '../picker/picker.models';
-import { assertDarkStoreAccess } from '../admin/staff-scope';
+import { assertDarkStoreAccess, darkStoreStaffFilter } from '../admin/staff-scope';
 import { HHDUser } from './hhd.models';
 
 export type PickerHhdLinkResult = {
@@ -13,14 +13,34 @@ export type PickerHhdLinkResult = {
   previousHhdUserId: string | null;
 };
 
+/**
+ * Fields that locate an HSD operator for store-scoped admins.
+ * Operator store is written to `darkstore` / `warehouse`; `hubKey` is optional/legacy.
+ * Used by linkable-operator list — keep list and this helper in sync.
+ */
+export const HHD_OPERATOR_SCOPE_FIELDS = ['hubKey', 'darkstore', 'warehouse'] as const;
+
+/** Store-scope filter for HSD operators (null = network-wide / unrestricted). */
+export async function scopeFilterForHhdOperators(req: Request): Promise<Record<string, unknown> | null> {
+  return darkStoreStaffFilter(req, [...HHD_OPERATOR_SCOPE_FIELDS]);
+}
+
+/** Admin id from dashboard JWT (`authenticateAdmin` sets `req.user.userId`, not `_id`). */
+export function actorAdminId(req: Request): string | undefined {
+  const user = req.user as { userId?: unknown; id?: unknown; _id?: unknown } | undefined;
+  const raw = user?.userId ?? user?.id ?? user?._id
+    ?? (req as { admin?: { _id?: unknown; userId?: unknown } }).admin?.userId
+    ?? (req as { admin?: { _id?: unknown } }).admin?._id;
+  return raw != null && String(raw) ? String(raw) : undefined;
+}
+
 /** Same audit rows as POST …/link-hhd and DELETE unlink — one success entry per call. */
 export function logPickerHhdLinkAudit(
   req: Request,
   pickerId: string,
   result: PickerHhdLinkResult,
 ): void {
-  const adminId = (req as { admin?: { _id?: unknown }; user?: { _id?: unknown } }).admin?._id
-    || (req as { user?: { _id?: unknown } }).user?._id;
+  const adminId = actorAdminId(req);
   const action = result.hhdUserId ? 'HHD_LINKED' : 'HHD_UNLINKED';
   const details = result.hhdUserId
     ? { hhdUserId: result.hhdUserId, previousHhdUserId: result.previousHhdUserId }
@@ -28,7 +48,7 @@ export function logPickerHhdLinkAudit(
   PickerActionLog.create({
     userId: new mongoose.Types.ObjectId(pickerId),
     action,
-    details: { ...details, adminId: adminId ? String(adminId) : undefined },
+    details: { ...details, adminId },
     ip: req.ip,
     userAgent: req.headers['user-agent'],
   }).catch(() => { /* non-blocking */ });

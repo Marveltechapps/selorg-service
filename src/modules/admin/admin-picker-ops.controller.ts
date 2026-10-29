@@ -330,7 +330,8 @@ export async function listLinkableHhdOperators(req: Request, res: Response, next
     const filter: Record<string, unknown> = { isActive: { $ne: false } };
     const and: Record<string, unknown>[] = [];
     // Operators' store is darkstore/warehouse (resolveOperatorHub); hubKey is unused/optional.
-    const scope = await darkStoreStaffFilter(req, ['hubKey', 'darkstore', 'warehouse']);
+    const { scopeFilterForHhdOperators } = await import('../hhd/hhd-picker-link.service');
+    const scope = await scopeFilterForHhdOperators(req);
     if (scope) and.push(scope);
     if (q) {
       const digits = q.replace(/\D/g, '').slice(-10);

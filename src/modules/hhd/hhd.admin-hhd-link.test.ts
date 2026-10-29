@@ -41,24 +41,32 @@ jest.mock('./hhd.models', () => ({
   HHDRack: {},
 }));
 
-import { applyPickerHhdLink, logPickerHhdLinkAudit } from './hhd-picker-link.service';
+import {
+  applyPickerHhdLink,
+  actorAdminId,
+  HHD_OPERATOR_SCOPE_FIELDS,
+  logPickerHhdLinkAudit,
+  scopeFilterForHhdOperators,
+} from './hhd-picker-link.service';
 import { linkPickerUserToHhd } from './hhd.admin.controller';
-import { darkStoreStaffFilter } from '../admin/staff-scope';
 
 const pickerId = '507f1f77bcf86cd799439011';
 const otherPickerId = '507f1f77bcf86cd799439012';
 const hhdA = '507f1f77bcf86cd799439021';
 const hhdB = '507f1f77bcf86cd799439022';
+const hhdWh = '507f1f77bcf86cd799439023';
 const unknownHhd = '507f1f77bcf86cd799439099';
 
 function lean(value: unknown) {
   return { select: () => ({ lean: async () => value }) };
 }
 
+/** Mirrors authenticateAdmin: JWT puts the actor on `user.userId`, not `_id`. */
 function scopedReq(storeIds: string[]): Request {
   return {
     user: {
-      _id: 'admin-1',
+      userId: 'admin-1',
+      email: 'admin@selorg.test',
       scope: {
         mode: 'location',
         types: ['darkstore'],
@@ -74,7 +82,8 @@ function scopedReq(storeIds: string[]): Request {
 function globalReq(): Request {
   return {
     user: {
-      _id: 'super-1',
+      userId: 'super-1',
+      email: 'super@selorg.test',
       scope: { mode: 'global', types: [], storeIds: [], warehouseKeys: [] },
     },
     ip: '127.0.0.1',
@@ -103,6 +112,19 @@ const OP_B = {
   hubKey: null,
   darkstore: 'DS-B',
   warehouse: null,
+  deviceId: null,
+  lastLogin: null,
+};
+/** Store recorded only on warehouse — hubKey/darkstore empty (REG-01 regression case). */
+const OP_WAREHOUSE_ONLY = {
+  _id: hhdWh,
+  name: 'Op Warehouse',
+  mobile: '9000000003',
+  role: 'picker',
+  isActive: true,
+  hubKey: null,
+  darkstore: null,
+  warehouse: 'DS-A',
   deviceId: null,
   lastLogin: null,
 };
@@ -144,21 +166,24 @@ describe('REG-01 real staff-scope for HSD link/list', () => {
     hhdFindById.mockImplementation((id: unknown) => {
       if (String(id) === hhdA) return lean(OP_A);
       if (String(id) === hhdB) return lean(OP_B);
+      if (String(id) === hhdWh) return lean(OP_WAREHOUSE_ONLY);
       return lean(null);
     });
   });
 
-  it('listLinkableHhdOperators scopes hubKey+darkstore+warehouse (not hubKey alone)', () => {
+  it('list controller uses shared scopeFilterForHhdOperators (not hubKey-only)', () => {
     const src = fs.readFileSync(
       path.join(__dirname, '../admin/admin-picker-ops.controller.ts'),
       'utf8',
     );
-    expect(src).toContain("darkStoreStaffFilter(req, ['hubKey', 'darkstore', 'warehouse'])");
+    expect(src).toContain('scopeFilterForHhdOperators');
+    expect(HHD_OPERATOR_SCOPE_FIELDS).toEqual(['hubKey', 'darkstore', 'warehouse']);
+    // Reverting the list to hubKey-only would drop this import/call.
     expect(src).not.toMatch(/darkStoreStaffFilter\(req,\s*\['hubKey'\]\)/);
   });
 
   it('store-A admin lists darkstore=A operator and excludes darkstore=B', async () => {
-    const scope = await darkStoreStaffFilter(scopedReq(['DS-A']), ['hubKey', 'darkstore', 'warehouse']);
+    const scope = await scopeFilterForHhdOperators(scopedReq(['DS-A']));
     expect(scope).toEqual({
       $or: [
         { hubKey: { $in: ['DS-A'] } },
@@ -166,12 +191,31 @@ describe('REG-01 real staff-scope for HSD link/list', () => {
         { warehouse: { $in: ['DS-A'] } },
       ],
     });
-    const listed = listWithScope([OP_A, OP_B], scope);
-    expect(listed.map((r) => String(r._id))).toEqual([hhdA]);
+    const listed = listWithScope([OP_A, OP_B, OP_WAREHOUSE_ONLY], scope);
+    expect(listed.map((r) => String(r._id))).toEqual([hhdA, hhdWh]);
+  });
+
+  it('store-A admin includes warehouse-only operators for DS-A', async () => {
+    const scope = await scopeFilterForHhdOperators(scopedReq(['DS-A']));
+    const listed = listWithScope([OP_WAREHOUSE_ONLY, OP_B], scope);
+    expect(listed.map((r) => String(r._id))).toEqual([hhdWh]);
+    expect(listed[0]?.darkstore).toBeNull();
+    expect(listed[0]?.warehouse).toBe('DS-A');
+  });
+
+  it('hubKey-only filter would hide warehouse-only operators (documents the REG-01 bug)', async () => {
+    // If listLinkableHhdOperators ever scopes on hubKey alone, warehouse-only rows vanish.
+    const hubOnly = { $or: [{ hubKey: { $in: ['DS-A'] } }] };
+    expect(listWithScope([OP_WAREHOUSE_ONLY, OP_A], hubOnly).map((r) => String(r._id))).toEqual([]);
+    const full = await scopeFilterForHhdOperators(scopedReq(['DS-A']));
+    expect(listWithScope([OP_WAREHOUSE_ONLY, OP_A], full).map((r) => String(r._id))).toEqual([
+      hhdWh,
+      hhdA,
+    ]);
   });
 
   it('global admin lists both operators', async () => {
-    const scope = await darkStoreStaffFilter(globalReq(), ['hubKey', 'darkstore', 'warehouse']);
+    const scope = await scopeFilterForHhdOperators(globalReq());
     expect(scope).toBeNull();
     const listed = listWithScope([OP_A, OP_B], scope);
     expect(listed.map((r) => String(r._id))).toEqual([hhdA, hhdB]);
@@ -211,6 +255,11 @@ describe('REG-01 real staff-scope for HSD link/list', () => {
     const result = await applyPickerHhdLink(scopedReq(['DS-A']), pickerId, hhdA);
     expect(result.hhdUserId).toBe(hhdA);
   });
+
+  it('succeeds linking a warehouse-only operator in the admin store', async () => {
+    const result = await applyPickerHhdLink(scopedReq(['DS-A']), pickerId, hhdWh);
+    expect(result.hhdUserId).toBe(hhdWh);
+  });
 });
 
 describe('REG-02 /admin/hhd link audit', () => {
@@ -242,7 +291,7 @@ describe('REG-02 /admin/hhd link audit', () => {
     return res as Response & { statusCode?: number; body?: unknown };
   }
 
-  it('link via linkPickerUserToHhd records exactly one HHD_LINKED audit', async () => {
+  it('link via linkPickerUserToHhd records exactly one HHD_LINKED audit with actor adminId', async () => {
     pickerFindById.mockReturnValue(
       lean({
         workforceRole: 'picker',
@@ -263,11 +312,11 @@ describe('REG-02 /admin/hhd link audit', () => {
     expect(actionLogCreate).toHaveBeenCalledTimes(1);
     expect(actionLogCreate.mock.calls[0]?.[0]).toMatchObject({
       action: 'HHD_LINKED',
-      details: { hhdUserId: hhdA, previousHhdUserId: null },
+      details: { hhdUserId: hhdA, previousHhdUserId: null, adminId: 'admin-1' },
     });
   });
 
-  it('unlink via linkPickerUserToHhd records exactly one HHD_UNLINKED audit', async () => {
+  it('unlink via linkPickerUserToHhd records exactly one HHD_UNLINKED audit with actor adminId', async () => {
     const req = {
       ...scopedReq(['DS-A']),
       params: { pickerUserId: pickerId },
@@ -280,7 +329,7 @@ describe('REG-02 /admin/hhd link audit', () => {
     expect(actionLogCreate).toHaveBeenCalledTimes(1);
     expect(actionLogCreate.mock.calls[0]?.[0]).toMatchObject({
       action: 'HHD_UNLINKED',
-      details: { previousHhdUserId: hhdA },
+      details: { previousHhdUserId: hhdA, adminId: 'admin-1' },
     });
   });
 
@@ -298,7 +347,19 @@ describe('REG-02 /admin/hhd link audit', () => {
     expect(actionLogCreate).not.toHaveBeenCalled();
   });
 
-  it('logPickerHhdLinkAudit helper writes the expected actions', () => {
+  it('AUD-01: actorAdminId reads user.userId from authenticateAdmin (not empty _id)', () => {
+    expect(actorAdminId(scopedReq(['DS-A']))).toBe('admin-1');
+    // Legacy mistaken shape — _id alone must not be required for a hit when userId is set.
+    const onlyUserId = {
+      user: { userId: 'from-jwt' },
+      headers: {},
+    } as unknown as Request;
+    expect(actorAdminId(onlyUserId)).toBe('from-jwt');
+    const empty = { user: {}, headers: {} } as unknown as Request;
+    expect(actorAdminId(empty)).toBeUndefined();
+  });
+
+  it('logPickerHhdLinkAudit writes adminId from req.user.userId', () => {
     logPickerHhdLinkAudit(scopedReq(['DS-A']), pickerId, {
       pickerId,
       hhdUserId: hhdA,
@@ -307,5 +368,9 @@ describe('REG-02 /admin/hhd link audit', () => {
       previousHhdUserId: null,
     });
     expect(actionLogCreate).toHaveBeenCalledTimes(1);
+    expect(actionLogCreate.mock.calls[0]?.[0]).toMatchObject({
+      action: 'HHD_LINKED',
+      details: { adminId: 'admin-1' },
+    });
   });
 });
