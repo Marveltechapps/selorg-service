@@ -48,7 +48,11 @@ export interface IHHDUser extends Document {
   email?: string;
   warehouse?: string;
   darkstore?: string;
-  /** Dark-store / hub key used for dashboard location scope (alias of store assignment). */
+  /**
+   * Optional store alias — not written by any current path.
+   * Operator store lives in `darkstore` / `warehouse` (see resolveOperatorHub in hhd.claim.ts).
+   * Kept so admin scope filters may include it for forward-compat; do not scope on hubKey alone.
+   */
   hubKey?: string | null;
   role: UserRole;
   password?: string;
@@ -81,6 +85,7 @@ const HHDUserSchema = new Schema<IHHDUser>(
     email: { type: String, trim: true, lowercase: true, sparse: true, unique: true, index: true },
     warehouse: { type: String, trim: true },
     darkstore: { type: String, trim: true },
+    // Unused write path today — see IHHDUser.hubKey. Scope filters include darkstore/warehouse.
     hubKey: { type: String, trim: true, default: null, index: true },
     role: {
       type: String,

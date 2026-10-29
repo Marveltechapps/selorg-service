@@ -21,8 +21,9 @@ export async function linkPickerUserToHhd(
   try {
     const { pickerUserId } = req.params;
     const { hhdUserId } = req.body as { hhdUserId?: string | null };
-    const { applyPickerHhdLink } = await import('./hhd-picker-link.service');
+    const { applyPickerHhdLink, logPickerHhdLinkAudit } = await import('./hhd-picker-link.service');
     const result = await applyPickerHhdLink(req, pickerUserId, hhdUserId ?? null);
+    logPickerHhdLinkAudit(req, pickerUserId, result);
     res.status(200).json({
       success: true,
       data: {

@@ -277,12 +277,9 @@ export async function linkPickerHhd(req: Request, res: Response, next: NextFunct
     if (!hhdUserId) {
       return next(new AppError('hhdUserId must be a valid ObjectId', 400, 'VALIDATION_ERROR'));
     }
-    const { applyPickerHhdLink } = await import('../hhd/hhd-picker-link.service');
+    const { applyPickerHhdLink, logPickerHhdLinkAudit } = await import('../hhd/hhd-picker-link.service');
     const result = await applyPickerHhdLink(req, pickerId, hhdUserId);
-    logAdminAction(pickerId, 'HHD_LINKED', {
-      hhdUserId: result.hhdUserId,
-      previousHhdUserId: result.previousHhdUserId,
-    }, req);
+    logPickerHhdLinkAudit(req, pickerId, result);
     res.status(200).json(
       ResponseFormatter.success(
         {
@@ -302,9 +299,9 @@ export async function linkPickerHhd(req: Request, res: Response, next: NextFunct
 export async function unlinkPickerHhd(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const pickerId = req.params.id;
-    const { applyPickerHhdLink } = await import('../hhd/hhd-picker-link.service');
+    const { applyPickerHhdLink, logPickerHhdLinkAudit } = await import('../hhd/hhd-picker-link.service');
     const result = await applyPickerHhdLink(req, pickerId, null);
-    logAdminAction(pickerId, 'HHD_UNLINKED', { previousHhdUserId: result.previousHhdUserId }, req);
+    logPickerHhdLinkAudit(req, pickerId, result);
     res.status(200).json(ResponseFormatter.success({ pickerId: result.pickerId, hhdUserId: null }, 'HHD unlinked'));
   } catch (error) {
     next(error);
@@ -332,7 +329,8 @@ export async function listLinkableHhdOperators(req: Request, res: Response, next
 
     const filter: Record<string, unknown> = { isActive: { $ne: false } };
     const and: Record<string, unknown>[] = [];
-    const scope = await darkStoreStaffFilter(req, ['hubKey']);
+    // Operators' store is darkstore/warehouse (resolveOperatorHub); hubKey is unused/optional.
+    const scope = await darkStoreStaffFilter(req, ['hubKey', 'darkstore', 'warehouse']);
     if (scope) and.push(scope);
     if (q) {
       const digits = q.replace(/\D/g, '').slice(-10);
@@ -346,22 +344,29 @@ export async function listLinkableHhdOperators(req: Request, res: Response, next
     if (and.length) filter.$and = and;
 
     const operators = await HHDUser.find(filter)
-      .select('name mobile role deviceId lastLogin hubKey')
+      .select('name mobile role deviceId lastLogin hubKey darkstore warehouse')
       .sort({ name: 1 })
       .limit(50)
       .lean();
 
     const data = operators
       .filter((op) => !taken.has(String(op._id)))
-      .map((op) => ({
-        id: String(op._id),
-        name: op.name || 'HSD operator',
-        mobile: op.mobile || '',
-        role: op.role || 'picker',
-        deviceId: op.deviceId || null,
-        lastLogin: op.lastLogin || null,
-        hubKey: (op as { hubKey?: string | null }).hubKey || null,
-      }));
+      .map((op) => {
+        const row = op as {
+          hubKey?: string | null;
+          darkstore?: string | null;
+          warehouse?: string | null;
+        };
+        return {
+          id: String(op._id),
+          name: op.name || 'HSD operator',
+          mobile: op.mobile || '',
+          role: op.role || 'picker',
+          deviceId: op.deviceId || null,
+          lastLogin: op.lastLogin || null,
+          hubKey: row.hubKey || row.darkstore || row.warehouse || null,
+        };
+      });
 
     res.status(200).json(ResponseFormatter.success(data));
   } catch (error) {

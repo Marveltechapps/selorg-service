@@ -1,7 +1,7 @@
 import type { Request } from 'express';
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
-import { PickerUser } from '../picker/picker.models';
+import { PickerActionLog, PickerUser } from '../picker/picker.models';
 import { assertDarkStoreAccess } from '../admin/staff-scope';
 import { HHDUser } from './hhd.models';
 
@@ -12,6 +12,27 @@ export type PickerHhdLinkResult = {
   hhdMobile: string | null;
   previousHhdUserId: string | null;
 };
+
+/** Same audit rows as POST …/link-hhd and DELETE unlink — one success entry per call. */
+export function logPickerHhdLinkAudit(
+  req: Request,
+  pickerId: string,
+  result: PickerHhdLinkResult,
+): void {
+  const adminId = (req as { admin?: { _id?: unknown }; user?: { _id?: unknown } }).admin?._id
+    || (req as { user?: { _id?: unknown } }).user?._id;
+  const action = result.hhdUserId ? 'HHD_LINKED' : 'HHD_UNLINKED';
+  const details = result.hhdUserId
+    ? { hhdUserId: result.hhdUserId, previousHhdUserId: result.previousHhdUserId }
+    : { previousHhdUserId: result.previousHhdUserId };
+  PickerActionLog.create({
+    userId: new mongoose.Types.ObjectId(pickerId),
+    action,
+    details: { ...details, adminId: adminId ? String(adminId) : undefined },
+    ip: req.ip,
+    userAgent: req.headers['user-agent'],
+  }).catch(() => { /* non-blocking */ });
+}
 
 /**
  * Shared HSD↔picker link (and unlink when `hhdUserId` is null).
@@ -58,13 +79,14 @@ export async function applyPickerHhdLink(
   }
 
   const hhd = await HHDUser.findById(hhdUserId)
-    .select('name mobile isActive hubKey darkstore')
+    .select('name mobile isActive hubKey darkstore warehouse')
     .lean() as {
     name?: string;
     mobile?: string;
     isActive?: boolean;
     hubKey?: string | null;
     darkstore?: string | null;
+    warehouse?: string | null;
   } | null;
 
   if (!hhd) {
@@ -74,8 +96,8 @@ export async function applyPickerHhdLink(
     throw new AppError('HSD operator account is inactive', 409, 'USER_INACTIVE');
   }
 
-  // Separate from the picker location check — ANY-arg OR must not mask a foreign HSD hub.
-  await assertDarkStoreAccess(req, hhd.hubKey || hhd.darkstore);
+  // Separate from the picker location check — ANY-arg OR must not mask a foreign HSD store.
+  await assertDarkStoreAccess(req, hhd.hubKey, hhd.darkstore, hhd.warehouse);
 
   const conflict = await PickerUser.findOne({
     _id: { $ne: pickerId },

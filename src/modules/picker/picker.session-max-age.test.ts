@@ -188,6 +188,19 @@ describe('NEW-04 picker sliding session max age', () => {
     expect(again.success).toBe(true);
   });
 
+  it('allows refresh when sessionStartedAt is 30 days minus 60 seconds ago', async () => {
+    findById.mockReturnValue({
+      select: () => ({ lean: async () => userDoc(new Date(Date.now() - 30 * dayMs + 60_000)) }),
+    });
+    const res = mockRes();
+    const next = jest.fn() as NextFunction;
+    await authenticatePickerForRefresh(
+      { headers: { authorization: `Bearer ${tokenFor()}` } } as Request,
+      res,
+      next,
+    );
+    expect(next).toHaveBeenCalled();
+  });
   it('rejects a session not refreshed for more than max age', async () => {
     findById.mockReturnValue({
       select: () => ({ lean: async () => userDoc(new Date(Date.now() - 30 * dayMs - 60_000)) }),
