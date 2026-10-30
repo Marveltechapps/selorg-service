@@ -17,6 +17,7 @@ import {
   sendAdminPasswordResetEmail,
 } from './admin-user-emails';
 import { getDefaultPermissionsForRole } from '../../config/permissions';
+import { getOtpHashSecret } from '../../utils/otpHashSecret';
 import {
   LISTED_RBAC_MODULES,
   canonicalRoleKey,
@@ -756,7 +757,7 @@ export async function sendCreateUserOtp(email: string, requestedByUserId?: strin
   const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
   const otpHash = crypto
     .createHash('sha256')
-    .update(`${normalizedEmail}|${otp}|${process.env.OTP_HASH_SECRET || 'selorg-admin-otp'}`)
+    .update(`${normalizedEmail}|${otp}|${getOtpHashSecret()}`)
     .digest('hex');
 
   const verification = await repo.createEmailVerification({
@@ -813,7 +814,7 @@ export async function verifyCreateUserOtp(email: string, otp: string, verificati
 
   const computedHash = crypto
     .createHash('sha256')
-    .update(`${normalizedEmail}|${String(otp).trim()}|${process.env.OTP_HASH_SECRET || 'selorg-admin-otp'}`)
+    .update(`${normalizedEmail}|${String(otp).trim()}|${getOtpHashSecret()}`)
     .digest('hex');
   if (verification.otpHash !== computedHash) {
     verification.attempts += 1;

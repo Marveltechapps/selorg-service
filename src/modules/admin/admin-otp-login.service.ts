@@ -8,8 +8,8 @@ import mongoose, { Schema } from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
-import { getAdminJwtSecret } from '../../utils/auth';
 import { deliverOtpToPhone, type OtpDeliveryResult } from '../../services/otpDelivery.service';
+import { getOtpHashSecret } from '../../utils/otpHashSecret';
 import { recordAuditLog } from '../../services/audit.service';
 import { AdminDirectoryUser } from './admin-directory.model';
 import { DashboardLoginUser } from './admin-login.model';
@@ -94,7 +94,7 @@ export type Deliver = (digits: string, otp: string) => Promise<OtpDeliveryResult
 const smsDeliver: Deliver = (digits, otp) => deliverOtpToPhone(digits, otp, 'sms', OTP_TTL_SECONDS / 60);
 
 function secret(): string {
-  return process.env.OTP_HASH_SECRET || getAdminJwtSecret();
+  return getOtpHashSecret();
 }
 
 export function hashOtp(challenge: string, otp: string): string {

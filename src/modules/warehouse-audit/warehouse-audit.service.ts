@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { startOfIstMonth } from '../../utils/istDate';
 import { AppError } from '../../utils/AppError';
 import { WarehouseLocation } from '../warehouse/warehouse.models';
 import { WarehouseInventory } from '../products/store-inventory.model';
@@ -28,9 +29,7 @@ export async function listAudits(query: ListWarehouseAuditsQuery) {
   if (query.warehouseId) base.warehouseId = new mongoose.Types.ObjectId(query.warehouseId);
   const filter = query.status ? { ...base, status: query.status } : base;
 
-  const monthStart = new Date();
-  monthStart.setDate(1);
-  monthStart.setHours(0, 0, 0, 0);
+  const monthStart = startOfIstMonth();
 
   const [audits, total, inProgress, submittedThisMonth] = await Promise.all([
     WarehouseAudit.find(filter).sort({ createdAt: -1 }).skip((query.page - 1) * query.limit).limit(query.limit).lean<LeanAudit[]>(),

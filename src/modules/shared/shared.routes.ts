@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { authenticateAdmin } from '../../middleware/auth.middleware';
+import { validate } from '../../middleware/validate.middleware';
+import { createCallLogSchema } from './shared.validation';
 import * as ctrl from './shared.controller';
 
 const router = Router();
@@ -23,7 +25,7 @@ router.post('/approvals/queue/:id/approve', ctrl.approveRequest);
 router.post('/approvals/queue/:id/reject', ctrl.rejectRequest);
 
 // Call logs
-router.post('/call-logs', ctrl.createCallLog);
+router.post('/call-logs', validate(createCallLogSchema), ctrl.createCallLog);
 router.get('/call-logs/by-order/:orderId', ctrl.getCallLogsByOrder);
 router.get('/call-logs/by-ticket/:ticketId', ctrl.getCallLogsByTicket);
 router.get('/call-logs/by-customer/:customerId', ctrl.getCallLogsByCustomer);

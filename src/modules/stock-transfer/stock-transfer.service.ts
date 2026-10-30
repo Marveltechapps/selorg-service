@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { startOfIstDay } from '../../utils/istDate';
 import { AppError } from '../../utils/AppError';
 import { emitOpsUpdate } from '../../services/realtime.service';
 import { WarehouseLocation } from '../warehouse/warehouse.models';
@@ -23,7 +24,7 @@ async function loadWarehouse(id: string | mongoose.Types.ObjectId, label: string
   return wh;
 }
 
-/** On hand − reserved − units on other approved transfers that haven't left yet. */
+/** On hand - reserved - units on other approved transfers that haven't left yet. */
 async function shortages(warehouseId: mongoose.Types.ObjectId, lines: IStockTransferLine[], excludeId?: mongoose.Types.ObjectId) {
   const ids = lines.map((l) => l.productId);
   const [stock, committed] = await Promise.all([
@@ -56,8 +57,7 @@ export async function listTransfers(query: ListStockTransfersQuery) {
     : live
       ? { ...base, status: { $in: ['pending', 'approved', 'dispatched'] } }
       : base;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const today = startOfIstDay();
 
   const [items, total, pending, urgent, approvedToday, rejectedToday, inTransit] = await Promise.all([
     StockTransfer.find(filter).sort({ createdAt: -1 }).skip((query.page - 1) * query.limit).limit(query.limit).lean<LeanTransfer[]>(),
@@ -155,7 +155,7 @@ export async function dispatchTransfer(transferId: string, actor: string, vehicl
         const r = await WarehouseInventory.updateOne({ ...filter, quantity: { $gte: line.qty } }, { $inc: { quantity: -line.qty } }, { session });
         if (r.modifiedCount !== 1) {
           const row = await WarehouseInventory.findOne(filter).select('quantity').session(session).lean();
-          throw AppError.conflict(`Only ${row?.quantity ?? 0} units of ${line.sku || line.name} at ${t.fromCode} — can't dispatch ${line.qty}`);
+          throw AppError.conflict(`Only ${row?.quantity ?? 0} units of ${line.sku || line.name} at ${t.fromCode} � can't dispatch ${line.qty}`);
         }
       }
     });

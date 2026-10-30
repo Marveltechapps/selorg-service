@@ -6,6 +6,7 @@ import { HHDOrder, HHDBag, HHDItem, HHDRack, HHDUser } from './hhd.models';
 import { ORDER_STATUS } from './hhd.constants';
 import { deriveZoneFromRackIdentifier } from './hhd.mappers';
 import { releaseOtherRackSlots } from '../orders/fulfillment.service';
+import { endOfIstDayExclusive, parseIstDateOnly, startOfIstDay } from '../../utils/istDate';
 
 /**
  * PUT /admin/picker-users/:pickerUserId/link
@@ -54,14 +55,10 @@ export async function adminListBags(req: Request, res: Response, next: NextFunct
     // Date filter on bag creation
     const dateFilter: Record<string, unknown> = {};
     if (date) {
-      const start = new Date(`${date}T00:00:00.000Z`);
-      const end = new Date(`${date}T23:59:59.999Z`);
-      dateFilter.createdAt = { $gte: start, $lte: end };
+      const start = parseIstDateOnly(String(date)) ?? startOfIstDay();
+      dateFilter.createdAt = { $gte: start, $lt: endOfIstDayExclusive(start) };
     } else {
-      // default: today (local midnight)
-      const todayStart = new Date();
-      todayStart.setHours(0, 0, 0, 0);
-      dateFilter.createdAt = { $gte: todayStart };
+      dateFilter.createdAt = { $gte: startOfIstDay() };
     }
 
     const [bags, total] = await Promise.all([

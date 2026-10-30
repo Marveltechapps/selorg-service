@@ -144,7 +144,14 @@ export async function getStaff(req: Request, res: Response, next: NextFunction):
 export async function createStaff(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { Staff } = await import('../warehouse/warehouse.models');
-    const item = await Staff.create(req.body);
+    const body = { ...(req.body as Record<string, unknown>) };
+    delete body._id;
+    delete body.createdAt;
+    delete body.updatedAt;
+    delete body.createdBy;
+    delete body.__v;
+    if (!body.id) body.id = `STF-${Date.now()}`;
+    const item = await Staff.create(body);
     res.status(201).json(ResponseFormatter.success(item));
   } catch (err) { next(err); }
 }

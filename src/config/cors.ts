@@ -1,6 +1,11 @@
 import { logger } from '../utils/logger';
 
-const DEFAULT_ALLOWED_ORIGINS = [
+const PRODUCTION_DEFAULT_ORIGINS = [
+  'https://dashboard.selorg.com',
+  'https://www.dashboard.selorg.com',
+];
+
+const DEV_DEFAULT_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:5000',
   'http://localhost:3333',
@@ -17,8 +22,7 @@ const DEFAULT_ALLOWED_ORIGINS = [
   'http://127.0.0.1:4173',
   'http://127.0.0.1:8081',
   'http://127.0.0.1:19006',
-  'https://dashboard.selorg.com',
-  'https://www.dashboard.selorg.com',
+  ...PRODUCTION_DEFAULT_ORIGINS,
 ];
 
 function parseOrigins(value?: string): string[] {
@@ -29,9 +33,14 @@ function parseOrigins(value?: string): string[] {
     .filter(Boolean);
 }
 
+function isProductionEnv(): boolean {
+  return (process.env.NODE_ENV || 'development') === 'production';
+}
+
 export function getAllowedOrigins(): string[] {
+  const defaults = isProductionEnv() ? PRODUCTION_DEFAULT_ORIGINS : DEV_DEFAULT_ORIGINS;
   return Array.from(
-    new Set([...DEFAULT_ALLOWED_ORIGINS, ...parseOrigins(process.env.ALLOWED_ORIGINS), ...parseOrigins(process.env.CORS_ORIGIN)]),
+    new Set([...defaults, ...parseOrigins(process.env.ALLOWED_ORIGINS), ...parseOrigins(process.env.CORS_ORIGIN)]),
   );
 }
 
@@ -58,14 +67,16 @@ export function isAllowedOrigin(origin?: string | null): boolean {
   if (!origin || origin === 'null' || origin === '') return true;
 
   const normalized = origin.trim().toLowerCase();
+  const isProd = isProductionEnv();
 
-  if (isLocalOrigin(normalized) || isLanOrigin(normalized) || isExpoOrMobileOrigin(normalized)) {
+  // Localhost / private LAN / Expo are development conveniences only.
+  if (!isProd && (isLocalOrigin(normalized) || isLanOrigin(normalized) || isExpoOrMobileOrigin(normalized))) {
     return true;
   }
   if (isSelorgHttpsOrigin(normalized)) {
     return true;
   }
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isProd) {
     return true;
   }
 

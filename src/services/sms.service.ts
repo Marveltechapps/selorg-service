@@ -1,6 +1,7 @@
 import http from 'http';
 import https from 'https';
 import { loadOtpConfig, getTwilioConfig, getMsg91Config, getFast2SmsConfig } from '../config/otp';
+import { appConfig } from '../config/env';
 import { logger } from '../utils/logger';
 
 export type OtpErrorCode =
@@ -597,11 +598,17 @@ export async function sendOtpSms(phone: string, otp: string, otpExpiryMinutes = 
     // instead of the misleading "not configured" message below.
     if (attempted) return attempted;
 
-    logger.info(`[SMS] No provider configured — OTP for ${trimmed}: ${otp}`);
+    // Never log plaintext OTPs in production. Mask phone to last 4 digits.
+    const maskedPhone = trimmed.length >= 4 ? `******${trimmed.slice(-4)}` : '****';
+    if (appConfig.otp.devMode || !appConfig.isProduction) {
+      logger.info(`[SMS] No provider configured — OTP for ${maskedPhone}: ${otp}`);
+    } else {
+      logger.error(`[SMS] No provider configured in production — OTP withheld from logs (phone ${maskedPhone})`);
+    }
     return {
       sent: false,
       userMessage: 'SMS provider not configured. Contact support.',
-      internalLog: '[SMS] No provider configured — OTP logged to server console',
+      internalLog: '[SMS] No provider configured — OTP not logged in production',
     };
   } catch (err) {
     setLastSmsError('sendOtpSms', null, '', (err as Error)?.message);

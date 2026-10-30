@@ -1,4 +1,5 @@
 import { Integration, IntegrationWebhook, IntegrationLog, IntegrationApiKey, generateIntegrationApiKey, IIntegration } from './integration.model';
+import { startOfIstDay } from '../../utils/istDate';
 import { AppError } from '../../utils/AppError';
 
 interface ServiceMeta {
@@ -10,14 +11,14 @@ interface ServiceMeta {
 }
 
 const SERVICE_META: Record<string, ServiceMeta> = {
-  razorpay: { category: 'payment', logo: 'üí≥', provider: 'Razorpay Payments', description: 'Payment gateway for UPI, cards, wallets', features: ['UPI', 'Cards', 'Wallets', 'Netbanking'] },
-  stripe: { category: 'payment', logo: 'üí∞', provider: 'Stripe Inc.', description: 'International payment processing', features: ['Cards', 'Apple Pay', 'Google Pay'] },
-  google_maps: { category: 'maps', logo: 'üó∫Ô∏è', provider: 'Google Cloud', description: 'Maps, geocoding, distance matrix', features: ['Maps', 'Geocoding', 'Directions'] },
-  sendgrid: { category: 'communication', logo: 'üìß', provider: 'Twilio SendGrid', description: 'Email delivery service', features: ['Transactional', 'Marketing'] },
-  msg91: { category: 'communication', logo: 'üì±', provider: 'MSG91', description: 'SMS and OTP delivery', features: ['SMS', 'OTP'] },
-  fcm: { category: 'communication', logo: 'üî•', provider: 'Firebase', description: 'Push notifications', features: ['Push', 'Cloud Messaging'] },
-  s3: { category: 'storage', logo: '‚òÅÔ∏è', provider: 'Amazon Web Services', description: 'Cloud storage', features: ['Object Storage', 'CDN'] },
-  default: { category: 'other', logo: 'üîå', provider: 'External', description: 'Third-party integration', features: [] },
+  razorpay: { category: 'payment', logo: '??', provider: 'Razorpay Payments', description: 'Payment gateway for UPI, cards, wallets', features: ['UPI', 'Cards', 'Wallets', 'Netbanking'] },
+  stripe: { category: 'payment', logo: '??', provider: 'Stripe Inc.', description: 'International payment processing', features: ['Cards', 'Apple Pay', 'Google Pay'] },
+  google_maps: { category: 'maps', logo: '???', provider: 'Google Cloud', description: 'Maps, geocoding, distance matrix', features: ['Maps', 'Geocoding', 'Directions'] },
+  sendgrid: { category: 'communication', logo: '??', provider: 'Twilio SendGrid', description: 'Email delivery service', features: ['Transactional', 'Marketing'] },
+  msg91: { category: 'communication', logo: '??', provider: 'MSG91', description: 'SMS and OTP delivery', features: ['SMS', 'OTP'] },
+  fcm: { category: 'communication', logo: '??', provider: 'Firebase', description: 'Push notifications', features: ['Push', 'Cloud Messaging'] },
+  s3: { category: 'storage', logo: '??', provider: 'Amazon Web Services', description: 'Cloud storage', features: ['Object Storage', 'CDN'] },
+  default: { category: 'other', logo: '??', provider: 'External', description: 'Third-party integration', features: [] },
 };
 
 function getServiceMeta(service?: string): ServiceMeta {
@@ -60,7 +61,7 @@ function toRichIntegration(doc: Record<string, any>, metrics: IntegrationMetrics
       rateLimitUsed: metrics.rateLimitUsed ?? 0,
     },
     config: {
-      apiKey: doc.apiKey ? `${String(doc.apiKey).slice(0, 8)}‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢` : '',
+      apiKey: doc.apiKey ? `${String(doc.apiKey).slice(0, 8)}ïïïïïïïï` : '',
       environment: 'production',
       features: meta.features,
       webhookUrl: doc.webhookUrl || '',
@@ -85,8 +86,7 @@ export async function list() {
     integs = await Integration.find();
   }
 
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
+  const todayStart = startOfIstDay();
   const logAgg = await IntegrationLog.aggregate([
     { $match: { createdAt: { $gte: todayStart } } },
     { $group: { _id: '$integrationId', total: { $sum: 1 }, success: { $sum: { $cond: ['$success', 1, 0] } }, avgTime: { $avg: '$responseTime' } } },
@@ -221,7 +221,7 @@ export async function listApiKeys() {
   return keys.map((k) => ({
     id: String(k._id),
     name: k.name,
-    key: k.keyPrefix || 'sk_‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢‚Ä¢',
+    key: k.keyPrefix || 'sk_ïïïïïïïï',
     integrationId: (k.integrationId as any)?._id?.toString(),
     integrationName: (k.integrationId as any)?.name || 'Unknown',
     permissions: k.permissions || [],
@@ -307,8 +307,7 @@ export async function listLogs() {
 export async function stats() {
   const totalIntegrations = await Integration.countDocuments();
   const activeIntegrations = await Integration.countDocuments({ isActive: true });
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
+  const todayStart = startOfIstDay();
   const agg = await IntegrationLog.aggregate([
     { $match: { createdAt: { $gte: todayStart } } },
     { $group: { _id: null, totalRequests: { $sum: 1 }, successCount: { $sum: { $cond: ['$success', 1, 0] } }, avgResponseTime: { $avg: '$responseTime' } } },

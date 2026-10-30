@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware';
+import { validate } from '../../middleware/validate.middleware';
+import { createPromoUpliftSchema, createStockConflictSchema } from './merch.validation';
 import * as ctrl from './merch.controller';
 
 const router = Router();
@@ -17,9 +19,9 @@ protected_.use(authenticateAdmin, requireRole('merch', 'admin', 'super_admin'));
 protected_.get('/overview/stats', ctrl.getMerchStats);
 protected_.get('/overview/performance-report', ctrl.getPerformanceReport);
 protected_.get('/overview/conflicts', ctrl.getStockConflicts);
-protected_.post('/overview/conflicts', ctrl.createStockConflict);
+protected_.post('/overview/conflicts', validate(createStockConflictSchema), ctrl.createStockConflict);
 protected_.get('/overview/uplift', ctrl.getPromoUplift);
-protected_.post('/overview/uplift', ctrl.createPromoUplift);
+protected_.post('/overview/uplift', validate(createPromoUpliftSchema), ctrl.createPromoUplift);
 protected_.get('/overview/price-changes', ctrl.getPriceChanges);
 protected_.post('/overview/price-changes', ctrl.createPriceChange);
 

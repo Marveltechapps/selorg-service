@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { startOfIstDay } from '../../utils/istDate';
 import { AppError } from '../../utils/AppError';
 import { emitOpsUpdate } from '../../services/realtime.service';
 import { WarehouseLocation } from '../warehouse/warehouse.models';
@@ -43,8 +44,7 @@ export async function listReceipts(query: ListGoodsReceiptsQuery) {
   const base: Record<string, unknown> = {};
   if (query.warehouseId) base.warehouseId = new mongoose.Types.ObjectId(query.warehouseId);
   const filter = query.status ? { ...base, status: query.status } : base;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const today = startOfIstDay();
   const [items, total, statusCounts, completedToday] = await Promise.all([
     GoodsReceipt.find(filter).sort({ createdAt: -1 }).skip((query.page - 1) * query.limit).limit(query.limit).lean<LeanReceipt[]>(),
     GoodsReceipt.countDocuments(filter),

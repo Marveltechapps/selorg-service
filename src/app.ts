@@ -248,14 +248,16 @@ export function createApp() {
   app.use('/api/v1/admin/support-chat', supportChatAdminRoutes);
   app.use('/api/v1/admin/order-chat', orderChatAdminRoutes);
   app.use('/api/v1/hhd', hhdRoutes);
-  if (!appConfig.isProduction) {
-    // Temporary local diagnostics for order → rider handoff debugging.
+  // Diagnostics: explicit opt-in only (never default-on for staging/non-prod).
+  const enableDiag =
+    String(process.env.ENABLE_DIAG || '').toLowerCase() === 'true' || process.env.ENABLE_DIAG === '1';
+  if (enableDiag) {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { diagOrderFlowRouter } = require('./routes/diag-order-flow');
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { diagHubRouter } = require('./routes/diag-hubs');
-    app.use('/api/v1/diag', diagOrderFlowRouter);
-    app.use('/api/v1/diag', diagHubRouter);
+    app.use('/api/v1/diag', authenticateAdmin, diagOrderFlowRouter);
+    app.use('/api/v1/diag', authenticateAdmin, diagHubRouter);
   }
   app.use('/api/v1/logistics', logisticsRoutes);
   app.use('/api/v1/customer/bootstrap', bootstrapRoutes);

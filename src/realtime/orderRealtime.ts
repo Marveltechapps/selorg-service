@@ -45,8 +45,15 @@ let listenersBound = false;
 /** Test-only hub resolver override (skips Mongo). */
 let hhdHubResolverForTests: ((userId: string) => Promise<string>) | null = null;
 
+function assertTestOnly(name: string): void {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error(`${name} is available only when NODE_ENV=test`);
+  }
+}
+
 /** Test-only: inject / clear the HSD Socket.IO server. */
 export function __setHhdIoForTests(io: Server | null): void {
+  assertTestOnly('__setHhdIoForTests');
   hhdIo = io;
 }
 
@@ -54,6 +61,7 @@ export function __setHhdIoForTests(io: Server | null): void {
 export function __setHhdHubResolverForTests(
   resolver: ((userId: string) => Promise<string>) | null,
 ): void {
+  assertTestOnly('__setHhdHubResolverForTests');
   hhdHubResolverForTests = resolver;
 }
 

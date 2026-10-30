@@ -13,6 +13,7 @@ import {
   updateWarehouseLocationSchema,
   updateWarehouseUserSchema,
 } from './warehouse-admin.validation';
+import { createStaffSchema } from './store-warehouse.validation';
 
 const router = Router();
 
@@ -39,7 +40,7 @@ router.delete('/warehouses/:id', validate(idParamsSchema, 'params'), storeWareho
 // Staff (WarehouseStaff — operational staff list)
 router.get('/staff', storeWarehouseController.listStaff);
 router.get('/staff/:id', storeWarehouseController.getStaff);
-router.post('/staff', storeWarehouseController.createStaff);
+router.post('/staff', validate(createStaffSchema), storeWarehouseController.createStaff);
 router.put('/staff/:id', storeWarehouseController.updateStaff);
 router.delete('/staff/:id', storeWarehouseController.deleteStaff);
 

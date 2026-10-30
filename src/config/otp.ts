@@ -11,7 +11,6 @@ export interface OtpConfig {
   smsPrependCountryCode: boolean;
   smsMethod: 'GET' | 'POST';
   smsMessageTemplate: string;
-  otpBypassNumbers: string[];
   otpDevMode: boolean;
 }
 
@@ -33,10 +32,6 @@ export function loadOtpConfig(): OtpConfig {
     smsPrependCountryCode: process.env.SMS_PREPEND_COUNTRY_CODE === 'true',
     smsMethod: (process.env.SMS_METHOD || '').toUpperCase() === 'POST' ? 'POST' : 'GET',
     smsMessageTemplate: (process.env.SMS_MESSAGE_TEMPLATE || '').trim(),
-    otpBypassNumbers: (process.env.OTP_BYPASS_NUMBERS || '')
-      .split(',')
-      .map((n) => n.replace(/\D/g, '').slice(-10))
-      .filter(Boolean),
     otpDevMode,
   };
 }

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { startOfIstMonth } from '../../utils/istDate';
 import { AppError } from '../../utils/AppError';
 import { DarkStore } from '../store/dark-store.model';
 import { StoreInventory } from '../products/store-inventory.model';
@@ -43,9 +44,7 @@ export async function listAudits(query: ListStoreAuditsQuery, scopeIds: mongoose
   if (query.darkStoreId) base.darkStoreId = new mongoose.Types.ObjectId(query.darkStoreId);
   const filter = query.status ? { ...base, status: query.status } : base;
 
-  const monthStart = new Date();
-  monthStart.setDate(1);
-  monthStart.setHours(0, 0, 0, 0);
+  const monthStart = startOfIstMonth();
 
   const [audits, total, inProgress, submittedThisMonth] = await Promise.all([
     StoreAudit.find(filter)

@@ -3,6 +3,7 @@ import { AuditLogModel } from '../../services/audit.service';
 import { AdminDirectoryUser } from './admin-directory.model';
 import { DashboardLoginUser } from './admin-login.model';
 import { AppError } from '../../utils/AppError';
+import { startOfIstDay } from '../../utils/istDate';
 import { Order } from '../orders/order.model';
 import { RefundRequest } from '../orders/refund-request.model';
 import { HHDAssignmentLog } from '../hhd/hhd.models';
@@ -50,7 +51,7 @@ async function resolveActors(ids: unknown[]): Promise<Map<string, Actor>> {
 }
 
 function displayValue(value: unknown): string {
-  if (value == null || value === '') return 'â€”';
+  if (value == null || value === '') return '—';
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value);
   try {
     return JSON.stringify(value);
@@ -117,11 +118,11 @@ export async function getSessions(userId?: string, limit = 50) {
       id,
       userId: user?._id?.toString() || log.userId?.toString() || '',
       userName: user?.name || 'Unknown',
-      userEmail: user?.email || log.details?.email || 'â€”',
+      userEmail: user?.email || log.details?.email || '—',
       device: ua || 'Unknown',
       deviceType,
-      ipAddress: log.ipAddress || 'â€”',
-      location: 'â€”',
+      ipAddress: log.ipAddress || '—',
+      location: '—',
       lastActivity: log.createdAt?.toISOString() || new Date().toISOString(),
       status,
     };
@@ -218,7 +219,7 @@ export async function getAccessLogs(filter: AccessLogFilter) {
       timestamp: log.createdAt?.toISOString() || new Date().toISOString(),
       userId: log.userId ? user?._id?.toString() || log.userId.toString() : 'unknown',
       userName: user?.name || 'Unknown',
-      userEmail: user?.email || log.details?.email || 'â€”',
+      userEmail: user?.email || log.details?.email || '—',
       action: frontendAction,
       details,
       status: logStatus,
@@ -235,8 +236,8 @@ export async function getAccessLogs(filter: AccessLogFilter) {
 function diffPair(details: Record<string, unknown>, changes: Array<Record<string, unknown>>): { oldValue: string; newValue: string } {
   if (changes.length) {
     return {
-      oldValue: changes.map((c) => `${c.field || c.key || 'field'}: ${displayValue(c.oldValue ?? c.before)}`).join(' Â· '),
-      newValue: changes.map((c) => `${c.field || c.key || 'field'}: ${displayValue(c.newValue ?? c.after)}`).join(' Â· '),
+      oldValue: changes.map((c) => `${c.field || c.key || 'field'}: ${displayValue(c.oldValue ?? c.before)}`).join(' · '),
+      newValue: changes.map((c) => `${c.field || c.key || 'field'}: ${displayValue(c.newValue ?? c.after)}`).join(' · '),
     };
   }
   const before = details.before ?? details.oldValue ?? details.old;
@@ -245,11 +246,11 @@ function diffPair(details: Record<string, unknown>, changes: Array<Record<string
     return { oldValue: displayValue(before), newValue: displayValue(after) };
   }
   const summary = typeof details.message === 'string' ? details.message : typeof details.description === 'string' ? details.description : '';
-  if (summary) return { oldValue: 'â€”', newValue: summary };
+  if (summary) return { oldValue: '—', newValue: summary };
   const skip = new Set(['changes', 'message', 'description']);
   const keys = Object.keys(details).filter((key) => !skip.has(key) && details[key] != null && details[key] !== '');
-  if (keys.length === 0) return { oldValue: 'â€”', newValue: 'â€”' };
-  return { oldValue: 'â€”', newValue: keys.slice(0, 4).map((key) => `${key}: ${displayValue(details[key])}`).join(' Â· ') };
+  if (keys.length === 0) return { oldValue: '—', newValue: '—' };
+  return { oldValue: '—', newValue: keys.slice(0, 4).map((key) => `${key}: ${displayValue(details[key])}`).join(' · ') };
 }
 
 function transformAuditLog(log: any, actors: Map<string, Actor> = new Map()) {
@@ -416,14 +417,14 @@ function feedEvent(row: {
     recordId: row.record,
     severity: 'info',
     description: details,
-    ipAddress: 'â€”',
-    ip: 'â€”',
-    deviceIp: 'â€”',
+    ipAddress: '—',
+    ip: '—',
+    deviceIp: '—',
     userAgent: '',
-    oldValue: row.oldValue || 'â€”',
-    newValue: row.newValue || 'â€”',
-    before: row.oldValue || 'â€”',
-    after: row.newValue || 'â€”',
+    oldValue: row.oldValue || '—',
+    newValue: row.newValue || '—',
+    before: row.oldValue || '—',
+    after: row.newValue || '—',
     role: row.role,
     details,
     changes: undefined,
@@ -441,8 +442,8 @@ async function safeList<T>(query: Promise<T[]>): Promise<T[]> {
 
 function inr(amount: unknown): string {
   const n = Number(amount);
-  if (!Number.isFinite(n)) return 'â€”';
-  return `â‚¹${n.toLocaleString('en-IN')}`;
+  if (!Number.isFinite(n)) return '—';
+  return `?${n.toLocaleString('en-IN')}`;
 }
 
 type AuditRole = 'Customer' | 'Picker' | 'Rider' | 'Admin';
@@ -455,8 +456,8 @@ function readableDetails(details: Record<string, unknown>, diff: { oldValue: str
     .filter((key) => !skip.has(key) && details[key] != null && details[key] !== '')
     .slice(0, 6)
     .map((key) => `${key}: ${displayValue(details[key])}`);
-  if (parts.length) return parts.join(' Â· ');
-  return diff.newValue && diff.newValue !== 'â€”' ? diff.newValue : '';
+  if (parts.length) return parts.join(' · ');
+  return diff.newValue && diff.newValue !== '—' ? diff.newValue : '';
 }
 
 function roleOfActor(actor: string): AuditRole {
@@ -475,7 +476,7 @@ function detailsLine(value: unknown): string {
     .filter(([, entry]) => entry != null && entry !== '')
     .slice(0, 6)
     .map(([key, entry]) => `${key}: ${displayValue(entry)}`)
-    .join(' Â· ');
+    .join(' · ');
 }
 
 /**
@@ -560,10 +561,10 @@ async function loadOperationalAuditEvents(perSource: number): Promise<FeedEvent[
         action: 'refund_initiated',
         module: 'orders',
         record: refund.orderNumber || String(refund._id),
-        oldValue: 'â€”',
-        newValue: `${inr(refund.amount)} Â· ${refund.status || 'pending'}`,
+        oldValue: '—',
+        newValue: `${inr(refund.amount)} · ${refund.status || 'pending'}`,
         role: 'Customer',
-        details: [refund.reasonText, refund.status].filter(Boolean).join(' Â· '),
+        details: [refund.reasonText, refund.status].filter(Boolean).join(' · '),
       }),
     );
   }
@@ -594,17 +595,17 @@ async function loadOperationalAuditEvents(perSource: number): Promise<FeedEvent[
         action: assignment.action === 'reassigned' || assignment.action === 'auto_reassigned' ? 'picker_reassigned' : 'picker_assigned',
         module: 'orders',
         record: assignment.orderId || String(assignment._id),
-        oldValue: assignment.fromPickerName || 'â€”',
+        oldValue: assignment.fromPickerName || '—',
         newValue: assignment.toPickerName || 'Unassigned',
         role: 'Admin',
-        details: `${assignment.action || 'assigned'} Â· ${assignment.fromPickerName || 'none'} â†’ ${assignment.toPickerName || 'unassigned'}`,
+        details: `${assignment.action || 'assigned'} · ${assignment.fromPickerName || 'none'} ? ${assignment.toPickerName || 'unassigned'}`,
       }),
     );
   }
 
   for (const adj of warehouseAdj) {
     const delta = Number(adj.change);
-    const signed = Number.isFinite(delta) ? `${delta > 0 ? '+' : ''}${delta}` : 'â€”';
+    const signed = Number.isFinite(delta) ? `${delta > 0 ? '+' : ''}${delta}` : '—';
     events.push(
       feedEvent({
         id: `wh-adj:${String(adj._id)}`,
@@ -613,10 +614,10 @@ async function loadOperationalAuditEvents(perSource: number): Promise<FeedEvent[
         action: 'stock_adjusted',
         module: 'inventory',
         record: adj.sku || adj.id || String(adj._id),
-        oldValue: 'â€”',
-        newValue: `${signed} Â· ${adj.type || 'Adjustment'}`,
+        oldValue: '—',
+        newValue: `${signed} · ${adj.type || 'Adjustment'}`,
         role: 'Admin',
-        details: [adj.productName, adj.reason, adj.type].filter(Boolean).join(' Â· '),
+        details: [adj.productName, adj.reason, adj.type].filter(Boolean).join(' · '),
       }),
     );
   }
@@ -630,10 +631,10 @@ async function loadOperationalAuditEvents(perSource: number): Promise<FeedEvent[
         action: `stock_${adj.action || 'adjusted'}`,
         module: 'inventory',
         record: adj.sku || adj.adjustment_id || String(adj._id),
-        oldValue: adj.previous_stock == null ? 'â€”' : String(adj.previous_stock),
-        newValue: adj.new_stock == null ? String(adj.quantity ?? 'â€”') : String(adj.new_stock),
+        oldValue: adj.previous_stock == null ? '—' : String(adj.previous_stock),
+        newValue: adj.new_stock == null ? String(adj.quantity ?? '—') : String(adj.new_stock),
         role: 'Picker',
-        details: [adj.product_name, adj.reason, adj.action].filter(Boolean).join(' Â· '),
+        details: [adj.product_name, adj.reason, adj.action].filter(Boolean).join(' · '),
       }),
     );
   }
@@ -652,7 +653,7 @@ async function loadOperationalAuditEvents(perSource: number): Promise<FeedEvent[
         action,
         module: authAction ? 'auth' : /stock|inventory|adjust|scan/i.test(action) ? 'inventory' : role === 'Rider' ? 'delivery' : 'orders',
         record: log.entityId || log.entityType || person?.uniqueId || String(log._id),
-        oldValue: 'â€”',
+        oldValue: '—',
         newValue: detail || action,
         role,
         details: detail || action,
@@ -664,7 +665,7 @@ async function loadOperationalAuditEvents(perSource: number): Promise<FeedEvent[
   for (const order of recentOrders) {
     const steps = Array.isArray(order.timeline) ? [...order.timeline] : [];
     steps.sort((a, b) => new Date(String(a.timestamp || 0)).getTime() - new Date(String(b.timestamp || 0)).getTime());
-    let previous = 'â€”';
+    let previous = '—';
     for (const step of steps) {
       const status = String(step.status || 'update');
       if (status === 'cancelled') {
@@ -685,7 +686,7 @@ async function loadOperationalAuditEvents(perSource: number): Promise<FeedEvent[
           oldValue: previous,
           newValue: status,
           role,
-          details: note || `${previous} â†’ ${status}`,
+          details: note || `${previous} ? ${status}`,
         }),
       );
       previous = status;
@@ -705,8 +706,7 @@ export async function getAuditLog(id: string) {
 }
 
 export async function getAuditLogStats() {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const today = startOfIstDay();
 
   const [totalEvents, todayEvents, criticalEvents, distinctUsers, topActionAgg, topModuleAgg] = await Promise.all([
     AuditLogModel.countDocuments(),

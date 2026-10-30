@@ -1,18 +1,12 @@
 import { RiderShift, RiderShiftAssignment, RiderHR } from './rider.models';
+import { endOfIstDay, endOfIstDayExclusive, formatIstDateOnly, parseIstDateOnly } from '../../utils/istDate';
 
 function parseDateOnly(dateStr: string): Date | null {
-  if (!dateStr || typeof dateStr !== 'string') return null;
-  const match = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!match) return null;
-  const dt = new Date(parseInt(match[1]), parseInt(match[2]) - 1, parseInt(match[3]));
-  return Number.isNaN(dt.getTime()) ? null : dt;
+  return parseIstDateOnly(dateStr);
 }
 
 function formatDateOnly(value: Date | string | null): string | null {
-  if (!value) return null;
-  const dt = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(dt.getTime())) return null;
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  return formatIstDateOnly(value);
 }
 
 function parseTimeToMinutes(time: string): number | null {
@@ -77,14 +71,12 @@ export async function listShifts(filters: Record<string, unknown> = {}, options:
 
   if (dateFrom || dateTo) {
     const range: Record<string, Date> = {};
-    if (dateFrom) { const s = parseDateOnly(dateFrom as string); if (s) { s.setHours(0, 0, 0, 0); range.$gte = s; } }
-    if (dateTo) { const e = parseDateOnly(dateTo as string); if (e) { e.setHours(23, 59, 59, 999); range.$lte = e; } }
+    if (dateFrom) { const s = parseDateOnly(dateFrom as string); if (s) range.$gte = s; }
+    if (dateTo) { const e = parseDateOnly(dateTo as string); if (e) range.$lte = endOfIstDay(e); }
     if (Object.keys(range).length) query.date = range;
   } else if (date) {
-    const day = parseDateOnly(date as string) ?? new Date(date as string);
-    const start = new Date(day); start.setHours(0, 0, 0, 0);
-    const end = new Date(start); end.setDate(end.getDate() + 1);
-    query.date = { $gte: start, $lt: end };
+    const start = parseDateOnly(date as string) ?? parseIstDateOnly(String(date));
+    if (start) query.date = { $gte: start, $lt: endOfIstDayExclusive(start) };
   }
   if (hubId) query.hubId = hubId;
   if (hubName) query.hubName = new RegExp(String(hubName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -243,10 +235,8 @@ export async function endShift(riderId: string, shiftId: string, timestamp: Date
 export async function listRiderShifts(riderId: string, { date, status }: { date?: string; status?: string | string[] } = {}) {
   const query: Record<string, unknown> = { riderId };
   if (date) {
-    const day = parseDateOnly(date) ?? new Date(date);
-    const start = new Date(day); start.setHours(0, 0, 0, 0);
-    const end = new Date(start); end.setDate(end.getDate() + 1);
-    query.date = { $gte: start, $lt: end };
+    const start = parseDateOnly(date) ?? parseIstDateOnly(date);
+    if (start) query.date = { $gte: start, $lt: endOfIstDayExclusive(start) };
   }
   query.status = status ? (Array.isArray(status) ? { $in: status } : status) : { $in: ['selected', 'started', 'completed'] };
 

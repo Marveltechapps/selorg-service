@@ -97,6 +97,39 @@ export function validateEnvironment(): void {
     warnings.push('NODE_ENV not set - defaulting to development');
   }
 
+  const otpHashSecret = (process.env.OTP_HASH_SECRET || '').trim();
+  if (appConfig.isProduction) {
+    if (!otpHashSecret) {
+      errors.push('OTP_HASH_SECRET is required in production (admin OTP hashing)');
+    } else if (otpHashSecret.length < 32) {
+      errors.push(`OTP_HASH_SECRET must be at least 32 characters. Current length: ${otpHashSecret.length}`);
+    } else if (['selorg-admin-otp', 'change-me', 'secret', 'password'].includes(otpHashSecret.toLowerCase())) {
+      errors.push('OTP_HASH_SECRET is too weak. Generate with: openssl rand -base64 32');
+    }
+  } else if (!otpHashSecret) {
+    warnings.push('OTP_HASH_SECRET not set — non-production will refuse hard-coded production fallbacks');
+  }
+
+  const hasSmsProvider = Boolean(
+    (process.env.SMS_VENDOR_URL || '').trim() ||
+      (process.env.MSG91_AUTH_KEY || '').trim() ||
+      (process.env.FAST2SMS_API_KEY || '').trim() ||
+      ((process.env.TWILIO_ACCOUNT_SID || '').trim() &&
+        (process.env.TWILIO_AUTH_TOKEN || '').trim() &&
+        (process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_SMS_FROM || process.env.TWILIO_FROM || '').trim()),
+  );
+  if (appConfig.isProduction && !hasSmsProvider) {
+    warnings.push(
+      'No SMS provider configured in production (SMS_VENDOR_URL / MSG91 / Fast2SMS / Twilio). Customer OTP SMS will fail; OTPs will not be written to logs.',
+    );
+  }
+
+  if (!process.env.TZ) {
+    warnings.push('TZ not set — recommend TZ=Asia/Kolkata for ops tooling; business-day code uses explicit IST helpers regardless');
+  } else if (process.env.TZ !== 'Asia/Kolkata') {
+    warnings.push(`TZ=${process.env.TZ} — business-day calculations still use Asia/Kolkata helpers; prefer TZ=Asia/Kolkata for deployment`);
+  }
+
   warnings.forEach((w) => console.warn(`[env] ${w}`));
 
   if (errors.length > 0) {

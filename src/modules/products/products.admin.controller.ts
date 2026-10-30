@@ -13,11 +13,32 @@ import {
   allocateUniqueUpcA,
   barcodeTaken,
 } from './products.barcode';
+import { detectImageMagic } from '../../utils/imageMagic';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 export const uploadMiddleware = upload.single('file');
 
-const uploadImage = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+function productImageFileFilter(
+  _req: Request,
+  file: Express.Multer.File,
+  cb: multer.FileFilterCallback,
+): void {
+  const mime = String(file.mimetype || '').toLowerCase();
+  if (mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp') {
+    cb(null, true);
+    return;
+  }
+  const err = new Error('Invalid image type. Allowed: JPEG, PNG, WebP') as Error & { status?: number; code?: string };
+  err.status = 400;
+  err.code = 'INVALID_FILE_TYPE';
+  cb(err);
+}
+
+const uploadImage = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: productImageFileFilter,
+});
 export const uploadImageMiddleware = uploadImage.single('image');
 
 function applyPickLocation(body: Record<string, unknown>): void {
@@ -57,16 +78,19 @@ function applyYesNoFields(body: Record<string, unknown>): void {
 export async function uploadProductImage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     if (!req.file) throw AppError.badRequest('No image file provided');
+    const detected = detectImageMagic(req.file.buffer);
+    if (!detected) {
+      throw AppError.badRequest('Invalid image file. Allowed: JPEG, PNG, WebP (verified by file signature)');
+    }
     const { uploadBufferToS3 } = await import('../../services/s3.service');
     const { randomUUID } = await import('crypto');
-    const ext = req.file.mimetype.split('/')[1]?.replace('jpeg', 'jpg') ?? 'jpg';
     const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images';
     const url = await uploadBufferToS3(
       req.file.buffer,
       bucket,
       'products',
-      `${randomUUID()}.${ext}`,
-      req.file.mimetype,
+      `${randomUUID()}.${detected.ext}`,
+      detected.mime,
     );
     res.status(200).json({ success: true, data: { url } });
   } catch (err) {

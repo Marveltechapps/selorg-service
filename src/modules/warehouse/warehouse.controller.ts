@@ -48,6 +48,8 @@ import { AppError } from '../../utils/AppError';
 import { assertWarehouseAccess, ownWarehouseCandidates, warehouseCandidates } from '../admin/staff-scope';
 import { recordAuditLog } from '../../services/audit.service';
 import { emitOpsUpdate } from '../../services/realtime.service';
+import { addIstDays, endOfIstDayExclusive, IST_OFFSET_MS, istDayKey, startOfIstDay, parseIstDateOnly } from '../../utils/istDate';
+import { stripImmutableWarehouseFields } from './warehouse.validation';
 import type {
   AcceptWDTransferInput,
   DispatchWDTransferInput,
@@ -246,11 +248,11 @@ export async function getOrderFlow(req: Request, res: Response, next: NextFuncti
 export async function getDailyReport(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const warehouseKey = req.locationKey;
-    const date = req.query.date ? new Date(req.query.date as string) : new Date();
-    const start = new Date(date);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(start);
-    end.setDate(end.getDate() + 1);
+    const date =
+      (req.query.date ? parseIstDateOnly(String(req.query.date)) : null) ||
+      startOfIstDay(new Date());
+    const start = startOfIstDay(date);
+    const end = endOfIstDayExclusive(start);
 
     const totalGRNsProcessed = await GRN.countDocuments(mergeWarehouseFilter({ status: 'completed', updatedAt: { $gte: start, $lt: end } }, warehouseKey));
     const totalOrdersPicked = await Picklist.countDocuments(mergeWarehouseFilter({ status: 'completed', updatedAt: { $gte: start, $lt: end } }, warehouseKey));
@@ -387,17 +389,14 @@ export async function getAnalytics(req: Request, res: Response, next: NextFuncti
     const now = new Date();
 
     for (let i = 6; i >= 0; i--) {
-      const d = new Date(now);
-      d.setDate(d.getDate() - i);
-      const start = new Date(d);
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(start);
-      end.setDate(end.getDate() + 1);
+      const start = addIstDays(now, -i);
+      const end = endOfIstDayExclusive(start);
 
       const inbound = await GRN.countDocuments(mergeWarehouseFilter({ status: 'completed', updatedAt: { $gte: start, $lt: end } }, warehouseKey));
       const outbound = await Picklist.countDocuments(mergeWarehouseFilter({ status: 'completed', updatedAt: { $gte: start, $lt: end } }, warehouseKey));
 
-      weeklyData.push({ day: days[start.getDay()], inbound, outbound, productivity: 85 + (inbound + outbound) });
+      const istDow = new Date(start.getTime() + IST_OFFSET_MS).getUTCDay();
+      weeklyData.push({ day: days[istDow], inbound, outbound, productivity: 85 + (inbound + outbound) });
     }
 
     const totalLocations = await StorageLocation.countDocuments(warehouseKeyMatch(warehouseKey));
@@ -457,8 +456,7 @@ export async function getAnalytics(req: Request, res: Response, next: NextFuncti
 export async function getLiveAttendance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = startOfIstDay();
     const checkedIn = await WarehouseAttendance.find(
       mergeWarehouseFilter({ status: 'check-in', timestamp: { $gte: today } }, wk),
     ).lean();
@@ -498,9 +496,10 @@ export async function createDevice(req: Request, res: Response, next: NextFuncti
 export async function patchDevice(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
+    const updates = stripImmutableWarehouseFields(req.body as Record<string, unknown>);
     const device = await HSDDevice.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
-      { $set: req.body },
+      { $set: updates },
       { new: true },
     ).lean();
     if (!device) { res.status(404).json({ success: false, message: 'Device not found' }); return; }
@@ -826,9 +825,10 @@ export async function getDocks(req: Request, res: Response, next: NextFunction):
 export async function updateDock(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
+    const updates = stripImmutableWarehouseFields(req.body as Record<string, unknown>);
     const dock = await DockSlot.findOneAndUpdate(
       mergeWarehouseFilter({ id: req.params.id }, wk),
-      { $set: req.body },
+      { $set: updates },
       { new: true },
     ).lean();
     if (!dock) { res.status(404).json({ success: false, message: 'Dock not found' }); return; }
@@ -989,7 +989,8 @@ export async function createCycleCount(req: Request, res: Response, next: NextFu
 export async function updateCycleCount(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const cc = await CycleCount.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
+    const updates = stripImmutableWarehouseFields(req.body as Record<string, unknown>);
+    const cc = await CycleCount.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: updates }, { new: true }).lean();
     if (!cc) { res.status(404).json({ success: false, message: 'Cycle count not found' }); return; }
     res.json({ success: true, data: cc });
   } catch (err) {
@@ -1384,7 +1385,8 @@ export async function getInspectionDetails(req: Request, res: Response, next: Ne
 export async function updateInspection(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const item = await QCInspection.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
+    const updates = stripImmutableWarehouseFields(req.body as Record<string, unknown>);
+    const item = await QCInspection.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: updates }, { new: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Inspection not found' }); return; }
     res.json({ success: true, data: item });
   } catch (err) {
@@ -1493,7 +1495,8 @@ export async function createSample(req: Request, res: Response, next: NextFuncti
 export async function updateSample(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const sample = await SampleTest.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
+    const updates = stripImmutableWarehouseFields(req.body as Record<string, unknown>);
+    const sample = await SampleTest.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: updates }, { new: true }).lean();
     if (!sample) { res.status(404).json({ success: false, message: 'Sample not found' }); return; }
     res.json({ success: true, data: sample });
   } catch (err) {
@@ -1591,7 +1594,8 @@ export async function getShiftById(req: Request, res: Response, next: NextFuncti
 export async function updateShift(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const shift = await Shift.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: req.body }, { new: true }).lean();
+    const updates = stripImmutableWarehouseFields(req.body as Record<string, unknown>);
+    const shift = await Shift.findOneAndUpdate(mergeWarehouseFilter({ id: req.params.id }, wk), { $set: updates }, { new: true }).lean();
     if (!shift) { res.status(404).json({ success: false, message: 'Shift not found' }); return; }
     res.json({ success: true, data: shift });
   } catch (err) {
@@ -1602,10 +1606,8 @@ export async function updateShift(req: Request, res: Response, next: NextFunctio
 export async function getShiftCoverage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const end = new Date(today);
-    end.setDate(end.getDate() + 7);
+    const today = startOfIstDay();
+    const end = addIstDays(today, 7);
     const slots = await WarehouseShiftSlot.find(mergeWarehouseFilter({ date: { $gte: today, $lt: end } }, wk)).lean();
     res.json({ success: true, data: slots });
   } catch (err) {
@@ -1616,10 +1618,8 @@ export async function getShiftCoverage(req: Request, res: Response, next: NextFu
 export async function getWeeklyRoster(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const end = new Date(today);
-    end.setDate(end.getDate() + 7);
+    const today = startOfIstDay();
+    const end = addIstDays(today, 7);
     const shifts = await Shift.find(mergeWarehouseFilter({ date: { $gte: today, $lt: end } }, wk)).sort({ date: 1 }).lean();
     res.json({ success: true, data: shifts });
   } catch (err) {
@@ -2386,13 +2386,11 @@ export async function getOutputTrends(req: Request, res: Response, next: NextFun
     const days = 7;
     const trends = [];
     for (let i = days - 1; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const start = new Date(d); start.setHours(0, 0, 0, 0);
-      const end = new Date(start); end.setDate(end.getDate() + 1);
+      const start = addIstDays(new Date(), -i);
+      const end = endOfIstDayExclusive(start);
       const inbound = await GRN.countDocuments(mergeWarehouseFilter({ status: 'completed', updatedAt: { $gte: start, $lt: end } }, wk));
       const outbound = await Picklist.countDocuments(mergeWarehouseFilter({ status: 'completed', updatedAt: { $gte: start, $lt: end } }, wk));
-      trends.push({ date: start.toISOString().split('T')[0], inbound, outbound });
+      trends.push({ date: istDayKey(start), inbound, outbound });
     }
     res.json({ success: true, data: trends });
   } catch (err) {
@@ -2496,7 +2494,7 @@ export async function assignWorkforceStaff(req: Request, res: Response, next: Ne
 export async function getWorkforceAttendance(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const wk = req.locationKey;
-    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const today = startOfIstDay();
     const records = await WarehouseAttendance.find(mergeWarehouseFilter({ timestamp: { $gte: today } }, wk)).lean();
     res.json({ success: true, data: records });
   } catch (err) {

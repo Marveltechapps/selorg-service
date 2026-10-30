@@ -10,6 +10,14 @@ import {
   transferIdParamsSchema,
 } from '../darkstore/wd-transfer.validation';
 import {
+  patchDeviceSchema,
+  updateCycleCountSchema,
+  updateDockSchema,
+  updateInspectionSchema,
+  updateSampleSchema,
+  updateShiftSchema,
+} from './warehouse.validation';
+import {
   getWarehouseMetrics,
   getOrderFlow,
   getDailyReport,
@@ -207,7 +215,7 @@ router.get('/attendance/live', wh, getLiveAttendance);
 // ─── Devices ──────────────────────────────────────────────────────────────────
 router.get('/devices', wh, listDevices);
 router.post('/devices', wh, createDevice);
-router.patch('/devices/:id', wh, patchDevice);
+router.patch('/devices/:id', wh, validate(patchDeviceSchema), patchDevice);
 
 // ─── Equipment ────────────────────────────────────────────────────────────────
 router.get('/equipment/devices', wh, getEquipmentDevices);
@@ -238,7 +246,7 @@ router.post('/inbound/grns/:id/start', wh, startGRN);
 router.post('/inbound/grns/:id/complete', wh, completeGRN);
 router.post('/inbound/grns/:id/discrepancy', wh, logGRNDiscrepancy);
 router.get('/inbound/docks', wh, getDocks);
-router.put('/inbound/docks/:id', wh, updateDock);
+router.put('/inbound/docks/:id', wh, validate(updateDockSchema), updateDock);
 
 // ─── Inventory ────────────────────────────────────────────────────────────────
 router.get('/inventory/summary', wh, getInventorySummary);
@@ -253,7 +261,7 @@ router.post('/inventory/adjustments', wh, createAdjustment);
 router.get('/inventory/cycle-counts', wh, listCycleCounts);
 router.get('/inventory/cycle-counts/:id', wh, getCycleCountById);
 router.post('/inventory/cycle-counts', wh, createCycleCount);
-router.put('/inventory/cycle-counts/:id', wh, updateCycleCount);
+router.put('/inventory/cycle-counts/:id', wh, validate(updateCycleCountSchema), updateCycleCount);
 router.put('/inventory/cycle-counts/:id/start', wh, startCycleCount);
 router.put('/inventory/cycle-counts/:id/complete', wh, completeCycleCount);
 router.get('/inventory/transfers', wh, listInternalTransfers);
@@ -298,7 +306,7 @@ router.get('/qc/inspections', wh, getInspections);
 router.post('/qc/inspections', wh, createInspection);
 router.get('/qc/inspections/:id', wh, getInspectionDetails);
 router.get('/qc/inspections/:id/report', wh, getInspectionDetails);
-router.put('/qc/inspections/:id/update', wh, updateInspection);
+router.put('/qc/inspections/:id/update', wh, validate(updateInspectionSchema), updateInspection);
 router.get('/qc/temperature-logs', wh, getTemperatureLogs);
 router.post('/qc/temperature-logs', wh, createTemperatureLog);
 router.get('/qc/temperature-logs/:id/chart', wh, getTempChart);
@@ -311,7 +319,7 @@ router.get('/qc/compliance-docs/:id/download', wh, getComplianceDoc);
 router.get('/qc/samples', wh, getSamples);
 router.post('/qc/samples', wh, createSample);
 router.get('/qc/samples/:id/report', wh, updateSample);
-router.put('/qc/samples/:id/update', wh, updateSample);
+router.put('/qc/samples/:id/update', wh, validate(updateSampleSchema), updateSample);
 router.get('/qc/checks', wh, getComplianceChecks);
 router.put('/qc/checks/:id', wh, toggleComplianceCheck);
 
@@ -322,7 +330,7 @@ router.get('/staff/shifts', wh, listShifts);
 router.post('/staff/shifts', wh, createShift);
 router.get('/staff/shifts/coverage', wh, getShiftCoverage);
 router.get('/staff/shifts/:id', wh, getShiftById);
-router.put('/staff/shifts/:id', wh, updateShift);
+router.put('/staff/shifts/:id', wh, validate(updateShiftSchema), updateShift);
 router.get('/staff/roster/weekly', wh, getWeeklyRoster);
 router.post('/staff/roster/weekly/publish', wh, publishWeeklyRoster);
 router.get('/staff/absences', wh, listAbsences);

@@ -18,6 +18,7 @@ import { ensurePublicIds, workforcePublicPrefix } from '../../utils/publicUserId
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 import { PickerOnboardingApplication } from '../picker/picker.rider.models';
 import { isRiderOnboarding } from './rider-master-data.controller';
+import { endOfIstDayExclusive, parseIstDateOnly, startOfIstDay } from '../../utils/istDate';
 import { getAdminPickerActivity, punchOutApp } from '../picker/picker.app.service';
 import { HHDOrder, HHDUser } from '../hhd/hhd.models';
 import { auditAdminAction } from './admin-audit';
@@ -996,15 +997,10 @@ export async function listAttendance(req: Request, res: Response, next: NextFunc
     const filter: Record<string, unknown> = {};
     if (warehouseKey) filter.warehouseKey = warehouseKey;
     if (date) {
-      const d = new Date(date);
-      const next = new Date(d);
-      next.setDate(d.getDate() + 1);
-      filter.punchIn = { $gte: d, $lt: next };
+      const d = parseIstDateOnly(String(date)) ?? startOfIstDay(new Date(String(date)));
+      filter.punchIn = { $gte: d, $lt: endOfIstDayExclusive(d) };
     } else {
-      // Default: today
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      filter.punchIn = { $gte: today };
+      filter.punchIn = { $gte: startOfIstDay() };
     }
 
     const [rows, total] = await Promise.all([

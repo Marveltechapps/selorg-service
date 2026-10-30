@@ -75,6 +75,7 @@ import {
   createPermissionSchema,
   updatePermissionSchema,
 } from './admin.validation';
+import { createFaqSchema, updateFaqSchema } from '../faq/faq.validation';
 
 // --- Auth (login/logout) — no JWT required, matches legacy admin/routes/index.js -------
 const authRouter = Router();
@@ -278,8 +279,8 @@ supportRouter.get('/live-chats', supportCtrl.listLiveChats);
 supportRouter.post('/live-chats/:id/accept', supportCtrl.acceptLiveChat);
 supportRouter.post('/live-chats/:id/messages', supportCtrl.sendLiveChatMessage);
 supportRouter.get('/faqs', supportCtrl.listFaqs);
-supportRouter.post('/faqs', supportCtrl.createFaq);
-supportRouter.patch('/faqs/:id', supportCtrl.updateFaq);
+supportRouter.post('/faqs', validate(createFaqSchema), supportCtrl.createFaq);
+supportRouter.patch('/faqs/:id', validate(updateFaqSchema), supportCtrl.updateFaq);
 supportRouter.delete('/faqs/:id', supportCtrl.deleteFaq);
 supportRouter.get('/feedback', supportCtrl.listFeedback);
 protectedRouter.use('/support', supportRouter);

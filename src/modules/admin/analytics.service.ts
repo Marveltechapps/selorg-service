@@ -15,6 +15,7 @@ import { emitOpsUpdate } from '../../services/realtime.service';
 import { DarkStore } from '../store/dark-store.model';
 import { Store } from '../store/store.model';
 import { CustomerUser } from '../auth/auth.model';
+import { startOfIstDay } from '../../utils/istDate';
 
 export type Range = '24h' | '7d' | '30d' | '90d';
 
@@ -82,7 +83,7 @@ export async function getRealtimeMetrics(range?: Range, scope: StoreScope = {}) 
     revenueGrowth,
     ordersGrowth,
     usersGrowth: 0,
-    /** Growth is reported as 0 when these are 0 â€” callers use them to tell "no history" from "flat". */
+    /** Growth is reported as 0 when these are 0 — callers use them to tell "no history" from "flat". */
     previousTotalOrders: prev.totalOrders,
     previousTotalRevenue: prev.totalRevenue,
   };
@@ -561,11 +562,11 @@ export interface EmployeeReportRow {
   hours: number;
   orders: number;
   items: number;
-  /** Pick accuracy, 0â€“100. Pickers only. */
+  /** Pick accuracy, 0–100. Pickers only. */
   accuracy: number | null;
   /** Average pick or delivery minutes. */
   avgMinutes: number | null;
-  /** On-time delivery rate, 0â€“100. Riders only. */
+  /** On-time delivery rate, 0–100. Riders only. */
   onTimeRate: number | null;
   status: string;
   online: boolean;
@@ -607,7 +608,7 @@ async function workforceStoreLabels(locations: Array<unknown>): Promise<(locatio
   }
   return (location) => {
     const key = String(location ?? '').trim();
-    return key ? labels.get(key) ?? key : 'â€”';
+    return key ? labels.get(key) ?? key : '—';
   };
 }
 
@@ -1036,7 +1037,7 @@ function countLabel(count: number, singular: string, plural: string): string {
 
 /**
  * Operational problems the command centre should act on. Derived from open orders,
- * store stock, and any alerts already recorded â€” empty when nothing needs action.
+ * store stock, and any alerts already recorded — empty when nothing needs action.
  */
 export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]> {
   const now = new Date();
@@ -1082,7 +1083,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   if (sla > 0) {
     alerts.push({
       id: 'sla-breach',
-      title: `SLA breach â€” ${countLabel(sla, 'order', 'orders')}`,
+      title: `SLA breach — ${countLabel(sla, 'order', 'orders')}`,
       detail: 'Open orders are past their delivery deadline',
       severity: 'critical',
       at,
@@ -1092,7 +1093,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   if (deliveryFailed > 0) {
     alerts.push({
       id: 'delivery-failed',
-      title: `Delivery failed â€” ${countLabel(deliveryFailed, 'order', 'orders')}`,
+      title: `Delivery failed — ${countLabel(deliveryFailed, 'order', 'orders')}`,
       detail: 'Riders marked these deliveries failed and they are still open',
       severity: 'critical',
       at,
@@ -1102,7 +1103,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   if (paymentFailed > 0) {
     alerts.push({
       id: 'payment-failed',
-      title: `Payment failed â€” ${countLabel(paymentFailed, 'order', 'orders')}`,
+      title: `Payment failed — ${countLabel(paymentFailed, 'order', 'orders')}`,
       detail: 'Failed payments in the last 24 hours that were not cancelled',
       severity: 'critical',
       at,
@@ -1112,7 +1113,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   if (unassigned > 0) {
     alerts.push({
       id: 'unassigned',
-      title: `No rider â€” ${countLabel(unassigned, 'order', 'orders')}`,
+      title: `No rider — ${countLabel(unassigned, 'order', 'orders')}`,
       detail: 'Open for more than 15 minutes with nobody assigned',
       severity: 'warning',
       at,
@@ -1122,7 +1123,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   if (stuckPacking > 0) {
     alerts.push({
       id: 'stuck-packing',
-      title: `Packing stalled â€” ${countLabel(stuckPacking, 'order', 'orders')}`,
+      title: `Packing stalled — ${countLabel(stuckPacking, 'order', 'orders')}`,
       detail: 'Still in packing after 15 minutes',
       severity: 'warning',
       at,
@@ -1132,7 +1133,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   if (refunds > 0) {
     alerts.push({
       id: 'refunds-pending',
-      title: `Refunds pending â€” ${refunds}`,
+      title: `Refunds pending — ${refunds}`,
       detail: 'Refund requests waiting for a decision',
       severity: 'warning',
       at,
@@ -1142,7 +1143,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   if (outOfStock > 0) {
     alerts.push({
       id: 'out-of-stock',
-      title: `Out of stock â€” ${countLabel(outOfStock, 'SKU', 'SKUs')}`,
+      title: `Out of stock — ${countLabel(outOfStock, 'SKU', 'SKUs')}`,
       detail: 'Store shelves with nothing left to pick',
       severity: 'critical',
       at,
@@ -1151,7 +1152,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
   } else if (lowStock > 0) {
     alerts.push({
       id: 'low-stock',
-      title: `Low stock â€” ${countLabel(lowStock, 'SKU', 'SKUs')}`,
+      title: `Low stock — ${countLabel(lowStock, 'SKU', 'SKUs')}`,
       detail: 'Store shelves at or under their reorder level',
       severity: 'info',
       at,
@@ -1174,7 +1175,7 @@ export async function getLiveAlerts(scope: StoreScope = {}): Promise<LiveAlert[]
     alerts.push({
       id: `new-order-${String(order._id)}`,
       title: number ? `New order ${number}` : 'New customer order',
-      detail: [order.customerName, typeof order.totalBill === 'number' ? `â‚¹${order.totalBill}` : ''].filter(Boolean).join(' Â· ') || 'Waiting to be packed',
+      detail: [order.customerName, typeof order.totalBill === 'number' ? `?${order.totalBill}` : ''].filter(Boolean).join(' · ') || 'Waiting to be packed',
       severity: 'info',
       at: order.createdAt ? new Date(order.createdAt).toISOString() : at,
       linkTo: `/orders/${String(order._id)}`,
@@ -1256,7 +1257,7 @@ function withOverlay(base: ExceptionBase, o?: ExceptionOverlay | null): LiveExce
   const status = done
     ? { label: 'Resolved', tone: 'green' as const }
     : escalated
-      ? { label: `Escalated Â· ${target ?? 'Ops'}`, tone: 'red' as const }
+      ? { label: `Escalated · ${target ?? 'Ops'}`, tone: 'red' as const }
       : o?.acknowledgedAt
         ? { label: 'Acknowledged', tone: 'amber' as const }
         : base.status;
@@ -1284,14 +1285,14 @@ function withOverlay(base: ExceptionBase, o?: ExceptionOverlay | null): LiveExce
 }
 
 function clock(value?: Date | string | null): string {
-  if (!value) return 'â€”';
+  if (!value) return '—';
   const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return 'â€”';
+  if (Number.isNaN(date.getTime())) return '—';
   return date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
 }
 
 function ageLabel(value?: Date | string | null): string {
-  if (!value) return 'â€”';
+  if (!value) return '—';
   const date = value instanceof Date ? value : new Date(value);
   const ms = Date.now() - date.getTime();
   if (!Number.isFinite(ms) || ms < 0) return 'now';
@@ -1461,14 +1462,14 @@ export interface ScannerFeedDto {
 }
 
 /** Handhelds that never reported an id send placeholders instead of leaving it blank. */
-const NO_DEVICE = ['', 'N/A', 'n/a', 'NA', 'na', '-', 'â€”', 'null', 'undefined'];
-const deviceLabel = (id?: string | null) => (id && !NO_DEVICE.includes(id.trim()) ? id.trim() : 'â€”');
+const NO_DEVICE = ['', 'N/A', 'n/a', 'NA', 'na', '-', '—', 'null', 'undefined'];
+const deviceLabel = (id?: string | null) => (id && !NO_DEVICE.includes(id.trim()) ? id.trim() : '—');
 
 /** Time for today's events, date and time for older ones. */
 function stamp(value?: Date | string | null): string {
-  if (!value) return 'â€”';
+  if (!value) return '—';
   const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return 'â€”';
+  if (Number.isNaN(date.getTime())) return '—';
   const day = (d: Date) => d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' });
   if (day(date) === day(new Date())) return clock(date);
   return date.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
@@ -1522,8 +1523,7 @@ export interface ScannerSummaryDto {
 }
 
 export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; logs: ScannerFeedDto[]; summary: ScannerSummaryDto }> {
-  const startOfDay = new Date();
-  startOfDay.setHours(0, 0, 0, 0);
+  const startOfDay = startOfIstDay();
 
   const FAILED = { 'metadata.verdict': { $in: ['reject', 'duplicate'] } };
   const [scansToday, failedToday, verifiedToday, openIssues] = await Promise.all([
@@ -1559,7 +1559,7 @@ export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; l
     ]),
   ]);
   const hubOf = new Map(scanHubs.filter((h) => h.hub).map((h) => [h.orderId, String(h.hub)]));
-  const person = (id?: string | null, fallback = 'â€”') => {
+  const person = (id?: string | null, fallback = '—') => {
     const key = String(id ?? '').trim();
     return key ? names.get(key) ?? key : fallback;
   };
@@ -1586,9 +1586,9 @@ export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; l
 
   for (const device of registered) {
     put(String(device.device_id), {
-      store: device.store_id || 'â€”',
+      store: device.store_id || '—',
       operator: person(device.assigned_to, 'Unassigned'),
-      network: device.firmware_version ? `FW ${device.firmware_version}` : 'â€”',
+      network: device.firmware_version ? `FW ${device.firmware_version}` : '—',
       last: device.last_seen ? new Date(device.last_seen) : null,
       explicit: device.status,
     });
@@ -1597,7 +1597,7 @@ export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; l
   for (const device of production as Array<Record<string, unknown>>) {
     const id = String(device.deviceId || '');
     put(id, {
-      store: String(device.store_id || 'â€”'),
+      store: String(device.store_id || '—'),
       operator: person(device.assignedTo ? String(device.assignedTo) : '', 'Unassigned'),
       network: 'HSD',
       last: device.updatedAt ? new Date(String(device.updatedAt)) : device.lastAssigned ? new Date(String(device.lastAssigned)) : null,
@@ -1607,7 +1607,7 @@ export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; l
 
   for (const [id, row] of today) {
     if (devices.has(id)) continue;
-    put(id, { store: 'â€”', operator: 'Scanner', network: 'Live', last: row.last ? new Date(row.last) : null, explicit: 'online' });
+    put(id, { store: '—', operator: 'Scanner', network: 'Live', last: row.last ? new Date(row.last) : null, explicit: 'online' });
   }
 
   const logs: Array<{ at: number; row: ScannerFeedDto }> = [];
@@ -1621,10 +1621,10 @@ export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; l
       row: {
       id: String(scan._id),
       time: stamp(scan.scannedAt || scan.createdAt),
-      store: (scan.orderId && hubOf.get(scan.orderId)) || 'â€”',
+      store: (scan.orderId && hubOf.get(scan.orderId)) || '—',
       operator: person(scan.userId),
-      action: failed ? `Item scan Â· ${verdict === 'duplicate' ? 'duplicate' : 'rejected'}` : 'Item scan',
-      reference: [scan.barcodeData, scan.orderId].filter(Boolean).join(' Â· ') || 'â€”',
+      action: failed ? `Item scan · ${verdict === 'duplicate' ? 'duplicate' : 'rejected'}` : 'Item scan',
+      reference: [scan.barcodeData, scan.orderId].filter(Boolean).join(' · ') || '—',
       device: deviceLabel(scan.deviceId),
       status: { label: failed ? 'Failed' : 'OK', tone: failed ? 'red' : 'green' },
       tab: failed ? 'Exceptions' : 'Scan activity',
@@ -1640,10 +1640,10 @@ export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; l
       row: {
       id: `handover-${handover.orderId}`,
       time: stamp(handover.scannedAt || handover.updatedAt),
-      store: handover.hub || 'â€”',
+      store: handover.hub || '—',
       operator: person(handover.scannedBy || (handover.userId ? String(handover.userId) : '')),
       action: 'Order verify',
-      reference: handover.bagId ? `${handover.bagId} Â· ${handover.orderId}` : handover.orderId,
+      reference: handover.bagId ? `${handover.bagId} · ${handover.orderId}` : handover.orderId,
       device: deviceLabel(handover.deviceId),
       status: { label: 'Verified', tone: 'green' },
       tab: 'Scan activity',
@@ -1659,10 +1659,10 @@ export async function getScannerLive(): Promise<{ devices: ScannerDeviceDto[]; l
       row: {
       id: String(issue._id),
       time: stamp(issue.createdAt),
-      store: issue.store_id || 'â€”',
+      store: issue.store_id || '—',
       operator: person(issue.reported_by),
       action: issue.issue_type || 'Device issue',
-      reference: issue.description || issue.device_id || 'â€”',
+      reference: issue.description || issue.device_id || '—',
       device: deviceLabel(issue.device_id),
       status: { label: 'Open', tone: 'red' },
       tab: 'Exceptions',

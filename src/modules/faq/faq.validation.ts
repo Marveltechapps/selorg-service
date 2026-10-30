@@ -14,14 +14,16 @@ export const submitFaqFeedbackSchema = z.object({
 });
 export type SubmitFaqFeedbackInput = z.infer<typeof submitFaqFeedbackSchema>;
 
-export const createFaqSchema = z.object({
-  question: z.string().trim().min(1, 'question is required'),
-  answer: z.string().trim().min(1, 'answer is required'),
-  order: z.number().optional(),
-  category: z.string().trim().optional(),
-  isActive: z.boolean().optional(),
-});
+export const createFaqSchema = z
+  .object({
+    question: z.string().trim().min(1, 'question is required'),
+    answer: z.string().trim().min(1, 'answer is required'),
+    order: z.number().optional(),
+    category: z.string().trim().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict();
 export type CreateFaqInput = z.infer<typeof createFaqSchema>;
 
-export const updateFaqSchema = createFaqSchema.partial();
+export const updateFaqSchema = createFaqSchema.partial().strict();
 export type UpdateFaqInput = z.infer<typeof updateFaqSchema>;
