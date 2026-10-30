@@ -15,6 +15,7 @@ describe('AUD-08 OTP_HASH_SECRET', () => {
     process.env.JWT_SECRET = 'x'.repeat(40);
     // Empty string blocks dotenv re-hydration of a local .env value.
     process.env.OTP_HASH_SECRET = '';
+    process.env.OTP_DEV_MODE = ''; // OBS-1: must not be true in production
     process.env.ALLOWED_ORIGINS = 'https://dashboard.selorg.com';
     process.env.TZ = 'Asia/Kolkata';
   }
@@ -47,14 +48,16 @@ describe('AUD-08 OTP_HASH_SECRET', () => {
 });
 
 describe('AUD-07 diagnostics gating', () => {
-  it('app.ts mounts diag only when ENABLE_DIAG is set', () => {
+  it('app.ts mounts diag only via isDiagnosticsEnabled + authenticateAdmin', () => {
     const fs = require('fs') as typeof import('fs');
     const path = require('path') as typeof import('path');
-    const src = fs.readFileSync(path.join(__dirname, '../app.ts'), 'utf8');
-    expect(src).toMatch(/ENABLE_DIAG/);
-    expect(src).toMatch(/authenticateAdmin,\s*diagOrderFlowRouter|authenticateAdmin, diagOrderFlowRouter/);
-    expect(src).toMatch(/diagOrderFlowRouter/);
+    const appSrc = fs.readFileSync(path.join(__dirname, '../app.ts'), 'utf8');
+    const diagSrc = fs.readFileSync(path.join(__dirname, 'diagnostics.ts'), 'utf8');
+    expect(appSrc).toMatch(/isDiagnosticsEnabled\s*\(/);
+    expect(appSrc).toMatch(/authenticateAdmin,\s*diagOrderFlowRouter|authenticateAdmin, diagOrderFlowRouter/);
+    expect(appSrc).toMatch(/diagOrderFlowRouter/);
+    expect(diagSrc).toMatch(/ENABLE_DIAG/);
     // Must not auto-mount diag for every non-production deployment.
-    expect(src).not.toMatch(/if\s*\(\s*!appConfig\.isProduction\s*\)\s*\{[\s\S]{0,200}diagOrderFlowRouter/);
+    expect(appSrc).not.toMatch(/if\s*\(\s*!appConfig\.isProduction\s*\)\s*\{[\s\S]{0,200}diagOrderFlowRouter/);
   });
 });

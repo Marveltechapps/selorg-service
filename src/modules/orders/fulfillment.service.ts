@@ -78,6 +78,12 @@ function bagCodeForOrderNumber(orderNumber?: string | null): string {
   return `SG-${raw}-A`;
 }
 
+/**
+ * AUD-09 / RID-03: delivery OTP is still generated and stored on the order for
+ * audit / legacy compatibility. Live rider completion (`completeDelivery`) does
+ * **not** require or verify it — proof is photo + GPS. Do not remove generation
+ * without updating e2e-order-spine and any clients that still read the field.
+ */
 function generateDeliveryOtp(): string {
   return String(Math.floor(1000 + Math.random() * 9000));
 }

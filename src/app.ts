@@ -14,6 +14,7 @@ import mongoose from 'mongoose';
 import { randomUUID } from 'crypto';
 
 import { appConfig } from './config/env';
+import { isDiagnosticsEnabled } from './config/diagnostics';
 import { createCorsOriginHandler, isAllowedOrigin } from './config/cors';
 import { swaggerSpec } from './config/swagger';
 import { logger } from './utils/logger';
@@ -249,9 +250,7 @@ export function createApp() {
   app.use('/api/v1/admin/order-chat', orderChatAdminRoutes);
   app.use('/api/v1/hhd', hhdRoutes);
   // Diagnostics: explicit opt-in only (never default-on for staging/non-prod).
-  const enableDiag =
-    String(process.env.ENABLE_DIAG || '').toLowerCase() === 'true' || process.env.ENABLE_DIAG === '1';
-  if (enableDiag) {
+  if (isDiagnosticsEnabled()) {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { diagOrderFlowRouter } = require('./routes/diag-order-flow');
     // eslint-disable-next-line @typescript-eslint/no-require-imports

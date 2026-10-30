@@ -15,9 +15,17 @@ export interface OtpConfig {
 }
 
 export function loadOtpConfig(): OtpConfig {
+  const isProduction = (process.env.NODE_ENV || 'development') === 'production';
   const envDevTrue = process.env.OTP_DEV_MODE === '1' || process.env.OTP_DEV_MODE === 'true';
   const envDevFalse = process.env.OTP_DEV_MODE === '0' || process.env.OTP_DEV_MODE === 'false';
-  const otpDevMode = envDevTrue ? true : envDevFalse ? false : process.env.NODE_ENV === 'development';
+  // OBS-1: production never enables OTP_DEV_MODE regardless of env.
+  const otpDevMode = isProduction
+    ? false
+    : envDevTrue
+      ? true
+      : envDevFalse
+        ? false
+        : process.env.NODE_ENV === 'development';
 
   let paramMobile = (process.env.SMS_PARAM_MOBILE || 'to_mobileno').trim();
   let paramMessage = (process.env.SMS_PARAM_MESSAGE || 'sms_text').trim();

@@ -56,7 +56,10 @@ export const appConfig = {
     allowFixedTestOtp:
       (process.env.NODE_ENV || 'development') !== 'production' &&
       String(process.env.ALLOW_CUSTOMER_TEST_OTP || '').toLowerCase() === 'true',
-    devMode: process.env.OTP_DEV_MODE === '1' || process.env.OTP_DEV_MODE === 'true',
+    // OBS-1: never honour OTP_DEV_MODE in production even if mis-set in the environment.
+    devMode:
+      (process.env.NODE_ENV || 'development') !== 'production' &&
+      (process.env.OTP_DEV_MODE === '1' || process.env.OTP_DEV_MODE === 'true'),
     testMobile: String(process.env.OTP_TEST_MOBILE || '').replace(/\D/g, '').slice(-10),
     testOtp: String(process.env.OTP_TEST_OTP || ''),
   },
@@ -108,6 +111,15 @@ export function validateEnvironment(): void {
     }
   } else if (!otpHashSecret) {
     warnings.push('OTP_HASH_SECRET not set — non-production will refuse hard-coded production fallbacks');
+  }
+
+  // OBS-1: OTP_DEV_MODE must never be enabled in production (logs plaintext OTPs).
+  const otpDevRequested =
+    process.env.OTP_DEV_MODE === '1' || String(process.env.OTP_DEV_MODE || '').toLowerCase() === 'true';
+  if (appConfig.isProduction && otpDevRequested) {
+    errors.push(
+      'OTP_DEV_MODE cannot be enabled in production. Remove OTP_DEV_MODE or set NODE_ENV to a non-production value.',
+    );
   }
 
   const hasSmsProvider = Boolean(
