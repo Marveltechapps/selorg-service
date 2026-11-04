@@ -8,7 +8,8 @@ const svc = path.resolve(process.argv[2] || ".");
 const backupPath = process.argv[3];
 const APPLY = process.argv.includes('--apply');
 require(path.join(svc, 'node_modules/dotenv')).config({ path: path.join(svc, '.env') });
-const { MongoClient, ObjectId, EJSON } = require(path.join(svc, 'node_modules/mongodb'));
+const { MongoClient, ObjectId, BSON } = require(path.join(svc, 'node_modules/mongodb'));
+const EJSON = BSON.EJSON;
 
 const both = (ids) => ids.flatMap((id) => [id, String(id)]);
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

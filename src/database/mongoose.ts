@@ -149,11 +149,31 @@ async function prepareMongoUri(uri: string): Promise<string> {
   }
 }
 
+function intEnv(name: string, fallback: number, min: number, max: number): number {
+  const n = parseInt(String(process.env[name] || ''), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * Pool sizes are env-tunable. Prefer a modest minPoolSize on API workers so
+ * idle replicas do not pre-open large Atlas connection budgets
+ * (workers × hosts × minPool × shards).
+ */
+function resolvePoolSizes() {
+  return {
+    maxPoolSize: intEnv('MONGO_MAX_POOL_SIZE', 50, 5, 200),
+    minPoolSize: intEnv('MONGO_MIN_POOL_SIZE', 2, 0, 100),
+    waitQueueTimeoutMS: intEnv('MONGO_WAIT_QUEUE_TIMEOUT_MS', 5000, 1000, 60000),
+  };
+}
+
 function buildConnectOptions(uri: string): ConnectOptions {
+  const pool = resolvePoolSizes();
   const options: ConnectOptions = {
-    maxPoolSize: 50,
-    minPoolSize: 10,
-    waitQueueTimeoutMS: 5000,
+    maxPoolSize: pool.maxPoolSize,
+    minPoolSize: Math.min(pool.minPoolSize, pool.maxPoolSize),
+    waitQueueTimeoutMS: pool.waitQueueTimeoutMS,
     serverSelectionTimeoutMS: 10000,
     socketTimeoutMS: 45000,
     family: 4,
@@ -215,40 +235,209 @@ function setupPoolMonitoring() {
   process.on('exit', () => clearInterval(interval));
 }
 
-export function getPoolStatistics() {
+/** Driver 5 ConnectionPool fields. There is one pool per server, not one on the topology. */
+export interface DriverPoolSnapshot {
+  currentCheckedOutCount?: number;
+  availableConnectionCount?: number;
+  pendingConnectionCount?: number;
+  waitQueueSize?: number;
+  totalConnectionCount?: number;
+  options?: { maxPoolSize?: number };
+}
+
+/** Per-server pool view — waitingRequests elsewhere is a SUM across servers, not unique users. */
+export interface ServerPoolStatistics {
+  /** Safe identifier (host:port or opaque index). Never a full URI with credentials. */
+  serverId: string;
+  serverType: string | null;
+  maxPoolSize: number;
+  currentCheckedOutCount: number;
+  availableConnectionCount: number;
+  waitQueueSize: number;
+  pendingConnectionCount: number;
+  totalConnectionCount: number | null;
+}
+
+export interface PoolStatistics {
+  activeConnections: number;
+  idleConnections: number;
+  availableConnections: number;
+  pendingConnections: number;
+  /** Sum of per-server waitQueueSize — NOT unique waiting users. */
+  waitingRequests: number;
+  /** Max waitQueueSize on any single server. */
+  maxWaitingRequests: number;
+  /** Max currentCheckedOutCount on any single server. */
+  maxCheckedOutPerServer: number;
+  maxPoolSize: number;
+  utilization: number;
+  servers: number;
+  metricsAvailable: boolean;
+  status: 'HIGH' | 'MEDIUM' | 'LOW' | 'UNKNOWN';
+  perServer: ServerPoolStatistics[];
+  note: string;
+}
+
+function poolStatus(utilization: number, metricsAvailable: boolean): PoolStatistics['status'] {
+  if (!metricsAvailable) return 'UNKNOWN';
+  if (utilization > 80) return 'HIGH';
+  if (utilization > 50) return 'MEDIUM';
+  return 'LOW';
+}
+
+const POOL_METRIC_NOTE =
+  'waitingRequests is the SUM of per-server waitQueueSize (not unique users). Prefer maxWaitingRequests / perServer.';
+
+/** Strip credentials; keep host:port or opaque label only. */
+export function sanitizeServerId(raw: unknown, fallbackIndex: number): string {
+  const s = String(raw || '').trim();
+  if (!s) return `server-${fallbackIndex}`;
+  // Never emit user:pass@host
+  const withoutCreds = s.replace(/\/\/[^/]+@/g, '//');
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const client = mongoose.connection.getClient() as any;
-    const pool = client?.topology?.s?.pool;
-    const activeConnections = pool?.checkedOut || 0;
-    const availableConnections = pool?.availableConnectionCount || 0;
-    const waitingRequests = pool?.waitQueue?.length || 0;
-    const maxPoolSize = 50;
-    const utilization = maxPoolSize > 0 ? Math.round((activeConnections / maxPoolSize) * 100) : 0;
-    return {
-      activeConnections,
-      availableConnections,
-      waitingRequests,
-      maxPoolSize,
-      utilization,
-      status: utilization > 80 ? 'HIGH' : utilization > 50 ? 'MEDIUM' : 'LOW',
-    };
+    if (withoutCreds.includes('://')) {
+      const u = new URL(withoutCreds);
+      return u.host || `server-${fallbackIndex}`;
+    }
   } catch {
+    /* fall through */
+  }
+  // host:port or address object string
+  const hostPort = withoutCreds.match(/([a-zA-Z0-9._-]+:\d+)/);
+  if (hostPort) return hostPort[1];
+  if (withoutCreds.length > 80) return `server-${fallbackIndex}`;
+  return withoutCreds.replace(/[^a-zA-Z0-9._:\-[\]]/g, '_').slice(0, 80);
+}
+
+/**
+ * Reads mongodb driver 5.9 pools (`server.pool.currentCheckedOutCount`).
+ * The old `topology.s.pool.checkedOut` path does not exist and always returned zeros.
+ */
+export function summarizeConnectionPools(
+  servers:
+    | Iterable<{
+        pool?: DriverPoolSnapshot | null;
+        description?: string;
+        address?: string | { host?: string; port?: number };
+        type?: string;
+      }>
+    | null
+    | undefined,
+  configuredMax: number,
+): PoolStatistics {
+  const list = servers ? Array.from(servers) : [];
+  let activeConnections = 0;
+  let idleConnections = 0;
+  let pendingConnections = 0;
+  let waitingRequests = 0;
+  let maxWaitingRequests = 0;
+  let maxCheckedOutPerServer = 0;
+  let maxPoolSize = 0;
+  let serversWithPool = 0;
+  const perServer: ServerPoolStatistics[] = [];
+
+  list.forEach((server, index) => {
+    const pool = server?.pool;
+    if (!pool || typeof pool.currentCheckedOutCount !== 'number') return;
+    serversWithPool += 1;
+    const checkedOut = pool.currentCheckedOutCount || 0;
+    const wait = pool.waitQueueSize || 0;
+    const available = pool.availableConnectionCount || 0;
+    const pending = pool.pendingConnectionCount || 0;
+    const serverMax = pool.options?.maxPoolSize || 0;
+    activeConnections += checkedOut;
+    idleConnections += available;
+    pendingConnections += pending;
+    waitingRequests += wait;
+    maxPoolSize += serverMax;
+    if (wait > maxWaitingRequests) maxWaitingRequests = wait;
+    if (checkedOut > maxCheckedOutPerServer) maxCheckedOutPerServer = checkedOut;
+
+    let addressRaw: unknown = server.address ?? server.description;
+    if (addressRaw && typeof addressRaw === 'object') {
+      const a = addressRaw as { host?: string; port?: number };
+      addressRaw = a.host && a.port != null ? `${a.host}:${a.port}` : JSON.stringify(addressRaw);
+    }
+    perServer.push({
+      serverId: sanitizeServerId(addressRaw, index),
+      serverType: server.type ? String(server.type) : null,
+      maxPoolSize: serverMax,
+      currentCheckedOutCount: checkedOut,
+      availableConnectionCount: available,
+      waitQueueSize: wait,
+      pendingConnectionCount: pending,
+      totalConnectionCount:
+        typeof pool.totalConnectionCount === 'number' ? pool.totalConnectionCount : null,
+    });
+  });
+
+  if (serversWithPool === 0) {
     return {
       activeConnections: 0,
+      idleConnections: 0,
       availableConnections: 0,
+      pendingConnections: 0,
       waitingRequests: 0,
-      maxPoolSize: 50,
+      maxWaitingRequests: 0,
+      maxCheckedOutPerServer: 0,
+      maxPoolSize: configuredMax,
       utilization: 0,
+      servers: 0,
+      metricsAvailable: false,
       status: 'UNKNOWN',
+      perServer: [],
+      note: POOL_METRIC_NOTE,
     };
+  }
+
+  const max = maxPoolSize || configuredMax;
+  const utilization = max > 0 ? Math.round((activeConnections / max) * 100) : 0;
+  return {
+    activeConnections,
+    idleConnections,
+    availableConnections: idleConnections,
+    pendingConnections,
+    waitingRequests,
+    maxWaitingRequests,
+    maxCheckedOutPerServer,
+    maxPoolSize: max,
+    utilization,
+    servers: serversWithPool,
+    metricsAvailable: true,
+    status: poolStatus(utilization, true),
+    perServer,
+    note: POOL_METRIC_NOTE,
+  };
+}
+
+export function getPoolStatistics(): PoolStatistics {
+  const configuredMax = resolvePoolSizes().maxPoolSize;
+  try {
+    const client = mongoose.connection.getClient() as {
+      topology?: { s?: { servers?: Map<string, { pool?: DriverPoolSnapshot; description?: string }> } };
+    };
+    const servers = client?.topology?.s?.servers;
+    return summarizeConnectionPools(servers ? servers.values() : undefined, configuredMax);
+  } catch {
+    return summarizeConnectionPools(undefined, configuredMax);
   }
 }
 
 export function getConnectionPoolHealth() {
   const stats = getPoolStatistics();
-  const isHealthy = stats.waitingRequests < 5 && stats.utilization < 90;
-  return { status: isHealthy ? 'healthy' : 'degraded', pool: stats, timestamp: new Date().toISOString() };
+  const connected = mongoose.connection.readyState === 1;
+  let status: 'healthy' | 'degraded' | 'unhealthy' | 'unknown' = 'unknown';
+  if (!connected) status = 'unhealthy';
+  else if (!stats.metricsAvailable) status = 'unknown';
+  else if (stats.waitingRequests >= 5 || stats.utilization >= 90) status = 'degraded';
+  else status = 'healthy';
+
+  return {
+    status,
+    database: connected ? 'connected' : 'disconnected',
+    pool: stats,
+    timestamp: new Date().toISOString(),
+  };
 }
 
 export async function connectDB(): Promise<void> {
@@ -257,15 +446,23 @@ export async function connectDB(): Promise<void> {
       process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/selorg';
     const uri = await prepareMongoUri(rawUri);
 
-    const conn = await mongoose.connect(uri, buildConnectOptions(uri));
+    const connectOpts = buildConnectOptions(uri);
+    const conn = await mongoose.connect(uri, connectOpts);
+    const pool = resolvePoolSizes();
 
     logger.info('MongoDB Connected', {
       host: conn.connection.host,
       database: conn.connection.name,
-      poolSize: { min: 10, max: 50 },
+      poolSize: { min: Math.min(pool.minPoolSize, pool.maxPoolSize), max: pool.maxPoolSize },
     });
 
     setupPoolMonitoring();
+    try {
+      const { startPerfInstrumentation } = await import('../observability');
+      startPerfInstrumentation(mongoose.connection.getClient());
+    } catch {
+      // Perf instrumentation is optional — never block DB connect.
+    }
   } catch (err) {
     const message = (err as Error).message;
     const srvHint =

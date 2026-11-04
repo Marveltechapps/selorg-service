@@ -1,6 +1,5 @@
 import { randomUUID } from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
-import multer from 'multer';
 import mongoose from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../utils/AppError';
@@ -17,9 +16,20 @@ import {
   type PendingCleanup,
   type SheetOutcome,
 } from './mastersheet.import.helpers';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  limitConcurrentUploads,
+  materializeUploadBuffers,
+} from '../../middleware/upload-disk';
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
-export const uploadMiddleware = upload.single('file');
+const upload = createDiskMulter({ maxFileSizeBytes: 30 * 1024 * 1024, maxFiles: 1 });
+export const uploadMiddleware = [
+  limitConcurrentUploads(2),
+  cleanupUploadTempsOnFinish,
+  upload.single('file'),
+  materializeUploadBuffers,
+];
 
 export type SkippedRow = { row: number; ref: string; reason: string };
 export type ErrorRow = { row: number; ref: string; error: string };

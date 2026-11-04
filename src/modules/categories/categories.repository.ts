@@ -147,8 +147,12 @@ export async function countListingFacets(query: Record<string, unknown>): Promis
   };
 }
 
-export function findAvailableStoreProductIds(storeId: string) {
-  return StoreInventory.find({ storeId, isAvailable: true, quantity: { $gt: 0 } }).select('productId').lean();
+export function findAvailableStoreProductIds(storeId: string, limit?: number) {
+  const q = StoreInventory.find({ storeId, isAvailable: true, quantity: { $gt: 0 } })
+    .select('productId quantity reservedQty isAvailable')
+    .lean();
+  if (limit && limit > 0) q.limit(limit);
+  return q;
 }
 
 export function findCategoryBanners(categoryId: unknown) {

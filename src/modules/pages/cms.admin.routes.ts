@@ -5,11 +5,15 @@ import { authenticateAdmin, requireRole } from '../../middleware/auth.middleware
 import { validate } from '../../middleware/validate.middleware';
 import { bannerWriteSchema } from '../banners/banners.validation';
 import * as cmsAdminController from './cms.admin.controller';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  limitConcurrentUploads,
+  materializeUploadBuffers,
+} from '../../middleware/upload-disk';
 
-const mediaUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 80 * 1024 * 1024 },
-});
+const mediaUpload = createDiskMulter({ maxFileSizeBytes: 80 * 1024 * 1024, maxFiles: 1 });
+const mediaUploadChain = [limitConcurrentUploads(4), cleanupUploadTempsOnFinish, mediaUpload.single('file'), materializeUploadBuffers];
 
 function mediaUploadError(err: unknown, _req: Request, res: Response, next: NextFunction): void {
   if (!err) {
@@ -54,7 +58,7 @@ router.delete('/collections/:id', cmsAdminController.deleteCollection);
 
 // Media
 router.get('/media', cmsAdminController.listMedia);
-router.post('/media', mediaUpload.single('file'), mediaUploadError, cmsAdminController.createMedia);
+router.post('/media', ...mediaUploadChain, mediaUploadError, cmsAdminController.createMedia);
 router.put('/media/:id', cmsAdminController.updateMedia);
 router.delete('/media/:id', cmsAdminController.deleteMedia);
 

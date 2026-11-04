@@ -1109,6 +1109,20 @@ export async function getActiveAssignment(pickerId: string) {
     .lean();
 }
 
+/**
+ * Existence-only check for go-online mode (`shift` vs `shiftless`).
+ * Avoids populate('shiftId') — Phase 28 measured goOnline only needs truthiness.
+ */
+export async function hasActiveStartedAssignment(pickerId: string): Promise<boolean> {
+  const row = await PickerShiftAssignment.findOne({
+    userId: new mongoose.Types.ObjectId(pickerId),
+    status: 'STARTED',
+  })
+    .select('_id')
+    .lean();
+  return Boolean(row);
+}
+
 // ─── Shiftless go-online / go-offline (HomeScreen toggle) ─────────────────────
 
 export interface GoOnlineResultDto {
@@ -1122,18 +1136,34 @@ export interface GoOfflineResultDto {
   warnings?: string[];
 }
 
+export type GoOnlinePreload = {
+  status?: string;
+  isOnline?: boolean;
+  onlineSince?: Date | string | null;
+  activeShiftId?: unknown;
+  currentLocationId?: unknown;
+  _id?: unknown;
+};
+
 /**
  * Puts the rider online without a booked shift slot (24h / shiftless mode).
  * Used by Rider HomeScreen when no ObjectId shift is selected.
+ * `preloaded` may be the auth-loaded lean doc (Phase 28) — skips a second findById.
  */
 export async function goOnline(
   pickerId: string,
   location?: { latitude: number; longitude: number },
+  preloaded?: GoOnlinePreload | null,
 ): Promise<GoOnlineResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
-  const user = (await PickerUser.findById(pickerId)
-    .select('status isOnline onlineSince activeShiftId currentLocationId')
-    .lean()) as any;
+  let user: any = null;
+  if (preloaded && String(preloaded._id || '') === pickerId && preloaded.status != null) {
+    user = preloaded;
+  } else {
+    user = (await PickerUser.findById(pickerId)
+      .select('status isOnline onlineSince activeShiftId currentLocationId')
+      .lean()) as any;
+  }
   if (!user) throw AppError.notFound('Picker');
   const goOnlineStatus = String(user.status).toUpperCase();
   if (goOnlineStatus !== 'ACTIVE' && goOnlineStatus !== 'PENDING') {
@@ -1148,7 +1178,7 @@ export async function goOnline(
 
   // Already online — idempotent success (HomeScreen re-taps / reconnect).
   if (user.isOnline) {
-    const active = await getActiveAssignment(pickerId);
+    const active = await hasActiveStartedAssignment(pickerId);
     return {
       isOnline: true,
       onlineSince: user.onlineSince
@@ -1178,7 +1208,7 @@ export async function goOnline(
     .catch(() => { /* non-blocking */ });
   notifyWorkforcePresence(pickerId, true);
 
-  const active = await getActiveAssignment(pickerId);
+  const active = await hasActiveStartedAssignment(pickerId);
   return {
     isOnline: true,
     onlineSince: onlineSince.toISOString(),

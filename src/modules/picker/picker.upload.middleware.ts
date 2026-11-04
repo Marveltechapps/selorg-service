@@ -3,14 +3,17 @@ import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
 import { pickerConfig } from './picker.config';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  limitConcurrentUploads,
+  materializeUploadBuffers,
+} from '../../middleware/upload-disk';
 
 /**
- * Multipart handling for the two picker upload surfaces: KYC documents
- * (images or PDF) and proof-of-delivery photos (images only).
- *
- * Files are buffered in memory and handed to `picker.upload.service`, which
- * pushes them to S3 with a local-disk fallback — the same shape as the support
- * attachment pipeline, rather than HHD's direct-to-disk multer storage.
+ * Multipart handling for picker KYC and proof-of-delivery.
+ * Files land on disk first (bounded heap), then are materialized to buffer
+ * for the existing S3/local upload services.
  */
 
 const KYC_MIME = new Set([
@@ -47,23 +50,33 @@ function makeFilter(mimes: Set<string>, exts: Set<string>, allowedLabel: string)
   };
 }
 
-const kycUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: pickerConfig.maxUploadBytes, files: 1 },
+const kycUpload = createDiskMulter({
+  maxFileSizeBytes: pickerConfig.maxUploadBytes,
+  maxFiles: 1,
   fileFilter: makeFilter(KYC_MIME, KYC_EXT, 'JPG, PNG, WEBP, HEIC, PDF'),
 });
 
-const photoUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: pickerConfig.maxUploadBytes, files: 1 },
+const photoUpload = createDiskMulter({
+  maxFileSizeBytes: pickerConfig.maxUploadBytes,
+  maxFiles: 1,
   fileFilter: makeFilter(PHOTO_MIME, PHOTO_EXT, 'JPG, PNG, WEBP, HEIC'),
 });
 
 /** KYC document upload — form field `file`. */
-export const pickerDocumentUpload = kycUpload.single('file');
+export const pickerDocumentUpload = [
+  limitConcurrentUploads(),
+  cleanupUploadTempsOnFinish,
+  kycUpload.single('file'),
+  materializeUploadBuffers,
+];
 
 /** Proof-of-delivery upload — form field `photo`. */
-export const pickerPhotoUpload = photoUpload.single('photo');
+export const pickerPhotoUpload = [
+  limitConcurrentUploads(),
+  cleanupUploadTempsOnFinish,
+  photoUpload.single('photo'),
+  materializeUploadBuffers,
+];
 
 /** Maps multer rejections onto the contract's 413 / 415 / 400 responses. */
 export function pickerUploadErrorHandler(err: unknown, _req: Request, res: Response, next: NextFunction): void {

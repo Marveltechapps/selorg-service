@@ -25,6 +25,7 @@ function logRedisSkippedOnce() {
 }
 
 let client: Redis | null = null;
+let warmPromise: Promise<void> | null = null;
 
 export function getRedisClient(): Redis | null {
   if (!isRedisConfigured()) {
@@ -34,13 +35,21 @@ export function getRedisClient(): Redis | null {
   if (client) return client;
 
   const url = String(process.env.REDIS_URL || '').trim();
+  // Queue briefly while the socket reconnects. enableOfflineQueue:false throws
+  // "Stream isn't writeable" on every command during that window, and a spike
+  // then misses cache and stampedes Mongo. commandTimeout stops a dead Redis
+  // from holding the request. retryStrategy caps reconnect attempts.
   const options = {
     lazyConnect: true,
-    maxRetriesPerRequest: 3,
-    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: true,
+    commandTimeout: 2000,
+    connectTimeout: 2000,
+    keepAlive: 10_000,
     retryStrategy(times: number) {
-      if (times > 5) return null;
-      return Math.min(times * 200, 3000);
+      // Cap reconnect storms; after 8 attempts the client stays down until next warm/get.
+      if (times > 8) return null;
+      return Math.min(times * 100, 1000);
     },
   };
 
@@ -63,4 +72,68 @@ export function getRedisClient(): Redis | null {
   client.on('connect', () => logger.info('[redis] connected'));
 
   return client;
+}
+
+/** Eagerly open the Redis socket so readiness can fail closed before traffic. */
+export async function warmRedisConnection(): Promise<boolean> {
+  const redis = getRedisClient();
+  if (!redis) return false;
+  if (!warmPromise) {
+    warmPromise = (async () => {
+      if (redis.status === 'wait' || redis.status === 'close' || redis.status === 'end') {
+        await redis.connect();
+      } else if (redis.status !== 'ready') {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('redis warm timeout')), 5000);
+          redis.once('ready', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          redis.once('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        });
+      }
+      await redis.ping();
+    })().catch((err) => {
+      warmPromise = null;
+      throw err;
+    });
+  }
+  try {
+    await warmPromise;
+    return true;
+  } catch (err) {
+    logger.warn('[redis] warm connect failed', { error: (err as Error).message });
+    return false;
+  }
+}
+
+export async function pingRedis(): Promise<'ok' | 'error' | 'skipped'> {
+  if (!isRedisConfigured()) return 'skipped';
+  const redis = getRedisClient();
+  if (!redis) return 'skipped';
+  try {
+    const pong = await redis.ping();
+    return pong === 'PONG' ? 'ok' : 'error';
+  } catch {
+    return 'error';
+  }
+}
+
+export async function quitRedis(): Promise<void> {
+  if (!client) return;
+  const closing = client;
+  client = null;
+  warmPromise = null;
+  try {
+    await closing.quit();
+  } catch {
+    try {
+      closing.disconnect();
+    } catch {
+      // ignore
+    }
+  }
 }

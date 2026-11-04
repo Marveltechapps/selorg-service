@@ -5,10 +5,10 @@ import type { ProductDetailQuery } from './products.validation';
 
 export async function searchProducts(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    // Query is validated by productSearchQuerySchema on the route (min q length 2).
     const q = String(req.query.q || '').trim();
-    if (q.length < 2) throw AppError.badRequest('q must be at least 2 characters');
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
+    const page = Number(req.query.page) || 1;
+    const limit = Number(req.query.limit) || 20;
     const result = await productsService.searchProducts(q, {
       page,
       limit,

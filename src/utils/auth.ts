@@ -35,8 +35,20 @@ function revocationStoreReady(): boolean {
  */
 class TokenBlocklist {
   private blocklist = new Map<string, number>();
+  /** Per-token-hash "not revoked" memo — never stores allow/deny for a user identity. */
+  private negativeUntilMs = new Map<string, number>();
   private cleanInterval: NodeJS.Timeout | null = null;
   private static readonly CLEAN_INTERVAL_MS = 5 * 60 * 1000;
+  /**
+   * Short TTL for Redis/Mongo negative hits. Revoke on this process clears the entry via
+   * `remember()` so logout is immediate here. Cross-process revoke may lag up to this TTL
+   * until clustering ships a shared invalidation path — keep small.
+   */
+  private static readonly NEGATIVE_TTL_MS = Math.min(
+    30_000,
+    Math.max(1_000, Number(process.env.AUTH_BLOCKLIST_NEGATIVE_TTL_MS) || 10_000),
+  );
+  private static readonly NEGATIVE_MAX = 20_000;
 
   private startCleanInterval() {
     if (this.cleanInterval) return;
@@ -48,6 +60,10 @@ class TokenBlocklist {
           this.blocklist.delete(token);
           removed++;
         }
+      }
+      const nowMs = Date.now();
+      for (const [key, until] of this.negativeUntilMs.entries()) {
+        if (until <= nowMs) this.negativeUntilMs.delete(key);
       }
       if (removed > 0) logger.debug('Token blocklist cleanup', { removed });
     }, TokenBlocklist.CLEAN_INTERVAL_MS);
@@ -64,9 +80,24 @@ class TokenBlocklist {
     return true;
   }
 
+  private rememberNegative(key: string) {
+    if (this.negativeUntilMs.size >= TokenBlocklist.NEGATIVE_MAX) {
+      const first = this.negativeUntilMs.keys().next().value;
+      if (first) this.negativeUntilMs.delete(first);
+    }
+    this.negativeUntilMs.set(key, Date.now() + TokenBlocklist.NEGATIVE_TTL_MS);
+    this.startCleanInterval();
+  }
+
+  private clearNegative(key: string) {
+    this.negativeUntilMs.delete(key);
+  }
+
   remember(token: string, exp: number) {
     if (!token || !exp) return;
     this.blocklist.set(token, exp);
+    // Immediate block on this process: drop any "not revoked" memo for this token hash.
+    this.clearNegative(revokedKey(token));
     this.startCleanInterval();
   }
 
@@ -74,6 +105,7 @@ class TokenBlocklist {
     const ttl = exp - Math.floor(Date.now() / 1000);
     if (ttl <= 0) return;
     const key = revokedKey(token);
+    this.clearNegative(key);
     const redis = getRedisClient();
     if (redis) {
       try {
@@ -97,13 +129,19 @@ class TokenBlocklist {
 
   async has(token: string): Promise<boolean> {
     if (!token) return false;
+    // Positive revoke always wins (same-process logout/block is immediate).
     if (this.memoryHas(token)) return true;
     const key = revokedKey(token);
+    const negUntil = this.negativeUntilMs.get(key);
+    if (negUntil && negUntil > Date.now()) return false;
     const redis = getRedisClient();
     if (redis) {
       try {
         const hit = await redis.get(`auth:revoked:${key}`);
-        if (!hit) return false;
+        if (!hit) {
+          this.rememberNegative(key);
+          return false;
+        }
         const ttl = await redis.ttl(`auth:revoked:${key}`);
         if (ttl > 0) this.remember(token, Math.floor(Date.now() / 1000) + ttl);
         return true;
@@ -114,7 +152,10 @@ class TokenBlocklist {
     if (!revocationStoreReady()) return false;
     try {
       const row = await RevokedToken.findById(key).lean<RevokedTokenDoc | null>();
-      if (!row?.expiresAt || row.expiresAt.getTime() <= Date.now()) return false;
+      if (!row?.expiresAt || row.expiresAt.getTime() <= Date.now()) {
+        this.rememberNegative(key);
+        return false;
+      }
       this.remember(token, Math.floor(row.expiresAt.getTime() / 1000));
       return true;
     } catch (err) {

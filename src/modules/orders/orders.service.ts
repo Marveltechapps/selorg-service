@@ -16,7 +16,7 @@ import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { notifyRiderAssigned } from '../../services/riderAssignment.notifier';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { assertStockAllowsAsync } from '../products/products.stock';
-import { buildPaymentMethodPresentation, buildEstimatedDeliveryMessage, inferInstrumentFieldsFromWorldline } from './paymentMethodDisplay';
+import { buildPaymentMethodPresentation, buildEstimatedDeliveryMessage } from './paymentMethodDisplay';
 import * as orderRepo from './order.repository';
 import { CustomerUser } from '../auth/auth.model';
 import { executeCancellation, canCustomerCancel } from './cancellation.service';
@@ -31,6 +31,7 @@ import {
   type PricingLine,
 } from './order-pricing-guard';
 import { runWithPlacementLock } from './order-placement-lock';
+import { markOrderPaidAtomically } from './mark-order-paid';
 
 export { canCustomerCancel };
 
@@ -256,8 +257,9 @@ export async function listOrders(userId: string, page = 1, limit = 20, status?: 
   if (status) query.status = status;
   const skip = (Math.max(1, page) - 1) * limit;
   const [ordersSnapshot, total] = await Promise.all([orderRepo.listForUser(uid, query, skip, limit), orderRepo.countForUser(uid, query)]);
-  await reconcileWorldlinePaymentsForOrderList(userId, ordersSnapshot as unknown as Array<Record<string, unknown>>);
-  const orders = await orderRepo.listForUser(uid, query, skip, limit);
+  // Reconcile unpaid gateway rows only; re-fetch the page only when reconciliation mutated state.
+  const mutated = await reconcileWorldlinePaymentsForOrderList(userId, ordersSnapshot as unknown as Array<Record<string, unknown>>);
+  const orders = mutated ? await orderRepo.listForUser(uid, query, skip, limit) : ordersSnapshot;
   return {
     data: orders.map((o) => formatOrderForApp(o as unknown as Record<string, unknown>)),
     pagination: { page: Math.max(1, page), limit, total, totalPages: Math.ceil(total / limit) || 1 },
@@ -332,37 +334,50 @@ export async function releaseOrderFulfillment(orderId: string): Promise<{ ok?: t
     return { error: 'Payment not confirmed' };
   }
 
+  // Claim before side effects so concurrent webhook/complete/status retries cannot
+  // double-run cart clear / post-order integrations. Matches walletCredited settlement.
+  // If the cart/coupon transaction fails, roll the claim back so reconciliation can retry.
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, fulfillmentReleased: false, status: { $ne: 'cancelled' }, paymentStatus: 'paid' },
+    { $set: { fulfillmentReleased: true } },
+    { new: true },
+  );
+  if (!claimed) return { skipped: true, reason: 'already_released' };
+
   const session = await mongoose.startSession();
   try {
     await session.withTransaction(async () => {
-      const releasedCoupon = (order.pricingSnapshot as { appliedCoupon?: { status?: string } } | undefined)?.appliedCoupon;
-      if (order.checkoutCouponCode && releasedCoupon?.status === 'applied') {
-        const normalizedCode = String(order.checkoutCouponCode).trim().toUpperCase();
+      const releasedCoupon = (claimed.pricingSnapshot as { appliedCoupon?: { status?: string } } | undefined)?.appliedCoupon;
+      if (claimed.checkoutCouponCode && releasedCoupon?.status === 'applied') {
+        const normalizedCode = String(claimed.checkoutCouponCode).trim().toUpperCase();
         const couponDoc = await PricingCoupon.findOne({ code: normalizedCode }).session(session);
         if (couponDoc) {
-          const existingRedemption = await CouponRedemption.findOne({ couponId: couponDoc._id, userId: order.userId, orderId: order._id }).session(session);
+          const existingRedemption = await CouponRedemption.findOne({ couponId: couponDoc._id, userId: claimed.userId, orderId: claimed._id }).session(session);
           if (!existingRedemption) {
-            await CouponRedemption.create([{ couponId: couponDoc._id, userId: order.userId, orderId: order._id, discountApplied: order.discount || 0 }], { session });
+            await CouponRedemption.create([{ couponId: couponDoc._id, userId: claimed.userId, orderId: claimed._id, discountApplied: claimed.discount || 0 }], { session });
             await PricingCoupon.updateOne({ _id: couponDoc._id }, { $inc: { usageCount: 1 } }, { session });
           }
         }
       }
-      await cartService.clearCart(String(order.userId), session);
+      await cartService.clearCart(String(claimed.userId), session);
     });
+  } catch (err) {
+    await Order.updateOne({ _id: claimed._id, fulfillmentReleased: true }, { $set: { fulfillmentReleased: false } });
+    logger.warn('releaseOrderFulfillment rolled back claim after transaction failure', {
+      orderId: String(claimed._id),
+      error: (err as Error)?.message,
+    });
+    return { error: (err as Error)?.message || 'fulfillment release failed' };
   } finally {
     await session.endSession();
   }
 
   await cartService.invalidateCartGetCache();
 
-  const populated = await orderRepo.findByIdLean(String(order._id));
+  const populated = await orderRepo.findByIdLean(String(claimed._id));
   const response = formatOrderForApp(populated as unknown as Record<string, unknown>);
-  await runPostOrderIntegrations(String(order.userId), response, 'paid', methodType, order.totalBill);
-
-  const claim = await Order.updateOne({ _id: order._id, fulfillmentReleased: false, status: { $ne: 'cancelled' } }, { $set: { fulfillmentReleased: true } });
-  if (claim.modifiedCount === 1) {
-    notifyPaymentOutcome(order, 'success');
-  }
+  await runPostOrderIntegrations(String(claimed.userId), response, 'paid', methodType, claimed.totalBill);
+  notifyPaymentOutcome(claimed, 'success');
   return { ok: true };
 }
 
@@ -399,12 +414,13 @@ export async function voidUnpaidOnlineOrder(userId: string, orderId: string, rea
   return { ok: true };
 }
 
-/** Align `customer_orders` with verified state from `worldline_payments` (latest attempt). */
-export async function reconcileOrderWithLatestWorldlinePayment(userId: string, orderLean: Record<string, unknown>): Promise<void> {
-  if (!orderLean?._id) return;
+/** Align `customer_orders` with verified state from `worldline_payments` (latest attempt).
+ *  Returns true when order/payment state may have changed (caller should re-read). */
+export async function reconcileOrderWithLatestWorldlinePayment(userId: string, orderLean: Record<string, unknown>): Promise<boolean> {
+  if (!orderLean?._id) return false;
   const paymentMethod = orderLean.paymentMethod as Record<string, unknown> | undefined;
   const methodType = paymentMethod?.methodType as string | undefined;
-  if (!isGatewayPrepayment(methodType)) return;
+  if (!isGatewayPrepayment(methodType)) return false;
 
   const orderId = String(orderLean._id);
   const latest = await WorldlinePayment.findOne({ orderId: new mongoose.Types.ObjectId(orderId), standaloneCheckout: { $ne: true } })
@@ -416,41 +432,39 @@ export async function reconcileOrderWithLatestWorldlinePayment(userId: string, o
     const ageMs = Date.now() - new Date((orderLean.createdAt as string) || 0).getTime();
     if (orderLean.status === 'pending' && orderLean.paymentStatus !== 'paid' && orderLean.fulfillmentReleased === false && ageMs > ttlMinutes * 60 * 1000) {
       await voidUnpaidOnlineOrder(userId, orderId, 'Payment was not completed in time', 'timeout');
+      return true;
     }
-    return;
+    return false;
   }
 
   const order = await orderRepo.findOneForUser(orderId, new mongoose.Types.ObjectId(userId));
-  if (!order) return;
-  if (!isGatewayPrepayment(order.paymentMethod?.methodType)) return;
+  if (!order) return false;
+  if (!isGatewayPrepayment(order.paymentMethod?.methodType)) return false;
 
   const verified = latest.verificationError === 'none';
 
   if (latest.status === 'success' && verified) {
-    if (order.status === 'cancelled') return;
-    if (order.paymentStatus !== 'paid' || !order.paymentMethod?.displayLabel) {
-      order.paymentStatus = 'paid';
-      const fields = inferInstrumentFieldsFromWorldline(latest as unknown as Record<string, unknown>);
-      if (!order.paymentMethod) order.paymentMethod = { methodType: 'digital', instrument: '', displayLabel: '', paymentMode: '' };
-      if (fields.instrument) order.paymentMethod.instrument = fields.instrument;
-      if (fields.displayLabel) order.paymentMethod.displayLabel = fields.displayLabel;
-      if (fields.paymentMode) order.paymentMethod.paymentMode = fields.paymentMode;
-      await order.save();
+    if (order.status === 'cancelled') return false;
+    const paidOutcome = await markOrderPaidAtomically(orderId, latest as unknown as Record<string, unknown>);
+    if (paidOutcome === 'cancelled') return false;
+    if (paidOutcome === 'paid' || paidOutcome === 'already_paid') {
+      await releaseOrderFulfillment(orderId);
+      return true;
     }
-    await releaseOrderFulfillment(orderId);
-    return;
+    return false;
   }
 
   if ((latest.status === 'failed' || latest.status === 'cancelled') && verified) {
     if (order.fulfillmentReleased !== true) {
       await voidUnpaidOnlineOrder(userId, orderId, latest.statusMessage || 'Payment failed', latest.status === 'cancelled' ? 'cancelled' : 'failed');
+      return true;
     }
-    return;
+    return false;
   }
 
   if ((latest.status === 'failed' || latest.status === 'cancelled') && order.status === 'pending' && order.paymentStatus !== 'paid' && order.fulfillmentReleased === false) {
     await voidUnpaidOnlineOrder(userId, orderId, latest.statusMessage || 'Payment failed', latest.status === 'cancelled' ? 'cancelled' : 'failed');
-    return;
+    return true;
   }
 
   if (!['success', 'failed', 'cancelled'].includes(latest.status)) {
@@ -463,19 +477,28 @@ export async function reconcileOrderWithLatestWorldlinePayment(userId: string, o
     if ((abandonedBeforeGateway || extremelyStale) && order.status === 'pending' && order.paymentStatus !== 'paid' && order.fulfillmentReleased === false) {
       await WorldlinePayment.updateOne({ _id: latest._id, status: latest.status }, { $set: { status: 'failed', statusMessage: 'Payment session expired without completion', verificationSource: 'reconciliation' } });
       await voidUnpaidOnlineOrder(userId, orderId, 'Payment was not completed in time', 'timeout');
+      return true;
     }
     // One-time payment-timeout notification (legacy `maybeNotifyPaymentTimeout`) deferred with
     // the rest of notificationService — non-blocking in legacy, no functional loss.
   }
+  return false;
 }
 
-async function reconcileWorldlinePaymentsForOrderList(userId: string, ordersLean: Array<Record<string, unknown>>): Promise<void> {
-  if (!ordersLean?.length) return;
+async function reconcileWorldlinePaymentsForOrderList(userId: string, ordersLean: Array<Record<string, unknown>>): Promise<boolean> {
+  if (!ordersLean?.length) return false;
+  let mutated = false;
   for (const o of ordersLean) {
     const paymentMethod = o.paymentMethod as Record<string, unknown> | undefined;
     if (!isGatewayPrepayment(paymentMethod?.methodType as string | undefined)) continue;
-    await reconcileOrderWithLatestWorldlinePayment(userId, o);
+    // Ordinary settled rows: skip Worldline lookups on list (detail path still reconciles).
+    const status = String(o.status || '');
+    const paymentStatus = String(o.paymentStatus || '');
+    if (paymentStatus === 'paid' && status !== 'pending' && status !== 'cancelled') continue;
+    if (status === 'delivered' || status === 'completed' || status === 'cancelled') continue;
+    if (await reconcileOrderWithLatestWorldlinePayment(userId, o)) mutated = true;
   }
+  return mutated;
 }
 
 interface CreateOrderBody {

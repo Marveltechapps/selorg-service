@@ -1,3 +1,5 @@
+import { appConfig } from '../../config/env';
+import { cacheService, CatalogCacheKeys } from '../../utils/cache';
 import { Banner } from '../banners/banners.model';
 import { Category } from '../categories/categories.model';
 import { enrichBanner, enrichCategory } from '../../utils/mediaEnrichment';
@@ -10,8 +12,9 @@ import { applyPlaybackInPlace } from '../pages/cms.media.actions';
 
 // ── Home payload ──────────────────────────────────────────────────────────────
 
-export async function getHomePayload(userId?: string) {
-  const shared = await buildSharedHomePayload();
+export async function getHomePayload(_userId?: string) {
+  const ttl = appConfig.disableCache ? 0 : appConfig.cache.customer.home;
+  const shared = await cacheService.getOrLoad(CatalogCacheKeys.homeShared, ttl, () => buildSharedHomePayload());
   return { ...shared, defaultAddress: null };
 }
 
@@ -318,6 +321,7 @@ async function buildSharedHomePayload() {
 
 /** Bump home content revision after mastersheet sync — clients/CDN can key off this. */
 export async function bumpHomeContentRevision(source: string) {
+  await cacheService.del(CatalogCacheKeys.homeShared);
   return HomeConfig.findOneAndUpdate(
     { key: 'main' },
     {

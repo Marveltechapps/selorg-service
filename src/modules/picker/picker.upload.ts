@@ -1,10 +1,15 @@
 import fs from 'fs';
 import path from 'path';
-import multer from 'multer';
 import { randomUUID } from 'crypto';
 import { uploadBufferToS3 } from '../../services/s3.service';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  limitConcurrentUploads,
+  materializeUploadBuffers,
+} from '../../middleware/upload-disk';
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
@@ -19,15 +24,10 @@ function sanitizeFileName(name?: string): string {
     .slice(0, 120);
 }
 
-export const pickerUploadMiddleware = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: MAX_BYTES,
-    files: 1,
-    /** Allow Base64 as a multipart text field (Android fallback when file URI fails). */
-    fieldSize: 12 * 1024 * 1024,
-    fields: 20,
-  },
+const pickerDiskUpload = createDiskMulter({
+  maxFileSizeBytes: MAX_BYTES,
+  maxFiles: 1,
+  maxFieldSizeBytes: 12 * 1024 * 1024,
   fileFilter: (_req, file, cb) => {
     const mime = String(file.mimetype || '').toLowerCase();
     const name = String(file.originalname || '').toLowerCase();
@@ -47,7 +47,14 @@ export const pickerUploadMiddleware = multer({
     err.status = 400;
     cb(err);
   },
-}).single('file');
+});
+
+export const pickerUploadMiddleware = [
+  limitConcurrentUploads(),
+  cleanupUploadTempsOnFinish,
+  pickerDiskUpload.single('file'),
+  materializeUploadBuffers,
+];
 
 async function uploadLocal(buffer: Buffer, fileName: string, mimeType: string): Promise<{ url: string; fileName: string; mimeType: string; sizeBytes: number }> {
   const uploadsRoot = path.join(process.cwd(), 'uploads', 'picker');

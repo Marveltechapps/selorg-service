@@ -3,6 +3,7 @@ import { AppError } from '../utils/AppError';
 import { ResponseFormatter } from '../utils/response';
 import { isAllowedOrigin } from '../config/cors';
 import { appConfig } from '../config/env';
+import { databaseServiceError } from '../database/db-error';
 
 interface MongoDuplicateKeyError extends Error {
   code?: number | string;
@@ -38,14 +39,10 @@ export function errorHandlerMiddleware(err: Error, req: Request, res: Response, 
   let statusCode = err instanceof AppError ? err.statusCode : plainStatus && plainStatus >= 400 && plainStatus < 600 ? plainStatus : 500;
   let details: unknown = null;
 
-  const msg = String(err.message || '');
-  if (
-    msg.includes('buffering timed out') ||
-    msg.includes('before initial connection is complete') ||
-    (err.name === 'MongooseError' && msg.includes('Cannot call'))
-  ) {
-    message = 'Database is not available. Please ensure MongoDB is running and MONGO_URI is correct.';
-    statusCode = 503;
+  const databaseFailure = databaseServiceError(err);
+  if (databaseFailure) {
+    message = databaseFailure.message;
+    statusCode = databaseFailure.statusCode;
   }
 
   if (err.name === 'ValidationError') {
@@ -102,7 +99,7 @@ export function errorHandlerMiddleware(err: Error, req: Request, res: Response, 
 
   // Surface the machine-readable AppError code (e.g. USER_NOT_FOUND) so clients
   // can branch on it — the human `message` alone isn't stable enough to match on.
-  const appCode = err instanceof AppError ? err.code : undefined;
+  const appCode = err instanceof AppError ? err.code : databaseFailure?.appCode;
 
   res
     .status(statusCode)

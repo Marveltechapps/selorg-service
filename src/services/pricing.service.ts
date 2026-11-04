@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { logger } from '../utils/logger';
 import { validateCoupon } from '../modules/coupons/coupons.service';
 import { Product } from '../modules/products/products.model';
@@ -193,8 +194,19 @@ function buildInitialContext(input: CalculatePricingInput): PricingContext {
 
 async function getBasePrices(context: PricingContext): Promise<PricingContext> {
   const next: PricingContext = { ...context, items: Array.isArray(context.items) ? [...context.items] : [] };
-  const resolvedItems = await Promise.all(
-    next.items.map(async (item) => {
+  const productIds = [
+    ...new Set(next.items.map((item) => String(item.productId || '').trim()).filter((id) => id && mongoose.Types.ObjectId.isValid(id))),
+  ];
+  let productById = new Map<string, Record<string, unknown>>();
+  if (productIds.length > 0) {
+    try {
+      const products = await Product.find({ _id: { $in: productIds } }).lean<Record<string, unknown>[]>();
+      productById = new Map(products.map((p) => [String(p._id), p]));
+    } catch {
+      productById = new Map();
+    }
+  }
+  const resolvedItems = next.items.map((item) => {
       const quantity = Math.max(1, toNumber(item.quantity, 1));
       let unitPrice = toNumber(item.baseUnitPrice, 0);
       let gstRate = 0;
@@ -202,7 +214,7 @@ async function getBasePrices(context: PricingContext): Promise<PricingContext> {
 
       try {
         if (item.productId) {
-          const product = await Product.findById(item.productId).lean();
+          const product = productById.get(String(item.productId));
           if (product) {
             unitPrice = toNumber(product.price, unitPrice);
             gstRate = toNumber(product.gstRate, 0);
@@ -237,8 +249,7 @@ async function getBasePrices(context: PricingContext): Promise<PricingContext> {
         lineFinalTotal: lineBaseTotal,
         metadata: { ...(item.metadata || {}), source, gstRate },
       };
-    }),
-  );
+    });
   next.items = resolvedItems;
   next.totals = {
     ...ensureZeroTotals(next.totals),

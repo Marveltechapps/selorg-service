@@ -1,10 +1,12 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
+import { appConfig } from '../../config/env';
+import { cacheService, CatalogCacheKeys } from '../../utils/cache';
 import { filterCatalogLabels } from '../../utils/catalogHygiene';
 import { enrichBanner, enrichCategory, enrichProduct } from '../../utils/mediaEnrichment';
 import { pickCategoryMediaFields, pickMaxOrderLimit } from '../../utils/catalogMediaFields';
 import { enrichProductsWithVariants, pickImageFields } from '../products/products.variants';
-import { attachLiveSellableStock } from '../products/products.stock';
+import { attachLiveSellableStock, planStoreSearch, STORE_SEARCH_ID_CAP } from '../products/products.stock';
 import { Banner } from '../banners/banners.model';
 import { applyPlaybackInPlace } from '../pages/cms.media.actions';
 import * as categoriesRepo from './categories.repository';
@@ -231,17 +233,21 @@ export async function listAllCategories() {
 }
 
 export async function listCategories() {
+  const ttl = appConfig.disableCache ? 0 : appConfig.cache.customer.categories;
+  return cacheService.getOrLoad(CatalogCacheKeys.categoriesList, ttl, async () => {
   const categories = await categoriesRepo.findTopLevelActiveCategories();
   // Dedupe case + plural/singular L1 twins ("Millet Mandi" / "Millets Mandi"). The legacy
   // background self-heal (consolidateDuplicateTopCategories via setImmediate) that would
   // permanently merge these in the DB is deliberately not ported — see categories.taxonomy.ts.
   const deduped = dedupeTopCategoriesByFingerprint(categories);
-  return filterCatalogLabels(
+  const payload = filterCatalogLabels(
     deduped.map((c) => {
       const media = enrichCategory(c);
       return { id: String(c._id), name: c.name, slug: c.slug, imageUrl: media.imageUrl || '', thumbnailUrl: media.thumbnailUrl || '', cardImageUrl: media.cardImageUrl || '', emoji: c.emoji || '', order: c.order ?? 0 };
     }),
   );
+  return payload;
+  });
 }
 
 export async function getCategoryDetail(id: string, subCategoryId?: string, storeId?: string | null) {
@@ -340,8 +346,13 @@ export async function getCategoryProductsBySlug(
   let query: Record<string, unknown> = { classification: 'Style', isActive: true, isSaleable: true, $or: taxonomyOr };
 
   if (storeId) {
-    const availableItems = await categoriesRepo.findAvailableStoreProductIds(storeId);
-    query._id = { $in: availableItems.map((i) => i.productId) };
+    // Cap huge dark-store inventories — same plan as search (indexed $in vs post-filter).
+    const availableItems = await categoriesRepo.findAvailableStoreProductIds(storeId, STORE_SEARCH_ID_CAP + 1);
+    const plan = planStoreSearch(availableItems);
+    if (plan.mode === 'in') {
+      query._id = { $in: plan.ids };
+    }
+    // postfilter: leave taxonomy query unbounded and rely on live stock attach below
   }
   if (String(options.inStock).toLowerCase() === 'true') {
     query = { $and: [query, { $or: [{ stock: { $gt: 0 } }, { stockQuantity: { $gt: 0 } }] }] };
@@ -367,15 +378,20 @@ export async function getCategoryProductsBySlug(
     inventoryOnly: Boolean(storeId),
   });
 
-  // Chip counts use the same twin grouping as the listing so the badge always matches the grid.
-  const productCountEntries = await Promise.all(
-    subcategories.map(async (s) => {
-      const twins = findSameNamedSubcategoryTwins(s, allSubsForTaxonomy);
-      const count = await countForSubcategories(twins.length ? twins.map((t) => t._id) : [s._id]);
-      return [String(s._id), count] as const;
-    }),
-  );
-  const countMap = new Map(productCountEntries);
+  // Chip counts: sequential batches of 4 to avoid N parallel taxonomy+count storms on large PLPs.
+  const countMap = new Map<string, number>();
+  const CHIP_COUNT_CONCURRENCY = 4;
+  for (let i = 0; i < subcategories.length; i += CHIP_COUNT_CONCURRENCY) {
+    const slice = subcategories.slice(i, i + CHIP_COUNT_CONCURRENCY);
+    const entries = await Promise.all(
+      slice.map(async (s) => {
+        const twins = findSameNamedSubcategoryTwins(s, allSubsForTaxonomy);
+        const count = await countForSubcategories(twins.length ? twins.map((t) => t._id) : [s._id]);
+        return [String(s._id), count] as const;
+      }),
+    );
+    for (const [id, count] of entries) countMap.set(id, count);
+  }
   const subIds = subcategories.map((s) => s._id);
   const categoryBanners = subIds.length
     ? await Banner.find({ slot: 'category', categoryId: { $in: subIds }, isActive: true })

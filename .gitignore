@@ -3,6 +3,9 @@ dist/
 logs/
 .env
 .env.production
+.env.staging.runtime
+.env.staging*
+!.env.example
 *.log
 .DS_Store
 coverage/

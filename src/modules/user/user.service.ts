@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { AppError } from '../../utils/AppError';
 import { cacheService } from '../../utils/cache';
+import { invalidateCustomerAuthCache } from '../../middleware/customer-auth-cache';
 import { logger } from '../../utils/logger';
 import { isPlaceholderCustomerEmail, sanitizeCustomerEmail } from '../../utils/customerDisplay';
 import { uploadCustomerAvatarImage } from '../../services/s3.service';
@@ -37,13 +38,23 @@ async function invalidateCustomerProfileCache() {
   }
 }
 
-export async function getProfile(customerId: string) {
-  const user = await userRepo.findProfileById(customerId);
+/**
+ * Returns the public customer profile.
+ * When `preloaded` is the document already fetched by `authenticateCustomer`
+ * (`req.customer.profile`), skips a second `findById` Atlas round-trip.
+ * Secrets are always stripped via `toPublicProfile` before the response leaves.
+ */
+export async function getProfile(customerId: string, preloaded?: Record<string, unknown> | null) {
+  const preloadId = preloaded && preloaded._id != null ? String(preloaded._id) : '';
+  const canReuse = Boolean(preloaded) && preloadId === String(customerId);
+  const user = canReuse
+    ? ({ ...(preloaded as Record<string, unknown>) } as Awaited<ReturnType<typeof userRepo.findProfileById>>)
+    : await userRepo.findProfileById(customerId);
   if (!user) throw AppError.notFound('User');
-  if (needsSequentialPublicId('CUS', user.uniqueId)) {
-    user.uniqueId = await claimPublicId(CustomerUser, user._id, 'CUS');
+  if (needsSequentialPublicId('CUS', (user as { uniqueId?: string }).uniqueId)) {
+    (user as { uniqueId?: string }).uniqueId = await claimPublicId(CustomerUser, (user as { _id: unknown })._id, 'CUS');
   }
-  return toPublicProfile(user);
+  return toPublicProfile(user as { email?: string | null });
 }
 
 const PROFILE_ALLOWED_FIELDS = ['name', 'email', 'avatarUrl'] as const;
@@ -122,6 +133,7 @@ export async function updateProfile(customerId: string, body: UpdateProfileInput
     const user = await userRepo.updateProfile(customerId, ops);
     if (!user) throw AppError.notFound('User');
     await invalidateCustomerProfileCache();
+    invalidateCustomerAuthCache(customerId);
     return toPublicProfile(user);
   } catch (err) {
     const mongoErr = err as { code?: number; keyPattern?: Record<string, unknown> };
@@ -147,6 +159,7 @@ export async function changePassword(customerId: string, input: ChangePasswordIn
   user.passwordLastChangedAt = new Date();
   user.passwordLastChangedBy = 'user';
   await user.save();
+  invalidateCustomerAuthCache(customerId);
 }
 
 export async function uploadAvatar(customerId: string, image: string) {
@@ -154,5 +167,6 @@ export async function uploadAvatar(customerId: string, image: string) {
   const user = await userRepo.updateProfile(customerId, { $set: { avatarUrl } });
   if (!user) throw AppError.notFound('User');
   await invalidateCustomerProfileCache();
+  invalidateCustomerAuthCache(customerId);
   return toPublicProfile(user);
 }

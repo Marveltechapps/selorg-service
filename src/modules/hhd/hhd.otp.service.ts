@@ -105,7 +105,7 @@ export async function createOTP(
   }
 
   const otpString = String(otp).trim();
-  if (!/^\d{4}$/.test(otpString)) throw new Error(`Invalid OTP format: ${otpString}`);
+  if (!/^\d{4}$/.test(otpString)) throw new Error('Invalid OTP format');
 
   const created = await Promise.race([
     HHDOTP.create({

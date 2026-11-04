@@ -15,7 +15,9 @@ export async function getProfile(req: Request, res: Response, next: NextFunction
   try {
     noStore(res);
     if (!req.customer?._id) throw AppError.unauthorized();
-    res.status(200).json(ResponseFormatter.success(await userService.getProfile(req.customer._id)));
+    res.status(200).json(
+      ResponseFormatter.success(await userService.getProfile(req.customer._id, req.customer.profile)),
+    );
   } catch (err) {
     next(err);
   }

@@ -264,8 +264,17 @@ function scheduledMinutes(shift?: { startTime?: string; endTime?: string } | nul
 
 // ─── Profile ──────────────────────────────────────────────────────────────────
 
-export async function getAppProfile(pickerId: string) {
-  const user = await PickerUser.findById(pickerId).lean() as any;
+/**
+ * @param preloadedAuthDoc lean PickerUser from `req.pickerDoc` (Phase 28). When the
+ * id matches, skips a second primary findById. PENDING onboarding lookup still runs.
+ */
+export async function getAppProfile(pickerId: string, preloadedAuthDoc?: Record<string, unknown> | null) {
+  let user: any = null;
+  if (preloadedAuthDoc && String(preloadedAuthDoc._id || '') === pickerId) {
+    user = preloadedAuthDoc;
+  } else {
+    user = await PickerUser.findById(pickerId).lean() as any;
+  }
   if (!user) throw AppError.notFound('User');
   const publicPrefix = workforcePublicPrefix(user.workforceRole);
   if (needsSequentialPublicId(publicPrefix, user.uniqueId)) {

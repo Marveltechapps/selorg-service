@@ -10,13 +10,32 @@ const GEOCODE_BASE = 'https://maps.googleapis.com/maps/api/geocode/json';
 const PLACES_AUTOCOMPLETE_BASE = 'https://maps.googleapis.com/maps/api/place/autocomplete/json';
 const GEOLOCATE_BASE = 'https://www.googleapis.com/geolocation/v1/geolocate';
 
+/** Process-level Google Maps key cache — avoids Integration.findOne on every geocode under assignorders. */
+const GOOGLE_MAPS_KEY_TTL_MS = Math.min(
+  30 * 60 * 1000,
+  Math.max(30_000, Number(process.env.GOOGLE_MAPS_KEY_CACHE_TTL_MS) || 5 * 60 * 1000),
+);
+let googleMapsKeyCache: { key: string | null; untilMs: number } | null = null;
+
+/** Test-only: clear Google Maps API key memo. */
+export function __resetGoogleMapsKeyCacheForTests(): void {
+  googleMapsKeyCache = null;
+}
+
 async function getGoogleMapsApiKey(): Promise<string | null> {
+  const now = Date.now();
+  if (googleMapsKeyCache && googleMapsKeyCache.untilMs > now) {
+    return googleMapsKeyCache.key;
+  }
   try {
     const integ = await Integration.findOne({ service: 'google_maps', isActive: true }).lean();
-    const key = (integ as { apiKey?: string } | null)?.apiKey?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim();
+    const key = (integ as { apiKey?: string } | null)?.apiKey?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim() || null;
+    googleMapsKeyCache = { key: key || null, untilMs: now + GOOGLE_MAPS_KEY_TTL_MS };
     return key || null;
   } catch {
-    return process.env.GOOGLE_MAPS_API_KEY?.trim() || null;
+    const key = process.env.GOOGLE_MAPS_API_KEY?.trim() || null;
+    googleMapsKeyCache = { key, untilMs: now + GOOGLE_MAPS_KEY_TTL_MS };
+    return key;
   }
 }
 

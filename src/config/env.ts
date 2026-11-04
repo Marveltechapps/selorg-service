@@ -37,7 +37,8 @@ export const appConfig = {
       categories: int(process.env.CACHE_TTL_CUSTOMER_CATEGORIES, 120),
       products: int(process.env.CACHE_TTL_CUSTOMER_PRODUCTS, 60),
       legal: int(process.env.CACHE_TTL_CUSTOMER_LEGAL, 300),
-      search: int(process.env.CACHE_TTL_CUSTOMER_SEARCH, 0),
+      // Short TTL: search caches catalog/variant shape only; stock is always live-attached.
+      search: int(process.env.CACHE_TTL_CUSTOMER_SEARCH, 45),
       bootstrap: int(process.env.CACHE_TTL_CUSTOMER_BOOTSTRAP, 45),
       default: int(process.env.CACHE_TTL_CUSTOMER, 60),
     },
@@ -45,7 +46,9 @@ export const appConfig = {
 
   rateLimit: {
     windowMs: int(process.env.RATE_LIMIT_WINDOW_MS, 900000),
-    maxRequests: int(process.env.RATE_LIMIT_MAX_REQUESTS, 1000),
+    // Per token (or per IP when anonymous). 1000/15min is ~1.1 rps and 429s a
+    // polling customer or many phones behind one carrier address.
+    maxRequests: int(process.env.RATE_LIMIT_MAX_REQUESTS, 6000),
   },
 
   otp: {
@@ -133,6 +136,19 @@ export function validateEnvironment(): void {
   if (appConfig.isProduction && !hasSmsProvider) {
     warnings.push(
       'No SMS provider configured in production (SMS_VENDOR_URL / MSG91 / Fast2SMS / Twilio). Customer OTP SMS will fail; OTPs will not be written to logs.',
+    );
+  }
+
+  // Multi-instance correctness: rate limits, Socket.IO adapter, and job leadership need Redis.
+  const redisDisabled =
+    ['true', '1', 'yes'].includes(String(process.env.DISABLE_REDIS || '').trim().toLowerCase());
+  const redisConfigured =
+    !redisDisabled &&
+    (Boolean(String(process.env.REDIS_URL || '').trim()) ||
+      ['true', '1', 'yes'].includes(String(process.env.REDIS_ENABLED || '').trim().toLowerCase()));
+  if (appConfig.isProduction && !redisConfigured) {
+    errors.push(
+      'Redis is required in production (set REDIS_URL or REDIS_ENABLED=true). Without it, job leadership, Socket.IO fan-out, and shared rate limits are unsafe across replicas.',
     );
   }
 

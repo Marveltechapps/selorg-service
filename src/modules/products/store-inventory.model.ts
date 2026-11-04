@@ -57,6 +57,9 @@ const storeInventorySchema = new Schema<IStoreInventory>(
 );
 storeInventorySchema.index({ storeId: 1, productId: 1 }, { unique: true });
 storeInventorySchema.index({ storeId: 1, isAvailable: 1 });
+// Phase 29: search stock attach often queries by productId $in without storeId (COLLSCAN before this index).
+storeInventorySchema.index({ productId: 1, isAvailable: 1 });
+storeInventorySchema.index({ productId: 1, storeId: 1 });
 
 export const StoreInventory =
   (mongoose.models.StoreInventory as mongoose.Model<IStoreInventory>) ||

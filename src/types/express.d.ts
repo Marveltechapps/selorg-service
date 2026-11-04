@@ -57,9 +57,13 @@ export interface PickerAuthUser {
   id: string;
   status: 'PENDING' | 'ACTIVE' | 'INACTIVE' | 'REJECTED' | 'SUSPENDED' | 'BLOCKED' | 'DELETION_PENDING';
   deliveryMode: 'standard' | 'bulk';
+  /** Present when auth loaded vehicleType — used to reuse offer-list mode without a second findById. */
+  vehicleType?: string | null;
   currentLocationId?: string | null;
   activeShiftId?: string | null;
   isOnline: boolean;
+  /** ISO onlineSince from auth read — goOnline idempotent path reuses without a second findById. */
+  onlineSince?: string | null;
   workforceRole?: 'picker' | 'rider' | null;
 }
 
@@ -79,6 +83,11 @@ declare global {
       pickerId?: string;
       /** Set alongside `pickerId`; the rider's authorization-relevant state. */
       picker?: PickerAuthUser;
+      /**
+       * Lean PickerUser from auth (Phase 28). Profile/go-online handlers reuse this to avoid
+       * a second primary findById. Do not mutate across requests; treat as request-scoped.
+       */
+      pickerDoc?: Record<string, unknown>;
       /**
        * Effective location key for this request, set by scope.middleware.ts `requireScope`.
        * `null` means an unfiltered (global-scope) read. Handlers must use this instead of any

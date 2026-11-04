@@ -1,6 +1,12 @@
 import multer from 'multer';
 import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  limitConcurrentUploads,
+  materializeUploadBuffers,
+} from '../../middleware/upload-disk';
 
 /** Multer middleware for Help & Support attachments. Max 5 MB; JPG, JPEG, PNG, PDF only. */
 
@@ -21,17 +27,24 @@ function fileFilter(_req: Request, file: Express.Multer.File, cb: multer.FileFil
   cb(err);
 }
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_BYTES, files: 5 },
+const upload = createDiskMulter({
+  maxFileSizeBytes: MAX_BYTES,
+  maxFiles: 5,
   fileFilter,
 });
 
-/** Accept `attachment` (single) and/or `attachments` (array). */
-export const supportAttachmentUpload = upload.fields([
+const fieldsUpload = upload.fields([
   { name: 'attachment', maxCount: 1 },
   { name: 'attachments', maxCount: 5 },
 ]);
+
+/** Accept `attachment` (single) and/or `attachments` (array). Disk-backed + cleanup. */
+export const supportAttachmentUpload = [
+  limitConcurrentUploads(),
+  cleanupUploadTempsOnFinish,
+  fieldsUpload,
+  materializeUploadBuffers,
+];
 
 export function supportUploadErrorHandler(err: unknown, _req: Request, res: Response, next: NextFunction): void {
   if (!err) {

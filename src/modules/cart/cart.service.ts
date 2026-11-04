@@ -219,19 +219,65 @@ export async function resolveLineSnapshot(productId: string, variantId?: string 
  * When a Variant SKU has no MaxOrderLimit, inherit from the Style (or any sibling) row.
  */
 async function ensureMaxOrderLimitFromStyle(catalogProduct: Record<string, unknown>): Promise<Record<string, unknown>> {
-  if (!catalogProduct) return catalogProduct;
-  if (resolveMaxOrderLimit(catalogProduct) != null) return catalogProduct;
-  const code = String(catalogProduct.hierarchyCode || '').trim();
-  if (!code) return catalogProduct;
-  const style = await Product.findOne({ hierarchyCode: code, classification: 'Style', isActive: true, maxOrderLimit: { $gt: 0 } })
-    .select('maxOrderLimit')
-    .lean<{ maxOrderLimit?: number }>();
-  if (style && resolveMaxOrderLimit(style) != null) return { ...catalogProduct, maxOrderLimit: style.maxOrderLimit };
-  const sibling = await Product.findOne({ hierarchyCode: code, isActive: true, maxOrderLimit: { $gt: 0 }, _id: { $ne: catalogProduct._id } })
-    .select('maxOrderLimit')
-    .lean<{ maxOrderLimit?: number }>();
-  if (sibling && resolveMaxOrderLimit(sibling) != null) return { ...catalogProduct, maxOrderLimit: sibling.maxOrderLimit };
-  return catalogProduct;
+  const [resolved] = await ensureMaxOrderLimitsBatched([catalogProduct]);
+  return resolved || catalogProduct;
+}
+
+/** Batch Style/sibling MaxOrderLimit inheritance — avoids 2N Product.findOne on cart GET. */
+async function ensureMaxOrderLimitsBatched(products: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+  if (!products.length) return products;
+  const needCodes = [
+    ...new Set(
+      products
+        .filter((p) => p && resolveMaxOrderLimit(p) == null)
+        .map((p) => String(p.hierarchyCode || '').trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (needCodes.length === 0) return products;
+
+  const styles = await Product.find({
+    hierarchyCode: { $in: needCodes },
+    classification: 'Style',
+    isActive: true,
+    maxOrderLimit: { $gt: 0 },
+  })
+    .select('hierarchyCode maxOrderLimit')
+    .lean<Array<{ hierarchyCode?: string; maxOrderLimit?: number }>>();
+  const styleByCode = new Map<string, number>();
+  for (const row of styles) {
+    const code = String(row.hierarchyCode || '').trim();
+    const max = resolveMaxOrderLimit(row);
+    if (code && max != null && !styleByCode.has(code)) styleByCode.set(code, max);
+  }
+
+  const missingCodes = needCodes.filter((c) => !styleByCode.has(c));
+  const siblingByCode = new Map<string, number>();
+  if (missingCodes.length > 0) {
+    const siblings = await Product.find({
+      hierarchyCode: { $in: missingCodes },
+      isActive: true,
+      maxOrderLimit: { $gt: 0 },
+    })
+      .select('hierarchyCode maxOrderLimit')
+      .lean<Array<{ hierarchyCode?: string; maxOrderLimit?: number }>>();
+    for (const row of siblings) {
+      const code = String(row.hierarchyCode || '').trim();
+      const max = resolveMaxOrderLimit(row);
+      if (code && max != null && !siblingByCode.has(code)) siblingByCode.set(code, max);
+    }
+  }
+
+  return products.map((p) => {
+    if (!p || resolveMaxOrderLimit(p) != null) return p;
+    const code = String(p.hierarchyCode || '').trim();
+    if (!code) return p;
+    const fromStyle = styleByCode.get(code);
+    if (fromStyle != null) return { ...p, maxOrderLimit: fromStyle };
+    const fromSibling = siblingByCode.get(code);
+    if (fromSibling != null) return { ...p, maxOrderLimit: fromSibling };
+    return p;
+  });
 }
 
 /** Merge duplicate cart lines (same product + variant) before formatting. */
@@ -270,7 +316,7 @@ async function clampCartToMaxOrderLimits(userId: mongoose.Types.ObjectId): Promi
   if (productIds.length === 0) return;
 
   const products = await Product.find({ _id: { $in: productIds } }).select('maxOrderLimit hierarchyCode classification').lean<Record<string, unknown>[]>();
-  const withLimits = await Promise.all(products.map((p) => ensureMaxOrderLimitFromStyle(p)));
+  const withLimits = await ensureMaxOrderLimitsBatched(products);
   const byId = new Map(withLimits.map((p) => [String(p._id), p]));
 
   let changed = false;
@@ -327,7 +373,7 @@ async function hydrateCartItemStock(items: CartLineDto[], options: CartOptions =
   const products = await Product.find({ _id: { $in: productIds } })
     .select('stock stockQuantity fixedStock isActive isSaleable isPurchasable status maxOrderLimit hierarchyCode classification')
     .lean<Record<string, unknown>[]>();
-  const withInherited = await Promise.all(products.map((p) => ensureMaxOrderLimitFromStyle(p)));
+  const withInherited = await ensureMaxOrderLimitsBatched(products);
   const storeId = servingStoreId(options);
   const withStock = await attachLiveSellableStock(withInherited, { storeId, inventoryOnly: Boolean(storeId) });
   const byId = new Map(withStock.map((p) => [String(p._id), p]));
@@ -404,11 +450,62 @@ async function resolveAvailableStockForProductSafe(product: Record<string, unkno
 
 export async function getCartForUser(userId: string | undefined, options: CartOptions = {}): Promise<CartResponse> {
   const uid = toObjectId(userId);
-  await dedupeCartLines(uid);
-  await clampCartToMaxOrderLimits(uid);
-  const cart = await cartRepo.findByUserLean(uid);
-  if (!cart || !cart.items || cart.items.length === 0) return EMPTY_CART;
-  return formatCartResponse(cart as unknown as { items: ICartItem[] }, { userId: uid.toString(), ...options });
+  // Single load for GET: only rewrite the cart when dedupe/clamp actually mutates.
+  // Previous path always did findByUser + findByUser + findByUserLean on every GET.
+  const cart = await cartRepo.findByUser(uid);
+  if (!cart || !Array.isArray(cart.items) || cart.items.length === 0) return EMPTY_CART;
+
+  let mutated = false;
+
+  if (cart.items.length >= 2) {
+    const merged = new Map<string, ICartItem>();
+    for (const it of cart.items) {
+      const pid = String(it.productId);
+      const vid = normalizeVariantId(pid, it.variantId);
+      const key = `${pid}::${vid}`;
+      const existing = merged.get(key);
+      if (existing) {
+        existing.quantity += Number(it.quantity) || 0;
+        if (!pickFirstNonStubString(existing.image) && pickFirstNonStubString(it.image)) existing.image = it.image;
+        mutated = true;
+      } else {
+        const plain = (it as unknown as { toObject?: () => ICartItem }).toObject?.() ?? it;
+        merged.set(key, { ...plain, productId: it.productId, variantId: vid } as ICartItem);
+      }
+    }
+    if (mutated) cart.set('items', Array.from(merged.values()));
+  }
+
+  const productIds = [
+    ...new Set(
+      cart.items
+        .map((it) => String(it.productId || '').trim())
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id)),
+    ),
+  ];
+  if (productIds.length > 0) {
+    const products = await Product.find({ _id: { $in: productIds } })
+      .select('maxOrderLimit hierarchyCode classification')
+      .lean<Record<string, unknown>[]>();
+    const withLimits = await ensureMaxOrderLimitsBatched(products);
+    const byId = new Map(withLimits.map((p) => [String(p._id), p]));
+    for (const it of cart.items) {
+      const max = resolveMaxOrderLimit(byId.get(String(it.productId)));
+      if (max == null) continue;
+      const qty = Number(it.quantity) || 0;
+      if (qty > max) {
+        it.quantity = max;
+        mutated = true;
+      }
+    }
+  }
+
+  if (mutated) {
+    await cart.save();
+    await invalidateCartGetCache();
+  }
+
+  return formatCartResponse(cart.toObject(), { userId: uid.toString(), ...options });
 }
 
 export async function addItem(userId: string | undefined, body: { productId?: string; variantId?: string; quantity?: number }, options: CartOptions = {}): Promise<CartResponse | { error: string }> {

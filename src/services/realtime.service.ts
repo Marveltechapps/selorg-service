@@ -62,6 +62,7 @@ import {
   type RealtimeIdentity,
 } from './admin-realtime';
 import { riderMayTakeHub } from '../modules/picker/picker.delivery-proof';
+import { attachSocketAdapter } from '../realtime/socket-redis.adapter';
 
 const RIDER_GPS_TTL_SECONDS = 60;
 
@@ -78,9 +79,52 @@ interface AuthedSocket extends Socket {
 
 let io: IOServer | null = null;
 
+const SOCKET_ENGINE_OPTS = {
+  // Align with LB idle (~60s) and HTTP keepAliveTimeout 65s on the API server.
+  pingInterval: 25_000,
+  pingTimeout: 60_000,
+  maxHttpBufferSize: 1e6,
+  perMessageDeflate: false as const,
+  connectionStateRecovery: undefined,
+};
+
+/** Soft per-process connection cap (not a global 200k solution — scale with hosts). */
+function maxSocketsPerProcess(): number {
+  const raw = Number(process.env.SOCKET_MAX_CONNECTIONS_PER_PROCESS || 5_000);
+  if (!Number.isFinite(raw) || raw < 100) return 5_000;
+  return Math.min(50_000, Math.floor(raw));
+}
+
+function maxSocketsPerUser(): number {
+  const raw = Number(process.env.SOCKET_MAX_CONNECTIONS_PER_USER || 5);
+  if (!Number.isFinite(raw) || raw < 1) return 5;
+  return Math.min(20, Math.floor(raw));
+}
+
+const socketsByUser = new Map<string, Set<string>>();
+
+function trackSocket(userId: string, sid: string): boolean {
+  let set = socketsByUser.get(userId);
+  if (!set) {
+    set = new Set();
+    socketsByUser.set(userId, set);
+  }
+  if (set.size >= maxSocketsPerUser()) return false;
+  set.add(sid);
+  return true;
+}
+
+function untrackSocket(userId: string, sid: string): void {
+  const set = socketsByUser.get(userId);
+  if (!set) return;
+  set.delete(sid);
+  if (set.size === 0) socketsByUser.delete(userId);
+}
+
 export function initRealtime(httpServer: HttpServer): IOServer {
   if (io) return io;
   io = new IOServer(httpServer, {
+    ...SOCKET_ENGINE_OPTS,
     cors: {
       origin: (origin, callback) => {
         if (!origin || isAllowedOrigin(origin)) callback(null, true);
@@ -90,11 +134,17 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     },
   });
   bindRealtimeServer(io);
+  attachSocketAdapter(io);
 
   // Handshake uses the same revocation, audience, role and scope checks as authenticateAdmin.
   io.use((socket: Socket, next) => {
     void (async () => {
       try {
+        const engine = (io as IOServer).engine;
+        if (engine && typeof engine.clientsCount === 'number' && engine.clientsCount >= maxSocketsPerProcess()) {
+          next(new Error('Server at connection capacity'));
+          return;
+        }
         const token = readHandshakeToken(socket.handshake);
         const identity = await authenticateSocket(token);
         (socket as AuthedSocket).data = identity;
@@ -108,6 +158,12 @@ export function initRealtime(httpServer: HttpServer): IOServer {
   io.on('connection', (socket: Socket) => {
     const s = socket as AuthedSocket;
     const { userId, role } = s.data;
+    if (!trackSocket(userId, s.id)) {
+      logger.warn('[realtime] per-user socket cap exceeded', { userId, role });
+      s.emit('realtime:error', { code: 'TOO_MANY_CONNECTIONS', message: 'Too many active connections for this account' });
+      s.disconnect(true);
+      return;
+    }
     logger.info(`[realtime] connected role=${role} user=${userId} sid=${s.id}`);
 
     if (role === 'admin') {
@@ -190,6 +246,7 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     });
 
     s.on('disconnect', () => {
+      untrackSocket(userId, s.id);
       logger.info(`[realtime] disconnected user=${userId} sid=${s.id}`);
     });
   });
@@ -619,11 +676,27 @@ export async function getRiderPosition(
   return memoryPositions.get(riderId) ?? null;
 }
 
+async function scanRiderPositionKeys(redis: NonNullable<ReturnType<typeof getRedisClient>>): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor = '0';
+  const maxKeys = Math.min(10_000, Math.max(100, Number(process.env.RIDER_POS_SCAN_MAX) || 5_000));
+  do {
+    const [next, batch] = await redis.scan(cursor, 'MATCH', 'rider:pos:*', 'COUNT', 200);
+    cursor = next;
+    for (const key of batch) {
+      keys.push(key);
+      if (keys.length >= maxKeys) return keys;
+    }
+  } while (cursor !== '0');
+  return keys;
+}
+
 export async function listActiveRiderPositions(): Promise<Array<{ riderId: string; lat: number; lng: number; ts: number }>> {
   const redis = getRedisClient();
   if (redis) {
     try {
-      const keys = await redis.keys('rider:pos:*');
+      // SCAN instead of KEYS — KEYS blocks Redis under large keyspaces.
+      const keys = await scanRiderPositionKeys(redis);
       if (!keys.length) return [];
       const values = await redis.mget(keys);
       return keys
@@ -639,7 +712,7 @@ export async function listActiveRiderPositions(): Promise<Array<{ riderId: strin
         })
         .filter((x): x is { riderId: string; lat: number; lng: number; ts: number } => x !== null);
     } catch (err) {
-      logger.warn(`[realtime] redis keys failed, using memory fallback: ${(err as Error).message}`);
+      logger.warn(`[realtime] redis scan failed, using memory fallback: ${(err as Error).message}`);
     }
   }
   // Prune memory-fallback entries older than the TTL.
@@ -653,4 +726,17 @@ export async function listActiveRiderPositions(): Promise<Array<{ riderId: strin
     out.push({ riderId, ...rec });
   }
   return out;
+}
+
+export async function closeRealtime(): Promise<void> {
+  const server = io;
+  io = null;
+  if (!server) return;
+  await new Promise<void>((resolve) => {
+    try {
+      server.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
 }

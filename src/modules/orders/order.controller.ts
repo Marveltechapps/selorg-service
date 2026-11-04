@@ -15,6 +15,7 @@ import {
   completeCustomerOrderIdempotency,
   readCustomerIdempotencyKey,
   releaseCustomerOrderIdempotency,
+  shortOrderDedupeKey,
 } from './order.idempotency';
 
 /** A dark-store-scoped admin may only touch orders that belong to one of their stores. */
@@ -62,7 +63,7 @@ export async function getDetail(req: Request, res: Response, next: NextFunction)
 export async function create(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requireCustomerId(req);
-    const idempotencyKey = readCustomerIdempotencyKey(req);
+    const idempotencyKey = readCustomerIdempotencyKey(req) || shortOrderDedupeKey(userId, req.body);
     if (idempotencyKey) {
       const claim = await claimCustomerOrderIdempotency(userId, idempotencyKey);
       if (claim.kind === 'replay') {

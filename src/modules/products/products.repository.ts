@@ -1,3 +1,4 @@
+import type { PipelineStage } from 'mongoose';
 import { Product } from './products.model';
 
 const DETAIL_EXCLUDE = {
@@ -45,33 +46,89 @@ export function findRelatedByHierarchyCode(hierarchyCode: string, excludeId: unk
   return Product.find({ hierarchyCode, _id: { $ne: excludeId }, isActive: true, isSaleable: true }).select(RELATED_EXCLUDE).limit(32).lean();
 }
 
-const SEARCH_SELECT = { name: 1, sku: 1, price: 1, mrp: 1, originalPrice: 1, imageUrl: 1, thumbnailUrl: 1, cardImageUrl: 1, images: 1, size: 1, quantity: 1, stock: 1, stockQuantity: 1, fixedStock: 1, isSaleable: 1, isActive: 1, hierarchyCode: 1, variants: 1, maxOrderLimit: 1, tag: 1, discount: 1, brand: 1, categoryId: 1, cleanFood: 1 };
+const SEARCH_SELECT = {
+  name: 1,
+  sku: 1,
+  price: 1,
+  mrp: 1,
+  originalPrice: 1,
+  imageUrl: 1,
+  thumbnailUrl: 1,
+  cardImageUrl: 1,
+  images: 1,
+  size: 1,
+  quantity: 1,
+  stock: 1,
+  stockQuantity: 1,
+  fixedStock: 1,
+  isSaleable: 1,
+  isActive: 1,
+  hierarchyCode: 1,
+  variants: 1,
+  maxOrderLimit: 1,
+  tag: 1,
+  discount: 1,
+  brand: 1,
+  categoryId: 1,
+  cleanFood: 1,
+};
 
-export async function searchProducts(query: string, filter: Record<string, unknown>, skip: number, limit: number) {
+/** Prefer text index for multi-char word queries; keep regex for short/prefix substring matches (e.g. q=ri). */
+function canUseTextSearch(query: string): boolean {
+  const q = query.trim();
+  if (q.length < 3) return false;
+  // Avoid $text for queries that need substring/prefix matching or special regex semantics.
+  return /^[\w\s\-'.&]+$/u.test(q);
+}
+
+function buildRegexOr(query: string): Record<string, unknown>[] {
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const regex = new RegExp(escaped, 'i');
-  const $or = [
+  // Narrowed to indexed / high-signal fields (Phase 8: broad description/meta $or was expensive).
+  return [
     { searchKeywordsNormalized: { $regex: regex } },
     { searchKeywords: { $elemMatch: { $regex: regex } } },
     { name: { $regex: regex } },
     { brand: { $regex: regex } },
     { sku: { $regex: regex } },
     { tag: { $regex: regex } },
-    { subClassification: { $regex: regex } },
-    { highlights: { $regex: regex } },
-    { 'description.about': { $regex: regex } },
-    { 'description.raw': { $regex: regex } },
-    { 'description.healthBenefits': { $regex: regex } },
-    { 'description.originOfPlace': { $regex: regex } },
-    { 'meta.title': { $regex: regex } },
-    { 'meta.keywords': { $regex: regex } },
-    { 'meta.description': { $regex: regex } },
   ];
-  const q = { ...filter, $or };
-  const [rawProducts, total] = await Promise.all([
-    Product.find(q).select(SEARCH_SELECT).skip(skip).limit(limit).lean(),
-    Product.countDocuments(q),
-  ]);
+}
+
+/**
+ * Single aggregation round-trip: $facet returns page + total together.
+ * Uses product_text_search index when safe; otherwise narrowed $regex $or.
+ */
+export async function searchProducts(query: string, filter: Record<string, unknown>, skip: number, limit: number) {
+  const trimmed = String(query || '').trim();
+  const useText = canUseTextSearch(trimmed);
+
+  const match: Record<string, unknown> = useText
+    ? { ...filter, $text: { $search: trimmed } }
+    : { ...filter, $or: buildRegexOr(trimmed) };
+
+  const dataStages: PipelineStage.FacetPipelineStage[] = [];
+  if (useText) {
+    dataStages.push({ $addFields: { score: { $meta: 'textScore' } } });
+    dataStages.push({ $sort: { score: { $meta: 'textScore' } } });
+  }
+  dataStages.push({ $project: SEARCH_SELECT });
+  dataStages.push({ $skip: skip });
+  dataStages.push({ $limit: limit });
+
+  const pipeline: PipelineStage[] = [
+    { $match: match },
+    {
+      $facet: {
+        data: dataStages,
+        meta: [{ $count: 'total' }],
+      },
+    },
+  ];
+
+  const [row] = await Product.aggregate(pipeline).allowDiskUse(false);
+  const rawProducts = (row?.data || []) as unknown[];
+  const total = Number(row?.meta?.[0]?.total || 0);
   return { rawProducts, total };
 }
 

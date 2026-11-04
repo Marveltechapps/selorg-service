@@ -16,6 +16,7 @@ import { CustomerNote } from './customer-note.model';
 import { auditAdminAction, diffFields } from './admin-audit';
 import type { CustomerNoteInput, CustomerWalletCreditInput, UpdateCustomerInput } from './admin-people.validation';
 import { disconnectCustomerSockets } from '../../realtime/orderRealtime';
+import { invalidateCustomerAuthCache } from '../../middleware/customer-auth-cache';
 import { parseCustomerListQuery } from './admin-customers.query';
 import { ResponseFormatter } from '../../utils/response';
 
@@ -219,6 +220,7 @@ export async function updateCustomer(req: Request, res: Response, next: NextFunc
     if (!Object.keys(changes).length) throw new AppError('No changes to save', 400, 'NO_CHANGES');
 
     await CustomerUser.updateOne({ _id: customer._id }, { $set: patch, ...(Object.keys(unset).length ? { $unset: unset } : {}) });
+    invalidateCustomerAuthCache(String(customer._id));
 
     if (input.status === 'blocked' || input.status === 'inactive') {
       disconnectCustomerSockets(String(customer._id));
@@ -498,6 +500,7 @@ async function writeCustomerPassword(id: string, password: unknown) {
     { _id: customer._id },
     { $set: { passwordHash, passwordLastChangedAt: new Date(), passwordLastChangedBy: 'admin' } },
   );
+  invalidateCustomerAuthCache(String(customer._id));
   return String(customer._id);
 }
 

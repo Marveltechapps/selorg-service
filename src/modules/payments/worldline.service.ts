@@ -7,7 +7,7 @@ import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { matchOrderPayment, PRICING_MISMATCH_MESSAGE } from '../orders/order-pricing-guard';
 import { WorldlinePayment } from './worldline-payment.model';
 import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders.service';
-import { inferInstrumentFieldsFromWorldline } from '../orders/paymentMethodDisplay';
+import { markOrderPaidAtomically } from '../orders/mark-order-paid';
 import {
   resolveReturnUrlForPlatform,
   resolveWebAppBaseUrl,
@@ -61,20 +61,6 @@ import {
 
 function notifyPaymentOutcome(_order: IOrder | null, _outcome: string): void {
   // Deferred — see module doc comment above.
-}
-
-function applyWorldlineInstrumentToOrder(order: IOrder, worldlinePayment: Record<string, unknown>): void {
-  if (!order || !worldlinePayment) return;
-  try {
-    const fields = inferInstrumentFieldsFromWorldline(worldlinePayment);
-    if (!order.paymentMethod) (order as unknown as { paymentMethod: Record<string, unknown> }).paymentMethod = {};
-    const pm = order.paymentMethod as unknown as Record<string, unknown>;
-    if (fields.instrument) pm.instrument = fields.instrument;
-    if (fields.displayLabel) pm.displayLabel = fields.displayLabel;
-    if (fields.paymentMode) pm.paymentMode = fields.paymentMode;
-  } catch (e) {
-    logger.warn('applyWorldlineInstrumentToOrder failed', { error: (e as Error)?.message });
-  }
 }
 
 export function isEnabled(): boolean {
@@ -1069,20 +1055,19 @@ export async function completePayment(
 
   if (effectivePayment.status === 'success' && effectivePayment.verificationError === 'none') {
     if (order) {
-      if ((order as unknown as { status?: string }).status === 'cancelled') {
-        await alertAndRefundPaidCancelledOrder(order as unknown as IOrder, String(txnId), Number(effectivePayment.amountInr));
-      } else {
-        const mismatch = matchOrderPayment(order, Number(effectivePayment.amountInr));
-        if (mismatch) {
-          await WorldlinePayment.updateOne(
-            { _id: payment._id },
-            { $set: { status: 'unknown', verificationError: 'amount_mismatch', statusMessage: mismatch.error } },
-          );
-          return mismatch;
-        }
-        (order as unknown as { paymentStatus: string }).paymentStatus = 'paid';
-        applyWorldlineInstrumentToOrder(order as unknown as IOrder, effectivePayment as unknown as Record<string, unknown>);
-        await order.save();
+      const mismatch = matchOrderPayment(order, Number(effectivePayment.amountInr));
+      if (mismatch) {
+        await WorldlinePayment.updateOne(
+          { _id: payment._id },
+          { $set: { status: 'unknown', verificationError: 'amount_mismatch', statusMessage: mismatch.error } },
+        );
+        return mismatch;
+      }
+      const paidOutcome = await markOrderPaidAtomically(String(orderId), effectivePayment as unknown as Record<string, unknown>);
+      if (paidOutcome === 'cancelled') {
+        const fresh = (await Order.findById(orderId)) as IOrder | null;
+        if (fresh) await alertAndRefundPaidCancelledOrder(fresh, String(txnId), Number(effectivePayment.amountInr));
+      } else if (paidOutcome === 'paid' || paidOutcome === 'already_paid') {
         try {
           await releaseOrderFulfillment(String(orderId));
         } catch (e) {
@@ -1097,20 +1082,15 @@ export async function completePayment(
       }
     }
   } else if (effectivePayment.status === 'failed' || effectivePayment.status === 'cancelled') {
-    const orderRec = order as unknown as { paymentStatus?: string; fulfillmentReleased?: boolean; save: () => Promise<unknown> } | null;
-    if (orderRec && orderRec.paymentStatus !== 'paid' && orderRec.fulfillmentReleased !== true) {
-      orderRec.paymentStatus = 'failed';
-      await orderRec.save();
-      try {
-        await voidUnpaidOnlineOrder(
-          userId,
-          orderId,
-          effectivePayment.statusMessage || 'Payment failed',
-          effectivePayment.status === 'cancelled' ? 'cancelled' : 'failed',
-        );
-      } catch (e) {
-        logger.warn('voidUnpaidOnlineOrder failed', { orderId: String(orderId), error: (e as Error)?.message });
-      }
+    try {
+      await voidUnpaidOnlineOrder(
+        userId,
+        orderId,
+        effectivePayment.statusMessage || 'Payment failed',
+        effectivePayment.status === 'cancelled' ? 'cancelled' : 'failed',
+      );
+    } catch (e) {
+      logger.warn('voidUnpaidOnlineOrder failed', { orderId: String(orderId), error: (e as Error)?.message });
     }
     if (finalPayment) notifyPaymentOutcome(order as unknown as IOrder | null, effectivePayment.status);
   } else if (effectivePayment.status === 'pending') {
@@ -1366,20 +1346,19 @@ export async function processGatewayReturn({
 
   if (effectivePayment.status === 'success' && effectivePayment.verificationError === 'none') {
     if (order) {
-      if ((order as unknown as { status?: string }).status === 'cancelled') {
-        await alertAndRefundPaidCancelledOrder(order as unknown as IOrder, txnId, Number(effectivePayment.amountInr));
-      } else {
-        const mismatch = matchOrderPayment(order, Number(effectivePayment.amountInr));
-        if (mismatch) {
-          await WorldlinePayment.updateOne(
-            { _id: payment._id },
-            { $set: { status: 'unknown', verificationError: 'amount_mismatch', statusMessage: mismatch.error } },
-          );
-          return mismatch;
-        }
-        (order as unknown as { paymentStatus: string }).paymentStatus = 'paid';
-        applyWorldlineInstrumentToOrder(order as unknown as IOrder, effectivePayment as unknown as Record<string, unknown>);
-        await order.save();
+      const mismatch = matchOrderPayment(order, Number(effectivePayment.amountInr));
+      if (mismatch) {
+        await WorldlinePayment.updateOne(
+          { _id: payment._id },
+          { $set: { status: 'unknown', verificationError: 'amount_mismatch', statusMessage: mismatch.error } },
+        );
+        return mismatch;
+      }
+      const paidOutcome = await markOrderPaidAtomically(String(order._id), effectivePayment as unknown as Record<string, unknown>);
+      if (paidOutcome === 'cancelled') {
+        const fresh = (await Order.findById(order._id)) as IOrder | null;
+        if (fresh) await alertAndRefundPaidCancelledOrder(fresh, txnId, Number(effectivePayment.amountInr));
+      } else if (paidOutcome === 'paid' || paidOutcome === 'already_paid') {
         try {
           await releaseOrderFulfillment(String(order._id));
         } catch (e) {
@@ -1394,19 +1373,16 @@ export async function processGatewayReturn({
       }
     }
   } else if (effectivePayment.status === 'failed' || effectivePayment.status === 'cancelled') {
-    const orderRec = order as unknown as { userId?: unknown; paymentStatus?: string; fulfillmentReleased?: boolean; save: () => Promise<unknown> } | null;
-    if (orderRec && orderRec.paymentStatus !== 'paid' && orderRec.fulfillmentReleased !== true) {
-      orderRec.paymentStatus = 'failed';
-      await orderRec.save();
+    if (order) {
       try {
         await voidUnpaidOnlineOrder(
-          String(orderRec.userId),
-          String(order!._id),
+          String((order as unknown as { userId?: unknown }).userId),
+          String(order._id),
           effectivePayment.statusMessage || 'Payment failed',
           effectivePayment.status === 'cancelled' ? 'cancelled' : 'failed',
         );
       } catch (e) {
-        logger.warn('voidUnpaidOnlineOrder gateway return failed', { orderId: String(order!._id), error: (e as Error)?.message });
+        logger.warn('voidUnpaidOnlineOrder gateway return failed', { orderId: String(order._id), error: (e as Error)?.message });
       }
     }
     if (finalPayment) notifyPaymentOutcome(order as unknown as IOrder | null, effectivePayment.status);

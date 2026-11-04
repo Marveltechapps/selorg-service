@@ -291,40 +291,60 @@ export async function reserveInventoryForOrder(order: IOrder, session?: mongoose
   }
 }
 
+/**
+ * Return reserved units for a cancelled/voided order.
+ * All SKU updates + the `inventoryReleasedAt` marker commit in one transaction so a
+ * mid-loop failure cannot leave some SKUs dereserved while the claim is cleared
+ * (which previously allowed silent reservedQty drift). Duplicate callers no-op.
+ */
 export async function releaseInventoryForOrder(order: IOrder): Promise<void> {
   if (!order?._id || order.stockConsumedAt) return;
-  const claimed = await Order.findOneAndUpdate(
-    { _id: order._id, inventoryReleasedAt: null, stockConsumedAt: null },
-    { $set: { inventoryReleasedAt: new Date() } },
-    { new: true },
-  );
-  if (!claimed) return;
+  if (order.inventoryReleasedAt) return;
 
+  const session = await mongoose.startSession();
   try {
-    const items = (claimed.items || []) as Array<{ productId?: unknown; quantity?: unknown }>;
-    const merged = new Map<string, number>();
-    for (const item of items) {
-      const productId = item.productId ? String(item.productId) : '';
-      const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
-      if (!productId || !mongoose.isValidObjectId(productId) || qty < 1) continue;
-      merged.set(productId, (merged.get(productId) || 0) + qty);
-    }
-    for (const [productId, qty] of merged) {
-      const filter: Record<string, unknown> = { productId: new mongoose.Types.ObjectId(productId) };
-      if (claimed.storeId) filter.storeId = claimed.storeId;
-      await StoreInventory.updateOne(filter, [
-        {
-          $set: {
-            reservedQty: {
-              $max: [0, { $subtract: [{ $ifNull: ['$reservedQty', 0] }, qty] }],
+    await session.withTransaction(async () => {
+      const claimed = await Order.findOneAndUpdate(
+        { _id: order._id, inventoryReleasedAt: null, stockConsumedAt: null },
+        { $set: { inventoryReleasedAt: new Date() } },
+        { new: true, session },
+      );
+      if (!claimed) return;
+
+      const items = (claimed.items || []) as Array<{ productId?: unknown; quantity?: unknown }>;
+      const merged = new Map<string, number>();
+      for (const item of items) {
+        const productId = item.productId ? String(item.productId) : '';
+        const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
+        if (!productId || !mongoose.isValidObjectId(productId) || qty < 1) continue;
+        merged.set(productId, (merged.get(productId) || 0) + qty);
+      }
+      for (const [productId, qty] of merged) {
+        const filter: Record<string, unknown> = { productId: new mongoose.Types.ObjectId(productId) };
+        if (claimed.storeId) filter.storeId = claimed.storeId;
+        await StoreInventory.updateOne(
+          filter,
+          [
+            {
+              $set: {
+                reservedQty: {
+                  $max: [0, { $subtract: [{ $ifNull: ['$reservedQty', 0] }, qty] }],
+                },
+              },
             },
-          },
-        },
-      ]);
-    }
+          ],
+          { session },
+        );
+      }
+    });
   } catch (err) {
-    await Order.updateOne({ _id: order._id }, { $set: { inventoryReleasedAt: null } });
+    logger.warn('[fulfillment] inventory release transaction failed; will retry on next cancel/reconcile', {
+      orderId: String(order._id),
+      error: (err as Error)?.message,
+    });
     throw err;
+  } finally {
+    await session.endSession();
   }
 }
 
@@ -553,7 +573,10 @@ export async function consumeInventoryForCompletedPick(order: IOrder): Promise<v
       lines: productIds.size,
     });
   } catch (err) {
-    logger.warn('[fulfillment] stock reduction failed', {
+    // Clear the claim so a later pick-complete / delivery retry can reduce stock.
+    // Store updates use $max floors so a partial retry cannot drive stock negative.
+    await Order.updateOne({ _id: order._id, stockConsumedAt: { $ne: null } }, { $set: { stockConsumedAt: null } });
+    logger.warn('[fulfillment] stock reduction failed; stockConsumedAt cleared for retry', {
       error: (err as Error)?.message,
       orderId: String(order._id),
     });
@@ -638,12 +661,33 @@ async function confirmAndTagOrder(orderId: string): Promise<IOrder | null> {
   return Order.findById(orderId);
 }
 
+/** B5: true when a rider offer is already live (stage offered + unexpired TTL). */
+export function shouldSkipDuplicateRiderOffer(
+  order: { riderStage?: string | null; offerExpiresAt?: Date | string | null },
+  nowMs: number = Date.now(),
+): boolean {
+  if (order.riderStage !== 'offered') return false;
+  if (!order.offerExpiresAt) return false;
+  return new Date(order.offerExpiresAt).getTime() > nowMs;
+}
+
 async function tryAutoAssignRiderForOrder(order: IOrder): Promise<void> {
   if (order.pickerId) return;
   if (order.riderStage && ['accepted', 'at_store', 'picked_up', 'delivered'].includes(order.riderStage)) {
     return;
   }
   const hubKey = order.offerHubKey || DEFAULT_HUB_KEY;
+
+  // B5: HHD claim and rack handoff can both call this. If the order is already
+  // offered with a live TTL, skip re-broadcast to avoid duplicate rider offers.
+  if (shouldSkipDuplicateRiderOffer(order)) {
+    logger.info('[fulfillment] rider offer already open — skip duplicate broadcast', {
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      offerExpiresAt: order.offerExpiresAt,
+    });
+    return;
+  }
 
   // Every online rider can accept. Hub-key matching used to drop them all when
   // the rider's store id and the order's hub key were different strings.

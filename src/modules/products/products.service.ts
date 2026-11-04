@@ -1,9 +1,11 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
+import { appConfig } from '../../config/env';
+import { cacheService, CatalogCacheKeys } from '../../utils/cache';
 import * as productsRepo from './products.repository';
 import { mapEmbeddedVariants, enrichProductsWithVariants, pickImageFields, filterHierarchySiblingsForProductLine, normalizeImagesForClient, VariantRow } from './products.variants';
 import { normalizeDescriptionForClient } from './products.description';
-import { attachLiveSellableStock } from './products.stock';
+import { attachLiveSellableStock, planStoreSearch, STORE_SEARCH_ID_CAP } from './products.stock';
 import { IProduct } from './products.model';
 import { Category } from '../categories/categories.model';
 
@@ -82,25 +84,78 @@ export async function getProductDetail(id: string, storeId?: string | null) {
   return { product: enrichedProduct, variants, relatedProducts: relatedWithStock };
 }
 
+type SearchCachePayload = { products: unknown[]; total: number };
+
+function searchCacheKey(query: string, page: number, limit: number, category?: string, storeId?: string): string {
+  return `${CatalogCacheKeys.searchPrefix}${encodeURIComponent(query.trim().toLowerCase())}:p${page}:l${limit}:c${category || ''}:s${storeId || ''}`;
+}
+
 export async function searchProducts(query: string, options: { page: number; limit: number; category?: string; storeId?: string }) {
   const { page, limit, category, storeId } = options;
   const skip = (page - 1) * limit;
-  const filter: Record<string, unknown> = {
-    isActive: true,
-    isSaleable: true,
-    classification: 'Style',
-    status: { $nin: ['inactive', 'draft'] },
-  };
-  if (category) filter.categoryId = category;
-  if (storeId) {
-    const { StoreInventory } = await import('./store-inventory.model');
-    const available = await StoreInventory.find({ storeId, isAvailable: true, quantity: { $gt: 0 } }).select('productId').lean();
-    filter._id = { $in: available.map((i: any) => i.productId) };
+  const ttl = appConfig.disableCache ? 0 : appConfig.cache.customer.search;
+
+  // Cache catalog/search shape only — stock is always attached live below (never stale availability).
+  let products: unknown[] | null = null;
+  let total = 0;
+  let postFilterStore = false;
+  const cacheKey = ttl > 0 ? searchCacheKey(query, page, limit, category, storeId) : '';
+  if (cacheKey) {
+    const hit = await cacheService.get<SearchCachePayload>(cacheKey);
+    if (hit && Array.isArray(hit.products) && typeof hit.total === 'number') {
+      products = hit.products;
+      total = hit.total;
+    }
   }
-  const { rawProducts, total } = await productsRepo.searchProducts(query, filter, skip, limit);
-  const products = await enrichProductsWithVariants(rawProducts as any[], { dedupeProductLines: false });
-  const withStock = await attachLiveSellableStock(products, { storeId: storeId || null });
-  return { products: withStock, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } };
+
+  if (!products) {
+    const loaded = await cacheService.singleFlight(cacheKey || `search:${query}:${page}:${limit}`, async () => {
+      const again = cacheKey ? await cacheService.get<SearchCachePayload>(cacheKey) : null;
+      if (again && Array.isArray(again.products) && typeof again.total === 'number') {
+        return { products: again.products, total: again.total, postFilterStore: false };
+      }
+      const filter: Record<string, unknown> = {
+        isActive: true,
+        isSaleable: true,
+        classification: 'Style',
+        status: { $nin: ['inactive', 'draft'] },
+      };
+      let oversizedStore = false;
+      if (category) filter.categoryId = category;
+      if (storeId) {
+        const { StoreInventory } = await import('./store-inventory.model');
+        const rows = await StoreInventory.find({ storeId })
+          .select('productId quantity reservedQty isAvailable')
+          .limit(STORE_SEARCH_ID_CAP + 1)
+          .lean();
+        const plan = planStoreSearch(rows);
+        if (plan.mode === 'in') {
+          filter._id = { $in: plan.ids };
+        } else {
+          oversizedStore = true;
+        }
+      }
+      const searched = await productsRepo.searchProducts(query, filter, skip, limit);
+      const enriched = await enrichProductsWithVariants(searched.rawProducts as any[], { dedupeProductLines: false });
+      if (cacheKey && ttl > 0 && !oversizedStore) {
+        await cacheService.set(cacheKey, { products: enriched, total: searched.total } satisfies SearchCachePayload, ttl);
+      }
+      return { products: enriched, total: searched.total, postFilterStore: oversizedStore };
+    });
+    products = loaded.products;
+    total = loaded.total;
+    postFilterStore = loaded.postFilterStore;
+  }
+
+  const withStock = await attachLiveSellableStock(products as any[], { storeId: storeId || null });
+  const visible = postFilterStore
+    ? withStock.filter((row) => Number((row as { availableStock?: number }).availableStock) > 0)
+    : withStock;
+  const visibleTotal = postFilterStore ? visible.length : total;
+  return {
+    products: visible,
+    meta: { total: visibleTotal, page, limit, totalPages: Math.ceil(visibleTotal / limit) || 0 },
+  };
 }
 
 export async function searchSuggestions(query: string) {
@@ -175,10 +230,17 @@ export async function createProductReview(
 }
 
 export async function getTrendingSearches(): Promise<string[]> {
+  const ttl = appConfig.disableCache ? 0 : Math.max(appConfig.cache.customer.search, 60);
+  if (ttl > 0) {
+    const hit = await cacheService.get<string[]>(CatalogCacheKeys.trending);
+    if (Array.isArray(hit)) return hit;
+  }
   try {
     const { HomeConfig } = await import('../home/home.models');
     const cfg = await HomeConfig.findOne({ key: 'main' }).select('trendingSearches').lean() as any;
-    return Array.isArray(cfg?.trendingSearches) ? cfg.trendingSearches : [];
+    const list = Array.isArray(cfg?.trendingSearches) ? cfg.trendingSearches : [];
+    if (ttl > 0) await cacheService.set(CatalogCacheKeys.trending, list, ttl);
+    return list;
   } catch {
     return [];
   }

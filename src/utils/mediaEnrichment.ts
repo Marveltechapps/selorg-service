@@ -5,6 +5,8 @@
  * helpers duplicate it into the other keys so the contract stays stable.
  */
 
+import { toCdnMediaUrl } from '../config/media-cdn';
+
 /** Stub/placeholder image hosts (seed data, not real CDN assets) that clients can't reliably load. */
 export function isStubImageUrl(url?: unknown): boolean {
   if (typeof url !== 'string' || !url.trim()) return false;
@@ -29,10 +31,11 @@ export function pickFirstNonStubString(...vals: unknown[]): string {
  * Selorg's CloudFront/S3 object keys use literal `+` for spaces. Master-sheet / Excel
  * imports often store the same path with `%20` or real spaces, which 404 on CDN.
  * Normalize path segments so spaces become `+` while leaving other encoding intact.
+ * When MEDIA_CDN_BASE is set, local `/uploads/` paths are rewritten onto that origin.
  */
 export function normalizeSelorgCdnUrl(url: string): string {
   if (typeof url !== 'string' || !url.trim()) return '';
-  const trimmed = url.trim();
+  const trimmed = toCdnMediaUrl(url.trim()) || url.trim();
   try {
     const u = new URL(trimmed);
     if (!/cloudfront\.net|amazonaws\.com/i.test(u.hostname)) return trimmed;

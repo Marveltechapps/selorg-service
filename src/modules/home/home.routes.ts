@@ -1,14 +1,22 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { authenticateAdmin, optionalCustomerAuth } from '../../middleware/auth.middleware';
 import { validate } from '../../middleware/validate.middleware';
 import { bannerWriteSchema } from '../banners/banners.validation';
 import * as homeController from './home.controller';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  limitConcurrentUploads,
+  materializeUploadBuffers,
+} from '../../middleware/upload-disk';
 
-const bannerUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024 },
-});
+const bannerUpload = createDiskMulter({ maxFileSizeBytes: 8 * 1024 * 1024, maxFiles: 1 });
+const bannerUploadChain = [
+  limitConcurrentUploads(),
+  cleanupUploadTempsOnFinish,
+  bannerUpload.single('image'),
+  materializeUploadBuffers,
+];
 
 const router = Router();
 const adminRouter = Router();
@@ -25,7 +33,7 @@ adminRouter.get('/builder/collections', homeController.listBuilderCollections);
 adminRouter.get('/builder/publish-state', homeController.getBuilderPublishState);
 adminRouter.post('/builder/publish', homeController.publishBuilder);
 adminRouter.post('/builder/revert', homeController.revertBuilder);
-adminRouter.post('/builder/upload-image', bannerUpload.single('image'), homeController.uploadBuilderImage);
+adminRouter.post('/builder/upload-image', ...bannerUploadChain, homeController.uploadBuilderImage);
 adminRouter.post('/builder', homeController.createBuilderComponent);
 adminRouter.post('/builder/reorder', homeController.reorderBuilder);
 adminRouter.put('/builder/:id', homeController.updateBuilderComponent);

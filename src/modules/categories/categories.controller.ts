@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
+import { invalidateCatalogCaches } from '../../utils/cache';
 import * as categoriesService from './categories.service';
 import type { CategoryDetailQuery, CategoryProductsQuery } from './categories.validation';
 
@@ -57,6 +58,7 @@ export async function createCategory(req: Request, res: Response, next: NextFunc
   try {
     const { Category } = await import('./categories.model');
     const item = await Category.create(req.body);
+    await invalidateCatalogCaches().catch(() => undefined);
     res.status(201).json({ success: true, data: item });
   } catch (err) { next(err); }
 }
@@ -68,6 +70,7 @@ export async function updateCategory(req: Request, res: Response, next: NextFunc
     delete body._id;
     const item = await Category.findByIdAndUpdate(req.params.id, { $set: body }, { new: true, runValidators: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Category not found' }); return; }
+    await invalidateCatalogCaches().catch(() => undefined);
     res.json({ success: true, data: item });
   } catch (err) { next(err); }
 }
@@ -76,6 +79,7 @@ export async function deleteCategory(req: Request, res: Response, next: NextFunc
   try {
     const { Category } = await import('./categories.model');
     await Category.findByIdAndDelete(req.params.id);
+    await invalidateCatalogCaches().catch(() => undefined);
     res.json({ success: true, message: 'Category deleted' });
   } catch (err) { next(err); }
 }
@@ -87,6 +91,7 @@ export async function reorderCategories(req: Request, res: Response, next: NextF
     if (Array.isArray(order)) {
       await Promise.all(order.map((item) => Category.findByIdAndUpdate(item.id, { $set: { order: item.position } })));
     }
+    await invalidateCatalogCaches().catch(() => undefined);
     res.json({ success: true, message: 'Categories reordered' });
   } catch (err) { next(err); }
 }

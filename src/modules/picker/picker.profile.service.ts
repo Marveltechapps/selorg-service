@@ -52,9 +52,10 @@ async function resolveHub(warehouseKey?: string | null): Promise<{ id: string | 
   await ensureOperationalHubs();
   const key = await resolveWarehouseKey(warehouseKey, { fallbackToDefault: false });
   if (!key) return { id: null, name: null };
+  // Phase 29: default Adyar hub name is stable — skip WorkLocation findOne on the hot profile path.
+  if (key === DEFAULT_HUB_KEY) return { id: key, name: 'Adyar Darkstore' };
   const hub = (await PickerWorkLocation.findOne({ warehouseKey: key }).select('warehouseKey name').lean()) as { name?: string } | null;
   if (hub) return { id: key, name: hub.name || null };
-  if (key === DEFAULT_HUB_KEY) return { id: key, name: 'Adyar Darkstore' };
   return { id: key, name: null };
 }
 
@@ -91,8 +92,20 @@ function averageRating(sum: number, count: number): number | null {
   return Math.round((sum / count) * 10) / 10;
 }
 
-export async function getRiderProfile(pickerId: string): Promise<RiderProfileDto> {
-  const user = (await PickerUser.findById(pickerId).lean()) as any;
+/**
+ * @param preloadedAuthDoc lean PickerUser from `req.pickerDoc` (Phase 28). When the
+ * id matches, skips a second primary findById. Hub/cash/kyc still run in parallel.
+ */
+export async function getRiderProfile(
+  pickerId: string,
+  preloadedAuthDoc?: Record<string, unknown> | null,
+): Promise<RiderProfileDto> {
+  let user: any = null;
+  if (preloadedAuthDoc && String(preloadedAuthDoc._id || '') === pickerId) {
+    user = preloadedAuthDoc;
+  } else {
+    user = (await PickerUser.findById(pickerId).lean()) as any;
+  }
   if (!user) throw AppError.notFound('Picker');
   if (needsSequentialPublicId('RDR', user.uniqueId)) {
     user.uniqueId = await claimPublicId(PickerUser, user._id, 'RDR');

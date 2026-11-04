@@ -9,6 +9,9 @@ import hpp from 'hpp';
 import xss from 'xss-clean';
 import compression from 'compression';
 import rateLimit from 'express-rate-limit';
+import { getRedisClient, isRedisConfigured, pingRedis } from './database/redis';
+import { rateLimitKey, RedisWindowStore } from './middleware/redis-rate-limit-store';
+import { isSocketAdapterAttached } from './realtime/socket-redis.adapter';
 import swaggerUi from 'swagger-ui-express';
 import mongoose from 'mongoose';
 import { randomUUID } from 'crypto';
@@ -23,6 +26,8 @@ import { apiEnvelopeMiddleware, errorHandlerMiddleware, notFoundMiddleware } fro
 import { authenticateAdmin } from './middleware/auth.middleware';
 import { rbacGuard } from './middleware/rbac.middleware';
 import { getConnectionPoolHealth } from './database/mongoose';
+import { isReadinessDraining } from './process-lifecycle';
+import { endpointPerfMiddleware, getPerfSnapshot, isPerfInstrumentationEnabled } from './observability';
 
 import authRoutes from './modules/auth/auth.routes';
 import legalRoutes, { adminRouter as legalAdminRoutes } from './modules/legal/legal.routes';
@@ -84,7 +89,13 @@ import { registerEventListeners } from './events/registerListeners';
 export function createApp() {
   const app = express();
 
-  if (appConfig.isProduction) {
+  // Behind a load balancer, Express must trust X-Forwarded-For or rate limits
+  // and req.ip collapse every generator onto the LB address. Default remains
+  // production-only; staging fleets set TRUST_PROXY_HOPS=1 (or the hop count).
+  const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS || '');
+  if (Number.isFinite(trustProxyHops) && trustProxyHops > 0) {
+    app.set('trust proxy', trustProxyHops);
+  } else if (appConfig.isProduction) {
     app.set('trust proxy', 1);
   }
 
@@ -96,8 +107,11 @@ export function createApp() {
     next();
   });
 
-  // Request logging.
+  // Request logging. Production defaults off (high QPS overhead). Staging load also sets false.
+  const logHttpDefault = appConfig.isProduction ? 'false' : 'true';
+  const logHttpRequests = String(process.env.LOG_HTTP_REQUESTS || logHttpDefault).toLowerCase() !== 'false';
   app.use((req, res, next) => {
+    if (!logHttpRequests) return next();
     const startTime = Date.now();
     logger.info('Incoming request', { requestId: req.id, method: req.method, path: req.path });
     res.on('finish', () => {
@@ -105,6 +119,9 @@ export function createApp() {
     });
     next();
   });
+
+  // Phase 22 — prioritized endpoint latency aggregates (no bodies/tokens). Off unless PERF_INSTRUMENTATION.
+  app.use(endpointPerfMiddleware);
 
   // Health checks — before CORS/auth, no auth required.
   app.get('/health', (_req: Request, res: Response) => {
@@ -120,14 +137,51 @@ export function createApp() {
   app.get('/healthz', (_req: Request, res: Response) => res.status(200).json({ ok: true }));
   app.get('/health/db', (_req: Request, res: Response) => {
     const health = getConnectionPoolHealth();
-    res.status(health.status === 'healthy' ? 200 : 503).json(ResponseFormatter.success(health));
+    const unavailable = health.status === 'unhealthy' || health.status === 'degraded';
+    res.status(unavailable ? 503 : 200).json(ResponseFormatter.success(health));
   });
-  app.get('/health/ready', (_req: Request, res: Response) => {
+  app.get('/health/ready', async (_req: Request, res: Response) => {
+    if (isReadinessDraining()) {
+      res.status(503).json(
+        ResponseFormatter.success({
+          status: 'draining',
+          checks: { database: { status: mongoose.connection.readyState === 1 ? 'healthy' : 'unhealthy' }, drain: { status: 'draining' } },
+        }),
+      );
+      return;
+    }
     const dbReady = mongoose.connection.readyState === 1;
-    const status = dbReady ? 'ready' : 'not_ready';
-    res
-      .status(dbReady ? 200 : 503)
-      .json(ResponseFormatter.success({ status, checks: { database: { status: dbReady ? 'healthy' : 'unhealthy' } } }));
+    const redisConfigured = isRedisConfigured();
+    const redisPing = redisConfigured ? await pingRedis() : 'skipped';
+    const redisReady = !redisConfigured || redisPing === 'ok';
+    // Socket adapter is best-effort: require attach only when Redis is configured and
+    // REQUIRE_SOCKET_ADAPTER_READY=1 (multi-host realtime fleets).
+    const requireSocketAdapter = redisConfigured && String(process.env.REQUIRE_SOCKET_ADAPTER_READY || '').trim() === '1';
+    const socketReady = !requireSocketAdapter || isSocketAdapterAttached();
+    const ready = dbReady && redisReady && socketReady;
+    res.status(ready ? 200 : 503).json(
+      ResponseFormatter.success({
+        status: ready ? 'ready' : 'not_ready',
+        checks: {
+          database: { status: dbReady ? 'healthy' : 'unhealthy' },
+          redis: { status: redisConfigured ? (redisPing === 'ok' ? 'healthy' : 'unhealthy') : 'skipped' },
+          socketAdapter: {
+            status: !redisConfigured ? 'skipped' : isSocketAdapterAttached() ? 'healthy' : requireSocketAdapter ? 'unhealthy' : 'pending',
+          },
+        },
+      }),
+    );
+  });
+  app.get('/health/perf', (_req: Request, res: Response) => {
+    if (!isPerfInstrumentationEnabled()) {
+      res.status(404).json(
+        ResponseFormatter.error('Performance instrumentation disabled (set PERF_INSTRUMENTATION=true)', 404, null, {
+          appCode: 'PERF_DISABLED',
+        }),
+      );
+      return;
+    }
+    res.json(ResponseFormatter.success(getPerfSnapshot()));
   });
 
   // CORS before helmet/body parsers so OPTIONS preflight succeeds.
@@ -198,6 +252,12 @@ export function createApp() {
       max: appConfig.rateLimit.maxRequests,
       standardHeaders: true,
       legacyHeaders: false,
+      keyGenerator: rateLimitKey,
+      // Shared across API instances when Redis is up. Memory store otherwise.
+      store: (() => {
+        const redis = getRedisClient();
+        return redis ? new RedisWindowStore(redis, appConfig.rateLimit.windowMs) : undefined;
+      })(),
     }),
   );
 

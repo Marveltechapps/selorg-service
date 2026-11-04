@@ -14,9 +14,15 @@ import {
   barcodeTaken,
 } from './products.barcode';
 import { detectImageMagic } from '../../utils/imageMagic';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  limitConcurrentUploads,
+  materializeUploadBuffers,
+} from '../../middleware/upload-disk';
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
-export const uploadMiddleware = upload.single('file');
+const upload = createDiskMulter({ maxFileSizeBytes: 10 * 1024 * 1024, maxFiles: 1 });
+export const uploadMiddleware = [limitConcurrentUploads(), cleanupUploadTempsOnFinish, upload.single('file'), materializeUploadBuffers];
 
 function productImageFileFilter(
   _req: Request,
@@ -34,12 +40,17 @@ function productImageFileFilter(
   cb(err);
 }
 
-const uploadImage = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
+const uploadImage = createDiskMulter({
+  maxFileSizeBytes: 5 * 1024 * 1024,
+  maxFiles: 1,
   fileFilter: productImageFileFilter,
 });
-export const uploadImageMiddleware = uploadImage.single('image');
+export const uploadImageMiddleware = [
+  limitConcurrentUploads(),
+  cleanupUploadTempsOnFinish,
+  uploadImage.single('image'),
+  materializeUploadBuffers,
+];
 
 function applyPickLocation(body: Record<string, unknown>): void {
   const nested = (body.pickLocation && typeof body.pickLocation === 'object'
@@ -304,6 +315,8 @@ export async function createProduct(req: Request, res: Response, next: NextFunct
       );
     }
 
+    const { invalidateCatalogCaches } = await import('../../utils/cache');
+    await invalidateCatalogCaches().catch(() => undefined);
     res.status(201).json({ success: true, data: presentProduct(product.toObject()) });
   } catch (err) {
     next(err);
@@ -370,6 +383,8 @@ export async function updateProduct(req: Request, res: Response, next: NextFunct
         ),
       );
     }
+    const { invalidateCatalogCaches } = await import('../../utils/cache');
+    await invalidateCatalogCaches().catch(() => undefined);
     res.status(200).json({ success: true, data: presentProduct(product) });
   } catch (err) {
     next(err);
@@ -388,6 +403,8 @@ export async function deleteProduct(req: Request, res: Response, next: NextFunct
       message: `${String(product.name || 'Product')} was deactivated`,
       metadata: { sku: product.sku },
     });
+    const { invalidateCatalogCaches } = await import('../../utils/cache');
+    await invalidateCatalogCaches().catch(() => undefined);
     res.status(200).json({ success: true, data: { message: 'Product deactivated' } });
   } catch (err) {
     next(err);

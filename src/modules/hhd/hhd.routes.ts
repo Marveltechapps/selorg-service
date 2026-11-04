@@ -1,6 +1,12 @@
 import { Router } from 'express';
 import multer from 'multer';
 import fs from 'fs';
+import {
+  cleanupUploadTempsOnFinish,
+  createDiskMulter,
+  ensureFileBuffer,
+  limitConcurrentUploads,
+} from '../../middleware/upload-disk';
 
 import { protect, authorize } from './hhd.auth.middleware';
 import { getAvailability, startAvailabilityShift, endAvailabilityShift } from './hhd.availability.controller';
@@ -94,11 +100,8 @@ if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-// Bytes stay in memory until the handler has checked order ownership and the file signature.
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
-});
+// Disk-backed upload — avoids buffering up to 10 MB per concurrent delivery photo in heap.
+const upload = createDiskMulter({ maxFileSizeBytes: 10 * 1024 * 1024, maxFiles: 1 });
 
 // Optional multipart — allow JSON body without a file
 const optionalPhotoUpload = upload.single('photo');
@@ -175,12 +178,24 @@ rackRouter.get('/:rackCode', getRack);
 // ── Photo routes (/photos) ────────────────────────────────────────────────────
 const photoRouter = Router();
 photoRouter.use(protect);
-photoRouter.post('/', (req, res, next) => {
-  optionalPhotoUpload(req, res, (err) => {
-    if (err) return next(err);
-    return uploadPhoto(req, res, next);
-  });
-});
+photoRouter.post(
+  '/',
+  limitConcurrentUploads(),
+  cleanupUploadTempsOnFinish,
+  (req, res, next) => {
+    optionalPhotoUpload(req, res, (err) => {
+      if (err) return next(err);
+      void (async () => {
+        try {
+          if (req.file) await ensureFileBuffer(req.file);
+          return uploadPhoto(req, res, next);
+        } catch (e) {
+          return next(e);
+        }
+      })();
+    });
+  },
+);
 photoRouter.get('/order/:orderId/bag/:bagId', getPhoto);
 photoRouter.put('/:photoId/verify', verifyPhoto);
 

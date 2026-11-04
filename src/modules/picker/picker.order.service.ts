@@ -325,12 +325,39 @@ export function availableOrdersFilter(
   };
 }
 
+/** Auth-preloaded fields safe to reuse for offer listing (no auth bypass). */
+export type RiderListPreload = {
+  isOnline: boolean;
+  currentLocationId?: string | null;
+  deliveryMode?: string | null;
+  vehicleType?: string | null;
+};
+
+/** Extra offer-list counts used only for diagnostic logging (DEBUG_RIDER_OFFERS=true). */
+export function isDebugRiderOffersEnabled(): boolean {
+  return String(process.env.DEBUG_RIDER_OFFERS || '').toLowerCase() === 'true';
+}
+
 export async function listAvailableOrders(
   pickerId: string,
   params: { scope: 'available' | 'mine' | 'all'; page: number; limit: number },
+  preloaded?: RiderListPreload | null,
 ): Promise<{ orders: AvailableOrderDto[]; total: number; page: number; limit: number; totalPages: number }> {
   const userId = new mongoose.Types.ObjectId(pickerId);
-  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode vehicleType').lean()) as any;
+  const canReuse =
+    Boolean(preloaded) &&
+    typeof preloaded!.isOnline === 'boolean' &&
+    (preloaded!.deliveryMode === 'standard' || preloaded!.deliveryMode === 'bulk' || preloaded!.deliveryMode == null);
+  const user = canReuse
+    ? {
+        isOnline: preloaded!.isOnline,
+        currentLocationId: preloaded!.currentLocationId ?? null,
+        deliveryMode: preloaded!.deliveryMode ?? 'standard',
+        vehicleType: preloaded!.vehicleType ?? null,
+      }
+    : ((await PickerUser.findById(pickerId)
+        .select('isOnline currentLocationId deliveryMode vehicleType')
+        .lean()) as any);
   if (!user) throw AppError.notFound('Picker');
 
   // ObjectId / orphan hub refs must resolve to the same warehouseKey CustomerOrder.offerHubKey uses.
@@ -358,31 +385,59 @@ export async function listAvailableOrders(
   else query = { $or: [mineFilter, availableFilter] };
 
   const skip = (params.page - 1) * params.limit;
-  const [rows, total, offeredAtHub, offeredAny] = await Promise.all([
-    // Own orders first so the active card is never paged out of view.
-    Order.find(query).sort({ pickerId: -1, isPriority: -1, createdAt: 1 }).skip(skip).limit(params.limit).lean(),
-    Order.countDocuments(query),
-    Order.countDocuments(availableFilter),
-    Order.countDocuments({
-      pickerId: null,
-      riderStage: 'offered',
-      status: { $in: OFFERABLE_ORDER_STATUSES },
-    }),
+  const debugOffers = isDebugRiderOffersEnabled();
+  // Overlap Redis rider GPS with the order page query — position is independent of Mongo.
+  const riderPosPromise = getRiderPosition(pickerId);
+  // Phase 26 A1: one aggregate $facet preserves find+count semantics (total ignores skip/limit).
+  const pageAggPromise = Order.aggregate([
+    { $match: query },
+    {
+      $facet: {
+        rows: [
+          // Own orders first so the active card is never paged out of view.
+          { $sort: { pickerId: -1, isPriority: -1, createdAt: 1 } },
+          { $skip: skip },
+          { $limit: params.limit },
+        ],
+        meta: [{ $count: 'total' }],
+      },
+    },
   ]);
+  const [facetRows, offeredAtHub, offeredAny] = await Promise.all([
+    pageAggPromise,
+    debugOffers ? Order.countDocuments(availableFilter) : Promise.resolve(null as number | null),
+    debugOffers
+      ? Order.countDocuments({
+          pickerId: null,
+          riderStage: 'offered',
+          status: { $in: OFFERABLE_ORDER_STATUSES },
+        })
+      : Promise.resolve(null as number | null),
+  ]);
+  const facet = (facetRows as Array<{ rows?: unknown[]; meta?: Array<{ total?: number }> }>)[0] || {};
+  const rows = (facet.rows || []) as unknown[];
+  const total = Number(facet.meta?.[0]?.total || 0);
 
-  logger.info('[rider-orders] listAvailableOrders', {
-    pickerId,
-    scope: params.scope,
-    isOnline: Boolean(user.isOnline),
-    currentLocationId: user.currentLocationId || null,
-    riderHubKey,
-    deliveryMode: user.deliveryMode || null,
-    hubClause: riderHubClause(riderHubKey),
-    returned: rows.length,
-    total,
-    offeredMatchingRiderFilters: offeredAtHub,
-    offeredAnyHubOrType: offeredAny,
-  });
+  // Hot-path list logging is opt-in (debug / explicit) to avoid per-poll log amplification under load.
+  if (debugOffers || String(process.env.LOG_RIDER_ORDER_LIST || '').toLowerCase() === 'true') {
+    logger.info('[rider-orders] listAvailableOrders', {
+      pickerId,
+      scope: params.scope,
+      isOnline: Boolean(user.isOnline),
+      currentLocationId: user.currentLocationId || null,
+      riderHubKey,
+      deliveryMode: user.deliveryMode || null,
+      hubClause: riderHubClause(riderHubKey),
+      returned: rows.length,
+      total,
+      ...(debugOffers
+        ? {
+            offeredMatchingRiderFilters: offeredAtHub,
+            offeredAnyHubOrType: offeredAny,
+          }
+        : {}),
+    });
+  }
 
   const hubKeys = Array.from(new Set((rows as any[]).map((o) => o.offerHubKey).filter(Boolean)));
   // `coordinates` is selected so the DTO can compute distance/payout for offers
@@ -394,20 +449,35 @@ export async function listAvailableOrders(
   const storeIds = (rows as any[])
     .map((order) => order.storeId)
     .filter((id) => id && mongoose.isValidObjectId(String(id)));
-  const darkStores = (storeIds.length || hubKeys.length)
-    ? await DarkStore.find({
+  // Phase 26 A2: skip DarkStore when every page hub already supplies name + address + coords
+  // and no order needs storeId lookup. Any gap keeps the previous DarkStore fallback.
+  const hubsFullyEnriched =
+    hubKeys.length === 0 ||
+    hubKeys.every((key) => {
+      const hub = hubByKey.get(String(key));
+      if (!hub?.name) return false;
+      if (hub.address == null || String(hub.address).trim() === '') return false;
+      return Boolean(
+        latLngPair(hub.coordinates?.latitude, hub.coordinates?.longitude) || latLngFromGeo(hub.geo?.coordinates),
+      );
+    });
+  const needDarkStore = storeIds.length > 0 || (hubKeys.length > 0 && !hubsFullyEnriched);
+  const darkStores = needDarkStore
+    ? ((await DarkStore.find({
         $or: [
           ...(storeIds.length ? [{ _id: { $in: storeIds } }] : []),
           ...(hubKeys.length ? [{ code: { $in: hubKeys } }] : []),
         ],
-      }).select('name code address location').lean() as any[]
+      })
+        .select('name code address location')
+        .lean()) as any[])
     : [];
   const storeById = new Map(darkStores.map((store) => [String(store._id), store]));
   const storeByCode = new Map(darkStores.map((store) => [String(store.code), store]));
   const FALLBACK_HUB = { name: 'Selorg Darkstore', latitude: null as number | null, longitude: null as number | null };
 
   // One lookup for the whole page — every card measures from the same position.
-  const riderPos = await getRiderPosition(pickerId);
+  const riderPos = await riderPosPromise;
 
   const orders = await Promise.all(
     (rows as any[]).map((order) => {
@@ -816,9 +886,26 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
       'ORDER_MODE_MISMATCH',
     );
   }
-  if ((existing as any).pickerId) throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
-  if ((existing as any).riderStage !== 'offered') {
+  if ((existing as any).pickerId) {
     throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
+  }
+  // Distinct codes: a null/non-offered stage means packing handoff has not opened
+  // the offer yet — do not mislabel that as another rider winning the race.
+  const stage = (existing as any).riderStage || null;
+  if (stage !== 'offered') {
+    if (stage == null || stage === '' || stage === 'pending') {
+      throw AppError.conflict(
+        'This order is not offered for delivery yet. Wait until packing handoff completes.',
+        'ORDER_NOT_OFFERED',
+      );
+    }
+    if (['accepted', 'at_store', 'picked_up', 'delivered'].includes(String(stage))) {
+      throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
+    }
+    throw AppError.conflict(
+      `This order cannot be accepted in its current delivery stage (${stage}).`,
+      'INVALID_RIDER_STAGE',
+    );
   }
   if (!OFFERABLE_ORDER_STATUSES.includes((existing as any).status)) {
     throw AppError.conflict('This order is no longer available.', 'INVALID_TRANSITION');

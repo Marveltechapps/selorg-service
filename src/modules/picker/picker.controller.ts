@@ -113,7 +113,9 @@ export async function refreshToken(req: Request, res: Response, next: NextFuncti
 
 export async function getProfile(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const profile = await appService.getAppProfile(requirePickerId(req));
+    const pickerId = requirePickerId(req);
+    const preload = req.pickerDoc && String(req.pickerDoc._id || '') === pickerId ? req.pickerDoc : null;
+    const profile = await appService.getAppProfile(pickerId, preload);
     res.json(ResponseFormatter.success(profile));
   } catch (err) { next(err); }
 }
@@ -127,7 +129,9 @@ export async function updateProfile(req: Request, res: Response, next: NextFunct
 
 export async function getRiderProfile(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const profile = await profileService.getRiderProfile(requirePickerId(req));
+    const pickerId = requirePickerId(req);
+    const preload = req.pickerDoc && String(req.pickerDoc._id || '') === pickerId ? req.pickerDoc : null;
+    const profile = await profileService.getRiderProfile(pickerId, preload);
     res.json(ResponseFormatter.success(profile));
   } catch (err) { next(err); }
 }
@@ -199,7 +203,9 @@ export async function goOnline(req: Request, res: Response, next: NextFunction):
         : req.body?.latitude != null && req.body?.longitude != null
           ? { latitude: Number(req.body.latitude), longitude: Number(req.body.longitude) }
           : undefined;
-    const result = await shiftService.goOnline(requirePickerId(req), location);
+    const pickerId = requirePickerId(req);
+    const preload = req.pickerDoc && String(req.pickerDoc._id || '') === pickerId ? req.pickerDoc : null;
+    const result = await shiftService.goOnline(pickerId, location, preload);
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -1010,11 +1016,21 @@ export async function createSample(req: Request, res: Response, next: NextFuncti
 export async function getSharedOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const q = req.query as { scope?: 'available' | 'mine' | 'all'; page?: number; limit?: number };
-    res.json(ResponseFormatter.success(await orderService.listAvailableOrders(requirePickerId(req), {
+    const pickerId = requirePickerId(req);
+    // Reuse auth-loaded picker fields when present — auth middleware already enforced session/role/status.
+    const preload = req.picker && req.picker.id === pickerId
+      ? {
+          isOnline: Boolean(req.picker.isOnline),
+          currentLocationId: req.picker.currentLocationId ?? null,
+          deliveryMode: req.picker.deliveryMode,
+          vehicleType: req.picker.vehicleType ?? null,
+        }
+      : null;
+    res.json(ResponseFormatter.success(await orderService.listAvailableOrders(pickerId, {
       scope: q.scope || 'all',
       page: Number(q.page) || 1,
       limit: Number(q.limit) || 20,
-    })));
+    }, preload)));
   } catch (err) { next(err); }
 }
 

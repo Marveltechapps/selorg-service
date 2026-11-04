@@ -8,6 +8,7 @@ import { withJobLock } from '../../utils/job-lock';
 import { mapStatus } from './worldline.crypto';
 import { inquireWorldlinePayment } from './worldline-refund.service';
 import { alertAndRefundPaidCancelledOrder, isEnabled, maybeCreditWalletForSuccessfulPayment, maybeSettleFloatCashForSuccessfulPayment } from './worldline.service';
+import { markOrderPaidAtomically } from '../orders/mark-order-paid';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 
 /**
@@ -216,10 +217,15 @@ async function settleCapturedPayment(
     return;
   }
 
-  if (order.paymentStatus !== 'paid') {
-    order.paymentStatus = 'paid';
-    await order.save();
+  const paidOutcome = await markOrderPaidAtomically(String(order._id), fresh as unknown as Record<string, unknown>);
+  if (paidOutcome === 'cancelled') {
+    const freshOrder = await Order.findById(order._id);
+    if (freshOrder) {
+      await alertAndRefundPaidCancelledOrder(freshOrder, String(fresh.txnId || ''), Number(fresh.amountInr) || 0);
+    }
+    return;
   }
+  if (paidOutcome !== 'paid' && paidOutcome !== 'already_paid') return;
   try {
     await releaseOrderFulfillment(String(order._id));
   } catch (err) {

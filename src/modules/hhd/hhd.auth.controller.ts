@@ -27,6 +27,10 @@ import {
   OtpChannel,
 } from './hhd.otp.service';
 import { mapUserView } from './hhd.mappers';
+import {
+  assertApprovedHhdUserOwnsMobile,
+  evaluateHhdStagingTestOtpGate,
+} from './hhd.staging-test-otp';
 
 type VerifiedIdentity = { channel: OtpChannel; identifier: string };
 
@@ -222,8 +226,9 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
       responseIdentity = { email: emailRaw };
     }
 
-    const otp = generateOtp(4);
     const deliveryChannel = channel === 'email' ? 'email' : preferred === 'whatsapp' ? 'whatsapp' : 'sms';
+    const stagingGate = channel === 'sms' ? evaluateHhdStagingTestOtpGate(identifier) : { ok: false as const, reason: 'email_unsupported' };
+    const otp = stagingGate.ok ? stagingGate.otp : generateOtp(4);
 
     try {
       await ensureCanSendOtp(identifier);
@@ -233,6 +238,47 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
     } catch (e) {
       if (e instanceof AppError) return next(e);
       return next(new AppError('Unable to send OTP. Please try again.', 500, 'OTP_RATE_CHECK_FAILED'));
+    }
+
+    // Staging fixed-OTP path: store OTP without SMS/email provider (operator-approved only).
+    // Bound to APPROVED_HHD_TEST_USER_ID + DB-owned mobile; never returns OTP in the body.
+    if (stagingGate.ok) {
+      const ownership = await assertApprovedHhdUserOwnsMobile(stagingGate.userId, identifier);
+      if (!ownership.ok) {
+        logger.warn('[HHD Auth] staging test OTP rejected by ownership gate', {
+          reason: ownership.reason,
+          identifierMasked: `${identifier.slice(0, 2)}******${identifier.slice(-2)}`,
+        });
+        return next(
+          new AppError(
+            'Staging HHD test OTP is not authorized for this account.',
+            403,
+            'HHD_TEST_OTP_FORBIDDEN',
+          ),
+        );
+      }
+      try {
+        await createOTP(identifier, channel, otp);
+      } catch (e) {
+        if (e instanceof AppError) return next(e);
+        return next(new AppError('Failed to store OTP', 500, 'OTP_STORE_FAILED'));
+      }
+      logger.info('[HHD Auth] staging test OTP issued without SMS provider', {
+        identifierMasked: `${identifier.slice(0, 2)}******${identifier.slice(-2)}`,
+        userId: stagingGate.userId,
+      });
+      res.status(200).json(
+        ResponseFormatter.success(
+          {
+            ...responseIdentity,
+            channel: 'staging_test',
+            deliveryStatus: 'staging_test',
+            expiresInSeconds: OTP_EXPIRE_MINUTES * 60,
+          },
+          'OTP sent successfully',
+        ),
+      );
+      return;
     }
 
     logDevOtp(identifier, deliveryChannel, otp);

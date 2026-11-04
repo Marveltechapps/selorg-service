@@ -79,8 +79,48 @@ async function authenticatePickerInner(
       return;
     }
 
+    // Phase 28: load profile/go-online fields in the same auth read so handlers can
+    // reuse `req.pickerDoc` instead of a second PickerUser.findById on the primary.
     const user = (await PickerUser.findById(userId)
-      .select('_id sessionToken status deliveryMode currentLocationId activeShiftId isOnline workforceRole')
+      .select(
+        [
+          '_id',
+          'sessionToken',
+          'status',
+          'deliveryMode',
+          'vehicleType',
+          'vehicleRegistrationNumber',
+          'currentLocationId',
+          'activeShiftId',
+          'isOnline',
+          'onlineSince',
+          'workforceRole',
+          'uniqueId',
+          'name',
+          'email',
+          'phone',
+          'phoneIsPlaceholder',
+          'photoUri',
+          'totalTrips',
+          'onTimeDeliveries',
+          'lateDeliveries',
+          'ratingSum',
+          'ratingCount',
+          'createdAt',
+          'loginMethod',
+          'dob',
+          'gender',
+          'altPhone',
+          'address',
+          'city',
+          'pincode',
+          'emergencyContact',
+          'upiId',
+          'upiPayoutVerificationStatus',
+          'upiPayoutRejectionReason',
+          'upiPayoutSubmittedAt',
+        ].join(' '),
+      )
       .lean()) as any;
     if (!user) {
       sendAuthError(res, 401, 'AUTH_USER_NOT_FOUND', 'User not found.');
@@ -111,11 +151,14 @@ async function authenticatePickerInner(
       id: String(user._id),
       status: user.status,
       deliveryMode: user.deliveryMode || 'standard',
+      vehicleType: user.vehicleType || null,
       currentLocationId: user.currentLocationId ?? null,
       activeShiftId: user.activeShiftId ? String(user.activeShiftId) : null,
       isOnline: Boolean(user.isOnline),
+      onlineSince: user.onlineSince ? new Date(user.onlineSince).toISOString() : null,
       workforceRole: user.workforceRole === 'picker' || user.workforceRole === 'rider' ? user.workforceRole : null,
     };
+    req.pickerDoc = user;
     next();
   } catch (error) {
     next(error);
@@ -181,7 +224,7 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
     }
 
     const user = (await PickerUser.findById(userId)
-      .select('_id sessionToken sessionStartedAt status deliveryMode currentLocationId activeShiftId isOnline workforceRole')
+      .select('_id sessionToken sessionStartedAt status deliveryMode vehicleType currentLocationId activeShiftId isOnline workforceRole')
       .lean()) as any;
     if (!user) {
       sendAuthError(res, 401, 'AUTH_USER_NOT_FOUND', 'User not found.');
@@ -215,6 +258,7 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
       id: String(user._id),
       status: user.status,
       deliveryMode: user.deliveryMode || 'standard',
+      vehicleType: user.vehicleType || null,
       currentLocationId: user.currentLocationId ?? null,
       activeShiftId: user.activeShiftId ? String(user.activeShiftId) : null,
       isOnline: Boolean(user.isOnline),
@@ -256,10 +300,26 @@ export function requireActivePicker(req: Request, res: Response, next: NextFunct
 /**
  * Delivery routes are for accounts stored as riders. The client header is not
  * a role: any app can send it.
+ *
+ * Legacy accounts may omit `workforceRole` (null/undefined). Offer broadcast and
+ * `acceptOrder` already treat those as riders; only an explicit `picker` role is
+ * blocked here so notifications and API access stay aligned.
  */
 export function requireRider(req: Request, res: Response, next: NextFunction): void {
-  if (req.picker?.workforceRole !== 'rider') {
+  if (req.picker?.workforceRole === 'picker') {
     sendAuthError(res, 403, 'ROLE_MISMATCH', 'Only rider accounts can take deliveries.');
+    return;
+  }
+  next();
+}
+
+/**
+ * Floor / workforce-picker-only routes. Riders must not hit picker-exclusive
+ * surfaces; dark-store packing itself lives under `/api/v1/hhd`.
+ */
+export function requirePicker(req: Request, res: Response, next: NextFunction): void {
+  if (req.picker?.workforceRole !== 'picker') {
+    sendAuthError(res, 403, 'ROLE_MISMATCH', 'Only picker accounts can access this resource.');
     return;
   }
   next();

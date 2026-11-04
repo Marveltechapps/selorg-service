@@ -5,7 +5,9 @@ import { getAdminJwtSecret, getCustomerJwtSecret, tokenBlocklist } from '../util
 import { getDefaultPermissionsForRole, userHasAllPermissions } from '../config/permissions';
 import { logger } from '../utils/logger';
 import { ResponseFormatter } from '../utils/response';
+import { databaseServiceError } from '../database/db-error';
 import { CustomerUser } from '../modules/auth/auth.model';
+import { readCustomerAuthCache, writeCustomerAuthCache } from './customer-auth-cache';
 import { parseScopeClaim } from '../modules/admin/admin-scope.service';
 import { getLiveAccount, resolvePermissionsForRole, sameRole } from '../modules/admin/rbac.service';
 import type { AdminAuthUser, AdminScope } from '../types/express';
@@ -234,6 +236,29 @@ export function requirePermission(...requiredPermissions: string[]) {
 
 // --- Customer (storefront) auth --------------------------------------------
 
+/**
+ * JWT failures stay 401. Database checkout and connectivity failures stay 503.
+ * Anything else is 500. A database error must not be reported as a bad token.
+ */
+export function classifyCustomerAuthError(err: unknown): { status: number; message: string; appCode: string } {
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'TokenExpiredError') {
+    return {
+      status: 401,
+      message: 'Your session has expired. Please sign in again.',
+      appCode: 'AUTH_TOKEN_EXPIRED',
+    };
+  }
+  if (name === 'JsonWebTokenError' || name === 'NotBeforeError' || name === 'UnauthorizedError') {
+    return { status: 401, message: 'Invalid authentication token.', appCode: 'AUTH_TOKEN_INVALID' };
+  }
+  const database = databaseServiceError(err);
+  if (database) {
+    return { status: database.statusCode, message: database.message, appCode: database.appCode };
+  }
+  return { status: 500, message: 'Internal server error', appCode: 'INTERNAL_ERROR' };
+}
+
 /** What a loaded customer profile means for a token. A missing row is not a valid session. */
 export function customerAuthDecision(profile: { status?: string } | null | undefined): 'ok' | 'missing' | 'blocked' | 'inactive' {
   if (!profile) return 'missing';
@@ -242,7 +267,9 @@ export function customerAuthDecision(profile: { status?: string } | null | undef
   return 'ok';
 }
 
-export async function resolveCustomerFromToken(token: string): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'inactive' | 'wrong_audience'> {
+export async function resolveCustomerFromToken(
+  token: string,
+): Promise<{ _id: string; profile?: Record<string, unknown> } | null | 'blocked' | 'inactive' | 'wrong_audience' | 'revoked'> {
   const payload = jwt.verify(token, getCustomerJwtSecret()) as jwt.JwtPayload;
   const typ = String(payload.typ || payload.tokenType || '').toLowerCase();
   const role = String(payload.role || payload.roleId || '').toLowerCase();
@@ -251,7 +278,17 @@ export async function resolveCustomerFromToken(token: string): Promise<{ _id: st
   }
   if (!payload?.sub || !mongoose.Types.ObjectId.isValid(String(payload.sub))) return null;
 
-  const profile = await CustomerUser.findById(payload.sub).lean();
+  // Revocation before CustomerUser.findById — skips Mongo for revoked sessions (Phase 19 memo still applies).
+  if (await tokenBlocklist.has(token)) return 'revoked';
+
+  // Hot path: reuse a short-lived profile so browse traffic does not findById on every call.
+  // Logout still hits the blocklist above, so a revoked token never uses this cache.
+  const userId = String(payload.sub);
+  let profile = readCustomerAuthCache(userId) as { status?: string } | null;
+  if (!profile) {
+    profile = await CustomerUser.findById(userId).select('-passwordHash').lean();
+    if (profile) writeCustomerAuthCache(userId, profile as unknown as Record<string, unknown>);
+  }
   const decision = customerAuthDecision(profile);
   if (decision === 'missing') return null;
   if (decision === 'blocked') return 'blocked';
@@ -280,16 +317,18 @@ export async function authenticateCustomer(req: Request, res: Response, next: Ne
     let resolved;
     try {
       resolved = await resolveCustomerFromToken(token);
-    } catch (jwtErr) {
-      const expired = (jwtErr as Error)?.name === 'TokenExpiredError';
-      deny(
-        401,
-        expired ? 'Your session has expired. Please sign in again.' : 'Invalid authentication token.',
-        expired ? 'AUTH_TOKEN_EXPIRED' : 'AUTH_TOKEN_INVALID',
-      );
+    } catch (authErr) {
+      const classified = classifyCustomerAuthError(authErr);
+      if (classified.status !== 401) {
+        logger.error('Customer auth failed for a non-token reason', {
+          appCode: classified.appCode,
+          error: authErr instanceof Error ? authErr.message : String(authErr),
+        });
+      }
+      deny(classified.status, classified.message, classified.appCode);
       return;
     }
-    if (await tokenBlocklist.has(token)) {
+    if (resolved === 'revoked') {
       deny(401, 'This session has been revoked. Please sign in again.', 'AUTH_TOKEN_REVOKED');
       return;
     }
@@ -312,8 +351,12 @@ export async function authenticateCustomer(req: Request, res: Response, next: Ne
     req.customer = resolved;
     next();
   } catch (err) {
-    logger.error('Customer auth middleware error', { error: (err as Error).message });
-    res.status(500).json(ResponseFormatter.error('Internal server error', 500));
+    const classified = classifyCustomerAuthError(err);
+    logger.error('Customer auth middleware error', {
+      appCode: classified.appCode,
+      error: (err as Error).message,
+    });
+    deny(classified.status, classified.message, classified.appCode);
   }
 }
 
@@ -330,13 +373,26 @@ export async function optionalCustomerAuth(req: Request, _res: Response, next: N
     let resolved;
     try {
       resolved = await resolveCustomerFromToken(token);
-    } catch {
+    } catch (authErr) {
+      if (databaseServiceError(authErr)) throw authErr;
       return next();
     }
-    if ((await tokenBlocklist.has(token)) || resolved === 'blocked' || resolved === 'inactive' || resolved === 'wrong_audience' || !resolved) return next();
+    if (
+      resolved === 'revoked' ||
+      resolved === 'blocked' ||
+      resolved === 'inactive' ||
+      resolved === 'wrong_audience' ||
+      !resolved
+    ) {
+      return next();
+    }
     req.customer = resolved;
     next();
   } catch (err) {
+    if (databaseServiceError(err)) {
+      next(err);
+      return;
+    }
     logger.warn('optionalCustomerAuth error', { error: (err as Error).message });
     req.customer = undefined;
     next();

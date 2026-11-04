@@ -13,6 +13,7 @@ import { Order } from '../modules/orders/order.model';
 import { PickerUser } from '../modules/picker/picker.models';
 import { resolveCustomerFromToken } from '../middleware/auth.middleware';
 import { customerEmitRooms, customerRoom, orderRoom } from './customer-emit-rooms';
+import { attachSocketAdapter } from './socket-redis.adapter';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
 
@@ -154,10 +155,49 @@ async function authCustomer(socket: Socket): Promise<AuthedSocketData> {
   } catch {
     throw new Error('AUTH_REQUIRED');
   }
-  if (!resolved || resolved === 'blocked' || resolved === 'inactive' || resolved === 'wrong_audience') {
+  if (
+    !resolved ||
+    resolved === 'blocked' ||
+    resolved === 'inactive' ||
+    resolved === 'wrong_audience' ||
+    resolved === 'revoked' ||
+    typeof resolved === 'string'
+  ) {
     throw new Error('AUTH_REQUIRED');
   }
-  return { role: 'customer', userId: resolved._id };
+  return { role: 'customer', userId: String(resolved._id) };
+}
+
+function maxSocketsPerProcess(): number {
+  const raw = Number(process.env.SOCKET_MAX_CONNECTIONS_PER_PROCESS || 5_000);
+  if (!Number.isFinite(raw) || raw < 100) return 5_000;
+  return Math.min(50_000, Math.floor(raw));
+}
+
+function maxSocketsPerUser(): number {
+  const raw = Number(process.env.SOCKET_MAX_CONNECTIONS_PER_USER || 5);
+  if (!Number.isFinite(raw) || raw < 1) return 5;
+  return Math.min(20, Math.floor(raw));
+}
+
+const orderSocketsByUser = new Map<string, Set<string>>();
+
+function trackOrderSocket(userKey: string, sid: string): boolean {
+  let set = orderSocketsByUser.get(userKey);
+  if (!set) {
+    set = new Set();
+    orderSocketsByUser.set(userKey, set);
+  }
+  if (set.size >= maxSocketsPerUser()) return false;
+  set.add(sid);
+  return true;
+}
+
+function untrackOrderSocket(userKey: string, sid: string): void {
+  const set = orderSocketsByUser.get(userKey);
+  if (!set) return;
+  set.delete(sid);
+  if (set.size === 0) orderSocketsByUser.delete(userKey);
 }
 
 function attachAuth(
@@ -167,6 +207,10 @@ function attachAuth(
 ): void {
   io.use(async (socket, next) => {
     try {
+      if (typeof io.engine?.clientsCount === 'number' && io.engine.clientsCount >= maxSocketsPerProcess()) {
+        next(new Error('Server at connection capacity'));
+        return;
+      }
       const data = await authenticate(socket);
       (socket.data as AuthedSocketData) = data;
       next();
@@ -178,10 +222,16 @@ function attachAuth(
 
   io.on('connection', (socket) => {
     const data = socket.data as AuthedSocketData;
+    const userKey = `${data.role}:${data.userId}`;
+    if (!trackOrderSocket(userKey, socket.id)) {
+      socket.emit('realtime:error', { code: 'TOO_MANY_CONNECTIONS', message: 'Too many active connections for this account' });
+      socket.disconnect(true);
+      return;
+    }
     onJoin(socket, data);
     socket.emit('realtime:ready', { role: data.role, userId: data.userId });
     socket.on('disconnect', () => {
-      // no-op — rooms are cleaned by socket.io
+      untrackOrderSocket(userKey, socket.id);
     });
   });
 }
@@ -292,11 +342,18 @@ export function initOrderRealtime(httpServer: HttpServer): void {
   const common = {
     cors: { origin: corsOriginCheck, credentials: true },
     transports: ['websocket', 'polling'] as ('websocket' | 'polling')[],
+    pingInterval: 25_000,
+    pingTimeout: 60_000,
+    maxHttpBufferSize: 1e6,
+    perMessageDeflate: false,
   };
 
   hhdIo = new Server(httpServer, { ...common, path: '/hhd-socket.io' });
   pickerIo = new Server(httpServer, { ...common, path: '/picker-socket.io' });
   customerIo = new Server(httpServer, { ...common, path: '/customer-socket.io' });
+  attachSocketAdapter(hhdIo);
+  attachSocketAdapter(pickerIo);
+  attachSocketAdapter(customerIo);
 
   attachAuth(hhdIo, authHhd, (socket, data) => {
     if (data.hubKey) socket.join(hubRoom(data.hubKey));
@@ -347,6 +404,25 @@ export function initOrderRealtime(httpServer: HttpServer): void {
 }
 
 /** Drop live sockets when an admin blocks or deactivates the customer. */
+export async function closeOrderRealtime(): Promise<void> {
+  const servers = [hhdIo, pickerIo, customerIo].filter(Boolean) as Server[];
+  hhdIo = null;
+  pickerIo = null;
+  customerIo = null;
+  await Promise.all(
+    servers.map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          try {
+            server.close(() => resolve());
+          } catch {
+            resolve();
+          }
+        }),
+    ),
+  );
+}
+
 export function disconnectCustomerSockets(userId: string): void {
   if (!customerIo || !userId) return;
   customerIo.in(customerRoom(String(userId))).disconnectSockets(true);
