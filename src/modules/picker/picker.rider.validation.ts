@@ -58,10 +58,12 @@ export const sendOtpSchema = z.object({
   preferredChannel: z.enum(['sms', 'whatsapp']).optional(),
   // Accepted for backward compatibility with the in-store picker client.
   storeId: z.string().trim().optional(),
+  intent: z.enum(['login', 'signup']).optional(),
 });
 
 export const sendOtpEmailSchema = z.object({
   email: z.string().trim().toLowerCase().email('Please enter a valid email address'),
+  intent: z.enum(['login', 'signup']).optional(),
 });
 
 export const verifyOtpSchema = z.object({

@@ -42,7 +42,9 @@ export function nextScreenForUser(user: {
   const status = String(user.status || '').toUpperCase();
   if (status === 'REJECTED') return 'rejected';
   if (status === 'SUSPENDED') return 'suspended';
-  if (status === 'ACTIVE' || user.onboardingCompleted) return 'main';
-  if (user.submittedForReviewAt) return 'pending_review';
+  // Only an approved account opens Home. A finished form that is still
+  // pending review must not be treated as a fully registered picker.
+  if (status === 'ACTIVE' || status === 'INACTIVE') return 'main';
+  if (user.submittedForReviewAt || user.onboardingCompleted) return 'pending_review';
   return 'onboarding';
 }

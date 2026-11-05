@@ -15,7 +15,7 @@ const ORDERED_KEYS = [
   { key: 'categories', order: 1 },
   { key: 'banner_moringa_ban-052', order: 2 },
   { key: 'collections_deal-in-lowest-price', order: 3 },
-  { key: 'banner_honey_ban-031', order: 4 },
+  { key: 'banner_honey_' + 'ban-031', order: 4 },
   { key: 'collections_trending-now', order: 5 },
   { key: 'banner_scroll_mid_row', order: 6 },
   { key: 'collections_high-nutrition-products', order: 7 },

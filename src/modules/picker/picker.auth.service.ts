@@ -27,6 +27,13 @@ import {
   deliverOtpToPhone,
 } from '../../services/otpDelivery.service';
 import { pickerConfig, toApiAccountStatus } from './picker.config';
+import {
+  EMAIL_EXISTS_MESSAGE,
+  PHONE_EXISTS_MESSAGE,
+  gateAuthIntent,
+  nextScreenForUser,
+  parseAuthIntent,
+} from './picker.auth.intent';
 import { logger } from '../../utils/logger';
 import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 import { emitOpsUpdate } from '../../services/realtime.service';
@@ -153,6 +160,7 @@ export interface PickerAuthResult {
   isNewUser?: boolean;
   user?: PickerAuthUserDto;
   nextScreen?: PickerNextScreen;
+  onboardingStatus?: 'ONBOARDING_REQUIRED' | 'ONBOARDING_COMPLETED';
   channel?: string;
   retryAfterSeconds?: number;
   /** Truthful provider outcome — only present on send/resend OTP. */
@@ -295,15 +303,31 @@ export async function activeWorkSession(pickerId: string): Promise<{ since: Date
   return { since: assignment?.startedAt || attendance?.punchIn || new Date() };
 }
 
-async function issueSession(user: {
+type LoginUser = {
   _id: unknown;
   sessionToken?: string | null;
   sessionStartedAt?: Date | null;
   workforceRole?: string | null;
   isOnline?: boolean;
   onlineSince?: Date | null;
-  save: () => Promise<unknown>;
-}): Promise<{ token: string; expiresAt: string }> {
+  emergencyContact?: { relation?: unknown } | null;
+  save: (options?: { validateModifiedOnly?: boolean }) => Promise<unknown>;
+};
+
+/**
+ * OTP login only changes the session. A full document save re-validates every
+ * stored field, so a legacy `emergencyContact.relation: null` (or any other
+ * old enum) rejected a correct OTP. Validate the fields this login touched.
+ */
+async function saveLoginChanges(user: LoginUser): Promise<void> {
+  const relation = user.emergencyContact?.relation;
+  if (user.emergencyContact && (relation == null || String(relation).trim() === '')) {
+    user.emergencyContact.relation = '';
+  }
+  await user.save({ validateModifiedOnly: true });
+}
+
+async function issueSession(user: LoginUser): Promise<{ token: string; expiresAt: string }> {
   const sessionToken = crypto.randomUUID();
   user.sessionToken = sessionToken;
   // Sliding window: every login and refresh resets the session clock (like HSD refresh rotation).
@@ -315,7 +339,7 @@ async function issueSession(user: {
     user.isOnline = true;
     user.onlineSince = work.since;
   }
-  await user.save();
+  await saveLoginChanges(user);
   return signToken(String(user._id), sessionToken, user.workforceRole);
 }
 
@@ -339,23 +363,43 @@ function applyClientWorkforceRole(user: { workforceRole?: WorkforceRole | string
 async function resolveOnboarding(user: {
   _id: unknown;
   status?: string;
+  onboarding?: { submittedForReviewAt?: Date | string | null };
 }): Promise<{ onboardingCompleted: boolean; submitted: boolean }> {
   if (String(user.status).toUpperCase() === 'ACTIVE') return { onboardingCompleted: true, submitted: true };
   const application = await PickerOnboardingApplication.findOne({ pickerId: user._id }).select('status').lean();
-  const submitted = Boolean(application && application.status !== 'draft');
-  return { onboardingCompleted: false, submitted };
+  const riderSubmitted = Boolean(application && application.status !== 'draft');
+  const pickerSubmitted = Boolean(user.onboarding?.submittedForReviewAt);
+  return { onboardingCompleted: false, submitted: riderSubmitted || pickerSubmitted };
 }
 
 function resolveNextScreen(status: string, submitted: boolean): PickerNextScreen {
-  switch (String(status).toUpperCase()) {
-    case 'ACTIVE': return 'main';
-    case 'SUSPENDED': return 'suspended';
-    case 'REJECTED': return 'rejected';
-    // INACTIVE riders are approved but stood down; the app shows Main and the
-    // shift screens report no availability.
-    case 'INACTIVE': return 'main';
-    default: return submitted ? 'pending_review' : 'onboarding';
-  }
+  // INACTIVE stays on main inside nextScreenForUser: an approved account that
+  // has been stood down. A new PENDING account never takes that path.
+  return nextScreenForUser({
+    status,
+    submittedForReviewAt: submitted ? new Date(0) : null,
+  });
+}
+
+/**
+ * Signup/login separation for clients that send `intent` (Picker App).
+ * Omitted intent keeps the previous behaviour so the Rider App, which does not
+ * send intent on OTP send, is unchanged.
+ */
+function gateExplicitIntent(
+  rawIntent: unknown,
+  exists: boolean,
+  channel: 'phone' | 'email',
+): PickerAuthResult | null {
+  if (rawIntent == null || String(rawIntent).trim() === '') return null;
+  const gate = gateAuthIntent(parseAuthIntent(rawIntent), exists, channel);
+  if (!gate) return null;
+  return {
+    success: false,
+    message: gate.message,
+    errorCode: gate.errorCode,
+    statusCode: gate.errorCode === 'USER_NOT_FOUND' ? 404 : 409,
+  };
 }
 
 export async function buildAuthUserDto(user: any): Promise<{ user: PickerAuthUserDto; nextScreen: PickerNextScreen }> {
@@ -390,11 +434,14 @@ function logDevOtp(target: string, channel: string, otp: string): void {
  * Issue phone OTP using the same SMS/WhatsApp providers as Customer auth.
  * Success is returned only when the provider accepts the message.
  */
-export async function sendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string } = {}): Promise<PickerAuthResult> {
+export async function sendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
   const trimmed = normalizePhone(phone);
   if (!trimmed) {
     return { success: false, message: 'Please provide a valid 10-digit mobile number.', errorCode: 'INVALID_PHONE', statusCode: 400 };
   }
+
+  const gated = gateExplicitIntent(options.intent, Boolean(await PickerUser.exists({ phone: trimmed })), 'phone');
+  if (gated) return gated;
 
   const isWhatsApp = String(options.preferredChannel || 'sms').toLowerCase() === 'whatsapp';
   const channel = isWhatsApp ? 'whatsapp' : 'sms';
@@ -449,14 +496,14 @@ export async function sendOtp(phone: unknown, options: { preferredChannel?: stri
   };
 }
 
-export async function resendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string } = {}): Promise<PickerAuthResult> {
+export async function resendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
   return sendOtp(phone, options);
 }
 
 export async function verifyOtp(
   phone: unknown,
   otp: unknown,
-  options: { preferredChannel?: string; storeId?: string; intent?: string; workforceRole?: WorkforceRole; ip?: string } = {},
+  options: { preferredChannel?: string; storeId?: string; intent?: string; workforceRole?: WorkforceRole; ip?: string; clientApp?: 'picker' | 'rider' } = {},
 ): Promise<PickerAuthResult> {
   const otpStr = String(otp ?? '').trim();
   if (!otpPattern().test(otpStr)) {
@@ -485,10 +532,13 @@ export async function verifyOtp(
   let user = await PickerUser.findOne({ phone: trimmed });
   const isNewUser = !user;
 
-  // `intent: 'login'` means the rider tapped "Log in", so an absent account is an
+  // `intent: 'login'` means the picker tapped "Log in", so an absent account is an
   // error the app surfaces as a Create-Account banner — not a silent signup.
   if (!user && String(options.intent || '').toLowerCase() === 'login') {
     return { success: false, message: 'No account found for this number.', errorCode: 'ACCOUNT_NOT_FOUND', statusCode: 404 };
+  }
+  if (user && options.clientApp === 'picker' && String(options.intent || '').toLowerCase() === 'signup') {
+    return { success: false, message: PHONE_EXISTS_MESSAGE, errorCode: 'PHONE_EXISTS', statusCode: 409 };
   }
 
   await consumeOtp(trimmed);
@@ -511,7 +561,7 @@ export async function verifyOtp(
   // this session). Used by dispatch batchAssignByStore to scope work.
   if (options.storeId && mongoose.Types.ObjectId.isValid(options.storeId)) {
     user.storeId = new mongoose.Types.ObjectId(options.storeId);
-    await user.save();
+    await saveLoginChanges(user);
   }
 
   return finalizeLogin(user, isNewUser);
@@ -529,11 +579,14 @@ function syntheticPhone(email: string): string {
   return `1${digits.padEnd(9, '0')}`;
 }
 
-export async function sendOtpEmail(email: unknown, options: { ip?: string } = {}): Promise<PickerAuthResult> {
+export async function sendOtpEmail(email: unknown, options: { ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
   const normalizedEmail = normalizeEmail(email);
   if (!normalizedEmail) {
     return { success: false, message: 'Please enter a valid email address.', errorCode: 'INVALID_EMAIL', statusCode: 400 };
   }
+
+  const gated = gateExplicitIntent(options.intent, Boolean(await PickerUser.exists({ email: normalizedEmail })), 'email');
+  if (gated) return gated;
 
   const identifier = `email|${normalizedEmail}`;
   const slot = await reserveSendSlot(identifier);
@@ -590,14 +643,14 @@ export async function sendOtpEmail(email: unknown, options: { ip?: string } = {}
   };
 }
 
-export async function resendOtpEmail(email: unknown, options: { ip?: string } = {}): Promise<PickerAuthResult> {
+export async function resendOtpEmail(email: unknown, options: { ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
   return sendOtpEmail(email, options);
 }
 
 export async function verifyOtpEmail(
   email: unknown,
   otp: unknown,
-  options: { intent?: string; workforceRole?: WorkforceRole; ip?: string } = {},
+  options: { intent?: string; workforceRole?: WorkforceRole; ip?: string; clientApp?: 'picker' | 'rider' } = {},
 ): Promise<PickerAuthResult> {
   const normalizedEmail = normalizeEmail(email);
   const otpStr = String(otp ?? '').trim();
@@ -630,6 +683,9 @@ export async function verifyOtpEmail(
   if (!user && String(options.intent || '').toLowerCase() === 'login') {
     return { success: false, message: 'No account found for this email.', errorCode: 'ACCOUNT_NOT_FOUND', statusCode: 404 };
   }
+  if (user && options.clientApp === 'picker' && String(options.intent || '').toLowerCase() === 'signup') {
+    return { success: false, message: EMAIL_EXISTS_MESSAGE, errorCode: 'EMAIL_EXISTS', statusCode: 409 };
+  }
 
   await consumeOtp(`email|${normalizedEmail}`);
 
@@ -659,13 +715,14 @@ export async function verifyOtpEmail(
  */
 async function finalizeLogin(user: any, isNewUser: boolean): Promise<PickerAuthResult> {
   if (String(user.status).toUpperCase() === 'SUSPENDED') {
-    await user.save();
+    await saveLoginChanges(user);
     return { success: false, message: 'Your account has been suspended. Please contact support.', errorCode: 'ACCOUNT_SUSPENDED', statusCode: 403 };
   }
 
   const { token, expiresAt } = await issueSession(user);
   const { user: dto, nextScreen } = await buildAuthUserDto(user);
-  return { success: true, message: 'OTP verified', token, expiresAt, isNewUser, user: dto, nextScreen };
+  const onboardingStatus = dto.onboardingCompleted ? 'ONBOARDING_COMPLETED' : 'ONBOARDING_REQUIRED';
+  return { success: true, message: 'OTP verified', token, expiresAt, isNewUser, user: dto, nextScreen, onboardingStatus };
 }
 
 // ─── Session lifecycle ────────────────────────────────────────────────────────
@@ -708,7 +765,8 @@ export async function refreshSession(pickerId: string): Promise<PickerAuthResult
 
   const { token, expiresAt } = await issueSession(user);
   const { user: dto, nextScreen } = await buildAuthUserDto(user);
-  return { success: true, message: 'Token refreshed', token, expiresAt, user: dto, nextScreen };
+  const onboardingStatus = dto.onboardingCompleted ? 'ONBOARDING_COMPLETED' : 'ONBOARDING_REQUIRED';
+  return { success: true, message: 'Token refreshed', token, expiresAt, user: dto, nextScreen, onboardingStatus };
 }
 
 export { buildToken, normalizePhone, normalizeEmail, JWT_SECRET as PICKER_JWT_SECRET, parseWorkforceRole };

@@ -37,7 +37,7 @@ export function startNodeRuntimeMetrics(): void {
       }
     });
     // Node may throw if GC perf entries are unsupported on the platform.
-    gcObserver.observe({ entryTypes: ['gc'], buffered: false } as PerformanceObserverInit);
+    gcObserver.observe({ entryTypes: ['gc'], buffered: false });
   } catch {
     gcObserver = null;
   }

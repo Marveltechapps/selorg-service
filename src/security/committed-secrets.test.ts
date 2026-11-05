@@ -23,11 +23,20 @@ describe('committed secret and export guard', () => {
   it('does not keep a database export in the working tree and ignores backups/', () => {
     const backups = resolve(root, 'backups');
     const json = existsSync(backups)
-      ? readdirSync(backups).filter((name) => name.endsWith('.json'))
+      ? readdirSync(backups).filter((name) => name.endsWith('.json') || name.endsWith('.selorgbak'))
       : [];
     expect(json).toEqual([]);
     const ignore = readFileSync(resolve(root, '.gitignore'), 'utf8');
     expect(ignore).toMatch(/^backups\/$/m);
     expect(ignore).toContain('data-cleanup-*.json');
+    expect(ignore).toContain('*.mongoexport.json');
+    expect(ignore).toContain('*.selorgbak');
+    const cleanup = readFileSync(resolve(root, 'scripts/cleanup-seed-data.js'), 'utf8');
+    expect(cleanup).toContain('requireMongoUri');
+    expect(cleanup).toContain('SELORG_BACKUP_DIR');
+    expect(cleanup).toContain('SELORG_BACKUP_KEY');
+    expect(cleanup).toContain('writeVerifiedEncryptedBackup');
+    expect(cleanup).not.toContain('writeFileSync');
+    expect(cleanup).not.toMatch(/mongodb(?:\+srv)?:\/\/[^:\s'"<>]+:[^@\s'"<>]+@/i);
   });
 });

@@ -21,3 +21,4 @@ tc_write.js
 backups/
 data-cleanup-*.json
 *.mongoexport.json
+*.selorgbak

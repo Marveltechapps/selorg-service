@@ -90,11 +90,12 @@ export function attachMongoPoolInstrumentation(client: unknown): void {
         bucket.latency.record(ms);
       }
     });
-    c.on('connectionCheckOutFailed', (event: { reason?: string } | undefined) => {
+    c.on('connectionCheckOutFailed', (...args: unknown[]) => {
       const started = checkoutStarts.shift();
       const route = started?.route || 'other';
       routeBucket(route).failed += 1;
       checkoutErrors += 1;
+      const event = args[0] as { reason?: string } | undefined;
       const reason = String(event?.reason || '');
       if (/timeout/i.test(reason)) checkoutTimeouts += 1;
     });

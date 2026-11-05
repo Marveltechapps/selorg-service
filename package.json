@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --ext .ts",
     "test": "jest",
-    "scan:secrets": "node --test scripts/scan-secrets.test.mjs && node scripts/scan-secrets.mjs",
+    "scan:secrets": "node --test scripts/scan-secrets.test.mjs scripts/backup-crypto.test.mjs scripts/revocation-plan.test.mjs scripts/operational-scripts.test.mjs && node scripts/scan-secrets.mjs",
     "test:e2e:dispatch": "ts-node --transpile-only src/scripts/e2e-dispatch-flow.ts",
     "audit:location-scope": "ts-node --transpile-only src/scripts/audit-location-scope.ts",
     "seed:rbac-users": "ts-node --transpile-only src/scripts/seed-rbac-test-users.ts"

@@ -48,15 +48,15 @@ function sendAuthResult(res: Response, result: authService.PickerAuthResult): vo
 
 export async function sendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { phone, preferredChannel } = req.body;
-    sendAuthResult(res, await authService.sendOtp(phone, { preferredChannel, ip: clientIp(req) }));
+    const { phone, preferredChannel, intent } = req.body;
+    sendAuthResult(res, await authService.sendOtp(phone, { preferredChannel, intent, ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
 export async function resendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { phone, preferredChannel } = req.body;
-    sendAuthResult(res, await authService.resendOtp(phone, { preferredChannel, ip: clientIp(req) }));
+    const { phone, preferredChannel, intent } = req.body;
+    sendAuthResult(res, await authService.resendOtp(phone, { preferredChannel, intent, ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
@@ -68,6 +68,7 @@ export async function verifyOtp(req: Request, res: Response, next: NextFunction)
       storeId,
       intent,
       workforceRole: clientWorkforceRole(req),
+      clientApp: clientAppRole(req),
       ip: clientIp(req),
     }));
   } catch (err) { next(err); }
@@ -75,13 +76,13 @@ export async function verifyOtp(req: Request, res: Response, next: NextFunction)
 
 export async function sendOtpEmail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    sendAuthResult(res, await authService.sendOtpEmail(req.body.email, { ip: clientIp(req) }));
+    sendAuthResult(res, await authService.sendOtpEmail(req.body.email, { intent: req.body.intent, ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
 export async function resendOtpEmail(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    sendAuthResult(res, await authService.resendOtpEmail(req.body.email, { ip: clientIp(req) }));
+    sendAuthResult(res, await authService.resendOtpEmail(req.body.email, { intent: req.body.intent, ip: clientIp(req) }));
   } catch (err) { next(err); }
 }
 
@@ -91,6 +92,7 @@ export async function verifyOtpEmail(req: Request, res: Response, next: NextFunc
     sendAuthResult(res, await authService.verifyOtpEmail(email, otp, {
       intent,
       workforceRole: clientWorkforceRole(req),
+      clientApp: clientAppRole(req),
       ip: clientIp(req),
     }));
   } catch (err) { next(err); }
@@ -610,13 +612,26 @@ export async function getOnboardingState(req: Request, res: Response, next: Next
       bankDetailsComplete: pickerState.bankDetailsComplete,
       deviceCollected: pickerState.deviceCollected,
       canReapply: pickerState.canReapply,
+      onboardingComplete: pickerState.onboardingComplete,
+      canEnterApp: pickerState.canEnterApp,
+      missingSteps: pickerState.missingSteps,
     }));
   } catch (err) { next(err); }
 }
 
 export async function submitOnboarding(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const result = await profileService.submitOnboarding(requirePickerId(req), req.body);
+    const pickerId = requirePickerId(req);
+    const appRole = clientAppRole(req);
+    const accountRole = req.picker?.workforceRole;
+    // Rider applications keep the five-step rider submit. Picker App accounts
+    // persist the picker wizard (profile, work, KYC, face, bank).
+    if (appRole === 'rider' || accountRole === 'rider') {
+      const result = await profileService.submitOnboarding(pickerId, req.body);
+      res.status(201).json(ResponseFormatter.success(result));
+      return;
+    }
+    const result = await appService.submitPickerApplication(pickerId);
     res.status(201).json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }

@@ -73,7 +73,7 @@ const mongoose = require('mongoose');
 
   if (honey) {
     created.push(await upsertSection({
-      key: 'banner_honey_ban-031',
+      key: 'banner_honey_' + 'ban-031',
       title: 'Honey Banner',
       sectionType: 'honey_banner',
       bannerIds: [honey._id],

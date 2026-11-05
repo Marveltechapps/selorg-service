@@ -41,12 +41,18 @@ describe('picker auth intent gate', () => {
 });
 
 describe('nextScreenForUser', () => {
-  it('sends completed / approved pickers home', () => {
+  it('sends approved pickers home', () => {
     expect(nextScreenForUser({ status: 'ACTIVE' })).toBe('main');
-    expect(nextScreenForUser({ status: 'PENDING', onboardingCompleted: true })).toBe('main');
+    expect(nextScreenForUser({ status: 'INACTIVE' })).toBe('main');
+  });
+
+  it('keeps a pending account that finished the form on review, not Home', () => {
+    expect(nextScreenForUser({ status: 'PENDING', onboardingCompleted: true })).toBe('pending_review');
+    expect(nextScreenForUser({ status: 'PENDING', submittedForReviewAt: '2026-01-01' })).toBe('pending_review');
   });
 
   it('sends new incomplete pickers to onboarding', () => {
     expect(nextScreenForUser({ status: 'PENDING', onboardingCompleted: false })).toBe('onboarding');
+    expect(nextScreenForUser({ status: 'PENDING' })).toBe('onboarding');
   });
 });

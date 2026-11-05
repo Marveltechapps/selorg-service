@@ -1,21 +1,42 @@
-// Seed / duplicate data cleanup for the database in MONGO_URI (selorg_test_02).
-// usage (from selorg-service): node scripts/cleanup-seed-data.js . backups/data-cleanup-<date>.json [--apply]
-// Without --apply it only prints what it would do. With --apply it first writes a full EJSON
-// backup of every document it will delete or modify, verifies it, then performs the changes.
+// Seed / duplicate data cleanup.
+// Usage (from selorg-service): node scripts/cleanup-seed-data.js [serviceRoot] [--apply]
+// Without --apply it only prints what it would do.
+// With --apply it writes an AES-256-GCM backup outside the repository, verifies the
+// decrypted document count, then performs the changes.
+// Required to connect: MONGODB_URI.
+// Required for --apply: SELORG_BACKUP_DIR (outside this repo) and SELORG_BACKUP_KEY.
 const path = require('path');
-const fs = require('fs');
-const svc = path.resolve(process.argv[2] || ".");
-const backupPath = process.argv[3];
+const args = process.argv.slice(2).filter((arg) => arg !== '--apply');
+if (args.some((arg) => /\.json$/i.test(arg) || /data-cleanup/i.test(arg) || /(^|[\\/])backups([\\/]|$)/i.test(arg))) {
+  console.error('Plaintext backup paths are not accepted. Set SELORG_BACKUP_DIR to a directory outside the repository.');
+  process.exit(1);
+}
+const svc = path.resolve(args[0] || '.');
 const APPLY = process.argv.includes('--apply');
 require(path.join(svc, 'node_modules/dotenv')).config({ path: path.join(svc, '.env') });
-const { MongoClient, ObjectId, BSON } = require(path.join(svc, 'node_modules/mongodb'));
+const { MongoClient, BSON } = require(path.join(svc, 'node_modules/mongodb'));
 const EJSON = BSON.EJSON;
 
 const both = (ids) => ids.flatMap((id) => [id, String(id)]);
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 (async () => {
-  const client = await MongoClient.connect(process.env.MONGO_URI);
+  const { requireMongoUri } = await import('./lib/mongo-uri.mjs');
+  let uri;
+  try {
+    uri = requireMongoUri();
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : 'MONGODB_URI is required. Refusing to connect.');
+    process.exit(1);
+  }
+  const client = new MongoClient(uri);
+  try {
+    await client.connect();
+  } catch {
+    console.error('Database connection failed. Check MONGODB_URI and that the database is reachable.');
+    try { await client.close(); } catch { /* ignore close errors */ }
+    process.exit(1);
+  }
   const db = client.db();
   const col = (n) => db.collection(n);
   const ids = async (n, q) => (await col(n).find(q).project({ _id: 1 }).toArray()).map((d) => d._id);
@@ -137,19 +158,33 @@ const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   if (!APPLY) { console.log('\nDry run. Re-run with --apply.'); await client.close(); return; }
 
-  // ---------- backup then apply ----------
+  // ---------- encrypted off-repo backup, verified, then apply ----------
+  const { writeVerifiedEncryptedBackup } = await import('./lib/backup-crypto.mjs');
   const backup = { createdAt: new Date().toISOString(), database: db.databaseName, deleted: {}, modified: {} };
   for (const [n, e] of Object.entries(del)) if (e.ids.size) backup.deleted[n] = await col(n).find({ _id: { $in: [...e.ids.values()] } }).toArray();
   for (const u of updates) (backup.modified[u.col] ??= []).push(await col(u.col).findOne({ _id: u._id }));
-  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
-  fs.writeFileSync(backupPath, EJSON.stringify(backup, null, 1, { relaxed: false }));
-  const backedUp = Object.values(backup.deleted).reduce((s, l) => s + l.length, 0);
-  if (backedUp !== total) throw new Error(`backup has ${backedUp} docs, expected ${total}; aborting before any write`);
-  console.log(`\nBackup written: ${backupPath} (${backedUp} deleted docs, ${updates.length} modified docs)`);
+  const plaintext = EJSON.stringify(backup, { relaxed: false });
+  let backedUp = 0;
+  writeVerifiedEncryptedBackup({
+    repoRoot: svc,
+    directory: process.env.SELORG_BACKUP_DIR,
+    passphrase: process.env.SELORG_BACKUP_KEY,
+    plaintext,
+    verify(restored) {
+      const parsed = EJSON.parse(restored);
+      backedUp = Object.values(parsed.deleted || {}).reduce((sum, list) => sum + list.length, 0);
+      if (backedUp !== total) throw new Error(`backup has ${backedUp} docs, expected ${total}; aborting before any write`);
+    },
+  });
+  console.log(`\nEncrypted backup written outside the repository (${backedUp} deleted docs, ${updates.length} modified docs)`);
   for (const u of updates) await col(u.col).updateOne({ _id: u._id }, u.update);
   for (const [n, e] of Object.entries(del)) if (e.ids.size) {
     const r = await col(n).deleteMany({ _id: { $in: [...e.ids.values()] } });
     console.log(`  deleted ${String(r.deletedCount).padStart(5)} from ${n}`);
   }
   await client.close();
-})().catch((e) => { console.error(e); process.exit(1); });
+})().catch((e) => {
+  const message = e instanceof Error ? e.message : 'cleanup failed';
+  console.error(String(message).replace(/mongodb(\+srv)?:\/\/\S+/gi, '[redacted-uri]'));
+  process.exit(1);
+});

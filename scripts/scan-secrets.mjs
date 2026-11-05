@@ -42,7 +42,8 @@ function isExportPath(relPath) {
     normalized === 'backups' ||
     normalized.startsWith('backups/') ||
     /(^|\/)data-cleanup-.*\.json$/i.test(normalized) ||
-    /\.mongoexport\.json$/i.test(normalized)
+    /\.mongoexport\.json$/i.test(normalized) ||
+    /\.selorgbak$/i.test(normalized)
   );
 }
 

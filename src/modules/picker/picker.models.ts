@@ -24,6 +24,21 @@ export const BULK_VEHICLE_TYPES: readonly PickerVehicleType[] = [
   'van',
 ];
 
+export const EMERGENCY_RELATIONS = ['Spouse', 'Parent', 'Sibling', 'Friend'] as const;
+
+/**
+ * A missing relationship is not a relationship. Stored `null` fails the enum
+ * when OTP login calls `user.save()`, so blank values are dropped instead.
+ */
+export function sanitizeEmergencyRelation(value: unknown): (typeof EMERGENCY_RELATIONS)[number] | undefined {
+  if (value == null) return undefined;
+  const rel = String(value).trim();
+  if (!rel) return undefined;
+  return (EMERGENCY_RELATIONS as readonly string[]).includes(rel)
+    ? (rel as (typeof EMERGENCY_RELATIONS)[number])
+    : undefined;
+}
+
 /** Single place the Auto / EV Auto / van ⇒ bulk rule lives. */
 export function deriveDeliveryMode(vehicleType?: string | null): 'standard' | 'bulk' {
   return BULK_VEHICLE_TYPES.includes(vehicleType as PickerVehicleType) ? 'bulk' : 'standard';
@@ -221,7 +236,14 @@ const PickerUserSchema = new Schema<IPickerUser>(
     emergencyContact: {
       name: { type: String, maxlength: 100 },
       phone: { type: String },
-      relation: { type: String, enum: ['Spouse', 'Parent', 'Sibling', 'Friend'] },
+      relation: {
+        type: String,
+        enum: [...EMERGENCY_RELATIONS, ''],
+        set(value: unknown) {
+          if (value == null) return '';
+          return String(value).trim();
+        },
+      },
     },
     onboarding: {
       currentStep: { type: Number, default: 1, min: 1, max: 8 },
@@ -305,6 +327,11 @@ PickerUserSchema.index({ email: 1 }, { sparse: true });
 PickerUserSchema.index({ uniqueId: 1 }, { unique: true, sparse: true });
 // Order offer fan-out: online riders at a hub on a given delivery mode.
 PickerUserSchema.index({ isOnline: 1, currentLocationId: 1, deliveryMode: 1 });
+
+PickerUserSchema.pre('validate', function () {
+  const raw = this.get('emergencyContact.relation') as unknown;
+  if (raw == null) this.set('emergencyContact.relation', '');
+});
 
 export const PickerUser = mongoose.models.PickerUser || mongoose.model<IPickerUser>('PickerUser', PickerUserSchema);
 

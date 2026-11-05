@@ -68,36 +68,51 @@ function mongoLookup(
     dnsCache.set(`${family}:${host}`, { address, family: fam, at: Date.now() });
   };
 
-  const resolve = family === 6 ? dns.resolve6 : dns.resolve4;
-  resolve(host, (err, addresses) => {
-    if (!err && addresses && addresses.length > 0) {
-      remember(addresses[0], family);
-      finish(null, addresses[0], family);
+  const useCacheOrFail = (err: NodeJS.ErrnoException | null) => {
+    const hit = dnsCache.get(`${family}:${host}`);
+    if (hit && Date.now() - hit.at < DNS_CACHE_MS) {
+      const now = Date.now();
+      if (now - lastDnsCacheLog > 30_000) {
+        lastDnsCacheLog = now;
+        logger.warn('MongoDB DNS lookup failed; using recent address', {
+          hostname: host,
+          error: err?.message,
+        });
+      }
+      finish(null, hit.address, hit.family);
+      return;
+    }
+    finish(err, '', family);
+  };
+
+  // OS getaddrinfo is the fast path (public resolvers can take multiple seconds
+  // and blow waitQueueTimeoutMS during checkout). Public DNS is the fallback
+  // for Windows ENOTFOUND on Atlas shard hosts.
+  dns.lookup(host, { family, hints: opts.hints, all: false }, (lookupErr, address, fam) => {
+    if (!lookupErr && address) {
+      remember(address, fam);
+      finish(null, address, fam);
       return;
     }
 
-    dns.lookup(host, { family, hints: opts.hints, all: false }, (lookupErr, address, fam) => {
-      if (!lookupErr && address) {
-        remember(address, fam);
-        finish(null, address, fam);
+    const resolve = family === 6 ? dns.resolve6 : dns.resolve4;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      useCacheOrFail(lookupErr || Object.assign(new Error('public DNS lookup timed out'), { code: 'ETIMEOUT' }));
+    }, 2000);
+    timer.unref?.();
+    resolve(host, (err, addresses) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!err && addresses && addresses.length > 0) {
+        remember(addresses[0], family);
+        finish(null, addresses[0], family);
         return;
       }
-
-      const hit = dnsCache.get(`${family}:${host}`);
-      if (hit && Date.now() - hit.at < DNS_CACHE_MS) {
-        const now = Date.now();
-        if (now - lastDnsCacheLog > 30_000) {
-          lastDnsCacheLog = now;
-          logger.warn('MongoDB DNS lookup failed; using recent address', {
-            hostname: host,
-            error: (lookupErr || err)?.message,
-          });
-        }
-        finish(null, hit.address, hit.family);
-        return;
-      }
-
-      finish((lookupErr || err) as NodeJS.ErrnoException, '', family);
+      useCacheOrFail((err || lookupErr) as NodeJS.ErrnoException);
     });
   });
 }
@@ -113,13 +128,25 @@ async function resolveSrvMongoUri(srvUri: string): Promise<string> {
   const hostname = slashIndex >= 0 ? hostAndRest.slice(0, slashIndex) : hostAndRest.split('?')[0];
   const pathAndQuery = slashIndex >= 0 ? hostAndRest.slice(slashIndex) : '';
 
-  const srvRecords = await dns.promises.resolveSrv(`_mongodb._tcp.${hostname}`);
-  const hosts = srvRecords.map((r) => `${r.name}:${r.port}`).join(',');
+  const clusterHost = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
+  const srvRecords = await dns.promises.resolveSrv(`_mongodb._tcp.${clusterHost}`);
+  // Node returns FQDNs with a trailing dot. TLS SNI must be the bare hostname.
+  const hosts = srvRecords.map((r) => `${r.name.replace(/\.$/, '')}:${r.port}`).join(',');
+
+  let txtParams = new URLSearchParams();
+  try {
+    const txt = await dns.promises.resolveTxt(clusterHost);
+    txtParams = new URLSearchParams(txt.map((parts) => parts.join('')).join('&'));
+  } catch {
+    // Seed list still works if the TXT record is briefly unavailable.
+  }
 
   const pathOnly = pathAndQuery.split('?')[0] || '';
   const params = new URLSearchParams(pathAndQuery.includes('?') ? pathAndQuery.slice(pathAndQuery.indexOf('?') + 1) : '');
   if (!params.has('ssl')) params.set('ssl', 'true');
-  if (credsPart && !params.has('authSource')) params.set('authSource', 'admin');
+  if (!params.has('authSource')) params.set('authSource', txtParams.get('authSource') || (credsPart ? 'admin' : ''));
+  if (!params.get('authSource')) params.delete('authSource');
+  if (!params.has('replicaSet') && txtParams.get('replicaSet')) params.set('replicaSet', txtParams.get('replicaSet')!);
   if (!params.has('retryWrites')) params.set('retryWrites', 'true');
   if (!params.has('w')) params.set('w', 'majority');
 
@@ -164,7 +191,9 @@ function resolvePoolSizes() {
   return {
     maxPoolSize: intEnv('MONGO_MAX_POOL_SIZE', 50, 5, 200),
     minPoolSize: intEnv('MONGO_MIN_POOL_SIZE', 2, 0, 100),
-    waitQueueTimeoutMS: intEnv('MONGO_WAIT_QUEUE_TIMEOUT_MS', 5000, 1000, 60000),
+    // Must stay above serverSelectionTimeoutMS so a slow handshake surfaces as a
+    // selection error instead of MongoWaitQueueTimeoutError during startup.
+    waitQueueTimeoutMS: intEnv('MONGO_WAIT_QUEUE_TIMEOUT_MS', 15000, 1000, 60000),
   };
 }
 

@@ -3,7 +3,7 @@ import {
   PickerUser, PickerDocument, PickerWorkLocation, PickerShift, PickerShiftAssignment,
   PickerAttendance, PickerWallet, PickerTransaction, PickerWithdrawalRequest,
   PickerBankAccount, PickerDevice, PickerNotification, PickerTrainingVideo,
-  PickerIssue, PickerSlaConfig, pickerDisplayRole,
+  PickerIssue, PickerSlaConfig, pickerDisplayRole, sanitizeEmergencyRelation,
 } from './picker.models';
 import { PickerOnboardingApplication } from './picker.rider.models';
 import { HHDOrder, HHDCompletedOrder, HHDUser } from '../hhd/hhd.models';
@@ -37,6 +37,7 @@ import {
   titleCase, hubDayStart, hubDayEnd, hubDateKey, hubMonthBounds, durationDisplay, relativeDateTimeDisplay,
   parseHubDate,
 } from './picker.format';
+import { pickerApplicationGaps, resumeWizardStep } from './picker.onboarding.progress';
 import { isHhdUserOnShift } from '../hhd/hhd.shift-assign';
 
 /**
@@ -398,14 +399,20 @@ export async function updateAppProfile(pickerId: string, body: Record<string, un
   if (body.emgName !== undefined) { emg.name = String(body.emgName).slice(0, 100); emgTouched = true; }
   if (body.emgPhone !== undefined) { emg.phone = tenDigitPhone(String(body.emgPhone)) || null; emgTouched = true; }
   if (body.emgRel !== undefined) {
-    const rel = String(body.emgRel);
-    if (!['Spouse', 'Parent', 'Sibling', 'Friend'].includes(rel)) {
+    const rel = sanitizeEmergencyRelation(body.emgRel);
+    if (body.emgRel && !rel) {
       throw AppError.validation('Invalid relation', [{ field: 'emgRel', message: 'Must be Spouse, Parent, Sibling or Friend' }]);
     }
-    emg.relation = rel;
+    if (rel) emg.relation = rel;
+    else delete emg.relation;
     emgTouched = true;
   }
-  if (emgTouched) updates.emergencyContact = emg;
+  if (emgTouched) {
+    const kept = sanitizeEmergencyRelation(emg.relation);
+    if (kept) emg.relation = kept;
+    else delete emg.relation;
+    updates.emergencyContact = emg;
+  }
 
   await PickerUser.updateOne({ _id: user._id }, { $set: updates });
   await markOnboardingStep(pickerId, 1);
@@ -545,6 +552,28 @@ export async function autoApproveSubmittedPicker(pickerId: string): Promise<bool
   if (!submittedAt) return false;
   if (Date.now() - new Date(submittedAt).getTime() < delayMs) return false;
 
+  const [docs, bank] = await Promise.all([
+    PickerDocument.find({ userId: oid(pickerId), supersededBy: null }).select('type').lean() as Promise<Array<{ type?: string }>>,
+    PickerBankAccount.exists({ userId: oid(pickerId) }),
+  ]);
+  const gaps = pickerApplicationGaps({
+    name: user.name,
+    dob: user.dob,
+    gender: user.gender,
+    locationType: user.locationType,
+    currentLocationId: user.currentLocationId,
+    hasAadhaar: docs.some((d) => ['aadhar', 'aadhaar'].includes(String(d.type || '').toLowerCase())),
+    hasPan: docs.some((d) => String(d.type || '').toLowerCase() === 'pan'),
+    faceStatus: user.faceVerificationStatus,
+    faceImageUrl: user.faceImageUrl,
+    hasBank: Boolean(bank),
+  });
+  if (gaps.length > 0) {
+    // Face capture used to stamp submission before bank and KYC were saved.
+    await PickerUser.updateOne({ _id: user._id }, { $unset: { 'onboarding.submittedForReviewAt': 1 } });
+    return false;
+  }
+
   const now = new Date();
   user.status = 'ACTIVE';
   user.approvedAt = now;
@@ -604,19 +633,37 @@ export async function getAppOnboardingState(pickerId: string) {
 
   const rejectionReason = user.rejectedReason || null;
   const restricted = state === 'REJECTED' || state === 'BLOCKED' || state === 'SUSPENDED';
+  const missingSteps = pickerApplicationGaps({
+    name: user.name,
+    dob: user.dob,
+    gender: user.gender,
+    locationType: user.locationType,
+    currentLocationId: user.currentLocationId,
+    hasAadhaar: Boolean(aadhaar),
+    hasPan: Boolean(pan),
+    faceStatus: user.faceVerificationStatus,
+    faceImageUrl: user.faceImageUrl,
+    hasBank: bankDetailsComplete,
+  });
+  const registrationDone = missingSteps.length === 0;
+  const onboardingComplete = state === 'ACTIVE' || (submitted && registrationDone);
+  const canEnterApp = state === 'ACTIVE';
 
   return {
     state,
     accountStatus,
-    step: user.onboarding?.currentStep || 1,
+    step: resumeWizardStep(user.onboarding?.currentStep, onboardingComplete ? [] : missingSteps),
     completedSteps,
-    submittedForReviewAt,
+    submittedForReviewAt: onboardingComplete ? submittedForReviewAt : null,
     rejectionReason,
     statusMessage: restricted ? rejectionReason : null,
     verification,
     nextAction,
     bankDetailsComplete,
     deviceCollected,
+    onboardingComplete,
+    canEnterApp,
+    missingSteps,
     canReapply: false,
     requiredItems: state === 'DOCS_REQUIRED' ? (user.infoRequest?.items ?? []) : undefined,
     infoRequestMessage: state === 'DOCS_REQUIRED' ? (user.infoRequest?.message ?? null) : undefined,
@@ -845,23 +892,87 @@ export async function uploadGenericFile(
 export async function submitFaceVerification(pickerId: string, imageUrl?: string) {
   const user = await PickerUser.findById(pickerId);
   if (!user) throw AppError.notFound('User');
-  if (user.onboarding?.submittedForReviewAt && user.status === 'PENDING') {
-    throw AppError.conflict('Your application is already under review.', 'ALREADY_SUBMITTED');
+  if (user.onboarding?.submittedForReviewAt && String(user.status).toUpperCase() === 'PENDING') {
+    const [docs, bank] = await Promise.all([
+      PickerDocument.find({ userId: user._id, supersededBy: null }).select('type').lean() as Promise<Array<{ type?: string }>>,
+      PickerBankAccount.exists({ userId: user._id }),
+    ]);
+    const gaps = pickerApplicationGaps({
+      name: user.name,
+      dob: user.dob,
+      gender: user.gender,
+      locationType: user.locationType,
+      currentLocationId: user.currentLocationId,
+      hasAadhaar: docs.some((d) => ['aadhar', 'aadhaar'].includes(String(d.type || '').toLowerCase())),
+      hasPan: docs.some((d) => String(d.type || '').toLowerCase() === 'pan'),
+      faceStatus: 'pending',
+      faceImageUrl: imageUrl || user.faceImageUrl,
+      hasBank: Boolean(bank),
+    });
+    if (gaps.length === 0) {
+      throw AppError.conflict('Your application is already under review.', 'ALREADY_SUBMITTED');
+    }
   }
-  const now = new Date();
   user.faceVerificationStatus = 'pending';
   if (imageUrl) user.faceImageUrl = imageUrl;
-  user.onboarding = {
-    currentStep: user.onboarding?.currentStep || 7,
-    completedSteps: Array.from(new Set([...(user.onboarding?.completedSteps || []), 7])),
-    submittedForReviewAt: now,
-  };
-  await user.save();
+  await user.save({ validateModifiedOnly: true });
+  await markOnboardingStep(pickerId, 7);
   return {
     faceVerificationStatus: user.faceVerificationStatus,
-    submittedForReviewAt: now.toISOString(),
+    submittedForReviewAt: null,
     state: mapAccountStatus(user.status),
   };
+}
+
+export async function submitPickerApplication(pickerId: string) {
+  const user = await PickerUser.findById(pickerId);
+  if (!user) throw AppError.notFound('Picker');
+  const status = String(user.status || '').toUpperCase();
+  if (status === 'ACTIVE') {
+    throw AppError.conflict('Your account is already approved.', 'ALREADY_APPROVED');
+  }
+
+  const [docs, bank] = await Promise.all([
+    PickerDocument.find({ userId: oid(pickerId), supersededBy: null }).select('type').lean() as Promise<Array<{ type?: string }>>,
+    PickerBankAccount.exists({ userId: oid(pickerId) }),
+  ]);
+  const gaps = pickerApplicationGaps({
+    name: user.name,
+    dob: user.dob,
+    gender: user.gender,
+    locationType: user.locationType,
+    currentLocationId: user.currentLocationId,
+    hasAadhaar: docs.some((d) => ['aadhar', 'aadhaar'].includes(String(d.type || '').toLowerCase())),
+    hasPan: docs.some((d) => String(d.type || '').toLowerCase() === 'pan'),
+    faceStatus: user.faceVerificationStatus,
+    faceImageUrl: user.faceImageUrl,
+    hasBank: Boolean(bank),
+  });
+  if (user.onboarding?.submittedForReviewAt && status === 'PENDING' && gaps.length === 0) {
+    throw AppError.conflict('Your application is already under review.', 'ALREADY_SUBMITTED');
+  }
+  if (gaps.length > 0) {
+    throw new AppError(
+      'Some onboarding steps are still incomplete.',
+      400,
+      'ONBOARDING_INCOMPLETE',
+      gaps,
+    );
+  }
+
+  const completed = Array.from(new Set([...(user.onboarding?.completedSteps || []), 1, 2, 3, 6, 7, 8]));
+  await PickerUser.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        ...(status === 'REJECTED' || status === 'DOCS_REQUIRED' ? { status: 'PENDING' } : {}),
+        'onboarding.currentStep': 8,
+        'onboarding.completedSteps': completed,
+        'onboarding.submittedForReviewAt': new Date(),
+      },
+    },
+  );
+  return getAppOnboardingState(pickerId);
 }
 
 // ─── Devices ──────────────────────────────────────────────────────────────────

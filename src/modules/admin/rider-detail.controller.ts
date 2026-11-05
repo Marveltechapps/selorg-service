@@ -19,7 +19,7 @@ import { ResponseFormatter } from '../../utils/response';
 import { ensurePublicIds } from '../../utils/publicUserId';
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
 import { updateRiderStatus } from './rider-master-data.controller';
-import { deriveDeliveryMode } from '../picker/picker.models';
+import { deriveDeliveryMode, sanitizeEmergencyRelation } from '../picker/picker.models';
 import { notifyWorker, parseOrThrow } from './worker-approval.service';
 import { auditAdminAction, diffFields } from './admin-audit';
 import { workforceStatusSchema, type AdjustEarningsInput, type UpdateRiderProfileInput } from './admin-people.validation';
@@ -833,7 +833,12 @@ export async function updateRiderProfile(req: Request, res: Response, next: Next
     if (input.vehicleType !== undefined) after.vehicleType = input.vehicleType;
     if (input.vehicleRegistrationNumber !== undefined) after.vehicleRegistrationNumber = input.vehicleRegistrationNumber.replace(/[\s-]+/g, '') || null;
     if (input.emergencyContact !== undefined) {
-      after.emergencyContact = { name: input.emergencyContact.name, phone: input.emergencyContact.phone, relation: input.emergencyContact.relation ?? null };
+      const relation = sanitizeEmergencyRelation(input.emergencyContact.relation);
+      after.emergencyContact = {
+        name: input.emergencyContact.name,
+        phone: input.emergencyContact.phone,
+        ...(relation ? { relation } : {}),
+      };
     }
     const changes = diffFields(before, after);
     if (!Object.keys(changes).length) throw new AppError('No changes to save', 400, 'NO_CHANGES');
