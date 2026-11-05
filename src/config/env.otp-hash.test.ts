@@ -17,6 +17,7 @@ describe('AUD-08 OTP_HASH_SECRET', () => {
     process.env.OTP_HASH_SECRET = '';
     process.env.OTP_DEV_MODE = ''; // OBS-1: must not be true in production
     process.env.ALLOWED_ORIGINS = 'https://dashboard.selorg.com';
+    process.env.REDIS_URL = 'redis://127.0.0.1:6379';
     process.env.TZ = 'Asia/Kolkata';
   }
 

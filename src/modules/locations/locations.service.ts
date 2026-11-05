@@ -210,3 +210,43 @@ export async function getPlaceDetails(placeId: string): Promise<ReverseLocationR
     pincode: '',
   };
 }
+
+export interface PincodePlace {
+  city: string;
+  state: string;
+  area: string;
+}
+
+function cleanPinLocality(name: string, city: string): string {
+  const trimmed = name.replace(/\s*\([^)]*\)\s*$/, '').trim();
+  if (!trimmed) return '';
+  if (city && trimmed.toLowerCase() === city.toLowerCase()) return '';
+  return trimmed;
+}
+
+/** India Post PIN payload → city/state. Returns null when the PIN is unknown. */
+export function parseIndiaPostPincode(payload: unknown): PincodePlace | null {
+  const rows = Array.isArray(payload) ? payload : [];
+  const first = rows[0] as { Status?: string; PostOffice?: Array<Record<string, unknown>> | null } | undefined;
+  const offices = first?.Status === 'Success' && Array.isArray(first.PostOffice) ? first.PostOffice : [];
+  const office = offices.find((row) => row.DeliveryStatus === 'Delivery') || offices[0];
+  if (!office) return null;
+  const city = String(office.District || office.Division || '').trim();
+  const state = String(office.State || '').trim();
+  if (!city && !state) return null;
+  return { city, state, area: cleanPinLocality(String(office.Name || ''), city) };
+}
+
+/** Server-side PIN lookup so the browser never calls the public postal API. */
+export async function lookupIndianPincode(pin: string): Promise<PincodePlace | null> {
+  if (!/^\d{6}$/.test(pin)) return null;
+  try {
+    const res = await fetch(`https://api.postalpincode.in/pincode/${pin}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    return parseIndiaPostPincode(await res.json());
+  } catch {
+    return null;
+  }
+}

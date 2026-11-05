@@ -584,8 +584,40 @@ export async function fetchDrivingRoute(
       distanceText: legs[0]?.distance?.text || `${(distanceMeters / 1000).toFixed(1)} km`,
       durationText: legs[0]?.duration?.text || `${Math.max(1, Math.round(durationSeconds / 60))} min`,
     };
-  } catch (err) {
-    logger.warn('Directions lookup failed', { error: (err as Error).message });
+  } catch {
+    logger.warn('Directions lookup failed');
     return null;
   }
+}
+
+/** Google encoded polyline → lat/lng. Used so browsers never call a public demo router. */
+export function decodeGooglePolyline(encoded: string): Array<{ lat: number; lng: number }> {
+  const points: Array<{ lat: number; lng: number }> = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  while (index < encoded.length) {
+    let result = 0;
+    let shift = 0;
+    let byte = 0;
+    do {
+      if (index >= encoded.length) return points;
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+
+    result = 0;
+    shift = 0;
+    do {
+      if (index >= encoded.length) return points;
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lng += (result & 1) ? ~(result >> 1) : (result >> 1);
+    points.push({ lat: lat / 1e5, lng: lng / 1e5 });
+  }
+  return points;
 }

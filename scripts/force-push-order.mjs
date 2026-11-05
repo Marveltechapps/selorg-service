@@ -13,6 +13,7 @@ import jwt from 'jsonwebtoken';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { dirname, resolve } from 'path';
+import { requireMongoUri } from './lib/mongo-uri.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -24,8 +25,13 @@ try {
 } catch { /* dotenv not available, rely on environment vars */ }
 
 // ─── Config ──────────────────────────────────────────────────────────────────
-const MONGO_URI = process.env.MONGO_URI ||
-  'mongodb+srv://marveltech32_db_user:d8gzgC2jyBLaSFA9@cluster0.hptceac.mongodb.net/selorg_test_02?retryWrites=true&w=majority&appName=Cluster0';
+let MONGO_URI;
+try {
+  MONGO_URI = requireMongoUri();
+} catch (err) {
+  console.error(err instanceof Error ? err.message : 'MONGODB_URI is required. Refusing to connect.');
+  process.exit(1);
+}
 const RIDER_ID  = process.argv[2] || '6aab8da169d29a948452e46c';
 const ORDER_NUM = process.argv[3] || 'ORD-20260923-00059';
 const PORT      = process.argv[4] || process.env.PORT || 3333;
@@ -42,7 +48,13 @@ console.log();
 
 // ─── DB ───────────────────────────────────────────────────────────────────────
 const client = new MongoClient(MONGO_URI);
-await client.connect();
+try {
+  await client.connect();
+} catch {
+  console.error('Database connection failed. Check MONGODB_URI and that the database is reachable.');
+  try { await client.close(); } catch { /* ignore close errors */ }
+  process.exit(1);
+}
 const db = client.db();
 
 // ── 1. Approve rider ──────────────────────────────────────────────────────────

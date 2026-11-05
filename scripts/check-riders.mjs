@@ -1,10 +1,31 @@
-import { MongoClient, ObjectId } from 'mongodb';
+import { MongoClient } from 'mongodb';
+import { createRequire } from 'module';
+import { dirname, resolve } from 'path';
+import { fileURLToPath } from 'url';
+import { requireMongoUri } from './lib/mongo-uri.mjs';
 
-const MONGO_URI = 'mongodb+srv://marveltech32_db_user:d8gzgC2jyBLaSFA9@cluster0.hptceac.mongodb.net/selorg_test_02?retryWrites=true&w=majority&appName=Cluster0';
+const require = createRequire(import.meta.url);
+try {
+  require('dotenv').config({ path: resolve(dirname(fileURLToPath(import.meta.url)), '../.env') });
+} catch { /* dotenv is optional; MONGODB_URI may already be in the environment */ }
+
+let MONGO_URI;
+try {
+  MONGO_URI = requireMongoUri();
+} catch (err) {
+  console.error(err instanceof Error ? err.message : 'MONGODB_URI is required. Refusing to connect.');
+  process.exit(1);
+}
 const ORDER_NUM = process.argv[2] || 'ORD-20260923-00059';
 
 const client = new MongoClient(MONGO_URI);
-await client.connect();
+try {
+  await client.connect();
+} catch {
+  console.error('Database connection failed. Check MONGODB_URI and that the database is reachable.');
+  try { await client.close(); } catch { /* ignore close errors */ }
+  process.exit(1);
+}
 const db = client.db();
 
 // List all collections
@@ -34,11 +55,11 @@ riders.forEach(r => {
 
 // List push tokens
 const tokens = await db.collection('picker_push_tokens').find({ isActive: true }).project({
-  pickerId: 1, platform: 1, token: 1, lastSeenAt: 1,
+  pickerId: 1, platform: 1, lastSeenAt: 1,
 }).limit(10).toArray();
 console.log(`\nActive push tokens (${tokens.length}):`);
 tokens.forEach(t => {
-  console.log(`  pickerId=${t.pickerId}  platform=${t.platform}  token=${String(t.token).slice(0,40)}…`);
+  console.log(`  pickerId=${t.pickerId}  platform=${t.platform}`);
 });
 
 await client.close();

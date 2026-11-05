@@ -1,0 +1,18 @@
+title = "Selorg secret scan"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "mongodb-credentialed-uri"
+description = "MongoDB connection string with an embedded password"
+regex = '''mongodb(\+srv)?://[^:\s'"<>]+:[^@\s'"<>]+@'''
+keywords = ["mongodb"]
+
+[[rules.allowlists]]
+description = "Placeholder URIs in unit tests"
+paths = [
+  '''(.*)\.test\.ts$''',
+  '''(.*)\.spec\.ts$''',
+  '''node_modules''',
+]

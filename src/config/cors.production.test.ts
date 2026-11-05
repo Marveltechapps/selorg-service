@@ -29,7 +29,10 @@ describe('AUD-05 production CORS', () => {
   it('allows configured production origins and selorg.com', async () => {
     const { isAllowedOrigin } = await loadCors('production', 'https://ops.example.com');
     expect(isAllowedOrigin('https://dashboard.selorg.com')).toBe(true);
+    expect(isAllowedOrigin('https://www.selorg.com')).toBe(true);
     expect(isAllowedOrigin('https://ops.example.com')).toBe(true);
+    expect(isAllowedOrigin('https://evil.example')).toBe(false);
+    expect(isAllowedOrigin('http://www.selorg.com')).toBe(false);
   });
 
   it('allows localhost in development', async () => {

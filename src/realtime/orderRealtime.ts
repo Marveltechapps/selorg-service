@@ -13,6 +13,7 @@ import { Order } from '../modules/orders/order.model';
 import { PickerUser } from '../modules/picker/picker.models';
 import { resolveCustomerFromToken } from '../middleware/auth.middleware';
 import { customerEmitRooms, customerRoom, orderRoom } from './customer-emit-rooms';
+import { shapeRealtimePayload, type RealtimeEventInput } from './customer-event-payload';
 import { attachSocketAdapter } from './socket-redis.adapter';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
@@ -237,18 +238,7 @@ function attachAuth(
 }
 
 function publicPayload(event: string, payload: OrderEventPayload): Record<string, unknown> {
-  return {
-    event,
-    orderId: payload.orderId || null,
-    orderNumber: payload.orderNumber || null,
-    hubKey: payload.hubKey || payload.offerHubKey || null,
-    rackCode: payload.rackCode || payload.dispatchBay || null,
-    dispatchBay: payload.dispatchBay || payload.rackCode || null,
-    bagCode: payload.bagCode || null,
-    status: payload.status || null,
-    riderStage: payload.riderStage || null,
-    at: new Date().toISOString(),
-  };
+  return shapeRealtimePayload(event, payload as RealtimeEventInput);
 }
 
 function emitToHhd(hubKey: string | null | undefined, event: string, payload: OrderEventPayload): void {

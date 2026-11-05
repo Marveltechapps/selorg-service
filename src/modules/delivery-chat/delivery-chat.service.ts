@@ -114,6 +114,19 @@ export async function sendMessage(params: {
   const keys = await orderChatKeys(orderId);
   const payload = { ...dto, orderIds: keys };
 
+  let chatOrder: { userId?: unknown; pickerId?: unknown; riderId?: unknown } | null = null;
+  try {
+    const lookup: Record<string, unknown>[] = [{ orderNumber: orderId }];
+    if (mongoose.isValidObjectId(orderId)) lookup.push({ _id: orderId });
+    chatOrder = await Order.findOne({ $or: lookup }).select('userId pickerId riderId').lean() as {
+      userId?: unknown;
+      pickerId?: unknown;
+      riderId?: unknown;
+    } | null;
+  } catch {
+    chatOrder = null;
+  }
+
   const io = getIO();
   if (io) {
     for (const key of keys) {
@@ -124,17 +137,21 @@ export async function sendMessage(params: {
     emitAdmin(io, 'support', 'order:chat', { workforceRole: 'rider', orderId, orderIds: keys, message: payload }, locations);
 
     if (senderType !== 'rider') {
-      try {
-        const lookup: Record<string, unknown>[] = [{ orderNumber: orderId }];
-        if (mongoose.isValidObjectId(orderId)) lookup.push({ _id: orderId });
-        const order = await Order.findOne({ $or: lookup }).select('pickerId riderId').lean() as Record<string, unknown> | null;
-        const riderId = String(order?.pickerId || order?.riderId || '');
-        if (riderId) {
-          io.to(`rider:${riderId}`).emit('chat:message', payload);
-        }
-      } catch {
-        // non-critical — message was saved, emit best-effort
+      const riderId = String(chatOrder?.pickerId || chatOrder?.riderId || '');
+      if (riderId) {
+        io.to(`rider:${riderId}`).emit('chat:message', payload);
       }
+    }
+  }
+
+  // Customers connect to /customer-socket.io, not the main server used above.
+  const customerId = String(chatOrder?.userId || '');
+  if (customerId) {
+    try {
+      const { orderRealtime } = await import('../../realtime/orderRealtime');
+      orderRealtime.notifyCustomer(customerId, 'chat:message', { ...payload, userId: customerId });
+    } catch {
+      // The message is already saved. Live delivery is best-effort.
     }
   }
 

@@ -16,3 +16,8 @@ uploads/
 *.tsbuildinfo
 _audit-seed.mjs
 tc_write.js
+
+# Database exports stay out of the repository. Store them encrypted, off-repo.
+backups/
+data-cleanup-*.json
+*.mongoexport.json
