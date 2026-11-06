@@ -5,8 +5,9 @@ import { Order } from '../orders/order.model';
 import { PickerBulkBatch } from './picker.rider.models';
 import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
+import { assessClockLocation } from './picker.location';
 import {
-  timeRangeDisplay, rupees, hubDateKey, hubDayStart, hubDayEnd, parseHubDate, haversineKm, hasCoords,
+  timeRangeDisplay, rupees, hubDateKey, hubDayStart, hubDayEnd, parseHubDate,
   dateDisplay, formatHhMm, relativeDateTimeDisplay, HUB_TIMEZONE,
 } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
@@ -954,12 +955,12 @@ function buildStartResult(assignment: any, shift: any, isOnline: boolean): Start
  */
 async function assertWithinGeofence(
   warehouseKey?: string | null,
-  location?: { latitude: number; longitude: number; mocked?: boolean },
+  location?: { latitude: number; longitude: number; accuracyM?: number; mocked?: boolean },
 ): Promise<void> {
   if (!location) {
-    throw new AppError('Location is required to start your shift.', 400, 'LOCATION_REQUIRED');
+    throw new AppError('Turn on Location/GPS to start your shift.', 400, 'LOCATION_REQUIRED');
   }
-  if (location.mocked) {
+  if (location.mocked && process.env.NODE_ENV === 'production') {
     throw new AppError('Turn off mock location before starting your shift.', 403, 'MOCK_LOCATION');
   }
   if (!warehouseKey) {
@@ -967,19 +968,23 @@ async function assertWithinGeofence(
   }
 
   const hub = (await PickerWorkLocation.findOne({ warehouseKey }).select('coordinates geofenceRadius name').lean()) as any;
-  const lat = hub?.coordinates?.latitude;
-  const lng = hub?.coordinates?.longitude;
-  if (!hasCoords(lat, lng)) return;
-
-  const radiusMetres = hub.geofenceRadius ?? 200;
-  const distanceKm = haversineKm(location.latitude, location.longitude, lat, lng);
-  if (distanceKm * 1000 > radiusMetres) {
-    throw new AppError(
-      `You are too far from ${hub.name || 'the hub'} to start your shift.`,
-      403,
-      'OUTSIDE_GEOFENCE',
-      { distanceKm: Math.round(distanceKm * 10) / 10, allowedRadiusMetres: radiusMetres },
-    );
+  const assessed = assessClockLocation({
+    latitude: location.latitude,
+    longitude: location.longitude,
+    accuracyM: location.accuracyM,
+    hubLatitude: hub?.coordinates?.latitude,
+    hubLongitude: hub?.coordinates?.longitude,
+    hubName: hub?.name,
+    geofenceM: hub?.geofenceRadius || pickerConfig.geofenceMeters,
+  });
+  if (assessed.locationStatus === 'poor_accuracy') {
+    throw new AppError(assessed.blocker || 'GPS accuracy is too low. Please wait a few seconds and try again.', 400, 'GPS_ACCURACY_LOW');
+  }
+  if (assessed.locationStatus === 'outside') {
+    throw new AppError(assessed.blocker || 'You are too far from the hub to start your shift.', 403, 'OUTSIDE_GEOFENCE', {
+      distanceM: assessed.distanceM,
+      allowedRadiusMetres: hub?.geofenceRadius || pickerConfig.geofenceMeters,
+    });
   }
 }
 

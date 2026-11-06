@@ -25,6 +25,7 @@ import {
   resolveWorldlineHashAlgo,
   deviceIdForPlatform,
   canonicalizePaynimoPaymentMode,
+  resolveOrderCheckoutPaymentMode,
   formatWorldlineTxnAmount,
   computeToken,
   isTerminal,
@@ -171,7 +172,7 @@ type CreateSessionInput = {
 
 export async function createSession(
   userId: string,
-  { orderId, platform, algo, consumerEmailId, consumerMobileNo, paymentMode, checkoutOrigin }: CreateSessionInput,
+  { orderId, platform, algo, consumerEmailId, consumerMobileNo, checkoutOrigin }: CreateSessionInput,
 ): Promise<{ error: string; statusCode?: number; code?: string } | { data: Record<string, unknown> }> {
   if (!isEnabled()) return { error: 'Worldline payment is not enabled' };
   warnWorldlineMerchantEnvMismatchOnce();
@@ -257,28 +258,9 @@ export async function createSession(
     deviceId,
   });
 
-  // Prefer client paymentMode; otherwise scope Paynimo to the order's instrument.
-  // `digital` is also used for wallet_partial_worldline — do NOT force netBanking
-  // or UPI disappears when the customer selected UPI for the online remainder.
-  // Web hosted checkout: always use `all`. Single-mode payloads frequently render
-  // an empty instrument list when the scheme isn't configured for that mode alone.
-  const orderMethodType = String(
-    (order as unknown as { paymentMethod?: { methodType?: string } }).paymentMethod?.methodType || '',
-  )
-    .trim()
-    .toLowerCase();
-  const modeFromOrder =
-    orderMethodType === 'upi'
-      ? 'upi'
-      : orderMethodType === 'card'
-        ? 'cards'
-        : orderMethodType === 'digital'
-          ? 'all'
-          : undefined;
-  const resolvedPaymentMode =
-    normalizedPlatform === 'web'
-      ? 'all'
-      : canonicalizePaynimoPaymentMode(paymentMode || modeFromOrder);
+  // Single-mode payloads (the order is stored as UPI) hide Cards and Net Banking
+  // in the customer-app WebView, and often render an empty list. Always `all`.
+  const resolvedPaymentMode = resolveOrderCheckoutPaymentMode();
 
   const idempotencyKey = `worldline:${orderId}:${normalizedPlatform}:${attemptNo}`;
 

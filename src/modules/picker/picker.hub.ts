@@ -11,8 +11,9 @@ export const ADYAR_HUB = {
   address: 'Lattice Bridge Road, Adyar, Chennai',
   type: 'darkstore' as const,
   isActive: true,
-  coordinates: { latitude: 13.0067, longitude: 80.2206 },
-  geo: { type: 'Point' as const, coordinates: [80.2206, 13.0067] as [number, number] },
+  // Google geocode of this address. 13.0067, 80.2206 is Guindy, about 3.9 km west.
+  coordinates: { latitude: 12.9985223, longitude: 80.2560061 },
+  geo: { type: 'Point' as const, coordinates: [80.2560061, 12.9985223] as [number, number] },
   geofenceRadius: 250,
   dispatchBays: 8,
 };

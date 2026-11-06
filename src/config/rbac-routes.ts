@@ -191,6 +191,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/warehouse-users(\/|$)/, modules: ['wh-users'] },
   { pattern: /^\/admin\/darkstore-users(\/|$)/, modules: ['ds-users'] },
   { pattern: /^\/admin\/staff(\/|$)/, modules: ['ds-users', 'stores'] },
+  { pattern: /^\/admin\/store-warehouse\/inventories\/bulk-load(\/|$)/, modules: ['catalog', 'store-inv', 'ds-products'], action: 'edit' },
   { pattern: /^\/admin\/store-warehouse\/inventories(\/|$)/, modules: ['store-inv', 'ds-products'], read: ['ds-request'] },
   { pattern: /^\/admin\/store-warehouse\/warehouse-inventory(\/|$)/, modules: ['wh-inv', 'wh-products'], read: ['ds-request', 'transfers', 'wh-approvals', 'wh-transfer'] },
   { pattern: /^\/admin\/store-warehouse(\/|$)/, modules: ['wh-create', 'stores'] },

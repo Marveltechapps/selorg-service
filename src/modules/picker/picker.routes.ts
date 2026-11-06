@@ -208,6 +208,7 @@ router.post('/samples', ctrl.createSample);
 // ─── Maps (server key; the app must not call Google web services) ─────────────
 router.post('/maps/directions', ...rider, mapsLimiter, validate(v.directionsSchema), mapsCtrl.drivingDirections);
 router.get('/maps/geocode', ...rider, mapsLimiter, validate(v.geocodeQuerySchema, 'query'), mapsCtrl.geocodePlace);
+router.get('/maps/reverse', ...authed, mapsLimiter, validate(v.reverseQuerySchema, 'query'), mapsCtrl.reversePlace);
 
 // ─── Shared Orders (rider deliveries) ─────────────────────────────────────────
 router.get('/shared-orders/completed', ...rider, validate(v.deliveryHistoryQuerySchema, 'query'), ctrl.getCompletedSharedOrders);

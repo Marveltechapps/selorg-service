@@ -7,6 +7,7 @@ import { enrichBanner, enrichCategory, enrichProduct } from '../../utils/mediaEn
 import { pickCategoryMediaFields, pickMaxOrderLimit } from '../../utils/catalogMediaFields';
 import { enrichProductsWithVariants, pickImageFields } from '../products/products.variants';
 import { attachLiveSellableStock, planStoreSearch, STORE_SEARCH_ID_CAP } from '../products/products.stock';
+import { inStockFacetCount, withCatalogInStockFilter } from './categories.stock-filter';
 import { Banner } from '../banners/banners.model';
 import { applyPlaybackInPlace } from '../pages/cms.media.actions';
 import * as categoriesRepo from './categories.repository';
@@ -343,7 +344,9 @@ export async function getCategoryProductsBySlug(
   }
 
   const storeId = String(options.storeId || '').trim();
+  const wantsInStock = String(options.inStock || '').toLowerCase() === 'true';
   let query: Record<string, unknown> = { classification: 'Style', isActive: true, isSaleable: true, $or: taxonomyOr };
+  let storeSellableListing = false;
 
   if (storeId) {
     // Cap huge dark-store inventories — same plan as search (indexed $in vs post-filter).
@@ -351,12 +354,12 @@ export async function getCategoryProductsBySlug(
     const plan = planStoreSearch(availableItems);
     if (plan.mode === 'in') {
       query._id = { $in: plan.ids };
+      storeSellableListing = true;
     }
     // postfilter: leave taxonomy query unbounded and rely on live stock attach below
   }
-  if (String(options.inStock).toLowerCase() === 'true') {
-    query = { $and: [query, { $or: [{ stock: { $gt: 0 } }, { stockQuantity: { $gt: 0 } }] }] };
-  }
+  // A known store already filters on StoreInventory. Catalog fixed stock must not hide those SKUs.
+  query = withCatalogInStockFilter(query, storeId, options.inStock);
 
   const sortMap: Record<string, Record<string, 1 | -1>> = {
     sortOrder: { sortOrder: 1, order: 1, createdAt: -1 },
@@ -367,16 +370,23 @@ export async function getCategoryProductsBySlug(
   };
   const dbSort = sortMap[sort] || sortMap.sortOrder;
   const skip = (page - 1) * limit;
-  const [rawProducts, total, filterCounts] = await Promise.all([
+  const [rawProducts, total, facetCounts] = await Promise.all([
     categoriesRepo.findProductsPaged(query, dbSort, skip, limit),
     categoriesRepo.countProducts(query),
     categoriesRepo.countListingFacets(query),
   ]);
+  const filterCounts = {
+    ...facetCounts,
+    inStock: inStockFacetCount(storeSellableListing, total, facetCounts.inStock),
+  };
   const products = await enrichProductsWithVariants(rawProducts, { dedupeProductLines: false });
-  const productsWithStock = await attachLiveSellableStock(products, {
+  let productsWithStock = await attachLiveSellableStock(products, {
     storeId: storeId || null,
     inventoryOnly: Boolean(storeId),
   });
+  if (storeId && wantsInStock && !storeSellableListing) {
+    productsWithStock = productsWithStock.filter((product) => Number(product.availableStock) > 0);
+  }
 
   // Chip counts: sequential batches of 4 to avoid N parallel taxonomy+count storms on large PLPs.
   const countMap = new Map<string, number>();

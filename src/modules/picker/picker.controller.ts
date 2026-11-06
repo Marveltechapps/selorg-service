@@ -659,9 +659,11 @@ export async function acknowledgeKit(req: Request, res: Response, next: NextFunc
 export async function getShiftReadiness(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const q = req.query as { lat?: string; lng?: string; accuracyM?: string; shiftId?: string };
-    const lat = q.lat != null ? Number(q.lat) : undefined;
-    const lng = q.lng != null ? Number(q.lng) : undefined;
-    const coords = lat != null && lng != null ? { latitude: lat, longitude: lng } : undefined;
+    const lat = q.lat != null && q.lat !== '' ? Number(q.lat) : undefined;
+    const lng = q.lng != null && q.lng !== '' ? Number(q.lng) : undefined;
+    const coords = lat != null && lng != null && Number.isFinite(lat) && Number.isFinite(lng)
+      ? { latitude: lat, longitude: lng }
+      : undefined;
     res.json(ResponseFormatter.success(await appService.getShiftReadiness(
       requirePickerId(req),
       coords,

@@ -46,6 +46,14 @@ const inflightSellableQty = new Map<string, Promise<Map<string, number>>>();
 /** Short browse TTL only. Checkout still uses atomic reserveInventoryForOrder. */
 const SELLABLE_QTY_TTL_MS = Math.min(5_000, Math.max(0, Number(process.env.STOCK_ATTACH_TTL_MS) || 1_500));
 const sellableQtyCache = new Map<string, { expiresAt: number; map: Map<string, number> }>();
+/** Bumped by bulk stock load so an in-flight lookup cannot repopulate a stale map. */
+let sellableQtyEpoch = 0;
+
+/** Drop process-local sellable stock. Call after any StoreInventory write that customers read. */
+export function clearSellableStockCache(): void {
+  sellableQtyEpoch += 1;
+  sellableQtyCache.clear();
+}
 
 function sellableQtyFlightKey(ids: mongoose.Types.ObjectId[], storeId: string | null): string {
   const sorted = ids.map((id) => String(id)).sort();
@@ -105,9 +113,10 @@ export async function getStoreSellableQtyMap(productIds: unknown[], storeId: str
   }
   let pending = inflightSellableQty.get(flightKey);
   if (!pending) {
+    const epoch = sellableQtyEpoch;
     pending = loadStoreSellableQtyMap(ids, storeId)
       .then((map) => {
-        if (SELLABLE_QTY_TTL_MS > 0) {
+        if (epoch === sellableQtyEpoch && SELLABLE_QTY_TTL_MS > 0) {
           sellableQtyCache.set(flightKey, { expiresAt: Date.now() + SELLABLE_QTY_TTL_MS, map });
           if (sellableQtyCache.size > 2_000) {
             const now = Date.now();

@@ -37,6 +37,13 @@ jest.mock('../store/dark-store.model', () => ({
   DarkStore: { find: (...args: unknown[]) => darkStoreFind(...args) },
 }));
 
+jest.mock('../store/store.model', () => ({
+  Store: {
+    find: () => ({ select: () => ({ lean: async () => [] }) }),
+    findOne: () => ({ select: () => ({ lean: async () => null }) }),
+  },
+}));
+
 jest.mock('./picker.hub', () => ({
   normalizeRiderHubKey: (...args: unknown[]) => normalizeRiderHubKey(...args),
 }));

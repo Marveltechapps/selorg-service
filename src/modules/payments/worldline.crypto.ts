@@ -50,6 +50,15 @@ export function hashForDeviceId(deviceId: string, value: unknown): string {
   return crypto.createHash(algo).update(String(value), 'utf8').digest('hex');
 }
 
+/**
+ * Order checkout — web and the customer-app WebView — always opens every
+ * Paynimo instrument. A UPI-only payload hides Cards and Net Banking.
+ * Wallet top-up does not use this; it keeps the method the shopper picked.
+ */
+export function resolveOrderCheckoutPaymentMode(): 'all' {
+  return 'all';
+}
+
 export function canonicalizePaynimoPaymentMode(value: unknown): string {
   const raw = String(value ?? '').trim();
   if (!raw) return 'all';

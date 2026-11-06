@@ -17,6 +17,8 @@ import {
   type AddWarehouseInventoryInput,
   type UpdateWarehouseInventoryInput,
 } from './store-inventory.validation';
+import { bulkStockJobParamsSchema, bulkStockLoadSchema, bulkStockPreviewSchema, type BulkStockLoadInput, type BulkStockPreviewInput } from './bulk-stock-load.validation';
+import { applyBulkStockLoad, getBulkStockJob, previewBulkStockLoad, type BulkStockActor } from './bulk-stock-load.service';
 
 const router = Router();
 const isObjectId = (v: string) => /^[a-f0-9]{24}$/i.test(v);
@@ -413,6 +415,56 @@ router.get('/inventories', async (req: Request, res: Response, next: NextFunctio
     }));
   } catch (err) { next(err); }
 });
+
+function bulkStockActor(req: Request): BulkStockActor {
+  return {
+    adminId: req.user?.userId,
+    storeCandidates: null,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent') || undefined,
+  };
+}
+
+async function bulkStockActorWithScope(req: Request): Promise<BulkStockActor> {
+  const actor = bulkStockActor(req);
+  actor.storeCandidates = await darkStoreCandidates(req);
+  return actor;
+}
+
+router.post('/inventories/bulk-load/preview', validate(bulkStockPreviewSchema), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const input = req.body as BulkStockPreviewInput;
+    if (input.warehouseId) await assertWarehouseAccess(req, 'read', input.warehouseId);
+    const preview = await previewBulkStockLoad(input, await bulkStockActorWithScope(req));
+    res.json(ResponseFormatter.success(preview));
+  } catch (err) { next(err); }
+});
+
+router.post('/inventories/bulk-load', validate(bulkStockLoadSchema), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const input = req.body as BulkStockLoadInput;
+    if (input.warehouseId) await assertWarehouseAccess(req, 'read', input.warehouseId);
+    const job = await applyBulkStockLoad(input, await bulkStockActorWithScope(req));
+    const status = job.status === 'running' ? 202 : 200;
+    const message = job.status === 'completed'
+      ? 'Stock updated'
+      : job.status === 'failed'
+        ? 'Stock load failed'
+        : 'Stock load started';
+    res.status(status).json(ResponseFormatter.success(job, message));
+  } catch (err) { next(err); }
+});
+
+router.get(
+  '/inventories/bulk-load/:jobId',
+  validate(bulkStockJobParamsSchema, 'params'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const job = await getBulkStockJob(String(req.params.jobId), await bulkStockActorWithScope(req));
+      res.json(ResponseFormatter.success(job));
+    } catch (err) { next(err); }
+  },
+);
 
 router.get('/inventories/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

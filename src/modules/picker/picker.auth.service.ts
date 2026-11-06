@@ -22,9 +22,10 @@ import {
   recordFailedOtpSession,
 } from '../auth/otp-rate-limit';
 import {
-  awaitOtpDelivery,
   deliverOtpToEmail,
   deliverOtpToPhone,
+  raceOtpDelivery,
+  type RacedOtpDelivery,
 } from '../../services/otpDelivery.service';
 import { pickerConfig, toApiAccountStatus } from './picker.config';
 import {
@@ -43,8 +44,10 @@ import { emitOpsUpdate } from '../../services/realtime.service';
  * plus session lifecycle (logout, refresh).
  *
  * Delivery uses the same shared SMS/email providers as Customer auth
- * (`otpDelivery.service` → `sms.service` / `email.service`). Providers are
- * always called; API success is returned only when the provider accepts the message.
+ * (`otpDelivery.service` → `sms.service` / `email.service`). The OTP is stored
+ * before the provider responds. The HTTP call waits only up to
+ * `OTP_DELIVERY_WAIT_MS` so a slow gateway cannot turn into a proxy 502.
+ * Production still returns 502 when a provider rejects the message inside that window.
  *
  * Tokens carry `aud: 'picker'` so a rider token can never be replayed against the
  * admin or customer middlewares, and a `sid` claim that must match
@@ -62,7 +65,10 @@ function resolvePickerJwtSecret(): string {
 }
 const JWT_SECRET = resolvePickerJwtSecret();
 const OTP_EXPIRE_MINUTES = parseInt(process.env.OTP_EXPIRE_MINUTES || '5', 10);
-const IS_NON_PRODUCTION = process.env.NODE_ENV !== 'production';
+
+function isNonProduction(): boolean {
+  return process.env.NODE_ENV !== 'production';
+}
 const RIDER_APP_NAME = process.env.RIDER_APP_NAME || 'Selorg Rider';
 
 function riderEmailFrom(): string | undefined {
@@ -164,7 +170,7 @@ export interface PickerAuthResult {
   channel?: string;
   retryAfterSeconds?: number;
   /** Truthful provider outcome — only present on send/resend OTP. */
-  deliveryStatus?: 'sent' | 'failed';
+  deliveryStatus?: 'sent' | 'failed' | 'pending';
 }
 
 // ─── Normalisation ────────────────────────────────────────────────────────────
@@ -425,14 +431,68 @@ export async function buildAuthUserDto(user: any): Promise<{ user: PickerAuthUse
 // ─── SMS / WhatsApp OTP ───────────────────────────────────────────────────────
 
 function logDevOtp(target: string, channel: string, otp: string): void {
-  if (IS_NON_PRODUCTION) {
+  if (isNonProduction()) {
     logger.info(`[DEV] ${RIDER_APP_NAME} OTP for ${target} (${channel}): ${otp}`);
   }
 }
 
 /**
+ * WhatsApp is attempted first. A sandbox or unapproved sender must not fail
+ * the login when SMS can still deliver the same code.
+ */
+async function deliverPhoneOtp(phone: string, otp: string, channel: string) {
+  const first = await deliverOtpToPhone(phone, otp, channel, OTP_EXPIRE_MINUTES);
+  if (first.sent || channel !== 'whatsapp') return first;
+  logger.warn('[PickerAuth] WhatsApp OTP was not accepted — trying SMS', {
+    phone,
+    errorCode: first.errorCode,
+    reason: first.message,
+  });
+  const sms = await deliverOtpToPhone(phone, otp, 'sms', OTP_EXPIRE_MINUTES);
+  return sms.sent ? { ...sms, channel: sms.channel || 'sms' } : sms.message ? sms : first;
+}
+
+/**
+ * `pending` means the provider had not answered before the wait elapsed.
+ * The code is already stored, and delivery continues in the background.
+ * A settled rejection is a 502 only in production.
+ */
+export function settleOtpSend(raced: RacedOtpDelivery, channel: string): PickerAuthResult {
+  if (!raced.settled || raced.result?.sent) {
+    return {
+      success: true,
+      message: 'OTP sent successfully',
+      channel: raced.result?.channel || channel,
+      deliveryStatus: raced.settled ? 'sent' : 'pending',
+    };
+  }
+
+  const message = raced.result?.message || 'Unable to send OTP. Please try again.';
+  const errorCode = raced.result?.errorCode || (channel === 'email' ? 'EMAIL_PROVIDER_ERROR' : 'OTP_PROVIDER_ERROR');
+  if (isNonProduction()) {
+    logger.error(`[PickerAuth] OTP not delivered via ${channel} — ${message} Sign-in can continue from the server log because this is not production.`);
+    return {
+      success: true,
+      message: 'OTP sent successfully',
+      channel,
+      deliveryStatus: 'failed',
+    };
+  }
+
+  logger.error('[PickerAuth] OTP delivery failed', { channel, errorCode, reason: message, provider: raced.result?.provider });
+  return {
+    success: false,
+    message,
+    errorCode,
+    statusCode: 502,
+    channel,
+    deliveryStatus: 'failed',
+  };
+}
+
+/**
  * Issue phone OTP using the same SMS/WhatsApp providers as Customer auth.
- * Success is returned only when the provider accepts the message.
+ * The response does not stay open for the whole provider chain.
  */
 export async function sendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
   const trimmed = normalizePhone(phone);
@@ -461,39 +521,17 @@ export async function sendOtp(phone: unknown, options: { preferredChannel?: stri
 
   const otp = generateOtp(pickerConfig.otpLength);
   logDevOtp(trimmed, channel, otp);
+  // Store before the provider answers. A proxy that times out used to drop the
+  // HTTP call (502) after the SMS had already gone out, with no code to verify.
+  await storeOtp(trimmed, otp);
 
   // Pass bare 10 digits — same as Customer. sms.service applies +91 for Twilio.
-  const delivery = await awaitOtpDelivery(
+  const raced = await raceOtpDelivery(
     `${channel.toUpperCase()} OTP`,
     trimmed,
-    () => deliverOtpToPhone(trimmed, otp, channel, OTP_EXPIRE_MINUTES),
+    () => deliverPhoneOtp(trimmed, otp, channel),
   );
-
-  if (!delivery.sent) {
-    logger.error('[PickerAuth] SMS/WhatsApp OTP delivery failed', {
-      phone: trimmed,
-      channel,
-      errorCode: delivery.errorCode,
-      provider: delivery.provider,
-      message: delivery.message,
-    });
-    return {
-      success: false,
-      message: delivery.message || 'Unable to send OTP. Please try again.',
-      errorCode: delivery.errorCode || 'OTP_PROVIDER_ERROR',
-      statusCode: 502,
-      channel,
-      deliveryStatus: 'failed',
-    };
-  }
-
-  await storeOtp(trimmed, otp);
-  return {
-    success: true,
-    message: 'OTP sent successfully',
-    channel: delivery.channel || channel,
-    deliveryStatus: 'sent',
-  };
+  return settleOtpSend(raced, channel);
 }
 
 export async function resendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
@@ -605,8 +643,9 @@ export async function sendOtpEmail(email: unknown, options: { ip?: string; inten
 
   const otp = generateOtp(pickerConfig.otpLength);
   logDevOtp(normalizedEmail, 'email', otp);
+  await storeOtp(identifier, otp);
 
-  const delivery = await awaitOtpDelivery('Email OTP', normalizedEmail, () =>
+  const raced = await raceOtpDelivery('Email OTP', normalizedEmail, () =>
     deliverOtpToEmail({
       email: normalizedEmail,
       otp,
@@ -616,31 +655,7 @@ export async function sendOtpEmail(email: unknown, options: { ip?: string; inten
       template: 'rider',
     }),
   );
-
-  if (!delivery.sent) {
-    logger.error('[PickerAuth] Email OTP delivery failed', {
-      email: normalizedEmail,
-      provider: delivery.provider,
-      message: delivery.message,
-      errorCode: delivery.errorCode,
-    });
-    return {
-      success: false,
-      message: delivery.message || 'Unable to send OTP. Please try again.',
-      errorCode: delivery.errorCode || 'EMAIL_PROVIDER_ERROR',
-      statusCode: 502,
-      channel: 'email',
-      deliveryStatus: 'failed',
-    };
-  }
-
-  await storeOtp(identifier, otp);
-  return {
-    success: true,
-    message: 'OTP sent successfully',
-    channel: 'email',
-    deliveryStatus: 'sent',
-  };
+  return settleOtpSend(raced, 'email');
 }
 
 export async function resendOtpEmail(email: unknown, options: { ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {

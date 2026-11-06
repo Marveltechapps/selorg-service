@@ -18,6 +18,7 @@ import { normalizeRiderHubKey, resolveWarehouseKey } from './picker.hub';
 import { dropProximityProblem, pendingReviewForDrop, riderMayTakeHub } from './picker.delivery-proof';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { DarkStore } from '../store/dark-store.model';
+import { Store } from '../store/store.model';
 import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../services/realtime.service';
 import { notifyRiderAssigned, withdrawOffer } from '../../services/riderAssignment.notifier';
 import { orderFilter } from '../orders/order.repository';
@@ -109,6 +110,24 @@ function latLngFromGeo(coordinates?: number[] | null): { latitude: number; longi
   return latLngPair(coordinates[1], coordinates[0]);
 }
 
+function isHexObjectId(value: unknown): boolean {
+  return /^[a-fA-F0-9]{24}$/.test(String(value || ''));
+}
+function pointFromRecord(record?: {
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinates?: { latitude?: number | null; longitude?: number | null } | null;
+  location?: { coordinates?: number[] | null; latitude?: number | null; longitude?: number | null } | null;
+  geo?: { coordinates?: number[] | null } | null;
+} | null): { latitude: number; longitude: number } | null {
+  if (!record) return null;
+  return latLngPair(record.coordinates?.latitude, record.coordinates?.longitude)
+    || latLngFromGeo(record.geo?.coordinates)
+    || latLngFromGeo(record.location?.coordinates)
+    || latLngPair(record.latitude, record.longitude)
+    || latLngPair(record.location?.latitude, record.location?.longitude);
+}
+
 function addressLatLng(address?: {
   latitude?: number | string | null;
   longitude?: number | string | null;
@@ -151,8 +170,7 @@ async function resolveHubForOrder(order: { offerHubKey?: string | null; storeId?
     const hub = (await PickerWorkLocation.findOne({ warehouseKey: key })
       .select('warehouseKey name address coordinates geo')
       .lean()) as any;
-    const coords = latLngPair(hub?.coordinates?.latitude, hub?.coordinates?.longitude)
-      || latLngFromGeo(hub?.geo?.coordinates);
+    const coords = pointFromRecord(hub);
     if (hub && coords) {
       return { key: hub.warehouseKey, name: hub.name, address: hub.address || null, ...coords };
     }
@@ -171,16 +189,29 @@ async function resolveHubForOrder(order: { offerHubKey?: string | null; storeId?
   if (storeFilters.length === 0) return fallback;
 
   const store = (await DarkStore.findOne({ $or: storeFilters })
-    .select('name code address location')
+    .select('name code address location latitude longitude')
     .lean()) as any;
-  const coords = latLngFromGeo(store?.location?.coordinates);
+  const coords = pointFromRecord(store);
   const address = [store?.address?.line1, store?.address?.city, store?.address?.pincode].filter(Boolean).join(', ') || null;
   if (store && coords) {
     return { key: store.code || key || null, name: store.name || fallback.name, address, ...coords };
   }
   const pin = await ensureLatLng([store?.name, address].filter(Boolean).join(', ') || address || '', null);
-  if (!store || !pin) return fallback;
-  return { key: store.code || key || null, name: store.name || fallback.name, address, ...pin };
+  if (store && pin) {
+    return { key: store.code || key || null, name: store.name || fallback.name, address, ...pin };
+  }
+
+  const legacy = (await Store.findOne({ $or: storeFilters })
+    .select('name code address latitude longitude')
+    .lean()) as { name?: string; code?: string; address?: string; latitude?: number; longitude?: number } | null;
+  const legacyCoords = pointFromRecord(legacy);
+  const legacyAddress = typeof legacy?.address === 'string' ? legacy.address : null;
+  if (legacy && legacyCoords) {
+    return { key: legacy.code || key || null, name: legacy.name || fallback.name, address: legacyAddress, ...legacyCoords };
+  }
+  const legacyPin = await ensureLatLng([legacy?.name, legacyAddress].filter(Boolean).join(', '), null);
+  if (!legacy || !legacyPin) return fallback;
+  return { key: legacy.code || key || null, name: legacy.name || fallback.name, address: legacyAddress, ...legacyPin };
 }
 
 // ─── Available orders (API 26) ────────────────────────────────────────────────
@@ -457,23 +488,48 @@ export async function listAvailableOrders(
       const hub = hubByKey.get(String(key));
       if (!hub?.name) return false;
       if (hub.address == null || String(hub.address).trim() === '') return false;
-      return Boolean(
-        latLngPair(hub.coordinates?.latitude, hub.coordinates?.longitude) || latLngFromGeo(hub.geo?.coordinates),
-      );
+      return Boolean(pointFromRecord(hub));
     });
   const needDarkStore = storeIds.length > 0 || (hubKeys.length > 0 && !hubsFullyEnriched);
+  const hubObjectIds = hubKeys.filter((key) => isHexObjectId(key));
   const darkStores = needDarkStore
     ? ((await DarkStore.find({
         $or: [
           ...(storeIds.length ? [{ _id: { $in: storeIds } }] : []),
           ...(hubKeys.length ? [{ code: { $in: hubKeys } }] : []),
+          ...(hubObjectIds.length ? [{ _id: { $in: hubObjectIds } }] : []),
         ],
       })
-        .select('name code address location')
+        .select('name code address location latitude longitude')
         .lean()) as any[])
     : [];
   const storeById = new Map(darkStores.map((store) => [String(store._id), store]));
   const storeByCode = new Map(darkStores.map((store) => [String(store.code), store]));
+  const unresolvedKeys = hubKeys.filter((key) => {
+    if (pointFromRecord(hubByKey.get(String(key)))) return false;
+    if (pointFromRecord(storeByCode.get(String(key)))) return false;
+    if (isHexObjectId(key) && pointFromRecord(storeById.get(String(key)))) return false;
+    return true;
+  });
+  const unresolvedStoreIds = storeIds.map(String).filter((id) => !pointFromRecord(storeById.get(id)));
+  const legacyByCode = new Map<string, any>();
+  const legacyById = new Map<string, any>();
+  const legacyOr: Record<string, unknown>[] = [];
+  if (unresolvedKeys.length) legacyOr.push({ code: { $in: unresolvedKeys.map(String) } });
+  const legacyIds = Array.from(new Set([
+    ...unresolvedStoreIds,
+    ...unresolvedKeys.map(String).filter((key) => isHexObjectId(key)),
+  ]));
+  if (legacyIds.length) legacyOr.push({ _id: { $in: legacyIds } });
+  if (legacyOr.length) {
+    const legacyStores = (await Store.find({ $or: legacyOr })
+      .select('name code address latitude longitude')
+      .lean()) as Array<{ _id?: unknown; code?: string }>;
+    for (const row of legacyStores) {
+      if (row.code) legacyByCode.set(String(row.code), row);
+      legacyById.set(String(row._id), row);
+    }
+  }
   const FALLBACK_HUB = { name: 'Selorg Darkstore', latitude: null as number | null, longitude: null as number | null };
 
   // One lookup for the whole page — every card measures from the same position.
@@ -482,17 +538,21 @@ export async function listAvailableOrders(
   const orders = await Promise.all(
     (rows as any[]).map((order) => {
       const hub = hubByKey.get(order.offerHubKey);
-      const workCoords = latLngPair(hub?.coordinates?.latitude, hub?.coordinates?.longitude)
-        || latLngFromGeo(hub?.geo?.coordinates);
-      const store = storeById.get(String(order.storeId || '')) || storeByCode.get(String(order.offerHubKey || ''));
-      const storeCoords = latLngFromGeo(store?.location?.coordinates);
-      const coords = workCoords || storeCoords;
+      const store = storeById.get(String(order.storeId || ''))
+        || storeByCode.get(String(order.offerHubKey || ''))
+        || legacyById.get(String(order.storeId || ''))
+        || legacyByCode.get(String(order.offerHubKey || ''))
+        || (isHexObjectId(order.offerHubKey) ? legacyById.get(String(order.offerHubKey)) : undefined);
+      const coords = pointFromRecord(hub) || pointFromRecord(store);
+      const storeAddress = typeof store?.address === 'string'
+        ? store.address
+        : [store?.address?.line1, store?.address?.city, store?.address?.pincode].filter(Boolean).join(', ') || null;
       return toAvailableOrderDto(
         order,
         pickerId,
         {
           name: hub?.name || store?.name || FALLBACK_HUB.name,
-          address: hub?.address || [store?.address?.line1, store?.address?.city, store?.address?.pincode].filter(Boolean).join(', ') || null,
+          address: hub?.address || storeAddress,
           latitude: coords?.latitude ?? null,
           longitude: coords?.longitude ?? null,
         },

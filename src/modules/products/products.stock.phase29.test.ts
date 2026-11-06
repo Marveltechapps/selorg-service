@@ -9,7 +9,7 @@ jest.mock('./store-inventory.model', () => ({
   },
 }));
 
-import { getStoreSellableQtyMap } from './products.stock';
+import { clearSellableStockCache, getStoreSellableQtyMap } from './products.stock';
 
 const PID_A = '507f1f77bcf86cd799439011';
 const PID_B = '507f1f77bcf86cd799439012';
@@ -18,6 +18,7 @@ const STORE = '507f1f77bcf86cd799439099';
 describe('Phase 29 getStoreSellableQtyMap query shape', () => {
   beforeEach(() => {
     find.mockReset();
+    clearSellableStockCache();
   });
 
   it('queries by productId $in without isAvailable/quantity predicates', async () => {

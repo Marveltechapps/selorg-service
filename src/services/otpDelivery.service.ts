@@ -80,15 +80,61 @@ export async function awaitOtpDelivery(
 ): Promise<OtpDeliveryResult> {
   try {
     const result = await start();
-    if (result.sent) {
-      logger.info(`[OTP] ${label} delivered to ${target} via ${result.provider || result.channel || 'provider'}`);
-    } else {
-      logger.warn(`[OTP] ${label} delivery to ${target} failed: ${result.message || 'unknown error'}`);
-    }
+    logOtpDelivery(label, target, result);
     return result;
   } catch (e) {
     const message = (e as Error)?.message || 'Unable to send OTP';
     logger.error(`[OTP] ${label} delivery to ${target} threw: ${message}`);
     return { sent: false, message };
   }
+}
+
+export interface RacedOtpDelivery {
+  /** True only when the provider settled inside the wait window. */
+  settled: boolean;
+  result?: OtpDeliveryResult;
+}
+
+/**
+ * How long an OTP request may stay open waiting for a provider.
+ * A gateway in front of the API (often ~30s) returns 502 when this chain
+ * runs longer than that. The wait is capped so the HTTP call returns first.
+ */
+export function otpDeliveryWaitMs(): number {
+  const parsed = parseInt(process.env.OTP_DELIVERY_WAIT_MS || '3500', 10);
+  if (!Number.isFinite(parsed)) return 3500;
+  return Math.max(1000, Math.min(8000, parsed));
+}
+
+function logOtpDelivery(label: string, target: string, result: OtpDeliveryResult): void {
+  if (result.sent) {
+    logger.info(`[OTP] ${label} delivered to ${target} via ${result.provider || result.channel || 'provider'}`);
+  } else {
+    logger.warn(`[OTP] ${label} delivery to ${target} failed: ${result.message || 'unknown error'}`);
+  }
+}
+
+/**
+ * Starts delivery and races it against the wait window. The provider call
+ * keeps running after the race so a late accept still sends the message.
+ */
+export async function raceOtpDelivery(
+  label: string,
+  target: string,
+  start: () => Promise<OtpDeliveryResult>,
+  waitMs = otpDeliveryWaitMs(),
+): Promise<RacedOtpDelivery> {
+  const delivery = start().catch((e) => {
+    const message = (e as Error)?.message || 'Unable to send OTP';
+    logger.error(`[OTP] ${label} delivery to ${target} threw: ${message}`);
+    return { sent: false, message } satisfies OtpDeliveryResult;
+  });
+  void delivery.then((result) => logOtpDelivery(label, target, result));
+
+  return Promise.race<RacedOtpDelivery>([
+    delivery.then((result) => ({ settled: true, result })),
+    new Promise<RacedOtpDelivery>((resolve) => {
+      setTimeout(() => resolve({ settled: false }), waitMs);
+    }),
+  ]);
 }

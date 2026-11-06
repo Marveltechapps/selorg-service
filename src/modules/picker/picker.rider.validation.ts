@@ -219,6 +219,11 @@ export const deselectShiftSchema = z.object({
   reason: z.string().trim().max(200).optional(),
 });
 
+const clockExtras = {
+  accuracyM: z.coerce.number().min(0).optional(),
+  mocked: flexibleBoolean.optional(),
+};
+
 export const startShiftSchema = z.object({
   shiftId: objectId.optional(),
   location: locationPoint,
@@ -226,6 +231,7 @@ export const startShiftSchema = z.object({
   longitude: longitude.optional(),
   lat: latitude.optional(),
   lng: longitude.optional(),
+  ...clockExtras,
 });
 
 export const endShiftSchema = z.object({
@@ -630,6 +636,11 @@ export const directionsSchema = z.object({
 
 export const geocodeQuerySchema = z.object({
   address: z.string().trim().min(3).max(300),
+});
+
+export const reverseQuerySchema = z.object({
+  lat: latitude,
+  lng: longitude,
 });
 
 export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;

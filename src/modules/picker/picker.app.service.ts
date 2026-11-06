@@ -38,6 +38,7 @@ import {
   parseHubDate,
 } from './picker.format';
 import { pickerApplicationGaps, resumeWizardStep } from './picker.onboarding.progress';
+import { assessClockLocation } from './picker.location';
 import { isHhdUserOnShift } from '../hhd/hhd.shift-assign';
 
 /**
@@ -197,19 +198,30 @@ async function requireClockInFix(
   body?: Record<string, unknown> | null,
 ): Promise<ClockVerdict> {
   const sent = readCoords(body);
-  if (sent?.mocked) {
-    throw new AppError('Turn off mock location before clocking in.', 403, 'MOCK_LOCATION');
-  }
   const hub = await resolveHub(warehouseKey);
   const radius = hub?.geofenceRadius || pickerConfig.geofenceMeters;
+  const devMock = sent?.mocked && process.env.NODE_ENV !== 'production';
+  if (sent?.mocked && !devMock) {
+    throw new AppError('Turn off mock location before clocking in.', 403, 'MOCK_LOCATION');
+  }
 
   const reviewFor = (fix: ClockFix): 'clear' | 'pending_review' => {
-    if (!hub || !hasCoords(hub.coordinates?.latitude, hub.coordinates?.longitude)) return 'pending_review';
-    const metres = haversineKm(fix.latitude, fix.longitude, hub.coordinates!.latitude!, hub.coordinates!.longitude!) * 1000;
-    if (metres > radius) {
-      throw new AppError(`You are too far from ${hub.name} to clock in.`, 403, 'OUTSIDE_GEOFENCE');
+    const assessed = assessClockLocation({
+      latitude: fix.latitude,
+      longitude: fix.longitude,
+      accuracyM: fix.accuracyM,
+      hubLatitude: hub?.coordinates?.latitude,
+      hubLongitude: hub?.coordinates?.longitude,
+      hubName: hub?.name,
+      geofenceM: radius,
+    });
+    if (assessed.locationStatus === 'poor_accuracy') {
+      throw new AppError(assessed.blocker || 'GPS accuracy is too low. Please wait a few seconds and try again.', 400, 'GPS_ACCURACY_LOW');
     }
-    if (typeof fix.accuracyM === 'number' && fix.accuracyM > radius) return 'pending_review';
+    if (assessed.locationStatus === 'outside') {
+      throw new AppError(assessed.blocker || `You are too far from ${hub?.name || 'the hub'} to clock in.`, 403, 'OUTSIDE_GEOFENCE');
+    }
+    if (devMock || assessed.locationStatus === 'hub_unconfigured') return 'pending_review';
     return 'clear';
   };
 
@@ -1224,22 +1236,25 @@ export async function getShiftReadiness(
       blockers.push('This shift has already ended.');
     }
   }
-  if (!coords) blockers.push('Location is required to start a shift.');
-
-  let distanceM: number | null = null;
-  let onSite = false;
-  if (coords && hub && hasCoords(hub.coordinates?.latitude, hub.coordinates?.longitude)) {
-    distanceM = Math.round(haversineKm(coords.latitude, coords.longitude, hub.coordinates!.latitude!, hub.coordinates!.longitude!) * 1000);
-    onSite = distanceM <= geofenceM;
-    if (!onSite) blockers.push(`You are ${distanceM} m from ${hub.name}. Move within ${geofenceM} m.`);
-  }
+  const place = assessClockLocation({
+    latitude: coords?.latitude,
+    longitude: coords?.longitude,
+    accuracyM,
+    hubLatitude: hub?.coordinates?.latitude,
+    hubLongitude: hub?.coordinates?.longitude,
+    hubName: hub?.name,
+    geofenceM,
+  });
+  if (place.blocker) blockers.push(place.blocker);
 
   return {
-    ready: blockers.length === 0 && onSite,
+    ready: blockers.length === 0 && (place.onSite || place.locationStatus === 'hub_unconfigured'),
     accuracyM: accuracyM ?? 0,
-    onSite,
-    distanceM,
+    onSite: place.onSite,
+    distanceM: place.distanceM,
     geofenceM,
+    locationStatus: place.locationStatus,
+    locationMessage: place.blocker,
     hub: hub?.name || null,
     blockers,
     shiftId: shift?._id ? String(shift._id) : null,
