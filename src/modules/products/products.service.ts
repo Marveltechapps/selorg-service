@@ -3,7 +3,7 @@ import { AppError } from '../../utils/AppError';
 import { appConfig } from '../../config/env';
 import { cacheService, CatalogCacheKeys } from '../../utils/cache';
 import * as productsRepo from './products.repository';
-import { mapEmbeddedVariants, enrichProductsWithVariants, pickImageFields, filterHierarchySiblingsForProductLine, normalizeImagesForClient, VariantRow } from './products.variants';
+import { mapEmbeddedVariants, enrichProductsWithVariants, pickImageFields, filterHierarchySiblingsForProductLine, normalizeImagesForClient, dedupeCatalogPacks, dedupeVariantRows, VariantRow } from './products.variants';
 import { normalizeDescriptionForClient } from './products.description';
 import { attachLiveSellableStock, planStoreSearch, STORE_SEARCH_ID_CAP } from './products.stock';
 import { IProduct } from './products.model';
@@ -30,7 +30,10 @@ export async function getProductDetail(id: string, storeId?: string | null) {
     variants = embedded;
   } else if (product.hierarchyCode && String(product.hierarchyCode).trim()) {
     const siblings = (await productsRepo.findSiblingsByHierarchyCode(product.hierarchyCode)) as LeanProduct[];
-    const line = filterHierarchySiblingsForProductLine(product, siblings);
+    const line = dedupeCatalogPacks(
+      filterHierarchySiblingsForProductLine(product, siblings),
+      String(product._id),
+    );
     if (line.length > 1) {
       variants = line.map((s) => {
         const sid = String(s._id);
@@ -48,6 +51,7 @@ export async function getProductDetail(id: string, storeId?: string | null) {
     const pid = String(product._id);
     variants = [{ id: pid, productId: pid, name: product.name, size: String(product.size || product.quantity || '').trim() || '1 unit', price: Number(product.price || 0), originalPrice: Number(product.mrp ?? product.originalPrice ?? product.price ?? 0), ...pickImageFields(product) }];
   }
+  variants = dedupeVariantRows(variants, String(product._id));
 
   let relatedProducts: LeanProduct[] = [];
   const similarSkus = String(product.similarProducts || '').split(/[,;\n\r]+/).map((s) => s.trim()).filter(Boolean);

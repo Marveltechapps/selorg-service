@@ -82,6 +82,103 @@ export interface VariantRow {
   images?: string[];
 }
 
+type PackRow = {
+  _id?: unknown;
+  id?: unknown;
+  size?: string | null;
+  quantity?: string | null;
+  price?: number | null;
+  classification?: string | null;
+};
+
+const PACK_CONTAINERS = ['multipack', 'bundle', 'bottle', 'pouch', 'jar', 'tin', 'can', 'tub', 'pack'];
+
+/** Bottle / pouch / jar on a size label. Empty when the label is only a measure. */
+export function packContainer(label: string): string {
+  const s = String(label || '').toLowerCase();
+  for (const container of PACK_CONTAINERS) {
+    if (s.includes(container)) return container;
+  }
+  return '';
+}
+
+/** "100 ml", "100ML Pouch", "1 Ltr Bottle" → "100ml" / "1l" so the same measure compares equal. */
+export function normalizeVariantSizeKey(label: string): string {
+  let s = String(label || '').trim().toLowerCase().replace(/\s+/g, '');
+  for (const container of PACK_CONTAINERS) s = s.replace(new RegExp(container, 'g'), '');
+  s = s
+    .replace(/(\d)(grams?|gms?|gm)$/, '$1g')
+    .replace(/(\d)kgs?$/, '$1kg')
+    .replace(/(\d)(litres?|liters?|ltrs?|lt)$/, '$1l')
+    .replace(/(\d)mls?$/, '$1ml')
+    .replace(/(\d)(pieces?|pcs?)$/, '$1pc');
+  return s;
+}
+
+function packSizeKey(row: PackRow): string {
+  const label = String(row.size || row.quantity || '').trim();
+  const id = String(row._id ?? row.id ?? '');
+  if (!label) return `id:${id}`;
+  return normalizeVariantSizeKey(label) || `id:${id}`;
+}
+
+function hasPositivePrice(price: unknown): boolean {
+  const n = Number(price);
+  return Number.isFinite(n) && n > 0;
+}
+
+function rowLabel(row: PackRow): string {
+  return String(row.size || row.quantity || '');
+}
+
+/**
+ * Same measure can arrive twice (pouch and bottle, or "100 ml" vs "100ml").
+ * Keep one row: the opened product, otherwise the same container, otherwise a real price, otherwise the Style price.
+ */
+function preferPack(candidate: PackRow, current: PackRow, preferId?: string, preferredContainer?: string): boolean {
+  const cid = String(candidate._id ?? candidate.id ?? '');
+  const xid = String(current._id ?? current.id ?? '');
+  if (preferId && cid === preferId && xid !== preferId) return true;
+  if (preferId && xid === preferId && cid !== preferId) return false;
+  if (preferredContainer) {
+    const cMatch = packContainer(rowLabel(candidate)) === preferredContainer;
+    const xMatch = packContainer(rowLabel(current)) === preferredContainer;
+    if (cMatch && !xMatch) return true;
+    if (xMatch && !cMatch) return false;
+  }
+  const cPriced = hasPositivePrice(candidate.price);
+  const xPriced = hasPositivePrice(current.price);
+  if (cPriced && !xPriced) return true;
+  if (xPriced && !cPriced) return false;
+  return candidate.classification === 'Style' && current.classification !== 'Style';
+}
+
+/** One catalog document per pack size. Order of first occurrence is preserved. */
+export function dedupeCatalogPacks<T extends PackRow>(rows: T[], preferId?: string): T[] {
+  if (!Array.isArray(rows) || rows.length < 2) return Array.isArray(rows) ? rows : [];
+  const preferred = preferId ? rows.find((row) => row && String(row._id ?? row.id ?? '') === preferId) : undefined;
+  const preferredContainer = preferred ? packContainer(rowLabel(preferred)) : '';
+  const best = new Map<string, T>();
+  const order: string[] = [];
+  for (const row of rows) {
+    if (!row) continue;
+    const key = packSizeKey(row);
+    const existing = best.get(key);
+    if (!existing) {
+      best.set(key, row);
+      order.push(key);
+      continue;
+    }
+    if (preferPack(row, existing, preferId, preferredContainer)) best.set(key, row);
+  }
+  return order.map((key) => best.get(key) as T);
+}
+
+/** One API variant row per pack size, keeping that size's price. */
+export function dedupeVariantRows(rows: VariantRow[], preferId?: string): VariantRow[] {
+  return dedupeCatalogPacks(rows, preferId);
+}
+
 /** Maps embedded subdocuments on a Style product to API variant rows. */
 export function mapEmbeddedVariants(product: LeanProduct): VariantRow[] {
   const pid = String(product._id);
@@ -95,7 +192,7 @@ export function mapEmbeddedVariants(product: LeanProduct): VariantRow[] {
     const originalPrice = typeof v.originalPrice === 'number' ? v.originalPrice : Number(v.mrp ?? product.mrp ?? product.originalPrice ?? product.price ?? 0);
     out.push({ id, productId: pid, name: product.name, size: String(v.size || v.sku || '').trim() || '1 unit', price, originalPrice, ...media });
   }
-  return out;
+  return dedupeVariantRows(out, pid);
 }
 
 export function singleVariantFallback(p: LeanProduct): VariantRow[] {
@@ -138,7 +235,7 @@ export async function enrichProductsWithVariants<T extends LeanProduct>(products
 
   const uniqueCodes = [...new Set(needHierarchy.map((x) => x.code))];
   const siblings = await Product.find({ hierarchyCode: { $in: uniqueCodes }, isActive: true, isSaleable: true })
-    .select({ _id: 1, name: 1, hierarchyCode: 1, size: 1, quantity: 1, price: 1, mrp: 1, originalPrice: 1, imageUrl: 1, thumbnailUrl: 1, cardImageUrl: 1, images: 1 })
+    .select({ _id: 1, name: 1, hierarchyCode: 1, classification: 1, size: 1, quantity: 1, price: 1, mrp: 1, originalPrice: 1, imageUrl: 1, thumbnailUrl: 1, cardImageUrl: 1, images: 1 })
     .lean();
 
   const byCode = new Map<string, typeof siblings>();
@@ -151,7 +248,10 @@ export async function enrichProductsWithVariants<T extends LeanProduct>(products
   for (const { index, code } of needHierarchy) {
     const rawGroup = byCode.get(code) || [];
     const p = enriched[index];
-    const group = filterHierarchySiblingsForProductLine(p as never, rawGroup as never) as typeof rawGroup;
+    const group = dedupeCatalogPacks(
+      filterHierarchySiblingsForProductLine(p as never, rawGroup as never) as typeof rawGroup,
+      String(p._id),
+    );
     if (group.length === 0) {
       p.variants = singleVariantFallback(p);
       continue;
