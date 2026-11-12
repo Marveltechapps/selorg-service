@@ -11,9 +11,10 @@ import mongoose, { Document, Schema } from 'mongoose';
 export type OrderStatus = 'pending' | 'confirmed' | 'getting-packed' | 'on-the-way' | 'arrived' | 'delivered' | 'cancelled';
 
 /**
- * Last-mile stage of the assigned rider, tracked alongside `status`. The rider app's
- * `accepted`/`picked_up` states have no equivalent in the customer-facing `status` enum,
- * and a rider cancellation returns the order to the hub rather than cancelling it.
+ * Last-mile stage of the assigned rider, tracked alongside `status`.
+ * `accepted` / `at_store` have no customer-status equivalent; pickup maps to `on-the-way`.
+ * A rider cancel, or the 2-hour delivery window expiring, sets both `status` and
+ * `riderStage` to `cancelled` and does not put the order back in the offer pool.
  */
 export type OrderRiderStage = 'offered' | 'accepted' | 'at_store' | 'picked_up' | 'delivered' | 'cancelled';
 
@@ -157,6 +158,10 @@ export interface IOrder extends Document {
   preparationStage?: string | null;
   assignedAt?: Date | null;
   acceptedAt?: Date | null;
+  /** `acceptedAt` + 2 hours. The order is cancelled when this instant passes undelivered. */
+  deliveryDeadlineAt?: Date | null;
+  /** Rider who held the order when it was cancelled. Used so a duplicate cancel is a no-op. */
+  cancelledByRiderId?: mongoose.Types.ObjectId | null;
   pickedUpAt?: Date | null;
   riderPayout: number;
   riderEarningBreakdown?: { base?: number; distance?: number; incentive?: number };
@@ -290,6 +295,8 @@ const orderSchema = new Schema<IOrder>(
     preparationStage: { type: String, default: null, index: true },
     assignedAt: { type: Date, default: null },
     acceptedAt: { type: Date, default: null },
+    deliveryDeadlineAt: { type: Date, default: null },
+    cancelledByRiderId: { type: Schema.Types.ObjectId, ref: 'PickerUser', default: null },
     pickedUpAt: { type: Date, default: null },
     riderPayout: { type: Number, default: 0 },
     riderEarningBreakdown: { base: Number, distance: Number, incentive: Number },
@@ -349,6 +356,7 @@ orderSchema.index({ storeId: 1, status: 1 });
 orderSchema.index({ riderId: 1, status: 1 });
 // Rider-app access paths: "my active order", "my completed deliveries", and the hub offer pool.
 orderSchema.index({ pickerId: 1, riderStage: 1 });
+orderSchema.index({ riderStage: 1, status: 1, deliveryDeadlineAt: 1, acceptedAt: 1 });
 orderSchema.index({ pickerId: 1, deliveredAt: -1 });
 orderSchema.index({ offerHubKey: 1, riderStage: 1, status: 1 });
 orderSchema.index({ 'deliveryProof.status': 1, deliveredAt: -1 });

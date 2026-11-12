@@ -6,6 +6,7 @@ import { RefundRequest } from './refund-request.model';
 import { CustomerUser } from '../auth/auth.model';
 import * as cartService from '../cart/cart.service';
 import { creditWallet, refundWalletForFailedOrderPayment } from '../wallet/wallet.service';
+import { undeliveredRefundPlan } from './undelivered-refund';
 import { logger } from '../../utils/logger';
 import * as orderRepo from './order.repository';
 
@@ -91,16 +92,18 @@ async function createCancelRefundRequest(
   refundMethod: 'wallet' | 'bank_transfer' | 'original_payment',
   reason: string,
   bankAccount?: CancelRefundChoice['bankAccount'],
+  meta?: { reasonCode?: string; channel?: 'self_service' | 'ops_adjustment'; actor?: string; note?: string },
 ) {
   const user = await CustomerUser.findById(order.userId).lean();
   const existing = await RefundRequest.findOne({ orderId: String(order._id), customerId: String(order.userId), status: { $in: ['pending', 'approved', 'processed'] } });
   if (existing) return existing;
 
-  const note = refundMethod === 'wallet'
-    ? 'Customer chose a Selorg Wallet refund'
-    : refundMethod === 'bank_transfer'
-      ? 'Customer chose a bank transfer and entered account details'
-      : 'Auto-created from customer order cancellation';
+  const note = meta?.note
+    || (refundMethod === 'wallet'
+      ? 'Customer chose a Selorg Wallet refund'
+      : refundMethod === 'bank_transfer'
+        ? 'Customer chose a bank transfer and entered account details'
+        : 'Auto-created from customer order cancellation');
 
   const sourceTxnId = refundMethod === 'original_payment' ? await capturedWorldlineTxnId(order._id) : '';
 
@@ -111,12 +114,12 @@ async function createCancelRefundRequest(
     customerName: (user as { name?: string; email?: string; phoneNumber?: string })?.name || (user as { email?: string })?.email || (user as { phoneNumber?: string })?.phoneNumber || 'Customer',
     customerEmail: (user as { email?: string })?.email || 'no-email@selorg.internal',
     customerPhone: (user as { phoneNumber?: string })?.phoneNumber || '',
-    reasonCode: 'customer_cancelled',
+    reasonCode: meta?.reasonCode || 'customer_cancelled',
     reasonText: reason || 'Cancelled by customer',
     amount: refundAmount,
     currency: 'INR',
     status: 'pending',
-    channel: 'self_service',
+    channel: meta?.channel || 'self_service',
     refundMethod,
     ...(sourceTxnId ? { sourceTxnId, provider: 'worldline' } : {}),
     bankDetails: refundMethod === 'bank_transfer' && bankAccount
@@ -127,7 +130,7 @@ async function createCancelRefundRequest(
           bankName: bankAccount.bankName.trim(),
         }
       : undefined,
-    timeline: [{ status: 'pending', timestamp: new Date(), actor: 'customer', note }],
+    timeline: [{ status: 'pending', timestamp: new Date(), actor: meta?.actor || 'customer', note }],
   });
 }
 
@@ -340,4 +343,62 @@ export async function executeCancellation(userId: string, orderId: string, reaso
   // `sendRefundNotification`) deferred — see orders.service.ts's notifyOrderStatus doc comment.
 
   return order;
+}
+
+/**
+ * Refunds a delivery that was cancelled before the customer received it.
+ * Idempotent: wallet credits are keyed by the order id, and an existing refund
+ * request is reused. Cash orders are left untouched because nothing was captured
+ * and the rider is not paid.
+ */
+export async function settleUndeliveredCancellationRefund(
+  orderId: string,
+  reason: string,
+): Promise<{ refunded: boolean; amount: number }> {
+  if (!mongoose.isValidObjectId(orderId)) return { refunded: false, amount: 0 };
+  const order = await Order.findById(orderId);
+  if (!order || order.status !== 'cancelled') return { refunded: false, amount: 0 };
+
+  const plan = undeliveredRefundPlan(order);
+  if (plan.action === 'none') {
+    return { refunded: plan.reason === 'already_settled', amount: order.refundAmount || 0 };
+  }
+
+  const userId = String(order.userId);
+  if (plan.walletCredit > 0) {
+    const credited = await creditWallet(userId, plan.walletCredit, {
+      source: 'refund',
+      description: `Refund for cancelled order ${order.orderNumber || order._id}`,
+      referenceId: `${plan.walletReference}-${order._id}`,
+      referenceType: 'order',
+    });
+    if (credited && 'error' in credited) {
+      logger.warn('[rider-cancel] wallet refund failed', { orderId, error: credited.error });
+      return { refunded: false, amount: 0 };
+    }
+  }
+
+  const amount = roundMoney(plan.walletCredit + plan.externalRefund);
+  order.refundAmount = amount;
+  if (plan.externalRefund > 0) {
+    const refund = await createCancelRefundRequest(
+      order,
+      plan.externalRefund,
+      'original_payment',
+      reason,
+      undefined,
+      {
+        reasonCode: 'late_delivery',
+        channel: 'ops_adjustment',
+        actor: 'system',
+        note: reason,
+      },
+    );
+    order.refundId = refund._id as mongoose.Types.ObjectId;
+    order.refundStatus = (refund.status as IOrder['refundStatus']) || 'pending';
+  } else {
+    order.refundStatus = 'processed';
+  }
+  await order.save();
+  return { refunded: true, amount };
 }

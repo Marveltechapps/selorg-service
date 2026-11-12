@@ -71,6 +71,19 @@ describe('XAPP-01 notifyRiderOrderCancelled', () => {
     expect(pushArg.data?.type).toBe('order:cancelled');
     expect(pushArg.data?.orderId).toBe('order-1');
     expect(pushArg.title).toMatch(/cancelled/i);
+    expect((pushArg as { body?: string }).body).toMatch(/customer/i);
+  });
+
+  it('tells the rider when the 2-hour delivery window expired', async () => {
+    await notifyRiderOrderCancelled('rider-1', 'order-1', { orderNum: 'ORD-20261106-00025', cause: 'expiry' });
+    const pushArg = (sendToTokens.mock.calls[0] as unknown[] | undefined)?.[1] as { body?: string; data?: Record<string, string> };
+    expect(pushArg.body).toMatch(/2 hours/);
+    expect(pushArg.data?.cause).toBe('expiry');
+    expect(emitToPicker).toHaveBeenCalledWith(
+      'rider-1',
+      'order:status',
+      expect.objectContaining({ cause: 'expiry', status: 'cancelled' }),
+    );
   });
 
   it('no-ops when rider or order id is missing', async () => {

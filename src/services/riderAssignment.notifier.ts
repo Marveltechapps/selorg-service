@@ -350,18 +350,37 @@ export async function withdrawOffer(
  * runs, so the event must be aimed at `rider:{id}` (never the hub room).
  * Never throws: cancel persistence must not roll back because a push failed.
  */
+export function riderCancelNotice(
+  cause: 'customer' | 'expiry' | 'rider' | undefined,
+  orderNum?: string,
+): { title: string; body: string } {
+  const label = orderNum ? `Order ${orderNum}` : 'Your order';
+  if (cause === 'expiry') {
+    return {
+      title: 'Order cancelled',
+      body: `${label} was cancelled because it was not delivered within 2 hours.`,
+    };
+  }
+  if (cause === 'rider') {
+    return { title: 'Order cancelled', body: `${label} was cancelled.` };
+  }
+  return { title: 'Order cancelled', body: `${label} was cancelled by the customer.` };
+}
+
 export async function notifyRiderOrderCancelled(
   riderId: string,
   orderId: string,
-  opts: { orderNum?: string } = {},
+  opts: { orderNum?: string; cause?: 'customer' | 'expiry' | 'rider' } = {},
 ): Promise<void> {
   if (!riderId || !orderId) return;
 
+  const notice = riderCancelNotice(opts.cause, opts.orderNum);
   const body = {
     orderId,
     orderNum: opts.orderNum,
     status: 'cancelled',
     riderStage: 'cancelled',
+    cause: opts.cause || 'customer',
   };
 
   try {
@@ -380,16 +399,16 @@ export async function notifyRiderOrderCancelled(
       logger.warn('[cancel] rider has no push token', { riderId, orderId });
       return;
     }
-    const orderLabel = opts.orderNum ? `Order ${opts.orderNum}` : 'Your order';
     await sendToTokens(tokens, {
-      title: 'Order cancelled',
-      body: `${orderLabel} was cancelled by the customer.`,
+      title: notice.title,
+      body: notice.body,
       data: toDataStrings({
         type: 'order:cancelled',
         orderId,
         orderNum: opts.orderNum,
         status: 'cancelled',
         riderStage: 'cancelled',
+        cause: opts.cause || 'customer',
       }),
     });
     logger.info('[cancel] rider notified', { riderId, orderId, tokens: tokens.length });

@@ -23,14 +23,16 @@ import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../servic
 import { notifyRiderAssigned, withdrawOffer } from '../../services/riderAssignment.notifier';
 import { orderFilter } from '../orders/order.repository';
 import { geocodeAddress } from '../../services/geocoding.service';
+import { deliveryDeadlineFromAcceptance, RIDER_DELIVERY_WINDOW_MS, visibleActiveHoldClause } from '../orders/delivery-window';
+import { cancelUndeliveredRiderOrder, expireOverdueAcceptedOrders } from '../orders/rider-delivery-cancel.service';
 
 /**
  * Standard (single-drop) delivery flow: APIs 26–31 and 45.
  *
- * The rider lifecycle lives on `Order.riderStage`, deliberately separate from the
- * customer-facing `Order.status`. `accepted` and `picked_up` have no customer
- * meaning, and a rider cancellation returns the order to the hub rather than
- * cancelling it — collapsing the two would break the customer app's enum.
+ * The rider lifecycle lives on `Order.riderStage`, alongside the customer-facing
+ * `Order.status`. Pickup is the point `status` becomes `on-the-way`. If the rider
+ * cancels before delivery, or 2 hours pass after acceptance without delivery, the
+ * customer order is cancelled and is not offered to another rider.
  */
 
 /** Order states whose parcel is physically ready for a rider to take. */
@@ -246,6 +248,10 @@ export interface AvailableOrderDto {
   expiresAt: string | null;
   /** When the customer placed the order — shown on the rider's Accept screen. */
   placedAt: string | null;
+  /** When this rider accepted. Null on an open offer. */
+  acceptedAt: string | null;
+  /** Acceptance + 2 hours. Null on an open offer. */
+  deliveryDeadlineAt: string | null;
 }
 
 async function toAvailableOrderDto(
@@ -303,6 +309,35 @@ async function toAvailableOrderDto(
       : order.createdAt
         ? new Date(order.createdAt).toISOString()
         : null,
+    ...riderWindowFields(order),
+  };
+}
+
+/** Acceptance clock and the 2-hour delivery deadline, for holds only. */
+function riderWindowFields(order: {
+  riderStage?: string | null;
+  acceptedAt?: Date | string | null;
+  assignedAt?: Date | string | null;
+  deliveryDeadlineAt?: Date | string | null;
+}): { acceptedAt: string | null; deliveryDeadlineAt: string | null } {
+  const stage = String(order.riderStage || '');
+  if (!['accepted', 'at_store', 'picked_up', 'delivered', 'cancelled'].includes(stage)) {
+    return { acceptedAt: null, deliveryDeadlineAt: null };
+  }
+  const accepted = order.acceptedAt
+    ? new Date(order.acceptedAt)
+    : order.assignedAt
+      ? new Date(order.assignedAt)
+      : null;
+  if (!accepted || Number.isNaN(accepted.getTime())) {
+    return { acceptedAt: null, deliveryDeadlineAt: null };
+  }
+  const deadline = order.deliveryDeadlineAt
+    ? new Date(order.deliveryDeadlineAt)
+    : new Date(accepted.getTime() + RIDER_DELIVERY_WINDOW_MS);
+  return {
+    acceptedAt: accepted.toISOString(),
+    deliveryDeadlineAt: Number.isNaN(deadline.getTime()) ? null : deadline.toISOString(),
   };
 }
 
@@ -407,7 +442,14 @@ export async function listAvailableOrders(
     params = { ...params, scope: 'mine' };
   }
 
-  const mineFilter = { pickerId: userId, riderStage: { $in: ['offered', 'accepted', 'at_store', 'picked_up'] } };
+  // Drop week-old holds before the list is built. The job does the same while the app is closed.
+  await expireOverdueAcceptedOrders({ pickerId, limit: 20 });
+
+  const mineFilter = {
+    pickerId: userId,
+    riderStage: { $in: ['offered', 'accepted', 'at_store', 'picked_up'] },
+    ...visibleActiveHoldClause(new Date()),
+  };
   const availableFilter = availableOrdersFilter(riderHubKey, riderOrderKind(user));
 
   let query: Record<string, unknown>;
@@ -787,6 +829,7 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
       : (order as any).createdAt
         ? new Date((order as any).createdAt).toISOString()
         : null,
+    ...riderWindowFields(order),
   };
 }
 
@@ -913,10 +956,14 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
 
   // A rider may hold several orders at once, but not without limit — an
   // unbounded queue means orders sit with someone who cannot deliver them.
+  // Expire first so a stale hold does not consume a slot.
+  await expireOverdueAcceptedOrders({ pickerId, limit: 10 });
   const held = await Order.countDocuments({
     pickerId: userId,
     riderStage: { $in: ['accepted', 'at_store', 'picked_up'] },
+    status: { $nin: ['delivered', 'cancelled'] },
   });
+
   if (held >= MAX_CONCURRENT_ORDERS) {
     throw new AppError(
       `You are already carrying ${held} orders. Finish one before accepting another.`,
@@ -979,6 +1026,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   const distanceKm = (existing as any).distanceKm ?? computeDistanceKm(hub, (existing as any).deliveryAddress);
   const payout = computeRiderPayout(distanceKm);
   const acceptedAt = new Date();
+  const deliveryDeadlineAt = deliveryDeadlineFromAcceptance(acceptedAt);
 
   const claimed = await Order.findOneAndUpdate(
     { _id: orderId, pickerId: null, riderStage: 'offered', status: { $in: OFFERABLE_ORDER_STATUSES } },
@@ -988,6 +1036,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
         riderStage: 'accepted',
         acceptedAt,
         assignedAt: acceptedAt,
+        deliveryDeadlineAt,
         offerExpiresAt: null,
         riderPayout: payout.total,
         riderEarningBreakdown: { base: payout.base, distance: payout.distance },
@@ -1156,6 +1205,7 @@ export async function adminAssignRider(
     riderStage: 'accepted',
     acceptedAt: assignedAt,
     assignedAt,
+    deliveryDeadlineAt: deliveryDeadlineFromAcceptance(assignedAt),
     offerExpiresAt: null,
     riderPayout: payout.total,
     riderEarningBreakdown: { base: payout.base, distance: payout.distance },
@@ -1241,41 +1291,28 @@ async function confirmPickup(
 }
 
 /**
- * Rider cancellation. The customer's order is *not* cancelled — it is released
- * back to the hub pool for reassignment, which is what `CancelOrderSheet` tells
- * the rider will happen.
+ * Bulk holds stay on the batch exception flow: release this rider and put the
+ * order back in the hub pool. Standard orders do not use this path.
  */
-async function cancelOrder(
+async function releaseBulkHold(
   pickerId: string,
-  orderId: string,
-  input: { reason?: RiderCancelReason; note?: string; location?: { latitude: number; longitude: number } },
+  order: { _id: unknown; orderNumber?: string; riderStage?: string | null },
+  reason: RiderCancelReason,
+  note?: string,
 ): Promise<OrderStatusResultDto> {
-  const order = await loadOrderForRider(orderId, pickerId, { mustOwn: true });
-  const stage = order.riderStage || 'offered';
-
-  if (stage === 'delivered') {
-    throw AppError.conflict('A delivered order cannot be cancelled. Please contact support.', 'CANCELLATION_NOT_ALLOWED');
-  }
-  if (!ALLOWED_TRANSITIONS[stage]?.includes('cancelled')) {
-    throw AppError.conflict(`Cannot cancel from stage "${stage}".`, 'CANCELLATION_NOT_ALLOWED');
-  }
-
   const cancelledAt = new Date();
-  const reason = input.reason as RiderCancelReason;
-
+  const stage = order.riderStage || 'offered';
   await Order.updateOne(
     { _id: order._id },
     {
       $set: {
         pickerId: null,
-        // Re-offer immediately so the order stays in the rider Live Orders feed.
         riderStage: 'offered',
         acceptedAt: null,
         pickedUpAt: null,
         riderCancellationReason: reason,
-        riderCancellationNote: input.note || '',
+        riderCancellationNote: note || '',
         riderCancelledAt: cancelledAt,
-        // Back to the packing state so the hub can re-offer it.
         status: 'getting-packed',
         offerExpiresAt: null,
       },
@@ -1285,29 +1322,76 @@ async function cancelOrder(
           status: 'rider_cancelled',
           timestamp: cancelledAt,
           actor: 'rider',
-          note: `Rider cancelled (${reason})${input.note ? `: ${input.note}` : ''}`,
+          note: `Rider cancelled (${reason})${note ? `: ${note}` : ''}`,
         },
       },
     },
   );
-
-  await PickerUser.updateOne({ _id: new mongoose.Types.ObjectId(pickerId) }, { $set: { activeOrderId: null } });
-  // The order no longer references this rider, so this log is the only record of the cancellation.
-  PickerActionLog.create({
-    userId: new mongoose.Types.ObjectId(pickerId),
-    action: 'ORDER_CANCELLED',
-    entityType: 'order',
-    entityId: String(order._id),
-    details: { orderNumber: order.orderNumber, stage, reason, note: input.note || '' },
-  }).catch(() => { /* non-blocking */ });
-
-  const updated = await Order.findById(orderId).select('status updatedAt').lean();
+  await PickerUser.updateOne({ _id: new mongoose.Types.ObjectId(pickerId), activeOrderId: String(order._id) }, { $set: { activeOrderId: null } });
+  Promise.resolve(
+    PickerActionLog.create({
+      userId: new mongoose.Types.ObjectId(pickerId),
+      action: 'ORDER_CANCELLED',
+      entityType: 'order',
+      entityId: String(order._id),
+      details: { orderNumber: order.orderNumber, stage, reason, note: note || '' },
+    }),
+  ).catch(() => undefined);
+  const updated = await Order.findById(order._id).select('status updatedAt').lean();
   return {
-    id: orderId,
+    id: String(order._id),
     riderStage: 'cancelled',
-    status: (updated as any)?.status || 'getting-packed',
-    updatedAt: new Date((updated as any)?.updatedAt || cancelledAt).toISOString(),
-    cancellation: { reason, note: input.note || null, reassigned: true },
+    status: (updated as { status?: string } | null)?.status || 'getting-packed',
+    updatedAt: new Date((updated as { updatedAt?: Date } | null)?.updatedAt || cancelledAt).toISOString(),
+    cancellation: { reason, note: note || null, reassigned: true },
+  };
+}
+
+/**
+ * Rider cancellation before delivery. Standard orders are cancelled for the
+ * customer (refund, no reassignment, no rider payout). Bulk batches keep the
+ * batch exception flow and are not closed here.
+ */
+async function cancelOrder(
+  pickerId: string,
+  orderId: string,
+  input: { reason?: RiderCancelReason; note?: string; location?: { latitude: number; longitude: number } },
+): Promise<OrderStatusResultDto> {
+  const order = await loadOrderForRider(orderId, pickerId, { mustOwn: true });
+  const stage = order.riderStage || 'offered';
+
+  if (stage === 'delivered' || order.status === 'delivered') {
+    throw AppError.conflict('A delivered order cannot be cancelled. Please contact support.', 'CANCELLATION_NOT_ALLOWED');
+  }
+  if (order.status === 'cancelled' || stage === 'cancelled') {
+    return {
+      id: orderId,
+      riderStage: 'cancelled',
+      status: 'cancelled',
+      updatedAt: new Date(order.updatedAt).toISOString(),
+      cancellation: { reason: input.reason || null, note: input.note || null, reassigned: false },
+    };
+  }
+  if (!ALLOWED_TRANSITIONS[stage]?.includes('cancelled')) {
+    throw AppError.conflict(`Cannot cancel from stage "${stage}".`, 'CANCELLATION_NOT_ALLOWED');
+  }
+  if (order.deliveryType === 'bulk') {
+    return releaseBulkHold(pickerId, order, input.reason as RiderCancelReason, input.note);
+  }
+
+  const result = await cancelUndeliveredRiderOrder({
+    orderId,
+    source: 'rider',
+    riderId: pickerId,
+    reason: input.reason,
+    note: input.note,
+  });
+  return {
+    id: result.id,
+    riderStage: 'cancelled',
+    status: result.status,
+    updatedAt: result.updatedAt,
+    cancellation: result.cancellation,
   };
 }
 

@@ -9,6 +9,7 @@ import { beginReadinessDrain, canAcceptRequests, recordProcessEvent } from './pr
 import { logger } from './utils/logger';
 import { warmSmtpConnection, logEmailProviderStatus } from './services/email.service';
 import { startOfferSweeper } from './services/offerSweeper.service';
+import { startAcceptedOrderExpiry } from './modules/orders/accepted-order-expiry.job';
 import { startWorldlineReconciliation } from './modules/payments/worldline-reconciliation.job';
 import { startPickerAutoCheckout } from './modules/picker/picker.autocheckout.job';
 import { startPickerShiftTemplateSync } from './modules/picker/picker.shift-template.sync';
@@ -57,6 +58,7 @@ async function startBackgroundJobs(): Promise<void> {
   }
   jobLeaderOwnerId = ownerId;
   startOfferSweeper();
+  startAcceptedOrderExpiry();
   startWorldlineReconciliation();
   startPickerAutoCheckout();
   startPickerShiftTemplateSync();

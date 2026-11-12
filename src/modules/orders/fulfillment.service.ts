@@ -1119,7 +1119,10 @@ export async function completeHandover(input: {
   };
 }
 
-export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
+export async function onCustomerOrderCancelled(
+  order: IOrder,
+  opts?: { riderCause?: 'customer' | 'expiry' | 'rider'; customerNote?: string; actor?: string },
+): Promise<void> {
   try {
     await releaseInventoryForOrder(order);
   } catch (err) {
@@ -1129,16 +1132,20 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
   const hhdOrderId = String(order.orderNumber || '');
   if (hhdOrderId) {
     const hhd = await HHDOrder.findOne({ orderId: hhdOrderId });
-    if (hhd && ![ORDER_STATUS.COMPLETED, ORDER_STATUS.HANDED_OFF].includes(hhd.status as never)) {
+    if (hhd && hhd.status !== ORDER_STATUS.COMPLETED) {
       const assignedUserId = hhd.userId ? String(hhd.userId) : null;
-      await HHDItem.deleteMany({ orderId: hhdOrderId });
-      await HHDOrder.deleteOne({ orderId: hhdOrderId });
+      // A handed-off bag already left the pick list. Keep that record, but still
+      // tell the HSD device the customer order is no longer live.
+      if (hhd.status !== ORDER_STATUS.HANDED_OFF) {
+        await HHDItem.deleteMany({ orderId: hhdOrderId });
+        await HHDOrder.deleteOne({ orderId: hhdOrderId });
+      }
       if (assignedUserId && typeof orderRealtime.notifyHhdUser === 'function') {
         orderRealtime.notifyHhdUser(assignedUserId, 'assignment:cancelled', {
           orderId: hhdOrderId,
           orderNumber: hhdOrderId,
           status: 'cancelled',
-          reason: 'Order cancelled',
+          reason: opts?.customerNote || 'Order cancelled',
           at: new Date().toISOString(),
         });
       }
@@ -1147,12 +1154,13 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
 
   // Capture before clearing — ORDER_CANCELLED must not rely on post-clear pickerId,
   // and the rider notification must target only this rider (never the hub room).
+  const riderHoldStages = ['offered', 'accepted', 'at_store', 'picked_up'];
   const assignedRiderId =
-    order.pickerId && ['offered', 'accepted', 'at_store'].includes(String(order.riderStage || ''))
+    order.pickerId && riderHoldStages.includes(String(order.riderStage || ''))
       ? String(order.pickerId)
       : null;
 
-  if (order.riderStage && ['offered', 'accepted', 'at_store'].includes(order.riderStage) && order.riderStage !== 'picked_up') {
+  if (order.pickerId && riderHoldStages.includes(String(order.riderStage || ''))) {
     await Order.updateOne(
       { _id: order._id },
       { $set: { pickerId: null, riderStage: 'cancelled' } },
@@ -1181,12 +1189,13 @@ export async function onCustomerOrderCancelled(order: IOrder): Promise<void> {
     fireAndForget('notify-rider-cancelled', () =>
       notifyRiderOrderCancelled(assignedRiderId, String(order._id), {
         orderNum: order.orderNumber ? String(order.orderNumber) : undefined,
+        cause: opts?.riderCause || 'customer',
       }),
     );
   }
 
   fireAndForget('notify-cancelled', () =>
-    notifyCustomerOrderLifecycle(order, 'cancelled', { actor: 'customer' }),
+    notifyCustomerOrderLifecycle(order, 'cancelled', { actor: opts?.actor || 'customer', note: opts?.customerNote }),
   );
 }
 
@@ -1442,7 +1451,8 @@ function customerNotificationCopy(
     return { title: 'Order delivered', body: `Order ${num} has been delivered.`, type: 'ORDER_DELIVERED' };
   }
   if (status === 'cancelled') {
-    return { title: 'Order cancelled', body: `Order ${num} was cancelled.`, type: 'ORDER_CANCELLED' };
+    const custom = String(note || '').trim();
+    return { title: 'Order cancelled', body: custom || `Order ${num} was cancelled.`, type: 'ORDER_CANCELLED' };
   }
   if (status === 'accepted') {
     return { title: 'Rider assigned', body: `A rider has been assigned to order ${num}.`, type: 'ORDER_ON_WAY' };

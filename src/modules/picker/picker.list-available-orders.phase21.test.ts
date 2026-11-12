@@ -24,8 +24,18 @@ jest.mock('../orders/order.model', () => ({
   Order: {
     aggregate: (...args: unknown[]) => orderAggregate(...args),
     countDocuments: (...args: unknown[]) => orderCount(...args),
+    find: () => ({
+      select: () => ({
+        limit: () => ({ lean: async () => [] }),
+      }),
+    }),
   },
   BULK_EXCEPTION_REASONS: [],
+}));
+
+jest.mock('../orders/rider-delivery-cancel.service', () => ({
+  expireOverdueAcceptedOrders: jest.fn(async () => 0),
+  cancelUndeliveredRiderOrder: jest.fn(),
 }));
 
 jest.mock('./picker.rider.models', () => ({
@@ -186,10 +196,12 @@ describe('listAvailableOrders Phase 21/26', () => {
       },
     );
     const match = orderAggregate.mock.calls[0][0][0].$match;
-    expect(match).toEqual({
+    expect(match).toMatchObject({
       pickerId: expect.anything(),
       riderStage: { $in: ['offered', 'accepted', 'at_store', 'picked_up'] },
+      status: { $nin: ['delivered', 'cancelled'] },
     });
+    expect(match.$or).toEqual(expect.any(Array));
   });
 
   it('still throws RIDER_OFFLINE for scope=available when offline', async () => {
