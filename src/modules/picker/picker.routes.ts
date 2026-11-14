@@ -102,6 +102,8 @@ router.get('/incentives/today', ...authed, validate(v.dayQuerySchema, 'query'), 
 // ─── Wallet ───────────────────────────────────────────────────────────────────
 router.get('/wallet/balance', ...authed, ctrl.getWalletBalance);
 router.get('/wallet/earnings-breakdown', ...authed, validate(v.earningsSummaryQuerySchema, 'query'), ctrl.getEarningsBreakdown);
+router.get('/wallet/earnings-dashboard', ...authed, ctrl.getEarningsDashboard);
+router.get('/wallet/payouts', ...authed, ctrl.listMyPayouts);
 router.get('/wallet/history', ...authed, validate(v.dailyEarningsQuerySchema, 'query'), ctrl.getWalletHistory);
 router.get('/wallet/transactions/:transactionId', ...authed, ctrl.getTransactionById);
 router.get('/wallet/withdrawal-requests/:requestId', ...authed, ctrl.getWithdrawalRequest);

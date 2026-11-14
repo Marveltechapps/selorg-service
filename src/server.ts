@@ -63,6 +63,8 @@ async function startBackgroundJobs(): Promise<void> {
   startPickerAutoCheckout();
   startPickerShiftTemplateSync();
   startPickerShiftLifecycle();
+  const { startWeeklyRiderPayouts } = await import('./modules/rider-earnings/weekly-payout.job');
+  startWeeklyRiderPayouts();
   void import('./modules/hhd/hhd.shift-assign').then((mod) => mod.startHhdQueueMaintenance());
   const renewMs = Math.max(5_000, Math.floor((JOB_LEADER_TTL_SECONDS * 1000) / 2));
   jobLeaderRenewTimer = setInterval(() => {
@@ -181,6 +183,8 @@ async function bootstrap() {
     }
     const { ensurePickerDocumentIndexes } = await import('./modules/picker/picker.models');
     await ensurePickerDocumentIndexes();
+    const { ensureRiderEarningsIndexes } = await import('./modules/rider-earnings/ledger');
+    await ensureRiderEarningsIndexes();
     if (shouldRunStartupMigrations()) {
       try {
         const { ensureSystemRoles } = await import('./modules/admin/rbac.service');

@@ -3,7 +3,14 @@ import mongoose from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { logger } from '../../utils/logger';
 import { WorldlinePayment } from './worldline-payment.model';
-import { deviceIdForPlatform, formatWorldlineTxnAmount, hashForDeviceId, trimEnv } from './worldline.crypto';
+import {
+  deviceIdForPlatform,
+  formatWorldlineTxnAmount,
+  hashForDeviceId,
+  inquiryDeclineIsDefinitive,
+  mapStatus,
+  trimEnv,
+} from './worldline.crypto';
 
 const DEFAULT_REFUND_URL = 'https://securepg.paynimo.com/api/paynimoV2.req';
 
@@ -95,18 +102,60 @@ export interface WorldlineStatusInquiry {
   amount: number | null;
 }
 
+/** Calendar days to ask Worldline. Card capture is sometimes filed on the next IST day. */
+export function worldlineInquiryDates(createdAt: Date, now = new Date()): Date[] {
+  const dates = [createdAt];
+  const createdKey = istRefundDate(createdAt);
+  const todayKey = istRefundDate(now);
+  if (todayKey !== createdKey) dates.push(now);
+  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const yesterdayKey = istRefundDate(yesterday);
+  if (yesterdayKey !== createdKey && yesterdayKey !== todayKey) dates.push(yesterday);
+  return dates;
+}
+
+export type ResolvedInquiryMapped = 'success' | 'pending' | 'failed' | 'cancelled' | 'unknown' | 'unreachable';
+
 /**
- * Ask Paynimo whether a transaction was captured. Returns null when Worldline
- * is not configured or the call fails — callers must not treat that as a decline.
+ * Ask Worldline on each candidate date. A not-found decline is not final —
+ * the same txn often resolves when the date matches the capture.
  */
+export async function resolveWorldlineInquiry(input: {
+  txnId: string;
+  amountInr: number;
+  at?: Date;
+  deviceId?: string;
+}): Promise<{ inquiry: WorldlineStatusInquiry | null; mapped: ResolvedInquiryMapped }> {
+  const dates = worldlineInquiryDates(input.at || new Date());
+  let sawReply = false;
+  for (const at of dates) {
+    const inquiry = await inquireWorldlinePayment({
+      txnId: input.txnId,
+      amountInr: input.amountInr,
+      at,
+      deviceId: input.deviceId,
+    });
+    if (!inquiry) continue;
+    sawReply = true;
+    const mapped = mapStatus(inquiry.statusCode);
+    if (mapped === 'success' || mapped === 'pending') return { inquiry, mapped };
+    if ((mapped === 'failed' || mapped === 'cancelled') && inquiryDeclineIsDefinitive(inquiry.statusCode, inquiry.statusMessage)) {
+      return { inquiry, mapped };
+    }
+  }
+  return { inquiry: null, mapped: sawReply ? 'unknown' : 'unreachable' };
+}
+
 export async function inquireWorldlinePayment(input: {
   txnId: string;
   amountInr: number;
   at?: Date;
+  /** Stored session device id. Selects SHA-256 vs SHA-512; defaults to the web kit. */
+  deviceId?: string;
 }): Promise<WorldlineStatusInquiry | null> {
   const merchantId = trimEnv(process.env.WORLDLINE_MERCHANT_ID || process.env.WORLDLINE_MERCHANT_CODE);
   const salt = trimEnv(process.env.WORLDLINE_SALT);
-  const deviceId = deviceIdForPlatform('web');
+  const deviceId = String(input.deviceId || '').trim() || deviceIdForPlatform('web');
   const txnId = String(input.txnId || '').trim();
   if (!merchantId || !salt || !deviceId || !txnId) return null;
 

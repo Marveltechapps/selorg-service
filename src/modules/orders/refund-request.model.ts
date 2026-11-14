@@ -45,6 +45,12 @@ export interface IRefundRequest extends Document {
   provider?: string;
   providerReference?: string;
   providerStatus?: string;
+  /** Set when Worldline refuses or cannot reach the original payment. Not a completed refund. */
+  directRefundError?: string;
+  /** Cleared after a failed attempt so a later retry can claim the refund again. */
+  dispatchClaimedAt?: Date | null;
+  bankVerifiedAt?: Date | null;
+  bankVerifiedBy?: string;
   ticketId?: mongoose.Types.ObjectId;
   timeline: Array<Record<string, unknown>>;
   missingItems: Array<Record<string, unknown>>;
@@ -89,6 +95,10 @@ const refundRequestSchema = new Schema<IRefundRequest>(
     provider: { type: String, default: '' },
     providerReference: { type: String, default: '' },
     providerStatus: { type: String, default: '' },
+    directRefundError: { type: String, default: '' },
+    dispatchClaimedAt: { type: Date, default: null },
+    bankVerifiedAt: { type: Date, default: null },
+    bankVerifiedBy: { type: String, default: '' },
     ticketId: { type: Schema.Types.ObjectId, ref: 'AdminSupportTicket' },
     timeline: [refundTimelineSchema],
     missingItems: [

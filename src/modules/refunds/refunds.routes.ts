@@ -9,6 +9,7 @@ const router = Router();
 router.get('/', authenticateCustomer, controller.list);
 router.post('/request', authenticateCustomer, validate(createRefundRequestSchema), controller.createRequest);
 router.get('/:id/details', authenticateCustomer, controller.getDetails);
+router.post('/:id/bank-account', authenticateCustomer, controller.submitBankAccount);
 router.get('/:id', authenticateCustomer, controller.getById);
 
 export default router;

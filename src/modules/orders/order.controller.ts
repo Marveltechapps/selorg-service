@@ -102,7 +102,7 @@ export async function create(req: Request, res: Response, next: NextFunction): P
 export async function cancel(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const userId = requireCustomerId(req);
-    const body = req.body as { reason?: string; refundMethod?: 'wallet' | 'bank_transfer'; bankAccount?: { accountHolder: string; accountNumber: string; ifsc: string; bankName: string } };
+    const body = req.body as { reason?: string; refundMethod?: 'wallet' | 'bank_transfer' | 'original_payment'; bankAccount?: { accountHolder: string; accountNumber: string; ifsc: string; bankName: string } };
     const order = await ordersService.cancelOrder(userId, req.params.id, body?.reason, {
       method: body?.refundMethod,
       bankAccount: body?.bankAccount,

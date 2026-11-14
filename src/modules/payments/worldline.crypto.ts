@@ -379,11 +379,33 @@ export function mapStatus(statusCodeOrTxnStatus: unknown): 'success' | 'cancelle
     return 'cancelled';
   }
   if (code === '0396' || code === '0398' || lower === 'pending') return 'pending';
-  if (code === '0399' || lower === 'failed' || lower === 'failure' || lower === 'error' || lower === 'timeout') {
+  // Checkout timeout / a dropped WebView is not a bank decline.
+  if (lower === 'timeout' || lower === 'timed_out' || lower === 'timedout') return 'unknown';
+  if (code === '0399' || lower === 'failed' || lower === 'failure' || lower === 'error') {
     return 'failed';
   }
-  if (!code) return 'unknown';
-  return 'failed';
+  // Unrecognized codes must stay unknown — never auto-fail a possible capture.
+  return 'unknown';
+}
+
+/**
+ * A 0399/0392 from the offline inquiry is a real decline only when Worldline
+ * is talking about this transaction. "Not found" / bad date is what the inquiry
+ * returns before the return POST lands, and for the wrong calendar day — that
+ * must not void an order the bank has already debited.
+ */
+export function inquiryDeclineIsDefinitive(statusCode: unknown, statusMessage: unknown): boolean {
+  const mapped = mapStatus(statusCode);
+  if (mapped !== 'failed' && mapped !== 'cancelled') return false;
+  const msg = String(statusMessage || '').toLowerCase();
+  if (
+    /not found|no record|no data|invalid date|invalid request|does not exist|txn id is invalid|transaction id is invalid|no transaction|unable to locate/.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function mapStatusLabel(statusCode: unknown): string {
@@ -437,11 +459,13 @@ export function resolvePaymentOutcome(payment: PaymentLike | null | undefined): 
 
   if (status === 'success' && verificationError === 'none') return 'SUCCESS';
   if (status === 'success') return 'PENDING';
-  if (status === 'pending') return 'PENDING';
+  if (status === 'pending' || status === 'unknown') return 'PENDING';
 
-  if (isExpired && !isTerminal(status)) return 'TIMEOUT';
+  // Session expiry / checkout timeout is NOT a bank decline. Keep PENDING so
+  // clients poll and reconciliation can still discover a capture.
+  if (isExpired && !isTerminal(status)) return 'PENDING';
   if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('took too long') || msg.includes('session expired')) {
-    return 'TIMEOUT';
+    return 'PENDING';
   }
 
   if (status === 'cancelled') {

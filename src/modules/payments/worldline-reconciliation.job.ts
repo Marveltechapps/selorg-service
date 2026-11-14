@@ -5,8 +5,8 @@ import { reconcileStoreReservations } from '../orders/fulfillment.service';
 import { matchOrderPayment } from '../orders/order-pricing-guard';
 import { logger } from '../../utils/logger';
 import { withJobLock } from '../../utils/job-lock';
-import { mapStatus } from './worldline.crypto';
-import { inquireWorldlinePayment } from './worldline-refund.service';
+import { inquiryDeclineIsDefinitive, mapStatus } from './worldline.crypto';
+import { resolveWorldlineInquiry } from './worldline-refund.service';
 import { alertAndRefundPaidCancelledOrder, isEnabled, maybeCreditWalletForSuccessfulPayment, maybeSettleFloatCashForSuccessfulPayment } from './worldline.service';
 import { markOrderPaidAtomically } from '../orders/mark-order-paid';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
@@ -23,14 +23,25 @@ export async function runOnce(): Promise<void> {
   const cutoff = new Date(Date.now() - staleAfterMinutes * 60 * 1000);
 
   try {
-    const candidates = await WorldlinePayment.find({
+    const openCandidates = await WorldlinePayment.find({
       status: { $in: ['created', 'initiated', 'pending', 'unknown'] },
       updatedAt: { $lte: cutoff },
     })
       .sort({ updatedAt: 1 })
-      .limit(100)
+      .limit(80)
       .lean();
 
+    // Re-check client_abort / local declines — a capture may have landed after abort.
+    const abortCandidates = await WorldlinePayment.find({
+      status: { $in: ['cancelled', 'failed'] },
+      verificationSource: { $in: ['client_abort', 'reconciliation'] },
+      updatedAt: { $gte: new Date(Date.now() - 72 * 60 * 60 * 1000), $lte: cutoff },
+    })
+      .sort({ updatedAt: 1 })
+      .limit(40)
+      .lean();
+
+    const candidates = [...openCandidates, ...abortCandidates];
     if (candidates.length === 0) return;
 
     for (const p of candidates) {
@@ -42,11 +53,26 @@ export async function runOnce(): Promise<void> {
 
       const sessionExpired = p.sessionExpiresAt && new Date(p.sessionExpiresAt).getTime() < Date.now();
       const abandonedBeforeGateway = (p.status === 'created' || p.status === 'initiated') && sessionExpired;
-      const inquiry = p.txnId
-        ? await inquireWorldlinePayment({ txnId: p.txnId, amountInr: Number(p.amountInr) || 0, at: new Date(createdAt) })
+      const resolved = p.txnId
+        ? await resolveWorldlineInquiry({
+            txnId: p.txnId,
+            amountInr: Number(p.amountInr) || 0,
+            at: new Date(createdAt),
+            deviceId: (p as { deviceId?: string }).deviceId,
+          })
         : null;
+      const inquiry = resolved?.inquiry ?? null;
       const mapped = inquiry ? mapStatus(inquiry.statusCode) : null;
-      const gatewayUnanswered = !inquiry || mapped === 'pending' || mapped === 'unknown';
+      const definitiveDecline =
+        !!inquiry &&
+        (mapped === 'failed' || mapped === 'cancelled') &&
+        inquiryDeclineIsDefinitive(inquiry.statusCode, inquiry.statusMessage);
+      // Not-found / bad-date replies are not declines. Leave the order open.
+      const gatewayUnanswered =
+        !inquiry ||
+        mapped === 'pending' ||
+        mapped === 'unknown' ||
+        ((mapped === 'failed' || mapped === 'cancelled') && !definitiveDecline);
 
       if (isExtremelyStale && gatewayUnanswered && !abandonedBeforeGateway && p.verificationError !== 'amount_mismatch') {
         await notifyOps({
@@ -70,15 +96,17 @@ export async function runOnce(): Promise<void> {
       if (mapped === 'success') {
         nextStatus = 'success';
         statusMessage = inquiry?.statusMessage || 'Captured';
-      } else if (mapped === 'failed' || mapped === 'cancelled') {
+      } else if ((mapped === 'failed' || mapped === 'cancelled') && definitiveDecline) {
         nextStatus = mapped;
         statusMessage = inquiry?.statusMessage || 'Payment was not captured';
-      } else if (abandonedBeforeGateway) {
-        nextStatus = 'failed';
-        statusMessage = 'Payment session expired without completion';
       } else if (mapped === 'pending') {
         nextStatus = 'pending';
         statusMessage = inquiry?.statusMessage || 'Payment is still pending at the bank';
+      } else if (abandonedBeforeGateway && gatewayUnanswered) {
+        // Session expired and Worldline did not confirm a capture OR a decline.
+        // Keep pending so a late bank debit can still settle — never void on silence.
+        nextStatus = 'pending';
+        statusMessage = 'Payment session expired; still verifying with the bank';
       }
 
       if (nextStatus === 'success' && inquiry?.amount != null && Math.abs(inquiry.amount - (Number(p.amountInr) || 0)) > 0.05) {

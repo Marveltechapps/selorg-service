@@ -8,6 +8,7 @@ import { maybeCompleteBatch } from '../picker/picker.bulk.service';
 import { recordCodCollection } from '../picker/picker.cash.service';
 import { creditEarnings } from '../picker/picker.service';
 import { AppError } from '../../utils/AppError';
+import { logger } from '../../utils/logger';
 import { loadBatch } from './batch.service';
 import { EXCEPTION_LABEL, openStopException } from './exception.service';
 import { PLANNING_STATUSES, RUN_STATUSES, audit, bagsFor, escapeRx, istTime, todayStartIst, type Actor, type StoreScope } from './ops.shared';
@@ -189,7 +190,14 @@ export async function markStopDelivered(batchId: string, stopId: string, input: 
   if (expectedCod != null && expectedCod > 0) {
     await recordCodCollection({ pickerId, amount: expectedCod, orderId: order._id, orderNumber: order.orderNumber, batchId, hubKey: batch.hubKey });
   }
-  if (stop.payout) await creditEarnings(pickerId, stop.payout, `Bulk stop ${batchId} · ${stop.bagCode}`, String(order._id));
+  if (stop.payout) await creditEarnings(pickerId, stop.payout, `Bulk stop ${batchId} · ${stop.bagCode}`, String(order._id), { category: 'delivery' });
+  try {
+    const { creditTipForDeliveredOrder } = await import('../rider-earnings/tip.service');
+    const freshForTip = await Order.findById(order._id);
+    if (freshForTip) await creditTipForDeliveredOrder(freshForTip.toObject());
+  } catch (err) {
+    logger.warn('[bulk-stop] tip credit failed', { orderId: String(order._id), error: (err as Error).message });
+  }
   await PickerUser.updateOne({ _id: pickerId }, { $inc: { totalTrips: 1 } });
 
   const completion = await refreshAndComplete(batch._id);

@@ -49,6 +49,22 @@ export async function getDetails(req: Request, res: Response, next: NextFunction
   }
 }
 
+export async function submitBankAccount(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const customerId = requireCustomerId(req);
+    const body = req.body as { accountHolder?: string; accountNumber?: string; ifsc?: string; bankName?: string };
+    const refund = await refundsService.submitBankAccount(customerId, req.params.id, {
+      accountHolder: String(body.accountHolder || ''),
+      accountNumber: String(body.accountNumber || ''),
+      ifsc: String(body.ifsc || ''),
+      bankName: String(body.bankName || ''),
+    });
+    res.status(200).json(ResponseFormatter.success(refund));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function createRequest(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const customerId = requireCustomerId(req);

@@ -59,6 +59,7 @@ router.get('/refunds/wallet-transactions', ctrl.getWalletTransactions);
 router.get('/refunds/:id', ctrl.getRefundDetails);
 router.post('/refunds/:id/approve', ctrl.approveRefund);
 router.post('/refunds/:id/initiate', ctrl.initiateRefund);
+router.post('/refunds/:id/bank-account', ctrl.verifyRefundBankAccount);
 router.post('/refunds/:id/reject', ctrl.rejectRefund);
 router.post('/refunds/:id/mark-completed', ctrl.markCompleted);
 router.post('/refunds/:id/complete', ctrl.markCompleted);

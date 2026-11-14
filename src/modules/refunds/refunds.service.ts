@@ -7,9 +7,13 @@ import * as refundsRepository from './refunds.repository';
 import type { CreateRefundRequestInput } from './refunds.validation';
 import {
   approvedRefundAmount,
+  customerNeedsBankAccount,
+  customerRefundDestination,
   customerRefundStatus,
   customerRefundStatusText,
+  customerTransactionId,
 } from './refunds.customer-view';
+import { submitCustomerBankAccount, type BankAccountInput } from '../payments/refund-dispatch.service';
 
 /**
  * Ported from legacy `customer-backend/services/refundsService.js`. RefundRequest itself is
@@ -39,6 +43,11 @@ function mapRefundForCustomer(refund: any) {
     currency: refund.currency,
     reasonCode: refund.reasonCode,
     reasonText: refund.reasonText,
+    method: refund.refundMethod || 'original_payment',
+    destination: customerRefundDestination(refund.refundMethod),
+    transactionId: customerTransactionId(refund),
+    needsBankAccount: customerNeedsBankAccount(refund),
+    bankAccountLast4: String(refund.bankDetails?.accountNumber || '').slice(-4),
   };
 }
 
@@ -92,8 +101,21 @@ export async function getRefundDetailsForCustomer(customerId: string, refundId: 
     refundAmountRequested: `₹${refund.amount}`,
     refundAmountApproved: `₹${approvedAmount}`,
     status: customerRefundStatus(refund.status),
+    statusText: customerRefundStatusText(refund.status),
+    method: refund.refundMethod || 'original_payment',
+    destination: customerRefundDestination(refund.refundMethod),
+    transactionId: customerTransactionId(refund),
+    needsBankAccount: customerNeedsBankAccount(refund),
+    bankAccountLast4: String(refund.bankDetails?.accountNumber || '').slice(-4),
+    amount: refund.amount,
+    date: requestedAt.toISOString(),
     products: items,
   };
+}
+
+export async function submitBankAccount(customerId: string, refundId: string, input: BankAccountInput) {
+  const refund = await submitCustomerBankAccount(customerId, refundId, input);
+  return mapRefundForCustomer(refund.toObject());
 }
 
 export async function createRefundRequest(customerId: string, body: CreateRefundRequestInput) {
@@ -146,6 +168,13 @@ export async function createRefundRequest(customerId: string, body: CreateRefund
   const existing = await refundsRepository.findExistingActiveForOrder(String(order._id), customerId);
   if (existing) throw AppError.conflict('Refund request already exists for this order');
 
+  const paidWith = String(methodType || '').toLowerCase();
+  const refundMethod = paidWith === 'wallet'
+    ? 'wallet'
+    : paidWith === 'cash' || paidWith === 'cod'
+      ? 'bank_transfer'
+      : 'original_payment';
+
   const refund = await refundsRepository.createRefundRequest({
     orderId: String(order._id),
     orderNumber: order.orderNumber,
@@ -158,6 +187,7 @@ export async function createRefundRequest(customerId: string, body: CreateRefund
     currency: currency || 'INR',
     status: 'pending',
     channel: 'self_service',
+    refundMethod,
   });
 
   return mapRefundForCustomer(refund);

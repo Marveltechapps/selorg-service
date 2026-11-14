@@ -13,8 +13,7 @@ import { AppError } from '../../utils/AppError';
 import { Order } from '../orders/order.model';
 import { RefundRequest as CustomerRefund } from '../orders/refund-request.model';
 import { creditWallet } from '../wallet/wallet.service';
-import { refundWorldlinePayment } from '../payments/worldline-refund.service';
-import { WorldlinePayment } from '../payments/worldline-payment.model';
+import { dispatchOriginalSourceRefund, verifySupportBankAccount, type BankAccountInput } from '../payments/refund-dispatch.service';
 import { CustomerUser } from '../auth/auth.model';
 import { WalletTransaction } from '../wallet/wallet-transaction.model';
 import { Notification } from '../notifications/notifications.model';
@@ -303,6 +302,9 @@ function mapRefundForDashboard(refund: Record<string, any>) {
     provider: refund.provider || '',
     providerReference: refund.providerReference || '',
     providerStatus: refund.providerStatus || '',
+    directRefundError: refund.directRefundError || '',
+    bankVerified: Boolean(refund.bankVerifiedAt),
+    needsBankAccount: !refund.bankDetails?.accountNumber && (refund.refundMethod === 'bank_transfer' || Boolean(refund.directRefundError)),
     sourceTransactionId: refund.sourceTxnId || '',
     transactionReference: payoutReference(refund),
     rejectionReason: refund.rejectionReason || '',
@@ -397,6 +399,10 @@ async function syncOrderRefundStatus(orderId: unknown, orderNumber: string, refu
   if (orderNumber) match.push({ orderNumber });
   if (match.length === 0) return;
   await Order.updateOne({ $or: match }, { $set: { refundStatus } });
+  if (refundStatus === 'processed' && orderId && mongoose.Types.ObjectId.isValid(String(orderId))) {
+    const { considerTipReversal } = await import('../rider-earnings/tip.service');
+    await considerTipReversal(String(orderId), 'Customer refund processed');
+  }
 }
 
 export async function getRefundsSummary(_entityId?: string) {
@@ -510,18 +516,16 @@ export async function initiateRefund(id: string, actorName: string) {
     return mapRefundForDashboard(refund.toObject());
   }
 
-  const orderKey = String(refund.orderId || '');
-  const gatewayPaid =
-    refund.refundMethod === 'original_payment' &&
-    mongoose.Types.ObjectId.isValid(orderKey) &&
-    Boolean(await WorldlinePayment.exists({ orderId: new mongoose.Types.ObjectId(orderKey), status: 'success', purpose: { $ne: 'wallet_topup' } }));
-
-  if (refund.refundMethod === 'original_payment' && !gatewayPaid) {
-    throw AppError.badRequest('No successful Worldline payment on this order, so the bank refund cannot be sent');
+  if (refund.refundMethod === 'original_payment') {
+    const sent = await dispatchOriginalSourceRefund(String(refund._id), actorName);
+    const fresh = await CustomerRefund.findById(refund._id);
+    if (sent.error) throw AppError.badRequest(sent.error);
+    return mapRefundForDashboard((fresh || refund).toObject());
   }
 
   if (refund.refundMethod === 'bank_transfer') {
     if (!refund.bankDetails?.accountNumber) throw AppError.badRequest('Bank account details are missing');
+    if (!refund.bankVerifiedAt) throw AppError.badRequest('Verify the bank account before queueing the transfer');
     if (refund.provider === 'manual_bank' && refund.status === 'approved') return mapRefundForDashboard(refund.toObject());
     const last4 = String(refund.bankDetails.accountNumber).slice(-4);
     const bankName = refund.bankDetails.bankName || 'the bank';
@@ -540,33 +544,6 @@ export async function initiateRefund(id: string, actorName: string) {
       'Refund approved',
       `Your ${rupees(refund.amount)} refund for order ${refund.orderNumber} is approved. We will transfer it to the bank account ending ${last4}.`,
     );
-    return mapRefundForDashboard(refund.toObject());
-  }
-
-  if (gatewayPaid) {
-    if (refund.providerReference) return mapRefundForDashboard(refund.toObject());
-    const sent = await refundWorldlinePayment({
-      orderId: String(refund.orderId || ''),
-      amountInr: Number(refund.amount) || 0,
-    });
-    refund.provider = 'worldline';
-    refund.providerReference = sent.reference;
-    refund.providerStatus = sent.statusCode;
-    refund.transactionId = sent.reference;
-    if (sent.outcome === 'completed') {
-      refund.status = 'completed';
-      refund.processedAt = new Date();
-      refund.completedAt = new Date();
-      refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: sent.message });
-      await refund.save();
-      await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
-      await notifyRefundCompleted(refund.toObject());
-      return mapRefundForDashboard(refund.toObject());
-    }
-    refund.status = 'approved';
-    refund.timeline.push({ status: 'approved', timestamp: new Date(), actor: actorName, note: sent.message });
-    await refund.save();
-    await notifyRefundCustomer(refund.toObject(), 'Refund approved', `Your ${rupees(refund.amount)} refund for order ${refund.orderNumber} is approved and on its way to your bank.`);
     return mapRefundForDashboard(refund.toObject());
   }
 
@@ -603,7 +580,20 @@ export async function markRefundCompleted(id: string, actorName = 'dashboard', r
 // ─── Rider Cash ───────────────────────────────────────────────────────────────
 
 export async function getRiderCashSummary() {
-  return { totalCollected: 0, totalDeposited: 0, pendingDeposit: 0, riders: 0 };
+  const rows = await Order.aggregate<{ _id: string; amt: number; riders: string[] }>([
+    { $match: { 'paymentMethod.methodType': 'cash', status: 'delivered' } },
+    { $group: { _id: '$paymentStatus', amt: { $sum: '$totalBill' }, riders: { $addToSet: '$riderId' } } },
+  ]);
+  const bucket = (status: string) => rows.find((row) => row._id === status);
+  const collected = bucket('paid');
+  const pending = bucket('cod_pending');
+  const riders = new Set([...(collected?.riders || []), ...(pending?.riders || [])].filter(Boolean));
+  return {
+    totalCollected: collected?.amt || 0,
+    totalDeposited: 0,
+    pendingDeposit: pending?.amt || 0,
+    riders: riders.size,
+  };
 }
 
 export async function getRiderPayouts(filters: Record<string, string> = {}) {
@@ -611,7 +601,11 @@ export async function getRiderPayouts(filters: Record<string, string> = {}) {
 }
 
 export async function getCodReconciliation() {
-  return { matched: 0, unmatched: 0, total: 0, items: [] };
+  const [matched, unmatched] = await Promise.all([
+    Order.countDocuments({ 'paymentMethod.methodType': 'cash', status: 'delivered', paymentStatus: 'paid' }),
+    Order.countDocuments({ 'paymentMethod.methodType': 'cash', status: { $nin: ['cancelled'] }, paymentStatus: 'cod_pending' }),
+  ]);
+  return { matched, unmatched, total: matched + unmatched, items: [] };
 }
 
 export async function getRiderPaymentDetails(riderId: string) {
@@ -621,7 +615,14 @@ export async function getRiderPaymentDetails(riderId: string) {
 // ─── Reconciliation ───────────────────────────────────────────────────────────
 
 export async function getAvailableGateways() {
-  return [{ id: 'razorpay', name: 'Razorpay', status: 'active' }, { id: 'cashfree', name: 'Cashfree', status: 'active' }];
+  const merchant = String(process.env.WORLDLINE_MERCHANT_ID || process.env.WORLDLINE_MERCHANT_CODE || '').trim();
+  const salt = String(process.env.WORLDLINE_SALT || '').trim();
+  return [{ id: 'worldline', name: 'Worldline', status: merchant && salt ? 'active' : 'not_configured' }];
+}
+
+export async function recordVerifiedBankAccount(id: string, input: BankAccountInput, actorName: string) {
+  const refund = await verifySupportBankAccount(id, input, actorName);
+  return mapRefundForDashboard(refund.toObject());
 }
 
 export async function getReconSummary(entityId?: string) {

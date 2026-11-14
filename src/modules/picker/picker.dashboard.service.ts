@@ -247,21 +247,35 @@ export async function getEarningsSummary(
   const { from, to } = periodBounds(params.period, params.dateFrom, params.dateTo);
   const userId = new mongoose.Types.ObjectId(pickerId);
 
-  const [byType, hours, wallet] = await Promise.all([
+  const [byType, hours, wallet, tipRows] = await Promise.all([
     Order.aggregate<{ _id: string; amount: number; count: number }>([
       { $match: deliveredByRider(pickerId, from, to) },
       { $group: { _id: { $ifNull: ['$deliveryType', 'standard'] }, amount: { $sum: confirmedPayout }, count: { $sum: 1 } } },
     ]),
     onlineHoursInRange(pickerId, from, to),
     getWallet(pickerId),
+    PickerTransaction.aggregate<{ amount: number }>([
+      {
+        $match: {
+          userId,
+          type: 'credit',
+          status: { $in: ['completed', 'pending'] },
+          createdAt: { $gte: from, $lte: to },
+          $or: [{ category: 'tip' }, { referenceId: { $regex: '^tip:' } }],
+        },
+      },
+      { $group: { _id: null, amount: { $sum: '$amount' } } },
+    ]),
   ]);
 
   const standard = byType.find((r) => r._id !== 'bulk') || { amount: 0, count: 0 };
   const bulk = byType.find((r) => r._id === 'bulk') || { amount: 0, count: 0 };
   const incentive = 0;
+  const tips = Math.round(tipRows[0]?.amount || 0);
   const deliveries = byType.reduce((sum, r) => sum + r.count, 0);
-  const total = Math.round((standard.amount || 0) + (bulk.amount || 0) + incentive);
-  const avgPerOrder = deliveries > 0 ? Math.round(total / deliveries) : 0;
+  const deliveryTotal = Math.round((standard.amount || 0) + (bulk.amount || 0) + incentive);
+  const total = deliveryTotal + tips;
+  const avgPerOrder = deliveries > 0 ? Math.round(deliveryTotal / deliveries) : 0;
   const dueAt = nextPayoutDue();
   const payoutAmount = Math.round((wallet as any)?.availableBalance || total);
 
@@ -278,6 +292,7 @@ export async function getEarningsSummary(
       { key: 'standard', label: 'Standard Deliveries', amount: Math.round(standard.amount || 0), amountDisplay: rupees(standard.amount || 0), highlight: false },
       { key: 'bulk', label: 'Bulk Delivery', amount: Math.round(bulk.amount || 0), amountDisplay: rupees(bulk.amount || 0), highlight: true },
       { key: 'incentive', label: 'Incentives', amount: incentive, amountDisplay: rupees(incentive), highlight: false },
+      { key: 'tips', label: 'Customer tips', amount: tips, amountDisplay: rupees(tips), highlight: false },
     ],
     nextPayout: {
       amount: payoutAmount,

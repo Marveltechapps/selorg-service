@@ -6,6 +6,7 @@ import { CustomerUser } from '../auth/auth.model';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { matchOrderPayment, PRICING_MISMATCH_MESSAGE } from '../orders/order-pricing-guard';
 import { WorldlinePayment } from './worldline-payment.model';
+import { resolveWorldlineInquiry } from './worldline-refund.service';
 import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders.service';
 import { markOrderPaidAtomically } from '../orders/mark-order-paid';
 import {
@@ -30,6 +31,7 @@ import {
   computeToken,
   isTerminal,
   mapStatus,
+  inquiryDeclineIsDefinitive,
   resolvePaymentOutcome,
   verifyGatewayResponse,
   logWorldlineCallbackPayload,
@@ -1027,11 +1029,15 @@ export async function completePayment(
     logger.warn('Worldline verify ok but tpsl_txn_id empty (unusual)', { orderId: String(orderId), txnId: String(txnId), rawTopKeys });
   }
 
-  const finalPayment = await WorldlinePayment.findOneAndUpdate(
-    { _id: payment._id, status: { $nin: ['success', 'failed', 'cancelled'] } },
-    { $set: update },
-    { new: true },
-  ).lean();
+  // Verified capture must upgrade a prior client_abort / timeout decline — otherwise
+  // a late return POST after abort permanently loses a bank debit.
+  const verifiedSuccess =
+    hashOk && amountOk && mapped === 'success' && verificationError === 'none';
+  const claimFilter = verifiedSuccess
+    ? { _id: payment._id, status: { $ne: 'success' } }
+    : { _id: payment._id, status: { $nin: ['success', 'failed', 'cancelled'] } };
+
+  const finalPayment = await WorldlinePayment.findOneAndUpdate(claimFilter, { $set: update }, { new: true }).lean();
 
   const effectivePayment = (finalPayment || (await WorldlinePayment.findById(payment._id).lean())) as unknown as PaymentDoc;
 
@@ -1318,11 +1324,13 @@ export async function processGatewayReturn({
     update.statusMessage = !hashOk ? (tpslEmpty ? WORLDLINE_ERROR_HASH_MISMATCH_EMPTY_TPSL : 'Hash verification failed') : 'Amount mismatch';
   }
 
-  const finalPayment = await WorldlinePayment.findOneAndUpdate(
-    { _id: payment._id, status: { $nin: ['success', 'failed', 'cancelled'] } },
-    { $set: update },
-    { new: true },
-  ).lean();
+  const verifiedSuccessReturn =
+    hashOk && amountOk && mapped === 'success' && verificationError === 'none';
+  const claimFilterReturn = verifiedSuccessReturn
+    ? { _id: payment._id, status: { $ne: 'success' } }
+    : { _id: payment._id, status: { $nin: ['success', 'failed', 'cancelled'] } };
+
+  const finalPayment = await WorldlinePayment.findOneAndUpdate(claimFilterReturn, { $set: update }, { new: true }).lean();
 
   const effectivePayment = (finalPayment || (await WorldlinePayment.findById(payment._id).lean())) as unknown as PaymentDoc;
 
@@ -1420,11 +1428,199 @@ export async function processGatewayReturn({
   return { data: baseData };
 }
 
+type GatewayReconcileMapped = 'success' | 'cancelled' | 'pending' | 'failed' | 'unknown' | 'unreachable' | 'skipped';
+
 /**
- * Customer aborted checkout without the gateway producing any response payload
- * (closed window, browser back, cancel without codes). Marks the attempt
- * cancelled and voids the unpaid order immediately — money-safe (only claims
- * non-terminal attempts, only voids an UNPAID order belonging to the caller).
+ * Ask Worldline whether this txn was captured and apply a verified success.
+ * Unreachable / unrecognized responses stay non-terminal — never treat them as declines.
+ */
+export async function reconcileOpenPaymentWithGateway(
+  paymentId: string,
+  opts?: { minIntervalMs?: number },
+): Promise<{ payment: PaymentDoc | null; mapped: GatewayReconcileMapped }> {
+  const payment = (await WorldlinePayment.findById(paymentId)) as unknown as PaymentDoc | null;
+  if (!payment) return { payment: null, mapped: 'skipped' };
+  if (payment.status === 'success' && payment.verificationError === 'none') {
+    return { payment, mapped: 'success' };
+  }
+
+  const source = String((payment as unknown as { verificationSource?: string }).verificationSource || '');
+  if (
+    (payment.status === 'failed' || payment.status === 'cancelled') &&
+    source !== 'client_abort' &&
+    payment.verificationError === 'none'
+  ) {
+    return { payment, mapped: payment.status as 'failed' | 'cancelled' };
+  }
+
+  const minInterval = opts?.minIntervalMs ?? 8000;
+  const lastInquiryAt = (payment as unknown as { lastInquiryAt?: Date | null }).lastInquiryAt;
+  if (lastInquiryAt && Date.now() - new Date(lastInquiryAt).getTime() < minInterval) {
+    return { payment, mapped: 'skipped' };
+  }
+
+  const txnId = String(payment.txnId || '').trim();
+  if (!txnId) return { payment, mapped: 'unknown' };
+
+  const createdAt =
+    (payment as unknown as { createdAt?: Date }).createdAt ||
+    (payment as unknown as { updatedAt?: Date }).updatedAt ||
+    new Date();
+  const resolved = await resolveWorldlineInquiry({
+    txnId,
+    amountInr: Number(payment.amountInr) || 0,
+    at: new Date(createdAt),
+    deviceId: payment.deviceId,
+  });
+  const inquiry = resolved.inquiry;
+
+  await WorldlinePayment.updateOne({ _id: payment._id }, { $set: { lastInquiryAt: new Date() } });
+
+  if (!inquiry || resolved.mapped === 'unreachable' || resolved.mapped === 'unknown') {
+    const fresh = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
+    return { payment: fresh || payment, mapped: resolved.mapped === 'unknown' ? 'unknown' : 'unreachable' };
+  }
+
+  const mapped = mapStatus(inquiry.statusCode);
+  if ((mapped === 'failed' || mapped === 'cancelled') && !inquiryDeclineIsDefinitive(inquiry.statusCode, inquiry.statusMessage)) {
+    const fresh = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
+    return { payment: fresh || payment, mapped: 'unknown' };
+  }
+
+  if (mapped === 'success') {
+    if (inquiry.amount != null && Math.abs(inquiry.amount - (Number(payment.amountInr) || 0)) > 0.05) {
+      await WorldlinePayment.updateOne(
+        { _id: payment._id, status: { $nin: ['success'] } },
+        {
+          $set: {
+            status: 'unknown',
+            verificationError: 'amount_mismatch',
+            statusMessage: 'Gateway amount does not match the payment',
+            verificationSource: 'reconciliation',
+            lastInquiryAt: new Date(),
+          },
+        },
+      );
+      const mismatched = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
+      return { payment: mismatched || payment, mapped: 'unknown' };
+    }
+
+    const updated = await WorldlinePayment.findOneAndUpdate(
+      { _id: payment._id, status: { $nin: ['success'] } },
+      {
+        $set: {
+          status: 'success',
+          statusCode: inquiry.statusCode,
+          statusMessage: inquiry.statusMessage || 'Captured',
+          verificationError: 'none',
+          verificationSource: 'reconciliation',
+          lastInquiryAt: new Date(),
+        },
+      },
+      { new: true },
+    );
+    const effective = (updated || (await WorldlinePayment.findById(payment._id))) as unknown as PaymentDoc;
+    await applyVerifiedGatewayCapture(effective);
+    return { payment: effective, mapped: 'success' };
+  }
+
+  if (mapped === 'pending' || mapped === 'unknown') {
+    await WorldlinePayment.findOneAndUpdate(
+      { _id: payment._id, status: { $nin: ['success', 'failed', 'cancelled'] } },
+      {
+        $set: {
+          status: mapped === 'unknown' ? 'unknown' : 'pending',
+          statusCode: inquiry.statusCode,
+          statusMessage: inquiry.statusMessage || 'Payment is still pending at the bank',
+          verificationSource: 'reconciliation',
+          lastInquiryAt: new Date(),
+        },
+      },
+    );
+    const fresh = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
+    return { payment: fresh || payment, mapped };
+  }
+
+  await WorldlinePayment.findOneAndUpdate(
+    { _id: payment._id, status: { $nin: ['success'] } },
+    {
+      $set: {
+        status: mapped,
+        statusCode: inquiry.statusCode,
+        statusMessage: inquiry.statusMessage || 'Payment was not captured',
+        verificationSource: 'reconciliation',
+        lastInquiryAt: new Date(),
+      },
+    },
+  );
+  const declined = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
+  return { payment: declined || payment, mapped };
+}
+
+async function applyVerifiedGatewayCapture(payment: PaymentDoc): Promise<void> {
+  if (!payment || payment.status !== 'success' || payment.verificationError !== 'none') return;
+
+  if (payment.purpose === 'wallet_topup') {
+    await maybeCreditWalletForSuccessfulPayment(payment);
+    return;
+  }
+  if (payment.purpose === 'float_cash') {
+    await maybeSettleFloatCashForSuccessfulPayment(payment);
+    return;
+  }
+  if (payment.standaloneCheckout) {
+    try {
+      await applyStandaloneSettlement(payment);
+    } catch (e) {
+      logger.warn('standalone settlement from inquiry failed', {
+        orderId: String(payment.orderId),
+        error: (e as Error)?.message,
+      });
+    }
+    return;
+  }
+
+  const order = await Order.findById(payment.orderId);
+  if (!order) return;
+  if (order.status === 'cancelled') {
+    await alertAndRefundPaidCancelledOrder(order, String(payment.txnId || ''), Number(payment.amountInr) || 0);
+    return;
+  }
+
+  const charged = Number(payment.amountInr) || 0;
+  const mismatch = matchOrderPayment(order, charged);
+  if (mismatch) {
+    await WorldlinePayment.updateOne(
+      { _id: payment._id },
+      { $set: { status: 'unknown', verificationError: 'amount_mismatch', statusMessage: mismatch.error } },
+    );
+    return;
+  }
+
+  const paidOutcome = await markOrderPaidAtomically(String(order._id), payment as unknown as Record<string, unknown>);
+  if (paidOutcome === 'cancelled') {
+    const freshOrder = await Order.findById(order._id);
+    if (freshOrder) {
+      await alertAndRefundPaidCancelledOrder(freshOrder, String(payment.txnId || ''), Number(payment.amountInr) || 0);
+    }
+    return;
+  }
+  if (paidOutcome === 'paid' || paidOutcome === 'already_paid') {
+    try {
+      await releaseOrderFulfillment(String(order._id));
+    } catch (e) {
+      logger.warn('releaseOrderFulfillment from inquiry failed', {
+        orderId: String(order._id),
+        error: (e as Error)?.message,
+      });
+    }
+  }
+}
+
+/**
+ * Customer closed checkout. Must inquire Worldline before voiding — a bank debit
+ * can land while our row is still created/initiated and the return POST is missing.
+ * Unknown / unreachable / pending outcomes never cancel the order.
  */
 export async function abortPayment(
   userId: string,
@@ -1442,13 +1638,79 @@ export async function abortPayment(
 
   const statusMessage = String(reason || '').trim() || 'Payment cancelled by user';
 
+  // Always ask the gateway first. A client abort must not erase a capture.
+  const recon = await reconcileOpenPaymentWithGateway(String(payment._id), { minIntervalMs: 0 });
+  if (recon.mapped === 'success') {
+    logger.info('Worldline abort skipped — gateway already captured', {
+      orderId: String(orderId),
+      txnId: String(txnId),
+    });
+    return {
+      data: {
+        orderId: String(orderId),
+        txnId: String(txnId),
+        status: 'success',
+        statusMessage: recon.payment?.statusMessage || 'Captured',
+        purpose: payment.purpose || 'order',
+        aborted: false,
+        settledFromInquiry: true,
+      },
+    };
+  }
+
+  if (
+    recon.mapped === 'pending' ||
+    recon.mapped === 'unknown' ||
+    recon.mapped === 'unreachable' ||
+    recon.mapped === 'skipped'
+  ) {
+    await WorldlinePayment.findOneAndUpdate(
+      { _id: payment._id, status: { $nin: ['success', 'failed', 'cancelled'] } },
+      {
+        $set: {
+          status: 'pending',
+          statusMessage: 'Payment verification in progress',
+          verificationSource: 'client_abort',
+          lastInquiryAt: new Date(),
+        },
+      },
+    );
+    const held = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
+    logger.info('Worldline abort held — outcome not confirmed declined', {
+      orderId: String(orderId),
+      txnId: String(txnId),
+      mapped: recon.mapped,
+      status: held?.status,
+    });
+    return {
+      data: {
+        orderId: String(orderId),
+        txnId: String(txnId),
+        status: held?.status || 'pending',
+        statusMessage: held?.statusMessage || 'Payment verification in progress',
+        purpose: payment.purpose || 'order',
+        aborted: false,
+        held: true,
+      },
+    };
+  }
+
+  // Gateway confirmed failed/cancelled only.
   const claimed = await WorldlinePayment.findOneAndUpdate(
-    { _id: payment._id, status: { $nin: ['success', 'failed', 'cancelled'] } },
-    { $set: { status: 'cancelled', statusMessage, verificationSource: 'client_abort' } },
+    { _id: payment._id, status: { $nin: ['success'] } },
+    {
+      $set: {
+        status: recon.mapped,
+        statusMessage: recon.payment?.statusMessage || statusMessage,
+        verificationSource: 'client_abort',
+        lastInquiryAt: new Date(),
+      },
+    },
     { new: true },
   ).lean();
 
-  const effectivePayment = (claimed || (await WorldlinePayment.findById(payment._id).lean())) as unknown as PaymentDoc;
+  const effectivePayment = (claimed ||
+    (await WorldlinePayment.findById(payment._id).lean())) as unknown as PaymentDoc;
 
   if (!payment.standaloneCheckout && (effectivePayment.status === 'cancelled' || effectivePayment.status === 'failed')) {
     const order = await Order.findOne({ _id: payment.orderId, userId: new mongoose.Types.ObjectId(userId) }).lean<IOrder>();
@@ -1467,7 +1729,12 @@ export async function abortPayment(
     }
   }
 
-  logger.info('Worldline payment aborted by client', { orderId: String(orderId), txnId: String(txnId), claimed: !!claimed, status: effectivePayment.status });
+  logger.info('Worldline payment aborted by client after gateway decline', {
+    orderId: String(orderId),
+    txnId: String(txnId),
+    claimed: !!claimed,
+    status: effectivePayment.status,
+  });
 
   return {
     data: {
@@ -1476,6 +1743,7 @@ export async function abortPayment(
       status: effectivePayment.status,
       statusMessage: effectivePayment.statusMessage,
       purpose: payment.purpose || 'order',
+      aborted: true,
     },
   };
 }
@@ -1495,7 +1763,9 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
       return { error: 'Order not found' };
     }
 
-    if (walletPayment.status === 'success' && walletPayment.verificationError === 'none') {
+    if (!(walletPayment.status === 'success' && walletPayment.verificationError === 'none')) {
+      await reconcileOpenPaymentWithGateway(String(walletPayment._id));
+    } else {
       try {
         await applyStandaloneSettlement(walletPayment);
       } catch (e) {
@@ -1528,12 +1798,10 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
     } else if (freshWalletPayment.status === 'cancelled') {
       walletUiState = 'RETRY_AVAILABLE';
       walletRecommendedAction = 'RETRY_PAYMENT';
-    } else if (isTerminal(freshWalletPayment.status) || isExpired) {
-      walletUiState = 'RETRY_AVAILABLE';
-      walletRecommendedAction = 'RETRY_PAYMENT';
     } else if (freshWalletPayment.status === 'created' || freshWalletPayment.status === 'initiated') {
-      walletUiState = 'WAITING_FOR_PAYMENT';
-      walletRecommendedAction = 'OPEN_GATEWAY';
+      // Expiry alone is not a decline — keep polling until Worldline confirms.
+      walletUiState = isExpired ? 'PENDING_VERIFICATION' : 'WAITING_FOR_PAYMENT';
+      walletRecommendedAction = isExpired ? 'POLL_STATUS' : 'OPEN_GATEWAY';
     }
 
     return {
@@ -1557,9 +1825,22 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
     };
   }
 
-  const orderRec = order as unknown as { paymentStatus?: string; fulfillmentReleased?: boolean };
-  const payments = (await WorldlinePayment.find({ orderId: oid }).sort({ attemptNo: -1 })) as unknown as PaymentDoc[];
-  const payment = payments[0];
+  let orderRec = order as unknown as { paymentStatus?: string; fulfillmentReleased?: boolean; status?: string };
+  let payments = (await WorldlinePayment.find({ orderId: oid }).sort({ attemptNo: -1 })) as unknown as PaymentDoc[];
+  let payment = payments[0];
+
+  // Live Worldline inquiry is the source of truth while the attempt is open.
+  // Without this, a bank debit with a missed return POST stays "initiated" and
+  // the app shows Payment Not Confirmed / may cancel the order.
+  if (payment && !(payment.status === 'success' && payment.verificationError === 'none')) {
+    await reconcileOpenPaymentWithGateway(String(payment._id));
+    payments = (await WorldlinePayment.find({ orderId: oid }).sort({ attemptNo: -1 })) as unknown as PaymentDoc[];
+    payment = payments[0];
+    const refreshedOrder = await Order.findOne({ _id: oid, userId: userOid }).lean<IOrder>();
+    if (refreshedOrder) {
+      orderRec = refreshedOrder as unknown as { paymentStatus?: string; fulfillmentReleased?: boolean; status?: string };
+    }
+  }
 
   let uiState = 'WAITING_FOR_PAYMENT';
   let recommendedAction = 'NONE';
@@ -1579,16 +1860,17 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
     } else if (payment.status === 'unknown') {
       uiState = 'UNKNOWN';
       recommendedAction = 'CONTACT_SUPPORT';
-    } else if (isTerminal(payment.status) || isExpired) {
-      uiState = 'RETRY_AVAILABLE';
-      recommendedAction = 'RETRY_PAYMENT';
-    } else if (payment.status === 'created' || payment.status === 'initiated') {
-      uiState = 'WAITING_FOR_PAYMENT';
-      recommendedAction = 'OPEN_GATEWAY';
     } else if (payment.status === 'failed') {
       uiState = 'FAILED';
       recommendedAction = 'RETRY_PAYMENT';
     } else if (payment.status === 'cancelled') {
+      uiState = 'RETRY_AVAILABLE';
+      recommendedAction = 'RETRY_PAYMENT';
+    } else if (payment.status === 'created' || payment.status === 'initiated') {
+      // Never map session expiry to failure — capture may still arrive.
+      uiState = isExpired ? 'PENDING_VERIFICATION' : 'WAITING_FOR_PAYMENT';
+      recommendedAction = isExpired ? 'POLL_STATUS' : 'OPEN_GATEWAY';
+    } else if (isTerminal(payment.status)) {
       uiState = 'RETRY_AVAILABLE';
       recommendedAction = 'RETRY_PAYMENT';
     }
@@ -1614,6 +1896,7 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
     data: {
       orderId: String(orderId),
       orderPaymentStatus: orderRec.paymentStatus,
+      paymentStatus: orderRec.paymentStatus,
       uiState,
       recommendedAction,
       paymentOutcome: resolvePaymentOutcome(payment as unknown as { status?: string; statusCode?: string; verificationError?: string; statusMessage?: string; sessionExpiresAt?: Date | null }),

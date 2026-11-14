@@ -24,6 +24,7 @@ import * as pickerActionLogsCtrl from './admin-picker-action-logs.controller';
 import * as workforceConfigCtrl from './admin-workforce-config.controller';
 import * as adminOrdersCtrl from './admin-orders.controller';
 import * as payoutRunsCtrl from './payout-runs.controller';
+import riderEarningsAdminRoutes from '../rider-earnings/rider-earnings.admin.routes';
 import * as payrollCtrl from '../payroll/workforce-payroll.controller';
 import * as dispatchCtrl from './admin-dispatch.controller';
 import {
@@ -228,6 +229,7 @@ payoutRunsRouter.post('/', validate(generatePayoutRunSchema), payoutRunsCtrl.cre
 payoutRunsRouter.get('/:id', payoutRunsCtrl.getPayoutRun);
 payoutRunsRouter.post('/:id/approve', payoutRunsCtrl.approveRun);
 protectedRouter.use('/workforce/payout-runs', payoutRunsRouter);
+protectedRouter.use('/rider-earnings', riderEarningsAdminRoutes);
 
 // ─── Monthly payroll (picker salary + OT, rider base + deliveries) ──────────
 const payrollRouter = Router();

@@ -21,6 +21,7 @@ import * as orderRepo from './order.repository';
 import { CustomerUser } from '../auth/auth.model';
 import { executeCancellation, canCustomerCancel } from './cancellation.service';
 import { getOrCreateWallet, debitWalletForOrder, refundWalletForFailedOrderPayment, roundInr } from '../wallet/wallet.service';
+import { normalizeDeliveryTip } from '../rider-earnings/tip.rules';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
 import * as fulfillment from './fulfillment.service';
@@ -441,11 +442,33 @@ export async function reconcileOrderWithLatestWorldlinePayment(userId: string, o
   if (!order) return false;
   if (!isGatewayPrepayment(order.paymentMethod?.methodType)) return false;
 
-  const verified = latest.verificationError === 'none';
+  // Live gateway inquiry before any void — client_abort / missed return must not
+  // cancel a bank-debited order while Worldline still shows capture pending/success.
+  if (latest.status !== 'success' || latest.verificationError !== 'none') {
+    try {
+      const { reconcileOpenPaymentWithGateway } = await import('../payments/worldline.service');
+      await reconcileOpenPaymentWithGateway(String(latest._id));
+    } catch (e) {
+      logger.warn('reconcileOpenPaymentWithGateway during order reconcile failed', {
+        orderId,
+        error: (e as Error)?.message,
+      });
+    }
+  }
 
-  if (latest.status === 'success' && verified) {
-    if (order.status === 'cancelled') return false;
-    const paidOutcome = await markOrderPaidAtomically(orderId, latest as unknown as Record<string, unknown>);
+  const freshLatest = await WorldlinePayment.findOne({ orderId: new mongoose.Types.ObjectId(orderId), standaloneCheckout: { $ne: true } })
+    .sort({ attemptNo: -1 })
+    .lean();
+  if (!freshLatest) return false;
+  const payment = freshLatest;
+  const verified = payment.verificationError === 'none';
+  const source = String((payment as { verificationSource?: string }).verificationSource || '');
+
+  if (payment.status === 'success' && verified) {
+    const freshOrder = await orderRepo.findOneForUser(orderId, new mongoose.Types.ObjectId(userId));
+    if (!freshOrder) return false;
+    if (freshOrder.status === 'cancelled') return false;
+    const paidOutcome = await markOrderPaidAtomically(orderId, payment as unknown as Record<string, unknown>);
     if (paidOutcome === 'cancelled') return false;
     if (paidOutcome === 'paid' || paidOutcome === 'already_paid') {
       await releaseOrderFulfillment(orderId);
@@ -454,33 +477,35 @@ export async function reconcileOrderWithLatestWorldlinePayment(userId: string, o
     return false;
   }
 
-  if ((latest.status === 'failed' || latest.status === 'cancelled') && verified) {
+  // Never void from a client_abort row or unverified decline — wait for gateway truth.
+  if (source === 'client_abort' && payment.status !== 'success') {
+    return false;
+  }
+
+  if ((payment.status === 'failed' || payment.status === 'cancelled') && verified && source === 'reconciliation') {
     if (order.fulfillmentReleased !== true) {
-      await voidUnpaidOnlineOrder(userId, orderId, latest.statusMessage || 'Payment failed', latest.status === 'cancelled' ? 'cancelled' : 'failed');
+      await voidUnpaidOnlineOrder(userId, orderId, payment.statusMessage || 'Payment failed', payment.status === 'cancelled' ? 'cancelled' : 'failed');
       return true;
     }
     return false;
   }
 
-  if ((latest.status === 'failed' || latest.status === 'cancelled') && order.status === 'pending' && order.paymentStatus !== 'paid' && order.fulfillmentReleased === false) {
-    await voidUnpaidOnlineOrder(userId, orderId, latest.statusMessage || 'Payment failed', latest.status === 'cancelled' ? 'cancelled' : 'failed');
+  if (
+    (payment.status === 'failed' || payment.status === 'cancelled') &&
+    verified &&
+    (source === 'gateway_return' || source === 'app_complete') &&
+    order.status === 'pending' &&
+    order.paymentStatus !== 'paid' &&
+    order.fulfillmentReleased === false
+  ) {
+    await voidUnpaidOnlineOrder(userId, orderId, payment.statusMessage || 'Payment failed', payment.status === 'cancelled' ? 'cancelled' : 'failed');
     return true;
   }
 
-  if (!['success', 'failed', 'cancelled'].includes(latest.status)) {
-    const sessionExpired = latest.sessionExpiresAt && new Date(latest.sessionExpiresAt).getTime() < Date.now();
-    const attemptAgeMs = Date.now() - new Date((latest.createdAt as unknown as string) || (latest.updatedAt as unknown as string) || 0).getTime();
-    const ttlMinutes = parseInt(process.env.PENDING_PAYMENT_TTL_MINUTES || '30', 10);
-    const abandonedBeforeGateway = (latest.status === 'created' || latest.status === 'initiated') && (sessionExpired || (!latest.sessionExpiresAt && attemptAgeMs > ttlMinutes * 60 * 1000));
-    const extremelyStale = attemptAgeMs > 24 * 60 * 60 * 1000;
-
-    if ((abandonedBeforeGateway || extremelyStale) && order.status === 'pending' && order.paymentStatus !== 'paid' && order.fulfillmentReleased === false) {
-      await WorldlinePayment.updateOne({ _id: latest._id, status: latest.status }, { $set: { status: 'failed', statusMessage: 'Payment session expired without completion', verificationSource: 'reconciliation' } });
-      await voidUnpaidOnlineOrder(userId, orderId, 'Payment was not completed in time', 'timeout');
-      return true;
-    }
-    // One-time payment-timeout notification (legacy `maybeNotifyPaymentTimeout`) deferred with
-    // the rest of notificationService — non-blocking in legacy, no functional loss.
+  if (!['success', 'failed', 'cancelled'].includes(payment.status)) {
+    // Leave open attempts alone here. The Worldline reconciliation job inquires
+    // and voids only after the gateway confirms a decline (or 24h ops alert).
+    return false;
   }
   return false;
 }
@@ -523,7 +548,10 @@ export async function createOrder(userId: string, body: CreateOrderBody): Promis
 }
 
 async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise<Record<string, unknown> | { error: string }> {
-  const { items, addressId, paymentMethodId, paymentMethodType, couponCode, deliveryTip } = body || {};
+  const { items, addressId, paymentMethodId, paymentMethodType, couponCode, deliveryTip: rawDeliveryTip } = body || {};
+  const tipCheck = normalizeDeliveryTip(rawDeliveryTip);
+  if (!tipCheck.ok) return { error: tipCheck.error };
+  const deliveryTip = tipCheck.amount;
   if (!items || !Array.isArray(items) || items.length === 0) return { error: 'Items required' };
 
   const address = await CustomerAddress.findOne({ _id: addressId, userId }).lean();
@@ -895,7 +923,7 @@ export async function cancelOrder(
   userId: string,
   orderId: string,
   reason?: string,
-  refundChoice?: { method?: 'wallet' | 'bank_transfer'; bankAccount?: { accountHolder: string; accountNumber: string; ifsc: string; bankName: string } },
+  refundChoice?: { method?: 'wallet' | 'bank_transfer' | 'original_payment'; bankAccount?: { accountHolder: string; accountNumber: string; ifsc: string; bankName: string } },
 ): Promise<Record<string, unknown> | { error: string } | null> {
   const result = await executeCancellation(userId, orderId, reason, refundChoice);
   if (!result) return null;

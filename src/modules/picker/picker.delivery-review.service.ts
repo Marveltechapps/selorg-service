@@ -86,15 +86,20 @@ async function settlePayout(
   const label = order.orderNumber || referenceId;
   if (decision === 'reject') {
     await clawBackEarnings(pickerId, referenceId, `Delivery ${label} proof rejected`);
+    const { reverseDeliveryTip } = await import('../rider-earnings/tip.service');
+    await reverseDeliveryTip(order, `Delivery ${label} proof rejected`);
     return;
   }
   const released = await releaseHeldEarnings(pickerId, referenceId);
-  if (released !== 'none') return;
-  const payouts = await payoutByOrderId([order]);
-  const amount = payouts.get(referenceId) || 0;
-  if (amount > 0) {
-    await creditEarnings(pickerId, amount, `Delivery ${label} approved`, referenceId);
+  if (released === 'none') {
+    const payouts = await payoutByOrderId([order]);
+    const amount = payouts.get(referenceId) || 0;
+    if (amount > 0) {
+      await creditEarnings(pickerId, amount, `Delivery ${label} approved`, referenceId, { category: 'delivery' });
+    }
   }
+  const { releasePendingDeliveryTip } = await import('../rider-earnings/tip.service');
+  await releasePendingDeliveryTip(order);
 }
 
 export async function decideDeliveryReview(

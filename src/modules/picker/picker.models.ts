@@ -560,13 +560,24 @@ export interface IPickerWallet extends Document {
   pendingBalance: number;
   reservedBalance: number;
   totalEarnings: number;
+  totalDeliveryEarnings: number;
+  totalTips: number;
   currency: string;
   createdAt: Date;
   updatedAt: Date;
 }
 
 const PickerWalletSchema = new Schema<IPickerWallet>(
-  { userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, unique: true }, availableBalance: { type: Number, default: 0 }, pendingBalance: { type: Number, default: 0 }, reservedBalance: { type: Number, default: 0 }, totalEarnings: { type: Number, default: 0 }, currency: { type: String, default: 'INR' } },
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, unique: true },
+    availableBalance: { type: Number, default: 0 },
+    pendingBalance: { type: Number, default: 0 },
+    reservedBalance: { type: Number, default: 0 },
+    totalEarnings: { type: Number, default: 0 },
+    totalDeliveryEarnings: { type: Number, default: 0 },
+    totalTips: { type: Number, default: 0 },
+    currency: { type: String, default: 'INR' },
+  },
   { timestamps: true, collection: 'picker_wallets' },
 );
 
@@ -574,12 +585,17 @@ export const PickerWallet = mongoose.models.PickerWallet || mongoose.model<IPick
 
 // ─── Picker Transaction ───────────────────────────────────────────────────────
 
+export const PICKER_TXN_CATEGORIES = ['delivery', 'tip', 'incentive', 'adjustment', 'withdrawal', 'clawback', 'other'] as const;
+export type PickerTxnCategory = (typeof PICKER_TXN_CATEGORIES)[number];
+
 export interface IPickerTransaction extends Document {
   userId: mongoose.Types.ObjectId;
   type: 'credit' | 'debit';
   amount: number;
   description: string;
   referenceId?: string;
+  orderId?: mongoose.Types.ObjectId;
+  category?: PickerTxnCategory;
   status: 'pending' | 'completed' | 'failed';
   currency: string;
   createdAt: Date;
@@ -587,7 +603,17 @@ export interface IPickerTransaction extends Document {
 }
 
 const PickerTransactionSchema = new Schema<IPickerTransaction>(
-  { userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, index: true }, type: { type: String, enum: ['credit', 'debit'], required: true }, amount: { type: Number, required: true, min: 0 }, description: { type: String, required: true }, referenceId: { type: String }, status: { type: String, enum: ['pending', 'completed', 'failed'], default: 'completed' }, currency: { type: String, default: 'INR' } },
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'PickerUser', required: true, index: true },
+    type: { type: String, enum: ['credit', 'debit'], required: true },
+    amount: { type: Number, required: true, min: 0 },
+    description: { type: String, required: true },
+    referenceId: { type: String },
+    orderId: { type: Schema.Types.ObjectId, ref: 'Order' },
+    category: { type: String, enum: PICKER_TXN_CATEGORIES, default: 'other' },
+    status: { type: String, enum: ['pending', 'completed', 'failed'], default: 'completed' },
+    currency: { type: String, default: 'INR' },
+  },
   { timestamps: true, collection: 'picker_transactions' },
 );
 PickerTransactionSchema.index({ userId: 1, createdAt: -1 });

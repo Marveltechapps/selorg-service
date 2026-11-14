@@ -205,6 +205,18 @@ export async function initiateRefund(req: Request, res: Response, next: NextFunc
   try { res.json(ResponseFormatter.success(await svc.initiateRefund(req.params.id, actor(req)))); } catch (err) { next(err); }
 }
 
+export async function verifyRefundBankAccount(req: Request, res: Response, next: NextFunction) {
+  try {
+    const body = req.body as { accountHolder?: string; accountNumber?: string; ifsc?: string; bankName?: string };
+    res.json(ResponseFormatter.success(await svc.recordVerifiedBankAccount(req.params.id, {
+      accountHolder: String(body.accountHolder || ''),
+      accountNumber: String(body.accountNumber || ''),
+      ifsc: String(body.ifsc || ''),
+      bankName: String(body.bankName || ''),
+    }, actor(req))));
+  } catch (err) { next(err); }
+}
+
 export async function rejectRefund(req: Request, res: Response, next: NextFunction) {
   try { res.json(ResponseFormatter.success(await svc.rejectRefund(req.params.id, actor(req), req.body.reason || ''))); } catch (err) { next(err); }
 }

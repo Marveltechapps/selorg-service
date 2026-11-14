@@ -166,6 +166,9 @@ export async function cancelUndeliveredRiderOrder(input: {
     note: text,
   });
 
+  const { considerTipReversal } = await import('../rider-earnings/tip.service');
+  await considerTipReversal(String(claimed._id), 'Delivery was cancelled before it could be completed');
+
   return resultFrom(
     { _id: claimed._id, status: 'cancelled', riderStage: 'cancelled', updatedAt: now },
     false,

@@ -461,9 +461,9 @@ export async function adminListWithdrawals(req: Request, res: Response, next: Ne
 
 export async function adminProcessWithdrawal(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { action, rejectionReason } = req.body;
+    const { action, rejectionReason, paymentReference } = req.body;
     const processedBy = req.user?.userId || 'system';
-    const result = await pickerService.processWithdrawal(req.params.requestId, action, processedBy, rejectionReason);
+    const result = await pickerService.processWithdrawal(req.params.requestId, action, processedBy, rejectionReason, paymentReference);
     res.json(ResponseFormatter.success(result));
   } catch (err) { next(err); }
 }
@@ -702,6 +702,24 @@ export async function getEarningsBreakdown(req: Request, res: Response, next: Ne
       period: q.period || 'week',
       dateFrom: q.dateFrom,
       dateTo: q.dateTo,
+    })));
+  } catch (err) { next(err); }
+}
+
+export async function getEarningsDashboard(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { getRiderEarningsDashboard } = await import('../rider-earnings/earnings-dashboard.service');
+    res.json(ResponseFormatter.success(await getRiderEarningsDashboard(requirePickerId(req))));
+  } catch (err) { next(err); }
+}
+
+export async function listMyPayouts(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { listWeeklyPayouts } = await import('../rider-earnings/weekly-payout.service');
+    res.json(ResponseFormatter.success(await listWeeklyPayouts({
+      riderId: requirePickerId(req),
+      page: 1,
+      limit: 20,
     })));
   } catch (err) { next(err); }
 }

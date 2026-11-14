@@ -114,6 +114,16 @@ export interface IOrder extends Document {
   handlingCharge: number;
   deliveryFee: number;
   deliveryTip: number;
+  tipSettlement?: {
+    status?: 'skipped' | 'pending' | 'credited' | 'reversed';
+    amount?: number;
+    riderId?: mongoose.Types.ObjectId;
+    referenceId?: string;
+    transactionId?: mongoose.Types.ObjectId;
+    settledAt?: Date;
+    reversedAt?: Date;
+    reason?: string;
+  };
   discount: number;
   walletDeduction: number;
   onlineAmountDue: number;
@@ -258,6 +268,16 @@ const orderSchema = new Schema<IOrder>(
     handlingCharge: { type: Number, default: 0 },
     deliveryFee: { type: Number, default: 0 },
     deliveryTip: { type: Number, default: 0 },
+    tipSettlement: {
+      status: { type: String, enum: ['skipped', 'pending', 'credited', 'reversed'] },
+      amount: { type: Number, default: 0 },
+      riderId: { type: Schema.Types.ObjectId, ref: 'PickerUser' },
+      referenceId: { type: String },
+      transactionId: { type: Schema.Types.ObjectId },
+      settledAt: { type: Date },
+      reversedAt: { type: Date },
+      reason: { type: String },
+    },
     discount: { type: Number, default: 0 },
     walletDeduction: { type: Number, default: 0 },
     onlineAmountDue: { type: Number, default: 0 },

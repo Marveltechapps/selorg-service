@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_DELIVERY_TIP_INR } from '../rider-earnings/tip.rules';
 
 export const listOrdersQuerySchema = z
   .object({
@@ -23,7 +24,7 @@ export const createOrderSchema = z.object({
   paymentMethodId: z.string().trim().optional(),
   paymentMethodType: z.enum(['card', 'upi', 'cash', 'wallet', 'digital']).optional(),
   couponCode: z.string().trim().optional(),
-  deliveryTip: z.number().min(0).optional(),
+  deliveryTip: z.number().finite().min(0).max(MAX_DELIVERY_TIP_INR).optional(),
   deliveryNotes: z.string().trim().optional(),
   customerName: z.string().trim().optional(),
   customerEmail: z.string().trim().optional(),
@@ -47,7 +48,7 @@ export const cancelOrderSchema = z.preprocess(
   z
     .object({
       reason: z.string().trim().optional(),
-      refundMethod: z.enum(['wallet', 'bank_transfer']).optional(),
+      refundMethod: z.enum(['wallet', 'bank_transfer', 'original_payment']).optional(),
       bankAccount: bankAccountSchema.optional(),
     })
     .superRefine((val, ctx) => {

@@ -6,7 +6,7 @@ import {
   PickerActionLog, deriveDeliveryMode,
 } from './picker.models';
 import { Order } from '../orders/order.model';
-import { storeRiderPosition, emitRiderLocation, emitOrderStatus } from '../../services/realtime.service';
+import { storeRiderPosition, emitRiderLocation, emitOrderStatus, emitToPicker } from '../../services/realtime.service';
 import { bankLabel, maskAccountNumber } from './picker.format';
 import {
   attendanceBusinessDate, attendanceClassOf, classifyAttendance, expectedPunchOutAt, sessionScheduledMinutes, shiftDurationMinutes,
@@ -34,6 +34,7 @@ export async function updateProfile(userId: string, updates: Record<string, unkn
 export interface CreditEarningsOptions {
   /** Keep the amount out of the withdrawable balance until a supervisor releases it. */
   pending?: boolean;
+  category?: 'delivery' | 'tip' | 'incentive' | 'adjustment' | 'other';
 }
 
 /**
@@ -59,6 +60,7 @@ export async function creditEarnings(
     }).select('_id').lean();
     if (existing) return;
   }
+  const category = options?.category;
   if (pending) {
     await PickerWallet.findOneAndUpdate(
       { userId: oid },
@@ -71,13 +73,17 @@ export async function creditEarnings(
       amount,
       description,
       referenceId,
+      category: category || 'other',
       status: 'pending',
     });
     return;
   }
+  const settled: Record<string, number> = { availableBalance: amount, totalEarnings: amount };
+  if (category === 'delivery') settled.totalDeliveryEarnings = amount;
+  if (category === 'tip') settled.totalTips = amount;
   await PickerWallet.findOneAndUpdate(
     { userId: oid },
-    { $inc: { availableBalance: amount, totalEarnings: amount }, $setOnInsert: { userId: oid, currency: 'INR' } },
+    { $inc: settled, $setOnInsert: { userId: oid, currency: 'INR' } },
     { upsert: true },
   );
   await PickerTransaction.create({
@@ -86,6 +92,7 @@ export async function creditEarnings(
     amount,
     description,
     referenceId,
+    category: category || 'other',
     status: 'completed',
   });
 }
@@ -102,11 +109,11 @@ export async function releaseHeldEarnings(userId: string, referenceId: string): 
   );
   if (pending) {
     const held = Math.round(pending.amount || 0);
+    const inc: Record<string, number> = { pendingBalance: -held, availableBalance: held, totalEarnings: held };
+    if (pending.category === 'delivery') inc.totalDeliveryEarnings = held;
+    if (pending.category === 'tip') inc.totalTips = held;
     if (held > 0) {
-      await PickerWallet.updateOne(
-        { userId: oid },
-        { $inc: { pendingBalance: -held, availableBalance: held, totalEarnings: held } },
-      );
+      await PickerWallet.updateOne({ userId: oid }, { $inc: inc });
     }
     return 'released';
   }
@@ -150,16 +157,17 @@ export async function clawBackEarnings(userId: string, referenceId: string, desc
   }).select('_id').lean();
   if (existing) return;
   const amount = Math.round(paid.amount);
-  await PickerWallet.updateOne(
-    { userId: oid },
-    { $inc: { availableBalance: -amount, totalEarnings: -amount } },
-  );
+  const inc: Record<string, number> = { availableBalance: -amount, totalEarnings: -amount };
+  if (paid.category === 'delivery') inc.totalDeliveryEarnings = -amount;
+  if (paid.category === 'tip') inc.totalTips = -amount;
+  await PickerWallet.updateOne({ userId: oid }, { $inc: inc });
   await PickerTransaction.create({
     userId: oid,
     type: 'debit',
     amount,
     description,
     referenceId: clawRef,
+    category: 'clawback',
     status: 'completed',
   });
 }
@@ -642,7 +650,13 @@ const WITHDRAWAL_FROM: Record<'APPROVED' | 'REJECTED' | 'PAID', string[]> = {
   PAID: ['APPROVED'],
 };
 
-export async function processWithdrawal(requestId: string, rawAction: string, processedBy: string, rejectionReason?: string) {
+export async function processWithdrawal(
+  requestId: string,
+  rawAction: string,
+  processedBy: string,
+  rejectionReason?: string,
+  paymentReference?: string,
+) {
   const action = WITHDRAWAL_ACTIONS[String(rawAction ?? '').trim().toLowerCase()];
   if (!action) throw Object.assign(new Error('action must be approve, reject or pay'), { statusCode: 400 });
   if (!mongoose.isValidObjectId(requestId)) throw Object.assign(new Error('Withdrawal request not found'), { statusCode: 404 });
@@ -661,11 +675,60 @@ export async function processWithdrawal(requestId: string, rawAction: string, pr
   }
   if (action === 'REJECTED') {
     request.rejectionReason = rejectionReason;
-    const wallet = await PickerWallet.findOne({ userId: request.userId });
-    if (wallet) { wallet.availableBalance += request.amount; wallet.reservedBalance -= request.amount; await wallet.save(); }
+    const released = await PickerWallet.updateOne(
+      { userId: request.userId, reservedBalance: { $gte: request.amount } },
+      { $inc: { availableBalance: request.amount, reservedBalance: -request.amount } },
+    );
+    if (released.modifiedCount === 0) {
+      throw Object.assign(new Error('Reserved balance could not be returned for this withdrawal'), { statusCode: 409 });
+    }
   }
-  if (action === 'PAID') request.paidAt = new Date();
+  if (action === 'PAID') {
+    const reference = String(paymentReference || '').trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{3,80}$/.test(reference)) {
+      throw Object.assign(new Error('A bank or provider reference is required before a withdrawal can be marked paid'), { statusCode: 400 });
+    }
+    const debitRef = `withdrawal:${request._id}`;
+    const existingDebit = await PickerTransaction.findOne({ userId: request.userId, type: 'debit', referenceId: debitRef }).select('_id').lean();
+    if (!existingDebit) {
+      const debit = await PickerTransaction.create({
+        userId: request.userId,
+        type: 'debit',
+        amount: request.amount,
+        description: `Withdrawal ${reference}`,
+        referenceId: debitRef,
+        category: 'withdrawal',
+        status: 'completed',
+        currency: 'INR',
+      });
+      const updated = await PickerWallet.updateOne(
+        { userId: request.userId, reservedBalance: { $gte: request.amount } },
+        { $inc: { reservedBalance: -request.amount } },
+      );
+      if (updated.modifiedCount === 0) {
+        await PickerTransaction.deleteOne({ _id: debit._id });
+        throw Object.assign(new Error('Reserved balance could not be settled for this withdrawal'), { statusCode: 409 });
+      }
+    }
+    request.paidAt = new Date();
+    request.notes = reference;
+  }
   await request.save();
+  const title = action === 'PAID' ? 'Withdrawal paid' : action === 'APPROVED' ? 'Withdrawal approved' : 'Withdrawal rejected';
+  const body = action === 'PAID'
+    ? `₹${request.amount} was transferred. Reference ${request.notes}.`
+    : action === 'APPROVED'
+      ? `₹${request.amount} was approved and is waiting for transfer.`
+      : `₹${request.amount} was returned to your available balance.`;
+  await PickerNotification.create({
+    userId: request.userId,
+    type: 'earnings.payout',
+    title,
+    body,
+    data: { withdrawalId: String(request._id), status: action, amount: request.amount },
+    read: false,
+  }).catch(() => undefined);
+  emitToPicker(String(request.userId), 'earnings:updated', { reason: 'withdrawal', status: action, amount: request.amount });
   return request;
 }
 
@@ -1112,6 +1175,12 @@ export async function completeRiderOrder(
 
   const deliveryEarning = 25;
   await creditRiderWallet(pickerId, deliveryEarning, `Delivery earnings — Order #${order.orderNumber}`, String(order._id));
+  try {
+    const { creditTipForDeliveredOrder } = await import('../rider-earnings/tip.service');
+    await creditTipForDeliveredOrder(order.toObject());
+  } catch (err) {
+    console.error('[picker.service] tip credit failed', (err as Error).message);
+  }
 
   emitOrderStatus(String(order._id), { status: 'delivered', orderNumber: order.orderNumber, actor: `rider:${pickerId}` });
   return order.toObject();
@@ -1121,7 +1190,7 @@ async function creditRiderWallet(pickerId: string, amount: number, description: 
   const pickOid = new mongoose.Types.ObjectId(pickerId);
   await PickerWallet.findOneAndUpdate(
     { userId: pickOid },
-    { $inc: { availableBalance: amount, totalEarnings: amount } },
+    { $inc: { availableBalance: amount, totalEarnings: amount, totalDeliveryEarnings: amount } },
     { upsert: true, new: true },
   );
   await PickerTransaction.create({
@@ -1130,6 +1199,7 @@ async function creditRiderWallet(pickerId: string, amount: number, description: 
     amount,
     description,
     referenceId,
+    category: 'delivery',
     status: 'completed',
     currency: 'INR',
   });

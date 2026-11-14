@@ -7,6 +7,7 @@ import { CustomerUser } from '../auth/auth.model';
 import * as cartService from '../cart/cart.service';
 import { creditWallet, refundWalletForFailedOrderPayment } from '../wallet/wallet.service';
 import { undeliveredRefundPlan } from './undelivered-refund';
+import { dispatchOriginalSourceRefund } from '../payments/refund-dispatch.service';
 import { logger } from '../../utils/logger';
 import * as orderRepo from './order.repository';
 
@@ -153,8 +154,19 @@ function roundOrderMoney(amount: unknown): number {
 
 const PREPAID_METHOD_TYPES = new Set(['upi', 'card', 'digital', 'wallet', 'netbanking', 'credit_card', 'debit_card']);
 
+async function sendOriginalPaymentRefund(order: IOrder, refundId: unknown, actor: string) {
+  order.refundId = refundId as mongoose.Types.ObjectId;
+  try {
+    const sent = await dispatchOriginalSourceRefund(String(refundId), actor);
+    order.refundStatus = sent.orderStatus;
+  } catch (err) {
+    logger.warn('original-payment refund was not sent', { orderId: String(order._id), error: (err as Error)?.message });
+    order.refundStatus = 'pending';
+  }
+}
+
 export interface CancelRefundChoice {
-  method?: 'wallet' | 'bank_transfer';
+  method?: 'wallet' | 'bank_transfer' | 'original_payment';
   bankAccount?: {
     accountHolder: string;
     accountNumber: string;
@@ -195,7 +207,8 @@ export async function executeCancellation(userId: string, orderId: string, reaso
   if (!order) return { error: 'Order not found' };
 
   if (isPrepaidPaid(order) && choice?.method === 'bank_transfer' && !choice.bankAccount) {
-    return { error: 'Enter the bank account for the transfer' };
+    const gatewayTxn = await capturedWorldlineTxnId(order._id);
+    if (!gatewayTxn) return { error: 'Enter the bank account for the transfer' };
   }
 
   const prepaidRefund = isPrepaidPaid(order);
@@ -261,8 +274,14 @@ export async function executeCancellation(userId: string, orderId: string, reaso
           });
         }
         if (externalRefund > 0) {
-          const refund = await createCancelRefundRequest(order, externalRefund, choice.method, reason, choice.bankAccount);
-          order.refundId = refund._id as mongoose.Types.ObjectId;
+          const gatewayTxn = choice.method === 'original_payment' || Boolean(await capturedWorldlineTxnId(order._id));
+          if (gatewayTxn) {
+            const refund = await createCancelRefundRequest(order, externalRefund, 'original_payment', reason);
+            await sendOriginalPaymentRefund(order, refund._id, 'customer');
+          } else {
+            const refund = await createCancelRefundRequest(order, externalRefund, 'bank_transfer', reason, choice.bankAccount);
+            order.refundId = refund._id as mongoose.Types.ObjectId;
+          }
         } else {
           order.refundStatus = 'processed';
           refundMethod = 'wallet';
@@ -302,8 +321,7 @@ export async function executeCancellation(userId: string, orderId: string, reaso
           } else {
             try {
               const refund = await createCancelRefundRequest(order, externalRefund, 'original_payment', reason);
-              order.refundId = refund._id as mongoose.Types.ObjectId;
-              order.refundStatus = (refund.status as IOrder['refundStatus']) || 'pending';
+              await sendOriginalPaymentRefund(order, refund._id, 'system');
             } catch {
               // Non-blocking, matches legacy.
             }
@@ -317,8 +335,7 @@ export async function executeCancellation(userId: string, orderId: string, reaso
       } else if (externalRefund > 0) {
         try {
           const refund = await createCancelRefundRequest(order, externalRefund, 'original_payment', reason);
-          order.refundId = refund._id as mongoose.Types.ObjectId;
-          order.refundStatus = (refund.status as IOrder['refundStatus']) || 'pending';
+          await sendOriginalPaymentRefund(order, refund._id, 'system');
         } catch {
           // Non-blocking, matches legacy.
         }
@@ -327,6 +344,8 @@ export async function executeCancellation(userId: string, orderId: string, reaso
   }
 
   await order.save();
+  const { considerTipReversal } = await import('../rider-earnings/tip.service');
+  await considerTipReversal(String(order._id), `Order ${order.orderNumber || order._id} was cancelled`);
 
   if (isUnreleasedGateway && order.cartRestoredAt == null) {
     const restoreClaim = await Order.updateOne({ _id: order._id, cartRestoredAt: null }, { $set: { cartRestoredAt: new Date() } });
@@ -394,11 +413,12 @@ export async function settleUndeliveredCancellationRefund(
         note: reason,
       },
     );
-    order.refundId = refund._id as mongoose.Types.ObjectId;
-    order.refundStatus = (refund.status as IOrder['refundStatus']) || 'pending';
+    await sendOriginalPaymentRefund(order, refund._id, 'system');
   } else {
     order.refundStatus = 'processed';
   }
   await order.save();
+  const { considerTipReversal } = await import('../rider-earnings/tip.service');
+  await considerTipReversal(String(order._id), `Order ${order.orderNumber || order._id} was cancelled`);
   return { refunded: true, amount };
 }

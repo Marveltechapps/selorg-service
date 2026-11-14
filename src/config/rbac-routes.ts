@@ -136,7 +136,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/delivery-fleet(\/|$)/, modules: ['vehicles'] },
 
   // Finance
-  { pattern: /^\/admin\/finance\/refunds\/[^/]+\/(initiate|mark-completed|complete)$/, modules: ['returns', 'payments'], action: 'refund', networkWide: true },
+  { pattern: /^\/admin\/finance\/refunds\/[^/]+\/(initiate|mark-completed|complete|bank-account)$/, modules: ['returns', 'payments'], action: 'refund', networkWide: true },
   { pattern: /^\/admin\/finance\/refunds(\/|$)/, modules: ['returns', 'payments'], read: ['customers', 'support'], networkWide: true },
   { pattern: /^\/admin\/finance\/(approvals|picker-withdrawals|picker-earnings|picker-transactions|picker-attendance)(\/|$)/, modules: ['rider-earn', 'picker-earn'], networkWide: true },
   { pattern: /^\/admin\/finance\/vendor-payments(\/|$)/, modules: ['rider-earn', 'picker-earn', 'payments'], networkWide: true },
@@ -165,6 +165,12 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/riders\/[^/]+\/profile$/, modules: RIDER_PEOPLE, action: 'edit' },
   // Each handler also checks the grant for the run's own workforce (rider-earn / picker-earn).
   { pattern: /^\/admin\/workforce\/payout-runs(\/|$)/, modules: ['rider-earn', 'picker-earn'], networkWide: true },
+  { pattern: /^\/admin\/rider-earnings\/payouts\/export$/, modules: ['rider-earn'], action: 'export', networkWide: true },
+  { pattern: /^\/admin\/rider-earnings\/payouts\/generate$/, modules: ['rider-earn'], action: 'create', networkWide: true },
+  { pattern: /^\/admin\/rider-earnings\/payouts\/[^/]+\/confirm$/, modules: ['rider-earn'], action: 'approve', networkWide: true },
+  { pattern: /^\/admin\/rider-earnings\/payouts\/[^/]+\/process$/, modules: ['rider-earn'], action: 'approve', networkWide: true },
+  { pattern: /^\/admin\/rider-earnings\/payouts\/[^/]+\/(reject|fail)$/, modules: ['rider-earn'], action: 'approve', networkWide: true },
+  { pattern: /^\/admin\/rider-earnings(\/|$)/, modules: ['rider-earn'], networkWide: true },
   // Monthly payroll: the controller re-checks the exact module (picker-earn / rider-earn) per action.
   { pattern: /^\/admin\/workforce\/payroll\/picker\/[^/]+\/(approve|credit)$/, modules: ['picker-earn'], action: 'approve', networkWide: true },
   { pattern: /^\/admin\/workforce\/payroll\/rider\/[^/]+\/(approve|credit)$/, modules: ['rider-earn'], action: 'approve', networkWide: true },

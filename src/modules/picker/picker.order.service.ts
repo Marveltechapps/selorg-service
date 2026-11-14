@@ -10,6 +10,7 @@ import {
 } from './picker.format';
 import { getCashInHand, recordCodCollection } from './picker.cash.service';
 import { creditEarnings } from './picker.service';
+import { creditTipForDeliveredOrder } from '../rider-earnings/tip.service';
 import { storeProofOfDeliveryPhoto } from './picker.upload.service';
 import { logger } from '../../utils/logger';
 import * as fulfillment from '../orders/fulfillment.service';
@@ -1475,7 +1476,7 @@ export interface CompleteDeliveryDto {
   orderId: string;
   completed: boolean;
   deliveredAt: string;
-  summary: { payout: number; tripMinutes: number | null; distanceKm: number | null; tripsToday: number };
+  summary: { payout: number; tip: number; tripMinutes: number | null; distanceKm: number | null; tripsToday: number };
   cash: { collected: number | null; cashInHand: number };
   paymentStatus: 'paid' | 'cod_pending';
 }
@@ -1616,7 +1617,7 @@ export async function completeDelivery(
         Math.round(claimed.riderPayout),
         `Delivery ${claimed.orderNumber || orderId}`,
         String(claimed._id),
-        { pending: proof.pendingReview },
+        { pending: proof.pendingReview, category: 'delivery' },
       );
     } catch (err) {
       logger.warn('[PickerOrder] delivery saved but earnings credit failed', {
@@ -1624,6 +1625,15 @@ export async function completeDelivery(
         error: (err as Error).message,
       });
     }
+  }
+
+  try {
+    await creditTipForDeliveredOrder(claimed.toObject(), { pending: proof.pendingReview });
+  } catch (err) {
+    logger.warn('[PickerOrder] delivery saved but tip credit failed', {
+      orderId,
+      error: (err as Error).message,
+    });
   }
 
   await PickerUser.updateOne(
@@ -1659,6 +1669,7 @@ async function buildCompletionSummary(order: any, pickerId: string, codCollected
     deliveredAt: deliveredAt.toISOString(),
     summary: {
       payout: Math.round(order.riderPayout || 0),
+      tip: Math.round(order.deliveryTip || 0),
       tripMinutes: acceptedAt ? Math.max(1, Math.round((deliveredAt.getTime() - acceptedAt.getTime()) / 60000)) : null,
       distanceKm: order.distanceKm ?? null,
       tripsToday,
