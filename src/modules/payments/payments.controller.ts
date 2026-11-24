@@ -242,6 +242,49 @@ function buildPaymentResultRedirectUrl({
   return url.toString();
 }
 
+/**
+ * Document for the gateway return URL.
+ * Browsers continue to the website. The customer-app WebView must stay on this
+ * response: a meta refresh to the logged-out website is the blank screen after OTP.
+ */
+export function buildWorldlineReturnDocument(redirectUrl: string, status: string, title: string, body: string): string {
+  const safeRedirect = redirectUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  const safeJsRedirect = JSON.stringify(redirectUrl);
+  const safeStatus = String(status || '').replace(/"/g, '');
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${title}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 48px 24px;
+      text-align: center; color: #1a1a1a; background: #fff; }
+    p { font-size: 16px; line-height: 1.4; }
+  </style>
+</head>
+<body data-paynimo-bridge="1" data-status="${safeStatus}">
+  <p>${body}</p>
+  <noscript><meta http-equiv="refresh" content="0;url=${safeRedirect}" /></noscript>
+  <script>
+    (function () {
+      var target = ${safeJsRedirect};
+      try {
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'return-nav',
+            detail: { url: String(location.href || ''), bridge: true }
+          }));
+          return;
+        }
+      } catch (e) {}
+      try { window.location.replace(target); } catch (e2) {}
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 function redirectToPaymentResultPage(
   res: Response,
   payload: { status: string; message?: string; orderId?: unknown; txnId?: unknown; amount?: unknown; purpose?: unknown; checkoutOrigin?: unknown },
@@ -263,14 +306,10 @@ function redirectToPaymentResultPage(
   });
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   res.setHeader('Pragma', 'no-cache');
-  res.setHeader('X-Selorg-Payment-Return', 'bridge-html-v3');
+  res.setHeader('X-Selorg-Payment-Return', 'bridge-html-v4');
   res.setHeader('X-Selorg-Redirect-Target', redirectUrl);
-  // Stay on the API return URL with a real document (not a bare 302).
-  // Customer App WebViews often keep a blank bank page after a 302 to the
-  // logged-out website checkout. A 200 here lets the app detect the return path
-  // and poll /worldline/status. Website browsers still follow the meta refresh.
-  const safeRedirect = redirectUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-  const safeJsRedirect = JSON.stringify(redirectUrl);
+  // Stay on the API return URL. Do not meta-refresh the app WebView onto the
+  // website checkout — that document is blank without a website session.
   const title =
     payload.status === 'success' || payload.status === 'pending'
       ? 'Payment received'
@@ -283,26 +322,7 @@ function redirectToPaymentResultPage(
       : payload.status === 'cancelled'
         ? 'Payment cancelled. Returning to Selorg…'
         : 'Payment not completed. Returning to Selorg…';
-  res.status(200).type('html').send(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="refresh" content="0;url=${safeRedirect}" />
-  <title>${title}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 48px 24px;
-      text-align: center; color: #1a1a1a; background: #fff; }
-    p { font-size: 16px; line-height: 1.4; }
-  </style>
-</head>
-<body data-paynimo-bridge="1" data-status="${String(payload.status || '').replace(/"/g, '')}">
-  <p>${body}</p>
-  <script>
-    try { window.location.replace(${safeJsRedirect}); } catch (e) {}
-  </script>
-</body>
-</html>`);
+  res.status(200).type('html').send(buildWorldlineReturnDocument(redirectUrl, payload.status, title, body));
 }
 
 export async function worldlineReturn(req: Request, res: Response): Promise<void> {

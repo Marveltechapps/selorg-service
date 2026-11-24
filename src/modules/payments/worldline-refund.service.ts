@@ -209,7 +209,9 @@ function readStatus(payload: Record<string, unknown>): { statusCode: string; sta
   const txn = (paymentMethod.paymentTransaction || payload.paymentTransaction || {}) as Record<string, unknown>;
   const error = (paymentMethod.error || {}) as Record<string, unknown>;
   const statusCode = String(txn.statusCode || payload.statusCode || error.code || '').trim();
-  const statusMessage = String(txn.statusMessage || txn.errorMessage || error.desc || payload.statusMessage || '').trim();
+  const statusMessage = String(
+    txn.statusMessage || txn.errorMessage || txn.statusDesc || txn.txnMsg || error.desc || error.message || payload.statusMessage || '',
+  ).trim();
   const reference = String(txn.refundIdentifier || txn.identifier || payload.refundIdentifier || '').trim();
   return { statusCode, statusMessage, reference };
 }

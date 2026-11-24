@@ -397,7 +397,10 @@ export function mapStatus(statusCodeOrTxnStatus: unknown): 'success' | 'cancelle
 export function inquiryDeclineIsDefinitive(statusCode: unknown, statusMessage: unknown): boolean {
   const mapped = mapStatus(statusCode);
   if (mapped !== 'failed' && mapped !== 'cancelled') return false;
-  const msg = String(statusMessage || '').toLowerCase();
+  const msg = String(statusMessage || '').trim().toLowerCase();
+  // Offline inquiry often returns 0399 with no text before the bank OTP page
+  // exists. That is not a decline — closing on it hides 3-D Secure and shows Failed.
+  if (!msg) return false;
   if (
     /not found|no record|no data|invalid date|invalid request|does not exist|txn id is invalid|transaction id is invalid|no transaction|unable to locate/.test(
       msg,
@@ -528,7 +531,12 @@ export function verifyGatewayResponse({ payment, response, salt, logContext }: V
   const hashOk = Boolean(receivedHash) && expectedHash.toLowerCase() === receivedHash.toLowerCase();
 
   const receivedAmount = Number(normalized?.txn_amt ?? normalized?.txnAmt ?? NaN);
-  const amountOk = Number.isFinite(receivedAmount) ? receivedAmount === Number(payment.amountInr) : true;
+  const expectedPaise = Math.round(Number(payment.amountInr) * 100);
+  const receivedPaise = Math.round(receivedAmount * 100);
+  const amountMatches = Number.isFinite(receivedAmount) ? receivedPaise === expectedPaise : true;
+  const currencyRaw = String(normalized?.currency || normalized?.currencyCode || '').trim().toUpperCase();
+  const currencyOk = !currencyRaw || currencyRaw === 'INR' || currencyRaw === '356';
+  const amountOk = amountMatches && currencyOk;
 
   let verificationError: 'none' | 'hash_mismatch' | 'amount_mismatch' = 'none';
   if (!hashOk) verificationError = 'hash_mismatch';

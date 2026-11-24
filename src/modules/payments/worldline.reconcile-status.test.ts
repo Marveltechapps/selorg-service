@@ -19,6 +19,8 @@ describe('Worldline status mapping for reconciliation', () => {
   it('does not treat a not-found inquiry as a bank decline', () => {
     expect(inquiryDeclineIsDefinitive('0399', 'Transaction not found')).toBe(false);
     expect(inquiryDeclineIsDefinitive('0399', 'Invalid date')).toBe(false);
+    expect(inquiryDeclineIsDefinitive('0399', '')).toBe(false);
+    expect(inquiryDeclineIsDefinitive('0399', '   ')).toBe(false);
     expect(inquiryDeclineIsDefinitive('0399', 'Transaction failed')).toBe(true);
     expect(inquiryDeclineIsDefinitive('0300', 'Captured')).toBe(false);
     expect(inquiryDeclineIsDefinitive('0392', 'Cancelled by user')).toBe(true);

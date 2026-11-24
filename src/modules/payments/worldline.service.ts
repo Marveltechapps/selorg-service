@@ -1318,6 +1318,17 @@ export async function processGatewayReturn({
     rawGatewayReturn: rawGatewayReturnStored,
   };
 
+  logger.info('Worldline verification result', {
+    event: 'worldline_verification_result',
+    txnId,
+    orderId: String(payment.orderId),
+    statusCode,
+    mapped,
+    hashOk,
+    amountOk,
+    verificationError,
+  });
+
   if (!hashOk || !amountOk) {
     // An unverified failure must not cancel the order. Leave it unknown so reconciliation can ask the gateway.
     update.status = 'unknown';
@@ -1345,6 +1356,12 @@ export async function processGatewayReturn({
         return mismatch;
       }
       const paidOutcome = await markOrderPaidAtomically(String(order._id), effectivePayment as unknown as Record<string, unknown>);
+      logger.info('Worldline order payment status', {
+        event: 'worldline_order_payment_status',
+        orderId: String(order._id),
+        txnId,
+        outcome: paidOutcome,
+      });
       if (paidOutcome === 'cancelled') {
         const fresh = (await Order.findById(order._id)) as IOrder | null;
         if (fresh) await alertAndRefundPaidCancelledOrder(fresh, txnId, Number(effectivePayment.amountInr));
@@ -1897,6 +1914,8 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
       orderId: String(orderId),
       orderPaymentStatus: orderRec.paymentStatus,
       paymentStatus: orderRec.paymentStatus,
+      amountInr: payment ? Number(payment.amountInr) : null,
+      currency: 'INR',
       uiState,
       recommendedAction,
       paymentOutcome: resolvePaymentOutcome(payment as unknown as { status?: string; statusCode?: string; verificationError?: string; statusMessage?: string; sessionExpiresAt?: Date | null }),
