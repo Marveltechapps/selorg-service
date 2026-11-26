@@ -35,7 +35,7 @@ function customerNote(source: 'rider' | 'expiry', orderNumber: string): string {
   return `Order ${num} was cancelled by the delivery partner before delivery. Any amount you paid, including delivery charges, will be refunded.`;
 }
 
-function resultFrom(order: { _id?: unknown; status?: string; riderStage?: string; updatedAt?: Date | string }, alreadyCancelled: boolean, reason: string, note: string | null): CancelHeldDeliveryResult {
+function resultFrom(order: { _id?: unknown; status?: string; riderStage?: string | null; updatedAt?: Date | string }, alreadyCancelled: boolean, reason: string | null, note: string | null): CancelHeldDeliveryResult {
   const updated = order.updatedAt ? new Date(order.updatedAt) : new Date();
   return {
     id: String(order._id),

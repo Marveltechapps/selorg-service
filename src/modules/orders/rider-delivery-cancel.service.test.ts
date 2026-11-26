@@ -16,20 +16,20 @@ jest.mock('./order.model', () => ({
 }));
 
 jest.mock('../picker/picker.models', () => ({
-  PickerUser: { updateOne: (...args: unknown[]) => pickerUpdate(...args) },
-  PickerActionLog: { create: (...args: unknown[]) => actionCreate(...args) },
+  PickerUser: { updateOne: pickerUpdate },
+  PickerActionLog: { create: actionCreate },
 }));
 
 jest.mock('./fulfillment.service', () => ({
-  onCustomerOrderCancelled: (...args: unknown[]) => onCustomerOrderCancelled(...args),
+  onCustomerOrderCancelled,
 }));
 
 jest.mock('./cancellation.service', () => ({
-  settleUndeliveredCancellationRefund: (...args: unknown[]) => settle(...args),
+  settleUndeliveredCancellationRefund: settle,
 }));
 
 jest.mock('../../services/realtime.service', () => ({
-  emitOrderStatus: (...args: unknown[]) => emitOrderStatus(...args),
+  emitOrderStatus,
 }));
 
 jest.mock('../../utils/logger', () => ({

@@ -51,7 +51,7 @@ export interface IProduct extends Document {
   isPurchasable: boolean;
   isSaleable: boolean;
   isStocked: boolean;
-  variants: Array<{ sku?: string; size?: string; price?: number; originalPrice?: number }>;
+  variants: Array<{ _id?: unknown; sku?: string; size?: string; price?: number; originalPrice?: number }>;
   qcRequired: boolean;
   backOrderAllowed: boolean;
   backOrderQty: number;
