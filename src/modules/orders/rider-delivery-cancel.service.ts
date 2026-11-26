@@ -86,6 +86,8 @@ export async function cancelUndeliveredRiderOrder(input: {
     $set: {
       status: 'cancelled',
       cancellationReason: text,
+      cancellationSource: input.source === 'expiry' ? 'SYSTEM' : 'rider',
+      cancelledAt: now,
       pickerId: null,
       riderId: null,
       riderStage: 'cancelled',

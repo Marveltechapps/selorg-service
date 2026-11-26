@@ -149,6 +149,10 @@ export interface IOrder extends Document {
   refundId?: mongoose.Types.ObjectId;
   refundStatus: 'none' | 'pending' | 'approved' | 'rejected' | 'processed';
   refundAmount: number;
+  /** When status became cancelled (customer, rider, admin, or SYSTEM auto-cancel). */
+  cancelledAt?: Date | null;
+  /** Who initiated cancel: customer | rider | admin | SYSTEM. */
+  cancellationSource?: string | null;
   supportTicketId?: mongoose.Types.ObjectId;
   storeId?: mongoose.Types.ObjectId;
   riderId: string | null;
@@ -234,6 +238,8 @@ const orderSchema = new Schema<IOrder>(
     status: { type: String, enum: ['pending', 'confirmed', 'getting-packed', 'on-the-way', 'arrived', 'delivered', 'cancelled'], default: 'pending' },
     timeline: [timelineEventSchema],
     cancellationReason: { type: String, default: '' },
+    cancelledAt: { type: Date, default: null, index: true },
+    cancellationSource: { type: String, default: null, index: true },
     addressId: { type: Schema.Types.ObjectId, ref: 'CustomerAddress' },
     deliveryAddress: {
       line1: String,
@@ -371,6 +377,7 @@ const orderSchema = new Schema<IOrder>(
 orderSchema.index({ userId: 1, createdAt: -1 });
 orderSchema.index({ orderNumber: 1 }, { unique: true });
 orderSchema.index({ status: 1, createdAt: -1 });
+orderSchema.index({ status: 1, cancellationSource: 1, cancelledAt: -1 });
 orderSchema.index({ status: 1, stockConsumedAt: 1 });
 orderSchema.index({ storeId: 1, status: 1 });
 orderSchema.index({ riderId: 1, status: 1 });

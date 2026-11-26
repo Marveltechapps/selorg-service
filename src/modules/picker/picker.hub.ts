@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { PickerWorkLocation, PickerUser } from '../picker/picker.models';
 import { Store } from '../store/store.model';
+import { DarkStore } from '../store/dark-store.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { logger } from '../../utils/logger';
 
@@ -40,6 +41,95 @@ function rememberWarehouseKey(raw: string, key: string): string {
   return key;
 }
 
+type HubCodeDoc = { _id: mongoose.Types.ObjectId; code?: string | null };
+
+/**
+ * Prefer store `code` as the canonical hub key when a dark-store ObjectId or code is known.
+ * HHD/handover writes `offerHubKey` as store code (e.g. DS-09); rider `currentLocationId`
+ * and `picker_work_locations.warehouseKey` often store the dark-store ObjectId — without this
+ * both sides never match and assignorders stays empty after packing.
+ *
+ * Live Chennai hubs live in `dark_stores` (DarkStore). Admin `stores` is checked too.
+ */
+async function canonicalDarkStoreHub(value: string): Promise<string | null> {
+  if (mongoose.isValidObjectId(value)) {
+    const darkById = (await DarkStore.findById(value)
+      .select('_id code isActive')
+      .lean()) as (HubCodeDoc & { isActive?: boolean }) | null;
+    if (darkById && darkById.isActive !== false) {
+      return darkById.code ? String(darkById.code) : String(darkById._id);
+    }
+
+    const adminById = (await Store.findOne({ _id: value, type: 'dark_store', status: 'active' })
+      .select('_id code')
+      .lean()) as HubCodeDoc | null;
+    if (adminById) return adminById.code ? String(adminById.code) : String(adminById._id);
+  }
+
+  const code = value.toUpperCase();
+  const darkByCode = (await DarkStore.findOne({ code })
+    .select('_id code isActive')
+    .lean()) as (HubCodeDoc & { isActive?: boolean }) | null;
+  if (darkByCode && darkByCode.isActive !== false && darkByCode.code) {
+    return String(darkByCode.code);
+  }
+
+  const adminByCode = (await Store.findOne({
+    code,
+    type: 'dark_store',
+    status: 'active',
+  })
+    .select('code')
+    .lean()) as { code?: string | null } | null;
+  if (adminByCode?.code) return String(adminByCode.code);
+
+  return null;
+}
+
+async function collectStoreAliases(value: string): Promise<string[]> {
+  const keys = new Set<string>([value]);
+  const push = (doc: HubCodeDoc | null | undefined) => {
+    if (!doc) return;
+    keys.add(String(doc._id));
+    if (doc.code) keys.add(String(doc.code));
+  };
+
+  if (mongoose.isValidObjectId(value)) {
+    push((await DarkStore.findById(value).select('_id code').lean()) as HubCodeDoc | null);
+    push(
+      (await Store.findOne({ _id: value, type: 'dark_store' })
+        .select('_id code')
+        .lean()) as HubCodeDoc | null,
+    );
+  } else {
+    const code = value.toUpperCase();
+    push((await DarkStore.findOne({ code }).select('_id code').lean()) as HubCodeDoc | null);
+    push(
+      (await Store.findOne({ code, type: 'dark_store' })
+        .select('_id code')
+        .lean()) as HubCodeDoc | null,
+    );
+  }
+
+  return [...keys];
+}
+
+/** All string forms that may appear on CustomerOrder.offerHubKey for one physical hub. */
+export async function hubKeyAliases(raw?: string | null): Promise<string[]> {
+  const value = String(raw || '').trim();
+  if (!value) return [DEFAULT_HUB_KEY];
+
+  const keys = new Set<string>([value]);
+  const canonical = await resolveWarehouseKey(value, { fallbackToDefault: false });
+  if (canonical) keys.add(canonical);
+  for (const alias of await collectStoreAliases(value)) keys.add(alias);
+  if (canonical && canonical !== value) {
+    for (const alias of await collectStoreAliases(canonical)) keys.add(alias);
+  }
+
+  return [...keys];
+}
+
 /**
  * Resolve any stored hub reference (warehouseKey OR PickerWorkLocation ObjectId)
  * to the canonical warehouseKey used on CustomerOrder.offerHubKey.
@@ -59,22 +149,28 @@ export async function resolveWarehouseKey(
   const cached = warehouseKeyMemo.get(value);
   if (cached && cached.untilMs > Date.now()) return cached.key;
 
+  // Store code / ObjectId first so HHD `DS-09` and rider ObjectId location collapse together.
+  const fromStore = await canonicalDarkStoreHub(value);
+  if (fromStore) return rememberWarehouseKey(value, fromStore);
+
   const byKey = (await PickerWorkLocation.findOne({ warehouseKey: value })
     .select('warehouseKey')
     .lean()) as { warehouseKey?: string } | null;
-  if (byKey?.warehouseKey) return rememberWarehouseKey(value, String(byKey.warehouseKey));
+  if (byKey?.warehouseKey) {
+    const wk = String(byKey.warehouseKey);
+    const storeCanon = (await canonicalDarkStoreHub(wk)) || wk;
+    return rememberWarehouseKey(value, storeCanon);
+  }
 
   if (mongoose.isValidObjectId(value)) {
     const byId = (await PickerWorkLocation.findById(value)
       .select('warehouseKey')
       .lean()) as { warehouseKey?: string } | null;
-    if (byId?.warehouseKey) return rememberWarehouseKey(value, String(byId.warehouseKey));
-
-    // Also check admin-managed Store darkstores — their ObjectId is used as warehouseKey.
-    const adminStore = (await Store.findOne({ _id: value, type: 'dark_store', status: 'active' })
-      .select('_id')
-      .lean()) as { _id: mongoose.Types.ObjectId } | null;
-    if (adminStore) return rememberWarehouseKey(value, String(adminStore._id));
+    if (byId?.warehouseKey) {
+      const wk = String(byId.warehouseKey);
+      const storeCanon = (await canonicalDarkStoreHub(wk)) || wk;
+      return rememberWarehouseKey(value, storeCanon);
+    }
   }
 
   if (opts.fallbackToDefault === false) return null;

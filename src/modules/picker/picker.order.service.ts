@@ -15,13 +15,18 @@ import { storeProofOfDeliveryPhoto } from './picker.upload.service';
 import { logger } from '../../utils/logger';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
-import { normalizeRiderHubKey, resolveWarehouseKey } from './picker.hub';
+import { hubKeyAliases, normalizeRiderHubKey, resolveWarehouseKey } from './picker.hub';
+import { maxLifetimeCancelMinutes } from '../orders/order-auto-cancel.constants';
 import { dropProximityProblem, pendingReviewForDrop, riderMayTakeHub } from './picker.delivery-proof';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { DarkStore } from '../store/dark-store.model';
 import { Store } from '../store/store.model';
 import { getRiderPosition, emitOrderStatus, emitToHubRiders } from '../../services/realtime.service';
-import { notifyRiderAssigned, withdrawOffer } from '../../services/riderAssignment.notifier';
+import {
+  listOnlineRiderIds,
+  notifyRiderAssigned,
+  withdrawOffer,
+} from '../../services/riderAssignment.notifier';
 import { orderFilter } from '../orders/order.repository';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { deliveryDeadlineFromAcceptance, RIDER_DELIVERY_WINDOW_MS, visibleActiveHoldClause } from '../orders/delivery-window';
@@ -350,10 +355,11 @@ function riderWindowFields(order: {
  * admin dispatch pipeline and legacy/untagged orders would otherwise be
  * invisible to every rider. Orders tagged for a *different* hub are excluded.
  */
-function riderHubClause(hubKey: string): Record<string, unknown> {
+function riderHubClause(hubKey: string, aliases: string[] = []): Record<string, unknown> {
   const hub = String(hubKey || '').trim() || DEFAULT_HUB_KEY;
-  const clause: Record<string, unknown>[] = [{ offerHubKey: hub }];
-  if (hub === DEFAULT_HUB_KEY) {
+  const keys = [...new Set([hub, ...aliases.map((a) => String(a || '').trim()).filter(Boolean)])];
+  const clause: Record<string, unknown>[] = keys.map((k) => ({ offerHubKey: k }));
+  if (keys.includes(DEFAULT_HUB_KEY)) {
     clause.push({ offerHubKey: null }, { offerHubKey: { $exists: false } });
   }
   return { $or: clause };
@@ -373,14 +379,18 @@ function riderOrderKind(user: { vehicleType?: string | null; deliveryMode?: stri
 export function availableOrdersFilter(
   riderHubKey: string,
   deliveryMode: string | null | undefined,
+  hubAliases: string[] = [],
 ): Record<string, unknown> {
+  // Hide orders already past the absolute max lifetime (auto-cancel will claim them).
+  const maxLifetimeCreatedAfter = new Date(Date.now() - maxLifetimeCancelMinutes() * 60_000);
   return {
     pickerId: null,
     riderStage: 'offered',
     status: { $in: OFFERABLE_ORDER_STATUSES },
     deliveryType: deliveryMode === 'bulk' ? 'bulk' : 'standard',
+    createdAt: { $gt: maxLifetimeCreatedAfter },
     $and: [
-      riderHubClause(riderHubKey),
+      riderHubClause(riderHubKey, hubAliases),
       {
         $or: [
           { offerExpiresAt: null },
@@ -429,6 +439,8 @@ export async function listAvailableOrders(
 
   // ObjectId / orphan hub refs must resolve to the same warehouseKey CustomerOrder.offerHubKey uses.
   const riderHubKey = await normalizeRiderHubKey(pickerId, user.currentLocationId);
+  // Include Store ObjectId + code aliases so orders tagged as either form still list.
+  const riderHubAliases = await hubKeyAliases(riderHubKey);
 
   if (!user.isOnline && params.scope === 'available') {
     throw new AppError('Go online to see available orders.', 403, 'RIDER_OFFLINE');
@@ -451,7 +463,7 @@ export async function listAvailableOrders(
     riderStage: { $in: ['offered', 'accepted', 'at_store', 'picked_up'] },
     ...visibleActiveHoldClause(new Date()),
   };
-  const availableFilter = availableOrdersFilter(riderHubKey, riderOrderKind(user));
+  const availableFilter = availableOrdersFilter(riderHubKey, riderOrderKind(user), riderHubAliases);
 
   let query: Record<string, unknown>;
   if (params.scope === 'mine') query = mineFilter;
@@ -501,7 +513,7 @@ export async function listAvailableOrders(
       currentLocationId: user.currentLocationId || null,
       riderHubKey,
       deliveryMode: user.deliveryMode || null,
-      hubClause: riderHubClause(riderHubKey),
+      hubClause: riderHubClause(riderHubKey, riderHubAliases),
       returned: rows.length,
       total,
       ...(debugOffers
@@ -1021,6 +1033,8 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   if ((existing as any).offerExpiresAt && new Date((existing as any).offerExpiresAt).getTime() < Date.now()) {
     throw AppError.conflict('This offer has expired.', 'OFFER_CLOSED');
   }
+  const { assertWithinMaxOrderLifetime } = await import('../orders/order-auto-cancel.service');
+  assertWithinMaxOrderLifetime(existing as { createdAt?: Date; status?: string; orderNumber?: string });
   await assertRiderCanTakeHub(pickerId, user.currentLocationId, (existing as any).offerHubKey);
 
   const hub = await resolveHubForOrder(existing as any);
@@ -1029,8 +1043,16 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   const acceptedAt = new Date();
   const deliveryDeadlineAt = deliveryDeadlineFromAcceptance(acceptedAt);
 
+  const maxLifetimeCreatedAfter = new Date(Date.now() - maxLifetimeCancelMinutes() * 60_000);
   const claimed = await Order.findOneAndUpdate(
-    { _id: orderId, pickerId: null, riderStage: 'offered', status: { $in: OFFERABLE_ORDER_STATUSES } },
+    {
+      _id: orderId,
+      pickerId: null,
+      riderStage: 'offered',
+      status: { $in: OFFERABLE_ORDER_STATUSES },
+      // Race with the 60m auto-cancel sweeper: refuse accept if createdAt is already past the lifetime.
+      createdAt: { $gt: maxLifetimeCreatedAfter },
+    },
     {
       $set: {
         pickerId: userId,
@@ -1052,7 +1074,15 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
     { new: true },
   );
 
-  if (!claimed) throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
+  if (!claimed) {
+    const latest = (await Order.findById(orderId)
+      .select('createdAt status orderNumber pickerId riderStage')
+      .lean()) as { createdAt?: Date; status?: string; orderNumber?: string; pickerId?: unknown } | null;
+    if (latest) {
+      assertWithinMaxOrderLifetime(latest);
+    }
+    throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
+  }
 
   await PickerUser.updateOne({ _id: userId }, { $set: { activeOrderId: String(claimed._id) } });
 
@@ -1061,15 +1091,12 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   // Accept straight into a 409. Fire-and-forget: the claim is already committed.
   void (async () => {
     const hub = String((existing as any).offerHubKey || DEFAULT_HUB_KEY);
-    const others = (await PickerUser.find({
-      status: 'ACTIVE',
-      isOnline: true,
-      _id: { $ne: userId },
-      $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
-    })
-      .select('_id')
-      .lean()) as Array<{ _id: unknown }>;
-    await withdrawOffer(hub, orderId, pickerId, others.map((o) => String(o._id)));
+    const orderKind =
+      (existing as any).deliveryType === 'bulk' ? 'bulk' : 'standard';
+    const others = (await listOnlineRiderIds(orderKind, hub)).filter(
+      (id) => id !== pickerId && id !== String(userId),
+    );
+    await withdrawOffer(hub, orderId, pickerId, others);
   })();
 
   void fulfillment.notifyRiderAccepted(claimed);

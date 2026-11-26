@@ -215,6 +215,8 @@ export async function executeCancellation(userId: string, orderId: string, reaso
 
   order.status = 'cancelled';
   order.cancellationReason = reason || 'Cancelled by customer';
+  (order as { cancelledAt?: Date | null }).cancelledAt = new Date();
+  (order as { cancellationSource?: string | null }).cancellationSource = 'customer';
   order.timeline.push({ status: 'cancelled', timestamp: new Date(), note: reason || 'Cancelled by customer', actor: 'customer' });
 
   const isUnreleasedGateway = order.fulfillmentReleased === false && (order.paymentMethod?.methodType === 'card' || order.paymentMethod?.methodType === 'upi' || order.paymentMethod?.methodType === 'digital');

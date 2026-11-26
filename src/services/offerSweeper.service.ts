@@ -30,9 +30,9 @@ const BATCH_LIMIT = 50;
 let timer: NodeJS.Timeout | null = null;
 let running = false;
 
-/** Online riders whose vehicle matches this order. */
-async function onlineRidersAtHub(_hubKey: string, orderKind: 'standard' | 'bulk'): Promise<string[]> {
-  return listOnlineRiderIds(orderKind);
+/** Online riders at this hub whose vehicle matches this order. */
+async function onlineRidersAtHub(hubKey: string, orderKind: 'standard' | 'bulk'): Promise<string[]> {
+  return listOnlineRiderIds(orderKind, hubKey);
 }
 
 async function sweepOnce(): Promise<void> {

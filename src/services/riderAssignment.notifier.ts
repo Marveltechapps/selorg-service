@@ -221,24 +221,59 @@ export async function notifyDispatchRiderAssigned(
   }
 }
 
-/** Online riders whose vehicle matches the order: auto is bulk, bike / scooty / cycle are single orders. */
-export async function listOnlineRiderIds(orderKind: 'standard' | 'bulk' = 'standard'): Promise<string[]> {
+/**
+ * Online riders whose vehicle matches the order: auto is bulk, bike / scooty / cycle are single.
+ * When `hubKey` is set, only riders whose `currentLocationId` resolves to that hub are returned
+ * so open offers are not pushed to unrelated dark stores (list API already hub-filters).
+ */
+export async function listOnlineRiderIds(
+  orderKind: 'standard' | 'bulk' = 'standard',
+  hubKey?: string | null,
+): Promise<string[]> {
   const { deriveDeliveryMode } = await import('../modules/picker/picker.models');
   const rows = (await PickerUser.find({
     isOnline: true,
     onBreak: { $ne: true },
     $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
   })
-    .select('_id vehicleType deliveryMode')
-    .lean()) as Array<{ _id: unknown; vehicleType?: string | null; deliveryMode?: string | null }>;
-  return rows
-    .filter((row) => {
-      const mode = row.vehicleType
-        ? deriveDeliveryMode(row.vehicleType)
-        : row.deliveryMode === 'bulk' ? 'bulk' : 'standard';
-      return mode === orderKind;
-    })
-    .map((row) => String(row._id));
+    .select('_id vehicleType deliveryMode currentLocationId')
+    .lean()) as Array<{
+    _id: unknown;
+    vehicleType?: string | null;
+    deliveryMode?: string | null;
+    currentLocationId?: string | null;
+  }>;
+
+  let matched = rows.filter((row) => {
+    const mode = row.vehicleType
+      ? deriveDeliveryMode(row.vehicleType)
+      : row.deliveryMode === 'bulk'
+        ? 'bulk'
+        : 'standard';
+    return mode === orderKind;
+  });
+
+  const hub = String(hubKey || '').trim();
+  if (hub) {
+    const { resolveWarehouseKey } = await import('../modules/picker/picker.hub');
+    const targetHub =
+      (await resolveWarehouseKey(hub, { fallbackToDefault: true })) || hub;
+    const hubResolved = await Promise.all(
+      matched.map(async (row) => {
+        // Do NOT fall back unknown rider hubs to the default dark store — that
+        // would push Adyar offers to riders whose location id is orphan/unresolved.
+        const riderHub = await resolveWarehouseKey(row.currentLocationId, {
+          fallbackToDefault: false,
+        });
+        const raw = String(row.currentLocationId || '').trim();
+        const resolved = riderHub || (raw === targetHub ? raw : null);
+        return { id: String(row._id), ok: resolved === targetHub };
+      }),
+    );
+    return hubResolved.filter((r) => r.ok).map((r) => r.id);
+  }
+
+  return matched.map((row) => String(row._id));
 }
 
 /**

@@ -4,6 +4,8 @@
 const findOne = jest.fn();
 const findById = jest.fn();
 const storeFindOne = jest.fn();
+const darkFindById = jest.fn();
+const darkFindOne = jest.fn();
 
 jest.mock('../picker/picker.models', () => ({
   PickerWorkLocation: {
@@ -16,6 +18,13 @@ jest.mock('../picker/picker.models', () => ({
 
 jest.mock('../store/store.model', () => ({
   Store: { findOne: (...args: unknown[]) => storeFindOne(...args) },
+}));
+
+jest.mock('../store/dark-store.model', () => ({
+  DarkStore: {
+    findById: (...args: unknown[]) => darkFindById(...args),
+    findOne: (...args: unknown[]) => darkFindOne(...args),
+  },
 }));
 
 jest.mock('../orders/fulfillment.service', () => ({
@@ -46,6 +55,9 @@ describe('resolveWarehouseKey Phase 23', () => {
   });
 
   it('memoizes successful warehouseKey lookups across calls', async () => {
+    // Not a Store code/ObjectId — falls through to PickerWorkLocation.
+    darkFindOne.mockReturnValue({ select: () => ({ lean: jest.fn().mockResolvedValue(null) }) });
+    storeFindOne.mockReturnValue({ select: () => ({ lean: jest.fn().mockResolvedValue(null) }) });
     const lean = jest.fn().mockResolvedValue({ warehouseKey: 'HUB-X' });
     const select = jest.fn(() => ({ lean }));
     findOne.mockReturnValue({ select });
@@ -55,5 +67,23 @@ describe('resolveWarehouseKey Phase 23', () => {
     expect(a).toBe('HUB-X');
     expect(b).toBe('HUB-X');
     expect(findOne).toHaveBeenCalledTimes(1);
+  });
+
+  it('collapses dark_stores ObjectId and code to the same hub key', async () => {
+    const storeId = '6ac6363deb79ccf0e5dc2a30';
+    darkFindById.mockReturnValue({
+      select: () => ({ lean: jest.fn().mockResolvedValue({ _id: storeId, code: 'DS-09', isActive: true }) }),
+    });
+    darkFindOne.mockReturnValue({
+      select: () => ({ lean: jest.fn().mockResolvedValue({ _id: storeId, code: 'DS-09', isActive: true }) }),
+    });
+    storeFindOne.mockReturnValue({ select: () => ({ lean: jest.fn().mockResolvedValue(null) }) });
+
+    const fromId = await resolveWarehouseKey(storeId, { fallbackToDefault: false });
+    __resetWarehouseKeyMemoForTests();
+    const fromCode = await resolveWarehouseKey('DS-09', { fallbackToDefault: false });
+    expect(fromId).toBe('DS-09');
+    expect(fromCode).toBe('DS-09');
+    expect(findOne).not.toHaveBeenCalled();
   });
 });

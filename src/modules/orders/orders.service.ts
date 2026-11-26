@@ -183,6 +183,8 @@ function formatOrderForApp(o: Record<string, unknown> & { _worldlinePayment?: Re
       actor: t.actor || '',
     })),
     cancellationReason: o.cancellationReason || '',
+    cancelledAt: o.cancelledAt ? new Date(o.cancelledAt as string).toISOString() : null,
+    cancellationSource: o.cancellationSource || null,
     deliveryAddress: deliveryAddress
       ? {
           id: String(o.addressId || ''),
@@ -984,6 +986,12 @@ export async function updateCustomerOrderStatus(orderId: string, newStatus: stri
   }
   if (newStatus === 'cancelled') {
     order.cancellationReason = note || 'Order cancelled';
+    (order as { cancelledAt?: Date | null }).cancelledAt = new Date();
+    (order as { cancellationSource?: string | null }).cancellationSource = byStaff
+      ? 'admin'
+      : String(actor || '').includes('system')
+        ? 'SYSTEM'
+        : 'admin';
   }
 
   await order.save();
