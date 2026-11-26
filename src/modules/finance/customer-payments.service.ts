@@ -33,8 +33,25 @@ function toTab(paymentStatus: string): PaymentTab {
   return 'pending';
 }
 
-function toMethod(methodType: string | undefined): string {
+function toMethod(
+  methodType: string | undefined,
+  instrument?: string,
+  displayLabel?: string,
+): string {
+  const inst = String(instrument || '').toLowerCase();
+  const label = String(displayLabel || '').toLowerCase();
+  if (inst === 'credit_card' || inst === 'debit_card' || inst === 'card' || label.includes('card')) {
+    return 'card';
+  }
+  if (
+    ['upi', 'phonepe', 'gpay', 'paytm', 'bhim', 'amazon_pay'].includes(inst) ||
+    (label.includes('upi') && !label.includes('card'))
+  ) {
+    return 'upi';
+  }
   if (!methodType || methodType === 'cash') return 'cod';
+  // "digital" with no instrument hint stays online generic — do not force UPI.
+  if (methodType === 'digital') return 'digital';
   return methodType;
 }
 
@@ -135,7 +152,7 @@ interface EnrichedOrder {
   orderNumber: string;
   status: string;
   paymentStatus: string;
-  paymentMethod?: { methodType?: string; displayLabel?: string };
+  paymentMethod?: { methodType?: string; displayLabel?: string; instrument?: string };
   totalBill: number;
   walletDeduction?: number;
   onlineAmountDue?: number;
@@ -173,7 +190,7 @@ function toPaymentRow(o: EnrichedOrder) {
     codCollectedAmount: o.codCollectedAmount ?? null,
     refundStatus: o.refundStatus ?? 'none',
     refundAmount: o.refundAmount ?? 0,
-    methodType: toMethod(o.paymentMethod?.methodType),
+    methodType: toMethod(o.paymentMethod?.methodType, o.paymentMethod?.instrument, o.paymentMethod?.displayLabel),
     methodLabel: o.paymentMethod?.displayLabel || '',
     customerId: customer ? String(customer._id) : o.userId ? String(o.userId) : '',
     customerName: o.customerName || customer?.name || 'Unknown customer',

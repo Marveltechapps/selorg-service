@@ -6,7 +6,7 @@ import { matchOrderPayment } from '../orders/order-pricing-guard';
 import { logger } from '../../utils/logger';
 import { withJobLock } from '../../utils/job-lock';
 import { inquiryDeclineIsDefinitive, mapStatus } from './worldline.crypto';
-import { resolveWorldlineInquiry } from './worldline-refund.service';
+import { inquiryGatewayRefs, resolveWorldlineInquiry } from './worldline-refund.service';
 import { alertAndRefundPaidCancelledOrder, isEnabled, maybeCreditWalletForSuccessfulPayment, maybeSettleFloatCashForSuccessfulPayment } from './worldline.service';
 import { markOrderPaidAtomically } from '../orders/mark-order-paid';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
@@ -53,14 +53,7 @@ export async function runOnce(): Promise<void> {
 
       const sessionExpired = p.sessionExpiresAt && new Date(p.sessionExpiresAt).getTime() < Date.now();
       const abandonedBeforeGateway = (p.status === 'created' || p.status === 'initiated') && sessionExpired;
-      const resolved = p.txnId
-        ? await resolveWorldlineInquiry({
-            txnId: p.txnId,
-            amountInr: Number(p.amountInr) || 0,
-            at: new Date(createdAt),
-            deviceId: (p as { deviceId?: string }).deviceId,
-          })
-        : null;
+      const resolved = p.txnId ? await resolveWorldlineInquiry({ txnId: p.txnId, at: new Date(createdAt) }) : null;
       const inquiry = resolved?.inquiry ?? null;
       const mapped = inquiry ? mapStatus(inquiry.statusCode) : null;
       const definitiveDecline =
@@ -144,6 +137,7 @@ export async function runOnce(): Promise<void> {
             verificationSource: 'reconciliation',
             verificationError: nextStatus === 'success' ? 'none' : p.verificationError || 'none',
             lastInquiryAt: new Date(),
+            ...(nextStatus === 'success' && inquiry ? inquiryGatewayRefs(inquiry) : {}),
           },
         },
       );

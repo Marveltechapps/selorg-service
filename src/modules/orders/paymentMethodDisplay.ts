@@ -140,20 +140,30 @@ function resolveWorldlineInstrumentLabel(hints: WorldlineHints = {}): string {
     }
   }
 
-  const fromVpa = labelFromUpiHandle(hints.aliasName);
-  if (fromVpa) return `${fromVpa} UPI`;
-
-  const fromBank = labelFromBankCode(hints.tpslBankCd);
-  if (fromBank) {
-    if (/^upi$/i.test(fromBank) && fromVpa) return `${fromVpa} UPI`;
-    return fromBank;
-  }
-
+  // Card markers must win over alias/VPA heuristics — card auth responses sometimes
+  // carry a non-empty alias that accidentally matches a UPI handle suffix.
   if (hints.cardId && String(hints.cardId).trim()) {
     return 'Credit/Debit Card';
   }
 
   const fromMode = labelFromPaymentMode(hints.paymentMode);
+  if (fromMode && /card/i.test(fromMode)) {
+    return fromMode;
+  }
+
+  const fromBank = labelFromBankCode(hints.tpslBankCd);
+  if (fromBank && /card|net banking/i.test(fromBank)) {
+    return fromBank;
+  }
+
+  const fromVpa = labelFromUpiHandle(hints.aliasName);
+  if (fromVpa) return `${fromVpa} UPI`;
+
+  if (fromBank) {
+    if (/^upi$/i.test(fromBank) && fromVpa) return `${fromVpa} UPI`;
+    return fromBank;
+  }
+
   if (fromMode) {
     if (/^upi$/i.test(fromMode) && fromVpa) return `${fromVpa} UPI`;
     return fromMode;
@@ -167,11 +177,53 @@ function extractWorldlineHints(worldlinePayment: Record<string, unknown> | null 
   const rawSession = worldlinePayment.rawSessionRequest as Record<string, unknown> | undefined;
   const session = (rawSession?.consumerData as Record<string, unknown>) || (rawSession?.consumer_data as Record<string, unknown>) || rawSession || {};
   const gateway = (worldlinePayment.rawGatewayResponse as Record<string, unknown>) || (worldlinePayment.rawGatewayReturn as Record<string, unknown>) || {};
+  const nestedPm =
+    gateway.paymentMethod && typeof gateway.paymentMethod === 'object' && !Array.isArray(gateway.paymentMethod)
+      ? (gateway.paymentMethod as Record<string, unknown>)
+      : {};
+  const nestedTxn =
+    nestedPm.paymentTransaction && typeof nestedPm.paymentTransaction === 'object' && !Array.isArray(nestedPm.paymentTransaction)
+      ? (nestedPm.paymentTransaction as Record<string, unknown>)
+      : {};
+  const nestedCard =
+    nestedPm.card && typeof nestedPm.card === 'object' && !Array.isArray(nestedPm.card)
+      ? (nestedPm.card as Record<string, unknown>)
+      : nestedPm.cardDetails && typeof nestedPm.cardDetails === 'object' && !Array.isArray(nestedPm.cardDetails)
+        ? (nestedPm.cardDetails as Record<string, unknown>)
+        : {};
+
+  const modeRaw =
+    String(
+      nestedPm.paymentMode ||
+        nestedPm.payment_mode ||
+        worldlinePayment.paymentMode ||
+        session.paymentMode ||
+        session.payment_mode ||
+        '',
+    ).trim();
+  // Session checkout uses paymentMode "all" — that is not the instrument used.
+  const paymentMode = /^all$/i.test(modeRaw) ? '' : modeRaw;
+
+  const cardId = String(
+    gateway.card_id ||
+      gateway.cardId ||
+      nestedCard.cardId ||
+      nestedCard.card_id ||
+      nestedCard.number ||
+      nestedCard.last4 ||
+      nestedTxn.cardId ||
+      nestedTxn.card_id ||
+      '',
+  ).trim();
+
   return {
-    paymentMode: (worldlinePayment.paymentMode as string) || (session.paymentMode as string) || (session.payment_mode as string) || '',
-    tpslBankCd: (worldlinePayment.tpslBankCd as string) || (gateway.tpsl_bank_cd as string) || (gateway.tpslBankCd as string) || '',
-    aliasName: (gateway.alias_name as string) || (gateway.aliasName as string) || '',
-    cardId: (gateway.card_id as string) || (gateway.cardId as string) || '',
+    paymentMode,
+    tpslBankCd:
+      String(
+        worldlinePayment.tpslBankCd || gateway.tpsl_bank_cd || gateway.tpslBankCd || nestedTxn.tpslBankCd || '',
+      ).trim(),
+    aliasName: String(gateway.alias_name || gateway.aliasName || nestedPm.aliasName || nestedPm.alias_name || '').trim(),
+    cardId,
   };
 }
 
@@ -271,7 +323,13 @@ export function buildPaymentMethodPresentation(order: OrderLike, worldlinePaymen
 }
 
 /** Infer instrument fields to persist on the order after a successful Worldline payment. */
-export function inferInstrumentFieldsFromWorldline(worldlinePayment: Record<string, unknown> | null | undefined): { instrument: string; displayLabel: string; paymentMode: string } {
+export function inferInstrumentFieldsFromWorldline(worldlinePayment: Record<string, unknown> | null | undefined): {
+  instrument: string;
+  displayLabel: string;
+  paymentMode: string;
+  /** Canonical order.paymentMethod.methodType for Admin / filters. */
+  methodType: 'card' | 'upi' | 'digital';
+} {
   const hints = extractWorldlineHints(worldlinePayment);
   const displayLabel = resolveWorldlineInstrumentLabel(hints);
   let instrument = 'digital';
@@ -282,12 +340,29 @@ export function inferInstrumentFieldsFromWorldline(worldlinePayment: Record<stri
   else if (lower.includes('amazon')) instrument = 'amazon_pay';
   else if (lower.includes('bhim')) instrument = 'bhim';
   else if (lower.includes('net banking')) instrument = 'netbanking';
+  else if (lower.includes('credit/debit') || lower === 'credit/debit card') instrument = 'card';
   else if (lower.includes('credit card')) instrument = 'credit_card';
   else if (lower.includes('debit card')) instrument = 'debit_card';
   else if (lower.includes('card')) instrument = 'card';
   else if (lower.includes('upi')) instrument = 'upi';
 
-  return { instrument, displayLabel, paymentMode: hints.paymentMode || '' };
+  let methodType: 'card' | 'upi' | 'digital' = 'digital';
+  if (instrument === 'credit_card' || instrument === 'debit_card' || instrument === 'card') {
+    methodType = 'card';
+  } else if (
+    instrument === 'upi' ||
+    instrument === 'phonepe' ||
+    instrument === 'gpay' ||
+    instrument === 'paytm' ||
+    instrument === 'bhim' ||
+    instrument === 'amazon_pay'
+  ) {
+    methodType = 'upi';
+  } else if (instrument === 'netbanking') {
+    methodType = 'digital';
+  }
+
+  return { instrument, displayLabel, paymentMode: hints.paymentMode || '', methodType };
 }
 
 export function buildEstimatedDeliveryMessage(order: {

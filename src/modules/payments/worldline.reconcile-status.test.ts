@@ -1,4 +1,4 @@
-import { inquiryDeclineIsDefinitive, mapStatus, resolvePaymentOutcome } from './worldline.crypto';
+import { inquiryDeclineIsDefinitive, inquiryDeclineIsSettled, mapStatus, resolvePaymentOutcome } from './worldline.crypto';
 
 describe('Worldline status mapping for reconciliation', () => {
   it('maps known Paynimo codes without treating silence as failure', () => {
@@ -24,6 +24,14 @@ describe('Worldline status mapping for reconciliation', () => {
     expect(inquiryDeclineIsDefinitive('0399', 'Transaction failed')).toBe(true);
     expect(inquiryDeclineIsDefinitive('0300', 'Captured')).toBe(false);
     expect(inquiryDeclineIsDefinitive('0392', 'Cancelled by user')).toBe(true);
+  });
+
+  it('holds an inquiry decline while the shopper may still be on the OTP page', () => {
+    const created = new Date('2026-11-25T12:35:00.000Z');
+    const grace = 5 * 60 * 1000;
+    expect(inquiryDeclineIsSettled(created, grace, created.getTime() + 60_000)).toBe(false);
+    expect(inquiryDeclineIsSettled(created, grace, created.getTime() + grace)).toBe(true);
+    expect(inquiryDeclineIsSettled(created, 0, created.getTime())).toBe(true);
   });
 
   it('treats session expiry as pending, never as a hard decline', () => {

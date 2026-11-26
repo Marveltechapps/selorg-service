@@ -6,7 +6,7 @@ import { CustomerUser } from '../auth/auth.model';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { matchOrderPayment, PRICING_MISMATCH_MESSAGE } from '../orders/order-pricing-guard';
 import { WorldlinePayment } from './worldline-payment.model';
-import { resolveWorldlineInquiry } from './worldline-refund.service';
+import { inquiryGatewayRefs, resolveWorldlineInquiry } from './worldline-refund.service';
 import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders.service';
 import { markOrderPaidAtomically } from '../orders/mark-order-paid';
 import {
@@ -32,8 +32,10 @@ import {
   isTerminal,
   mapStatus,
   inquiryDeclineIsDefinitive,
+  inquiryDeclineIsSettled,
   resolvePaymentOutcome,
   verifyGatewayResponse,
+  responseBelongsToTxn,
   logWorldlineCallbackPayload,
   normalizeWorldlineGatewayPayload,
   WORLDLINE_ERROR_INCOMPLETE_NORMALIZE,
@@ -997,6 +999,17 @@ export async function completePayment(
   const tpslEmpty = !String(normalized?.tpsl_txn_id || '').trim();
   const mapped = mapStatus(statusCode);
 
+  if (!responseBelongsToTxn(normalized, payment.txnId, mapped)) {
+    logger.warn('Worldline complete rejected: gateway response is for another transaction', {
+      orderId: String(orderId),
+      txnId: String(txnId),
+      responseTxnRef: String(normalized?.clnt_txn_ref || ''),
+      mapped,
+      hashOk,
+    });
+    return { error: 'Gateway response does not match this payment', statusCode: 400 };
+  }
+
   const rawGatewayResponseStored =
     response && typeof response === 'object' && !Array.isArray(response)
       ? {
@@ -1453,7 +1466,7 @@ type GatewayReconcileMapped = 'success' | 'cancelled' | 'pending' | 'failed' | '
  */
 export async function reconcileOpenPaymentWithGateway(
   paymentId: string,
-  opts?: { minIntervalMs?: number },
+  opts?: { minIntervalMs?: number; declineGraceMs?: number },
 ): Promise<{ payment: PaymentDoc | null; mapped: GatewayReconcileMapped }> {
   const payment = (await WorldlinePayment.findById(paymentId)) as unknown as PaymentDoc | null;
   if (!payment) return { payment: null, mapped: 'skipped' };
@@ -1483,12 +1496,7 @@ export async function reconcileOpenPaymentWithGateway(
     (payment as unknown as { createdAt?: Date }).createdAt ||
     (payment as unknown as { updatedAt?: Date }).updatedAt ||
     new Date();
-  const resolved = await resolveWorldlineInquiry({
-    txnId,
-    amountInr: Number(payment.amountInr) || 0,
-    at: new Date(createdAt),
-    deviceId: payment.deviceId,
-  });
+  const resolved = await resolveWorldlineInquiry({ txnId, at: new Date(createdAt) });
   const inquiry = resolved.inquiry;
 
   await WorldlinePayment.updateOne({ _id: payment._id }, { $set: { lastInquiryAt: new Date() } });
@@ -1500,6 +1508,12 @@ export async function reconcileOpenPaymentWithGateway(
 
   const mapped = mapStatus(inquiry.statusCode);
   if ((mapped === 'failed' || mapped === 'cancelled') && !inquiryDeclineIsDefinitive(inquiry.statusCode, inquiry.statusMessage)) {
+    const fresh = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
+    return { payment: fresh || payment, mapped: 'unknown' };
+  }
+  const declineGraceMs =
+    opts?.declineGraceMs ?? parseInt(process.env.WORLDLINE_INQUIRY_DECLINE_GRACE_MINUTES || '5', 10) * 60 * 1000;
+  if ((mapped === 'failed' || mapped === 'cancelled') && !inquiryDeclineIsSettled(createdAt, declineGraceMs)) {
     const fresh = (await WorldlinePayment.findById(payment._id).lean()) as unknown as PaymentDoc | null;
     return { payment: fresh || payment, mapped: 'unknown' };
   }
@@ -1532,6 +1546,7 @@ export async function reconcileOpenPaymentWithGateway(
           verificationError: 'none',
           verificationSource: 'reconciliation',
           lastInquiryAt: new Date(),
+          ...inquiryGatewayRefs(inquiry),
         },
       },
       { new: true },
@@ -1656,7 +1671,7 @@ export async function abortPayment(
   const statusMessage = String(reason || '').trim() || 'Payment cancelled by user';
 
   // Always ask the gateway first. A client abort must not erase a capture.
-  const recon = await reconcileOpenPaymentWithGateway(String(payment._id), { minIntervalMs: 0 });
+  const recon = await reconcileOpenPaymentWithGateway(String(payment._id), { minIntervalMs: 0, declineGraceMs: 0 });
   if (recon.mapped === 'success') {
     logger.info('Worldline abort skipped — gateway already captured', {
       orderId: String(orderId),
@@ -1844,15 +1859,40 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
 
   let orderRec = order as unknown as { paymentStatus?: string; fulfillmentReleased?: boolean; status?: string };
   let payments = (await WorldlinePayment.find({ orderId: oid }).sort({ attemptNo: -1 })) as unknown as PaymentDoc[];
-  let payment = payments[0];
 
-  // Live Worldline inquiry is the source of truth while the attempt is open.
+  const isVerifiedSuccess = (p: PaymentDoc | null | undefined) =>
+    !!p && p.status === 'success' && p.verificationError === 'none';
+
+  // Prefer a verified capture over a newer cancelled/failed retry. Mobile card
+  // return often leaves a later attempt open while an earlier one already paid.
+  let payment = payments.find((p) => isVerifiedSuccess(p)) || payments[0];
+
+  // Live Worldline inquiry is the source of truth while attempts are open.
   // Without this, a bank debit with a missed return POST stays "initiated" and
-  // the app shows Payment Not Confirmed / may cancel the order.
-  if (payment && !(payment.status === 'success' && payment.verificationError === 'none')) {
-    await reconcileOpenPaymentWithGateway(String(payment._id));
+  // the app shows Payment processing forever.
+  if (!isVerifiedSuccess(payment) && orderRec.paymentStatus !== 'paid') {
+    const toReconcile = payments
+      .filter((p) => {
+        if (isVerifiedSuccess(p)) return false;
+        // Re-check client_abort / reconciliation declines; skip definitive gateway declines.
+        const source = String((p as unknown as { verificationSource?: string }).verificationSource || '');
+        if (
+          (p.status === 'failed' || p.status === 'cancelled') &&
+          source !== 'client_abort' &&
+          source !== 'reconciliation' &&
+          p.verificationError === 'none'
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .slice(0, 3);
+
+    for (const open of toReconcile) {
+      await reconcileOpenPaymentWithGateway(String(open._id));
+    }
     payments = (await WorldlinePayment.find({ orderId: oid }).sort({ attemptNo: -1 })) as unknown as PaymentDoc[];
-    payment = payments[0];
+    payment = payments.find((p) => isVerifiedSuccess(p)) || payments[0];
     const refreshedOrder = await Order.findOne({ _id: oid, userId: userOid }).lean<IOrder>();
     if (refreshedOrder) {
       orderRec = refreshedOrder as unknown as { paymentStatus?: string; fulfillmentReleased?: boolean; status?: string };
@@ -1862,16 +1902,18 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
   let uiState = 'WAITING_FOR_PAYMENT';
   let recommendedAction = 'NONE';
 
-  if (!payment) {
+  // Order row is the shared truth with Web / Admin / Mobile. Never tell the app
+  // to keep processing when the order is already paid.
+  if (orderRec.paymentStatus === 'paid' || isVerifiedSuccess(payment)) {
+    uiState = 'PAID';
+    recommendedAction = 'GO_TO_ORDER';
+  } else if (!payment) {
     uiState = 'WAITING_FOR_PAYMENT';
     recommendedAction = 'CREATE_SESSION';
   } else {
     const isExpired = payment.sessionExpiresAt && new Date() > (payment.sessionExpiresAt as unknown as Date);
 
-    if (payment.status === 'success' && payment.verificationError === 'none') {
-      uiState = 'PAID';
-      recommendedAction = 'GO_TO_ORDER';
-    } else if (payment.status === 'pending') {
+    if (payment.status === 'pending') {
       uiState = 'PENDING_VERIFICATION';
       recommendedAction = 'POLL_STATUS';
     } else if (payment.status === 'unknown') {
@@ -1897,17 +1939,35 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
     orderId: String(orderId),
     paymentExists: !!payment,
     status: payment?.status,
+    orderPaymentStatus: orderRec.paymentStatus,
     uiState,
     verificationError: payment?.verificationError,
   });
 
-  if (payment && payment.status === 'success' && payment.verificationError === 'none' && orderRec.paymentStatus === 'paid' && orderRec.fulfillmentReleased === false) {
+  if (
+    (isVerifiedSuccess(payment) || orderRec.paymentStatus === 'paid') &&
+    orderRec.paymentStatus === 'paid' &&
+    orderRec.fulfillmentReleased === false
+  ) {
     try {
       await releaseOrderFulfillment(String(orderId));
     } catch (e) {
       logger.warn('releaseOrderFulfillment getStatus self-heal failed', { orderId: String(orderId), error: (e as Error)?.message });
     }
   }
+
+  const paymentOutcome =
+    orderRec.paymentStatus === 'paid' || isVerifiedSuccess(payment)
+      ? 'SUCCESS'
+      : resolvePaymentOutcome(
+          payment as unknown as {
+            status?: string;
+            statusCode?: string;
+            verificationError?: string;
+            statusMessage?: string;
+            sessionExpiresAt?: Date | null;
+          },
+        );
 
   return {
     data: {
@@ -1918,7 +1978,7 @@ export async function getStatus(userId: string, { orderId }: { orderId: string }
       currency: 'INR',
       uiState,
       recommendedAction,
-      paymentOutcome: resolvePaymentOutcome(payment as unknown as { status?: string; statusCode?: string; verificationError?: string; statusMessage?: string; sessionExpiresAt?: Date | null }),
+      paymentOutcome,
       purpose: 'order',
       latestPayment: payment
         ? {

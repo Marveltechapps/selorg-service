@@ -68,30 +68,35 @@ export function istRefundDate(now = new Date()): string {
   return parts.replace(/\//g, '-');
 }
 
-/** Paynimo offline status (request type O). Same pipe shape as the refund call, with O. */
+export interface WorldlineStatusRequest {
+  merchant: { identifier: string };
+  transaction: {
+    deviceIdentifier: 'S';
+    currency: 'INR';
+    identifier: string;
+    dateTime: string;
+    requestType: 'O';
+  };
+}
+
+/**
+ * Paynimo offline verification (request type O), exactly as documented.
+ * Adding amount or token makes Worldline answer 0399 / ERROR033 for every
+ * transaction, captured ones included.
+ */
 export function buildWorldlineStatusRequest(input: {
   merchantId: string;
   txnId: string;
-  amount: string;
   dateTime: string;
-  salt: string;
-  deviceId: string;
-}): WorldlineRefundRequest {
-  const pipe = [input.merchantId, input.txnId, input.amount, 'INR', input.dateTime, 'O', input.salt].join('|');
-  const token = hashForDeviceId(input.deviceId, pipe);
+}): WorldlineStatusRequest {
   return {
-    token,
-    body: {
-      merchant: { identifier: input.merchantId },
-      transaction: {
-        deviceIdentifier: 'S',
-        amount: input.amount,
-        currency: 'INR',
-        dateTime: input.dateTime,
-        token,
-        requestType: 'O',
-        identifier: input.txnId,
-      },
+    merchant: { identifier: input.merchantId },
+    transaction: {
+      deviceIdentifier: 'S',
+      currency: 'INR',
+      identifier: input.txnId,
+      dateTime: input.dateTime,
+      requestType: 'O',
     },
   };
 }
@@ -100,6 +105,25 @@ export interface WorldlineStatusInquiry {
   statusCode: string;
   statusMessage: string;
   amount: number | null;
+  tpslTxnId: string;
+  bankTxnId: string;
+  tpslTxnTime: string;
+}
+
+/** Worldline references from an inquiry, for the payment row. Empty values are left out. */
+export function inquiryGatewayRefs(
+  inquiry: WorldlineStatusInquiry,
+): Partial<Pick<WorldlineStatusInquiry, 'tpslTxnId' | 'bankTxnId' | 'tpslTxnTime'>> {
+  const refs: Partial<Pick<WorldlineStatusInquiry, 'tpslTxnId' | 'bankTxnId' | 'tpslTxnTime'>> = {};
+  if (inquiry.tpslTxnId) refs.tpslTxnId = inquiry.tpslTxnId;
+  if (inquiry.bankTxnId) refs.bankTxnId = inquiry.bankTxnId;
+  if (inquiry.tpslTxnTime) refs.tpslTxnTime = inquiry.tpslTxnTime;
+  return refs;
+}
+
+function gatewayField(value: unknown): string {
+  const s = String(value ?? '').trim();
+  return s && s.toUpperCase() !== 'NA' ? s : '';
 }
 
 /** Calendar days to ask Worldline. Card capture is sometimes filed on the next IST day. */
@@ -122,19 +146,12 @@ export type ResolvedInquiryMapped = 'success' | 'pending' | 'failed' | 'cancelle
  */
 export async function resolveWorldlineInquiry(input: {
   txnId: string;
-  amountInr: number;
   at?: Date;
-  deviceId?: string;
 }): Promise<{ inquiry: WorldlineStatusInquiry | null; mapped: ResolvedInquiryMapped }> {
   const dates = worldlineInquiryDates(input.at || new Date());
   let sawReply = false;
   for (const at of dates) {
-    const inquiry = await inquireWorldlinePayment({
-      txnId: input.txnId,
-      amountInr: input.amountInr,
-      at,
-      deviceId: input.deviceId,
-    });
+    const inquiry = await inquireWorldlinePayment({ txnId: input.txnId, at });
     if (!inquiry) continue;
     sawReply = true;
     const mapped = mapStatus(inquiry.statusCode);
@@ -148,25 +165,16 @@ export async function resolveWorldlineInquiry(input: {
 
 export async function inquireWorldlinePayment(input: {
   txnId: string;
-  amountInr: number;
   at?: Date;
-  /** Stored session device id. Selects SHA-256 vs SHA-512; defaults to the web kit. */
-  deviceId?: string;
 }): Promise<WorldlineStatusInquiry | null> {
   const merchantId = trimEnv(process.env.WORLDLINE_MERCHANT_ID || process.env.WORLDLINE_MERCHANT_CODE);
-  const salt = trimEnv(process.env.WORLDLINE_SALT);
-  const deviceId = String(input.deviceId || '').trim() || deviceIdForPlatform('web');
   const txnId = String(input.txnId || '').trim();
-  if (!merchantId || !salt || !deviceId || !txnId) return null;
+  if (!merchantId || !txnId) return null;
 
-  const amount = formatWorldlineTxnAmount(input.amountInr);
   const request = buildWorldlineStatusRequest({
     merchantId,
     txnId,
-    amount,
     dateTime: istRefundDate(input.at || new Date()),
-    salt,
-    deviceId,
   });
   const url = trimEnv(process.env.WORLDLINE_REFUND_URL) || DEFAULT_REFUND_URL;
 
@@ -174,7 +182,7 @@ export async function inquireWorldlinePayment(input: {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request.body),
+      body: JSON.stringify(request),
     });
     const text = await res.text();
     let payload: Record<string, unknown> = {};
@@ -188,15 +196,26 @@ export async function inquireWorldlinePayment(input: {
       logger.warn('Worldline status inquiry HTTP failure', { txnId, status: res.status });
       return null;
     }
+    const echoedTxnId = String(payload.merchantTransactionIdentifier || '').trim();
+    if (echoedTxnId && echoedTxnId !== txnId) {
+      logger.warn('Worldline status inquiry answered for another transaction', { txnId, echoedTxnId });
+      return null;
+    }
     const parsed = readStatus(payload);
     if (!parsed.statusCode) return null;
     const paymentMethod = (payload.paymentMethod || {}) as Record<string, unknown>;
     const txn = (paymentMethod.paymentTransaction || payload.paymentTransaction || {}) as Record<string, unknown>;
-    const rawAmount = Number(txn.amount ?? payload.amount);
+    const amountText = gatewayField(txn.amount ?? payload.amount);
+    const rawAmount = amountText ? Number(amountText) : NaN;
+    // statusMessage is a bare "FAILED"; errorMessage carries the bank's reason.
+    const reason = gatewayField(txn.errorMessage);
     return {
       statusCode: parsed.statusCode,
-      statusMessage: parsed.statusMessage,
+      statusMessage: mapStatus(parsed.statusCode) !== 'success' && reason ? reason : parsed.statusMessage,
       amount: Number.isFinite(rawAmount) ? rawAmount : null,
+      tpslTxnId: gatewayField(txn.identifier),
+      bankTxnId: gatewayField(txn.bankReferenceIdentifier),
+      tpslTxnTime: gatewayField(txn.dateTime),
     };
   } catch (err) {
     logger.warn('Worldline status inquiry failed', { txnId, error: (err as Error)?.message });

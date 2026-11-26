@@ -411,6 +411,17 @@ export function inquiryDeclineIsDefinitive(statusCode: unknown, statusMessage: u
   return true;
 }
 
+/**
+ * While the checkout is open the shopper may still be on the bank OTP page,
+ * so an early inquiry decline must not close it. Captures apply at once.
+ */
+export function inquiryDeclineIsSettled(attemptCreatedAt: unknown, graceMs: number, now = Date.now()): boolean {
+  if (!(graceMs > 0)) return true;
+  const created = new Date(attemptCreatedAt as string | number | Date).getTime();
+  if (!Number.isFinite(created)) return true;
+  return now - created >= graceMs;
+}
+
 export function mapStatusLabel(statusCode: unknown): string {
   const code = String(statusCode || '').trim();
   const statusLabelMap: Record<string, string> = {
@@ -561,4 +572,18 @@ export function verifyGatewayResponse({ payment, response, salt, logContext }: V
     statusCode: String(normalized?.txn_status || normalized?.statusCode || '').trim(),
     statusMessage: String(normalized?.txn_msg || normalized?.txn_err_msg || ''),
   };
+}
+
+/**
+ * A genuine Paynimo msg for another transaction still passes the hash and amount
+ * checks. A success with no clnt_txn_ref cannot be tied to any payment row.
+ */
+export function responseBelongsToTxn(
+  normalized: Record<string, unknown> | null | undefined,
+  txnId: unknown,
+  mapped: string,
+): boolean {
+  const ref = String(normalized?.clnt_txn_ref || '').trim();
+  if (ref) return ref === String(txnId || '').trim();
+  return mapped !== 'success';
 }

@@ -16,6 +16,9 @@ export async function markOrderPaidAtomically(
   if (fields.instrument) setFields['paymentMethod.instrument'] = fields.instrument;
   if (fields.displayLabel) setFields['paymentMethod.displayLabel'] = fields.displayLabel;
   if (fields.paymentMode) setFields['paymentMethod.paymentMode'] = fields.paymentMode;
+  // Mobile used to create online orders as methodType "upi" even for cards.
+  // Persist the real instrument so Admin Payments shows Card vs UPI correctly.
+  if (fields.methodType) setFields['paymentMethod.methodType'] = fields.methodType;
 
   const updated = await Order.findOneAndUpdate(
     { _id: orderId, status: { $ne: 'cancelled' }, paymentStatus: { $ne: 'paid' } },
