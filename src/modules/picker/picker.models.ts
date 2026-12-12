@@ -1,5 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
-import { isAppReviewPhone } from '../app-review/app-review.identity';
+import { isAppReviewHhdPhone, reviewWorkforceRoleForPhone } from '../app-review/app-review.identity';
 
 // ─── Picker User ──────────────────────────────────────────────────────────────
 
@@ -339,8 +339,16 @@ PickerUserSchema.pre('validate', function () {
   const raw = this.get('emergencyContact.relation') as unknown;
   if (raw == null) this.set('emergencyContact.relation', '');
   const phone = String(this.get('phone') || '');
-  if (isAppReviewPhone(phone) && this.get('isAppReviewDemo') !== true) {
-    throw new Error('This mobile number is reserved for app review accounts');
+  if (isAppReviewHhdPhone(phone)) {
+    throw new Error('This mobile number is reserved for the HSD review account');
+  }
+  const reviewRole = reviewWorkforceRoleForPhone(phone);
+  if (reviewRole && this.get('isAppReviewDemo') !== true) {
+    throw new Error('This mobile number is reserved for an app review account');
+  }
+  const role = this.get('workforceRole');
+  if (reviewRole && role && role !== reviewRole) {
+    throw new Error('This review number is reserved for a different workforce app');
   }
 });
 

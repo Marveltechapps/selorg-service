@@ -5,7 +5,7 @@
  */
 import mongoose from 'mongoose';
 import { CustomerUser } from '../auth/auth.model';
-import { DarkStore } from '../store/dark-store.model';
+import { DarkStore, StagingRack } from '../store/dark-store.model';
 import { Product } from '../products/products.model';
 import { Order } from '../orders/order.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
@@ -25,8 +25,10 @@ import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 import { logger } from '../../utils/logger';
 import { hubDayStart } from '../picker/picker.format';
 import {
+  APP_REVIEW_HHD_PHONE,
   APP_REVIEW_ORDER_NUMBERS,
-  APP_REVIEW_PHONE,
+  APP_REVIEW_PHONES,
+  phoneForWorkforceRole,
   type AppReviewOrderNumber,
 } from './app-review.identity';
 import { rememberAppReviewActors } from './app-review.runtime';
@@ -36,7 +38,7 @@ const SHIFT_CODE = 'app-review-picker-shift';
 const OFFER_MS = 365 * 24 * 60 * 60 * 1000;
 
 export type AppReviewEnsureResult = {
-  phone: string;
+  phones: { hhd: string; picker: string; rider: string };
   hubKey: string;
   pickerId: string;
   riderId: string;
@@ -176,6 +178,19 @@ async function resolveHubKey(): Promise<string> {
   return DEFAULT_HUB_KEY;
 }
 
+async function reviewRackBarcodes(hubKey: string): Promise<string[]> {
+  const code = hubKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rows = await StagingRack.find({
+    darkStoreCode: { $regex: `^${code}$`, $options: 'i' },
+    status: 'active',
+    barcode: { $nin: [null, ''] },
+  })
+    .select('barcode')
+    .limit(2)
+    .lean();
+  return rows.map((row) => String(row.barcode || '').trim()).filter(Boolean);
+}
+
 async function loadProducts(): Promise<CatalogProduct[]> {
   const rows = (await Product.find({ name: { $nin: [null, ''] } })
     .select('_id name sku upcEan price mrp imageUrl size')
@@ -217,22 +232,70 @@ async function upsertCustomer(): Promise<mongoose.Types.ObjectId> {
   return created._id as mongoose.Types.ObjectId;
 }
 
+async function parkedPhoneFor(userId: unknown): Promise<string> {
+  const base = String(userId).replace(/\D/g, '').padEnd(8, '0').slice(-8);
+  for (let n = 0; n < 20; n += 1) {
+    const phone = `89${String(Number(base) + n).padStart(8, '0').slice(-8)}`;
+    const taken = await PickerUser.exists({ phone });
+    if (!taken) return phone;
+  }
+  throw new Error('Could not park the previous login for the HSD review phone');
+}
+
+/** Drop a review number from customer login. The user row, orders, and payments stay. */
+async function releaseCustomerLogin(phone: string): Promise<void> {
+  const holders = await CustomerUser.find({
+    phoneNumber: { $in: [phone, `91${phone}`, `+91${phone}`] },
+    email: { $ne: CUSTOMER_EMAIL },
+  }).select('_id phoneNumber');
+  for (const holder of holders) {
+    await CustomerUser.updateOne(
+      { _id: holder._id },
+      {
+        $unset: { phoneNumber: '' },
+        $set: {
+          phoneVerified: false,
+          'meta.releasedReviewPhone': phone,
+          'meta.releasedReviewPhoneAt': new Date().toISOString(),
+        },
+      },
+    );
+    logger.info('[app-review] removed a review phone from a customer login', {
+      userId: String(holder._id),
+    });
+  }
+}
+
+/** Free the HSD number from workforce login without deleting the user or their history. */
+async function releaseWorkforcePhone(phone: string): Promise<void> {
+  const holders = await PickerUser.find({ phone, isAppReviewDemo: { $ne: true } });
+  for (const holder of holders) {
+    holder.phone = await parkedPhoneFor(holder._id);
+    await holder.save({ validateModifiedOnly: true });
+    logger.info('[app-review] moved a live workforce login off a review phone', {
+      userId: String(holder._id),
+      uniqueId: holder.uniqueId || null,
+    });
+  }
+}
+
 async function upsertWorkforce(
   role: 'picker' | 'rider',
   name: string,
   hubKey: string,
   extra: Record<string, unknown>,
 ): Promise<mongoose.Types.ObjectId> {
-  const existing = await PickerUser.findOne({
-    phone: APP_REVIEW_PHONE,
-    isAppReviewDemo: true,
-    workforceRole: role,
-  });
+  const phone = phoneForWorkforceRole(role);
+  await releaseWorkforcePhone(phone);
+  await releaseCustomerLogin(phone);
+  const existing = await PickerUser.findOne({ isAppReviewDemo: true, workforceRole: role });
   if (existing) {
+    existing.phone = phone;
     existing.status = 'ACTIVE';
     existing.name = name;
     existing.currentLocationId = hubKey;
     existing.isAppReviewDemo = true;
+    existing.workforceRole = role;
     const { isOnline: _online, onlineSince: _since, ...stableExtra } = extra;
     if (role === 'picker') {
       existing.isOnline = true;
@@ -247,25 +310,8 @@ async function upsertWorkforce(
     return existing._id as mongoose.Types.ObjectId;
   }
 
-  const live = await PickerUser.findOne({
-    phone: APP_REVIEW_PHONE,
-    isAppReviewDemo: { $ne: true },
-  });
-  if (live) {
-    // This phone is reserved for review. Release it from the live unique index
-    // by marking the existing workforce row as the review account for its role.
-    live.isAppReviewDemo = true;
-    if (live.workforceRole !== 'picker' && live.workforceRole !== 'rider') {
-      live.workforceRole = role;
-    }
-    await live.save({ validateModifiedOnly: true });
-    if (live.workforceRole === role) {
-      return upsertWorkforce(role, name, hubKey, extra);
-    }
-  }
-
   const created = await PickerUser.create({
-    phone: APP_REVIEW_PHONE,
+    phone,
     isAppReviewDemo: true,
     workforceRole: role,
     status: 'ACTIVE',
@@ -283,11 +329,13 @@ async function upsertWorkforce(
 }
 
 async function upsertHhd(hubKey: string, pickerId: mongoose.Types.ObjectId): Promise<mongoose.Types.ObjectId> {
-  let user = await HHDUser.findOne({ mobile: APP_REVIEW_PHONE });
+  await releaseWorkforcePhone(APP_REVIEW_HHD_PHONE);
+  await releaseCustomerLogin(APP_REVIEW_HHD_PHONE);
+  let user = await HHDUser.findOne({ mobile: APP_REVIEW_HHD_PHONE });
   if (!user) {
     user = await HHDUser.create({
-      mobile: APP_REVIEW_PHONE,
-      name: 'App Review Picker',
+      mobile: APP_REVIEW_HHD_PHONE,
+      name: 'App Review HSD',
       role: USER_ROLE.PICKER,
       isActive: true,
       isAppReviewDemo: true,
@@ -296,7 +344,7 @@ async function upsertHhd(hubKey: string, pickerId: mongoose.Types.ObjectId): Pro
       hubKey,
     });
   } else {
-    user.name = user.name || 'App Review Picker';
+    user.name = user.name || 'App Review HSD';
     user.isActive = true;
     user.warehouse = hubKey;
     user.darkstore = hubKey;
@@ -449,12 +497,21 @@ async function writeOrderGraph(
   const totals = money(items);
   const now = new Date();
   const offerExpiresAt = new Date(now.getTime() + OFFER_MS);
-  const existing = await Order.findOne({ orderNumber: shape.orderNumber }).select('_id').lean();
-  if (existing && !ctx.replace) {
+  const existing = await Order.collection.findOne(
+    { orderNumber: shape.orderNumber },
+    { projection: { _id: 1, status: 1, riderStage: 1 } },
+  );
+  const cancelled = existing?.status === 'cancelled' || existing?.riderStage === 'cancelled';
+  const replace = ctx.replace || cancelled;
+  if (existing && !replace) {
     const itemCount = await HHDItem.countDocuments({ orderId: shape.orderNumber });
     if (itemCount === 0) {
       await insertReviewLines(shape, items, ctx.hhdUserId, ctx.products);
     }
+    await Order.collection.updateOne(
+      { orderNumber: shape.orderNumber },
+      { $set: { createdAt: now, offerExpiresAt } },
+    );
     return 'kept';
   }
 
@@ -510,17 +567,21 @@ async function writeOrderGraph(
     bagCode: shape.bagId,
     dispatchBay: shape.rack,
     isAppReviewDemo: true,
+    createdAt: now,
     stockConsumedAt: now,
     bulkStockReserved: false,
     fulfillmentReleased: true,
     otpVerified: false,
     deliveryOtp: '0000',
+    cancellationReason: null,
+    cancellationSource: null,
+    cancelledAt: null,
   };
 
-  await Order.findOneAndUpdate(
+  await Order.collection.updateOne(
     { orderNumber: shape.orderNumber },
-    { $set: set, $setOnInsert: { createdAt: now } },
-    { upsert: true, new: true, timestamps: !existing || ctx.replace },
+    { $set: set },
+    { upsert: true },
   );
 
   const ticketSet = {
@@ -547,7 +608,7 @@ async function writeOrderGraph(
     { upsert: true, new: true },
   );
 
-  if (!existing || ctx.replace) {
+  if (!existing || replace) {
     await insertReviewLines(shape, items, ctx.hhdUserId, ctx.products);
   }
   return existing ? 'kept' : 'created';
@@ -577,8 +638,13 @@ async function doEnsure(replaceOrders: boolean): Promise<AppReviewEnsureResult> 
     hhdUserId: String(hhdUserId),
   });
 
+  const rackBarcodes = await reviewRackBarcodes(hubKey);
   const createdOrders: string[] = [];
-  for (const shape of SHAPES) {
+  let rackCursor = 0;
+  for (const baseShape of SHAPES) {
+    const shape = baseShape.rack && rackBarcodes.length
+      ? { ...baseShape, rack: rackBarcodes[rackCursor++ % rackBarcodes.length] }
+      : baseShape;
     const outcome = await writeOrderGraph(shape, {
       customerId,
       hhdUserId,
@@ -598,7 +664,7 @@ async function doEnsure(replaceOrders: boolean): Promise<AppReviewEnsureResult> 
   });
 
   return {
-    phone: APP_REVIEW_PHONE,
+    phones: { ...APP_REVIEW_PHONES },
     hubKey,
     pickerId: String(pickerId),
     riderId: String(riderId),

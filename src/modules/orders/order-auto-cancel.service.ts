@@ -172,6 +172,7 @@ async function systemCancelOrder(
     _id: new mongoose.Types.ObjectId(orderId),
     status: { $nin: ['delivered', 'cancelled'] },
     deliveryType: { $ne: 'bulk' },
+    isAppReviewDemo: { $ne: true },
     ...claimExtra,
   };
 

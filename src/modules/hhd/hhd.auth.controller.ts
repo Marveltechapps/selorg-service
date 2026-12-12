@@ -31,7 +31,12 @@ import {
   assertApprovedHhdUserOwnsMobile,
   evaluateHhdStagingTestOtpGate,
 } from './hhd.staging-test-otp';
-import { fixedOtpForAppReviewPhone, isAppReviewPhone } from '../app-review/app-review.identity';
+import {
+  APP_REVIEW_OTP,
+  APP_REVIEW_PICKER_PHONE,
+  isAppReviewHhdPhone,
+  isAppReviewWorkforcePhone,
+} from '../app-review/app-review.identity';
 
 type VerifiedIdentity = { channel: OtpChannel; identifier: string };
 
@@ -64,9 +69,9 @@ async function linkPickerAccountOnHsdLogin(
 }
 
 async function findActivePicker(verified: VerifiedIdentity): Promise<{ _id: unknown; name?: string; hhdUserId?: unknown } | null> {
-  if (verified.channel === 'sms' && isAppReviewPhone(verified.identifier)) {
+  if (verified.channel === 'sms' && isAppReviewHhdPhone(verified.identifier)) {
     return PickerUser.findOne({
-      phone: verified.identifier,
+      phone: APP_REVIEW_PICKER_PHONE,
       isAppReviewDemo: true,
       workforceRole: 'picker',
       status: 'ACTIVE',
@@ -266,7 +271,10 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
     }
 
     const deliveryChannel = channel === 'email' ? 'email' : preferred === 'whatsapp' ? 'whatsapp' : 'sms';
-    const reviewOtp = channel === 'sms' ? fixedOtpForAppReviewPhone(identifier) : null;
+    if (channel === 'sms' && isAppReviewWorkforcePhone(identifier)) {
+      return next(new AppError('This number signs in on the Picker or Rider app.', 404, 'ACCOUNT_NOT_FOUND'));
+    }
+    const reviewOtp = channel === 'sms' && isAppReviewHhdPhone(identifier) ? APP_REVIEW_OTP : null;
     if (reviewOtp) {
       try {
         const { ensureAppReviewDemo } = await import('../app-review/app-review.seed');
@@ -482,7 +490,10 @@ export async function verifyOTPHandler(
       channel = 'email';
     }
 
-    if (!(channel === 'sms' && isAppReviewPhone(identifier))) {
+    if (channel === 'sms' && isAppReviewWorkforcePhone(identifier)) {
+      return next(new AppError('This number signs in on the Picker or Rider app.', 404, 'ACCOUNT_NOT_FOUND'));
+    }
+    if (!(channel === 'sms' && isAppReviewHhdPhone(identifier))) {
       try {
         await assertOtpVerifyAllowed(identifier);
         await assertOtpDailyVerifyAllowed(identifier);

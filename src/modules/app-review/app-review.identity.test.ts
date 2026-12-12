@@ -1,25 +1,33 @@
 import {
+  APP_REVIEW_HHD_PHONE,
   APP_REVIEW_OTP,
-  APP_REVIEW_PHONE,
+  APP_REVIEW_PICKER_PHONE,
+  APP_REVIEW_RIDER_PHONE,
   fixedOtpForAppReviewPhone,
+  isAppReviewHhdPhone,
   isAppReviewOrderNumber,
   isAppReviewPhone,
   reviewVisibilityClause,
+  reviewWorkforceRoleForPhone,
 } from './app-review.identity';
 
 describe('app review identity', () => {
-  it('returns the fixed OTP only for the review phone', () => {
-    expect(fixedOtpForAppReviewPhone(APP_REVIEW_PHONE)).toBe(APP_REVIEW_OTP);
-    expect(fixedOtpForAppReviewPhone(`+91${APP_REVIEW_PHONE}`)).toBe(APP_REVIEW_OTP);
+  it('returns the fixed OTP only for the three review phones', () => {
+    expect(fixedOtpForAppReviewPhone(APP_REVIEW_HHD_PHONE)).toBe(APP_REVIEW_OTP);
+    expect(fixedOtpForAppReviewPhone(`+91${APP_REVIEW_PICKER_PHONE}`)).toBe(APP_REVIEW_OTP);
+    expect(fixedOtpForAppReviewPhone(APP_REVIEW_RIDER_PHONE)).toBe(APP_REVIEW_OTP);
     expect(fixedOtpForAppReviewPhone('9811100101')).toBeNull();
     expect(fixedOtpForAppReviewPhone('8667769671')).toBeNull();
     expect(fixedOtpForAppReviewPhone('')).toBeNull();
   });
 
-  it('does not treat a nearby number as the review account', () => {
-    expect(isAppReviewPhone('8667769670')).toBe(true);
+  it('assigns each review phone to one app', () => {
+    expect(isAppReviewHhdPhone(APP_REVIEW_HHD_PHONE)).toBe(true);
+    expect(isAppReviewHhdPhone(APP_REVIEW_PICKER_PHONE)).toBe(false);
+    expect(reviewWorkforceRoleForPhone(APP_REVIEW_PICKER_PHONE)).toBe('picker');
+    expect(reviewWorkforceRoleForPhone(APP_REVIEW_RIDER_PHONE)).toBe('rider');
+    expect(reviewWorkforceRoleForPhone(APP_REVIEW_HHD_PHONE)).toBeNull();
     expect(isAppReviewPhone('8667769671')).toBe(false);
-    expect(isAppReviewPhone('9667769670')).toBe(false);
   });
 
   it('recognises only the four seeded order numbers', () => {

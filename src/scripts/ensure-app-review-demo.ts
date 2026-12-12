@@ -10,7 +10,9 @@ import { connectDB } from '../database/mongoose';
 import { ensureAppReviewDemo, resetAppReviewOrders } from '../modules/app-review/app-review.seed';
 import { APP_REVIEW_ORDER_NUMBERS } from '../modules/app-review/app-review.identity';
 import { Order } from '../modules/orders/order.model';
-import { HHDOrder } from '../modules/hhd/hhd.models';
+import { HHDOrder, HHDUser } from '../modules/hhd/hhd.models';
+import { PickerUser } from '../modules/picker/picker.models';
+import { APP_REVIEW_PHONES } from '../modules/app-review/app-review.identity';
 
 async function main(): Promise<void> {
   const reset = process.argv.includes('--reset');
@@ -23,9 +25,18 @@ async function main(): Promise<void> {
   const tickets = await HHDOrder.find({ orderId: { $in: numbers } })
     .select('orderId status userId isAppReviewDemo bagId rackLocation')
     .lean();
+  const reviewPhones = Object.values(APP_REVIEW_PHONES);
+  const workforce = await PickerUser.find({ phone: { $in: reviewPhones } })
+    .select('phone workforceRole status isAppReviewDemo uniqueId')
+    .lean();
+  const hhd = await HHDUser.find({ mobile: { $in: reviewPhones } })
+    .select('mobile role isActive isAppReviewDemo')
+    .lean();
   process.stdout.write(`${JSON.stringify({
     reset,
     database: mongoose.connection.name,
+    host: mongoose.connection.host,
+    phones: result.phones,
     hubKey: result.hubKey,
     pickerId: result.pickerId,
     riderId: result.riderId,
@@ -39,6 +50,21 @@ async function main(): Promise<void> {
       riderStage: order.riderStage,
       demo: order.isAppReviewDemo === true,
       hubKey: order.offerHubKey,
+    })),
+    workforce: workforce.map((user) => ({
+      id: String(user._id),
+      phone: user.phone,
+      role: user.workforceRole,
+      status: user.status,
+      demo: user.isAppReviewDemo === true,
+      uniqueId: user.uniqueId || null,
+    })),
+    hhd: hhd.map((user) => ({
+      id: String(user._id),
+      phone: user.mobile,
+      role: user.role,
+      active: user.isActive !== false,
+      demo: user.isAppReviewDemo === true,
     })),
     tickets: tickets.map((ticket) => ({
       orderId: ticket.orderId,

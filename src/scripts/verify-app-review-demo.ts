@@ -6,7 +6,7 @@ import 'dotenv/config';
 import mongoose from 'mongoose';
 import { connectDB } from '../database/mongoose';
 import { ensureAppReviewDemo, resetAppReviewOrders } from '../modules/app-review/app-review.seed';
-import { APP_REVIEW_ORDER_NUMBERS } from '../modules/app-review/app-review.identity';
+import { APP_REVIEW_ORDER_NUMBERS, APP_REVIEW_PHONES } from '../modules/app-review/app-review.identity';
 import { sendOtp, verifyOtp } from '../modules/picker/picker.auth.service';
 import { createOTP, verifyOTP } from '../modules/hhd/hhd.otp.service';
 import { listAvailableOrders } from '../modules/picker/picker.order.service';
@@ -21,15 +21,17 @@ async function main(): Promise<void> {
   const numbers = [...APP_REVIEW_ORDER_NUMBERS];
   await PickerUser.updateOne({ _id: second.riderId }, { $set: { isOnline: true } });
 
-  const pickerSend = await sendOtp(second.phone, { intent: 'login', workforceRole: 'picker' });
-  const pickerLogin = await verifyOtp(second.phone, '8667', { intent: 'login', workforceRole: 'picker', clientApp: 'picker' });
-  const riderSend = await sendOtp(second.phone, { intent: 'login', workforceRole: 'rider' });
-  const riderLogin = await verifyOtp(second.phone, '8667', { intent: 'login', workforceRole: 'rider', clientApp: 'rider' });
-  const wrongOtp = await verifyOtp(second.phone, '0000', { intent: 'login', workforceRole: 'picker', clientApp: 'picker' });
-  await createOTP(second.phone, 'sms', '8667', { skipRateLimit: true });
-  const hhdOk = await verifyOTP(second.phone, '8667');
-  await createOTP(second.phone, 'sms', '8667', { skipRateLimit: true });
-  const hhdWrong = await verifyOTP(second.phone, '0000');
+  const phones = second.phones ?? APP_REVIEW_PHONES;
+  const pickerSend = await sendOtp(phones.picker, { intent: 'login', workforceRole: 'picker' });
+  const pickerLogin = await verifyOtp(phones.picker, '8667', { intent: 'login', workforceRole: 'picker', clientApp: 'picker' });
+  const riderSend = await sendOtp(phones.rider, { intent: 'login', workforceRole: 'rider' });
+  const riderLogin = await verifyOtp(phones.rider, '8667', { intent: 'login', workforceRole: 'rider', clientApp: 'rider' });
+  const hhdOnPicker = await sendOtp(phones.hhd, { intent: 'login', workforceRole: 'picker' });
+  const wrongOtp = await verifyOtp(phones.picker, '0000', { intent: 'login', workforceRole: 'picker', clientApp: 'picker' });
+  await createOTP(phones.hhd, 'sms', '8667', { skipRateLimit: true });
+  const hhdOk = await verifyOTP(phones.hhd, '8667');
+  await createOTP(phones.hhd, 'sms', '8667', { skipRateLimit: true });
+  const hhdWrong = await verifyOTP(phones.hhd, '0000');
 
   const listed = await listAvailableOrders(second.riderId, { scope: 'available', page: 1, limit: 20 });
   const listedNumbers = listed.orders.map((order) => order.orderNumber).sort();
@@ -66,10 +68,12 @@ async function main(): Promise<void> {
 
   process.stdout.write(`${JSON.stringify({
     database: mongoose.connection.name,
+    phones,
     secondEnsureCreated: second.createdOrders,
     otherPhoneFixedOtp: fixedOtpForAppReviewPhone('9811100101'),
     pickerSend: pickerSend.success,
     pickerLogin: { success: pickerLogin.success, role: pickerLogin.user?.workforceRole || null, hasToken: Boolean(pickerLogin.token) },
+    hhdOnPickerRejected: hhdOnPicker.success === false && hhdOnPicker.statusCode === 404,
     riderLogin: { success: riderLogin.success, role: riderLogin.user?.workforceRole || null, hasToken: Boolean(riderLogin.token) },
     riderSend: riderSend.success,
     wrongOtpRejected: wrongOtp.success === false,

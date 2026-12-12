@@ -121,20 +121,28 @@ describe('picker login and signup send OTP', () => {
     expect(deliverPhone).toHaveBeenCalledTimes(1);
   });
 
-  it('stores a fixed OTP for the review phone and does not call the SMS provider', async () => {
+  it('stores a fixed OTP for the picker review phone and does not call the SMS provider', async () => {
     exists.mockResolvedValue(true);
-    const result = await sendOtp('8667769670', { intent: 'login', workforceRole: 'picker' });
+    const result = await sendOtp('8667769601', { intent: 'login', workforceRole: 'picker' });
     expect(result.success).toBe(true);
     expect(result.deliveryStatus).toBe('sent');
     expect(deliverPhone).not.toHaveBeenCalled();
     expect(storeOtp).toHaveBeenCalledWith(
-      { identifier: '8667769670' },
+      { identifier: '8667769601' },
       expect.objectContaining({
-        $set: expect.objectContaining({ identifier: '8667769670' }),
+        $set: expect.objectContaining({ identifier: '8667769601' }),
       }),
       expect.any(Object),
     );
     expect(JSON.stringify(result)).not.toContain('8667');
+  });
+
+  it('does not send SMS when the HSD review number is used in the picker app', async () => {
+    const result = await sendOtp('8667769670', { intent: 'login', workforceRole: 'picker' });
+    expect(result.success).toBe(false);
+    expect(result.statusCode).toBe(404);
+    expect(deliverPhone).not.toHaveBeenCalled();
+    expect(storeOtp).not.toHaveBeenCalled();
   });
 
   it('returns 200 for an existing picker login when SMS is accepted', async () => {

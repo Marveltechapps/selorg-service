@@ -38,7 +38,11 @@ import {
 import { logger } from '../../utils/logger';
 import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 import { emitOpsUpdate } from '../../services/realtime.service';
-import { fixedOtpForAppReviewPhone, isAppReviewPhone } from '../app-review/app-review.identity';
+import {
+  fixedOtpForAppReviewPhone,
+  isAppReviewHhdPhone,
+  reviewWorkforceRoleForPhone,
+} from '../app-review/app-review.identity';
 
 /**
  * Picker (rider) authentication: OTP issue/verify over SMS, WhatsApp and email,
@@ -500,7 +504,24 @@ export async function sendOtp(phone: unknown, options: { preferredChannel?: stri
     return { success: false, message: 'Please provide a valid 10-digit mobile number.', errorCode: 'INVALID_PHONE', statusCode: 400 };
   }
 
-  const reviewPhone = isAppReviewPhone(trimmed);
+  if (isAppReviewHhdPhone(trimmed)) {
+    return {
+      success: false,
+      message: 'This number signs in on the HSD app.',
+      errorCode: 'ACCOUNT_NOT_FOUND',
+      statusCode: 404,
+    };
+  }
+  const workforceReviewRole = reviewWorkforceRoleForPhone(trimmed);
+  if (workforceReviewRole && options.workforceRole && options.workforceRole !== workforceReviewRole) {
+    return {
+      success: false,
+      message: 'This review number belongs to the other workforce app.',
+      errorCode: 'ACCOUNT_NOT_FOUND',
+      statusCode: 404,
+    };
+  }
+  const reviewPhone = workforceReviewRole != null;
   if (reviewPhone) {
     try {
       const { ensureAppReviewDemo } = await import('../app-review/app-review.seed');
@@ -583,7 +604,24 @@ export async function verifyOtp(
   const trimmed = normalizePhone(phone);
   if (!trimmed) return { success: false, message: 'Invalid phone number.', errorCode: 'INVALID_PHONE', statusCode: 400 };
 
-  if (!isAppReviewPhone(trimmed)) {
+  if (isAppReviewHhdPhone(trimmed)) {
+    return {
+      success: false,
+      message: 'This number signs in on the HSD app.',
+      errorCode: 'ACCOUNT_NOT_FOUND',
+      statusCode: 404,
+    };
+  }
+  const workforceReviewRole = reviewWorkforceRoleForPhone(trimmed);
+  if (workforceReviewRole && options.workforceRole && options.workforceRole !== workforceReviewRole) {
+    return {
+      success: false,
+      message: 'This review number belongs to the other workforce app.',
+      errorCode: 'ACCOUNT_NOT_FOUND',
+      statusCode: 404,
+    };
+  }
+  if (!workforceReviewRole) {
     const limited = await guardOtpVerify(trimmed, options.ip);
     if (limited) return limited;
   }
@@ -601,7 +639,7 @@ export async function verifyOtp(
   }
 
   const loginMethod = String(options.preferredChannel || 'sms').toLowerCase() === 'whatsapp' ? 'whatsapp' : 'mobile';
-  const reviewPhone = isAppReviewPhone(trimmed);
+  const reviewPhone = workforceReviewRole != null;
   if (reviewPhone && !options.workforceRole) {
     return {
       success: false,
