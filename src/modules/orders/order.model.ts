@@ -226,6 +226,8 @@ export interface IOrder extends Document {
   inventoryReleasedAt?: Date | null;
   cartRestoredAt: Date | null;
   checkoutCouponCode: string;
+  /** App Store / Play Store review order. Excluded from live lists, finance, stock, and SMS. */
+  isAppReviewDemo?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -370,9 +372,38 @@ const orderSchema = new Schema<IOrder>(
     inventoryReleasedAt: { type: Date, default: null },
     cartRestoredAt: { type: Date, default: null },
     checkoutCouponCode: { type: String, default: '' },
+    isAppReviewDemo: { type: Boolean },
   },
   { timestamps: true },
 );
+
+function queryAlreadyScopesReview(filter: unknown): boolean {
+  return JSON.stringify(filter ?? {}).includes('isAppReviewDemo') || JSON.stringify(filter ?? {}).includes('REV-DEMO-');
+}
+
+function isDirectDocumentId(value: unknown): boolean {
+  if (value == null || typeof value !== 'object') return typeof value === 'string';
+  return !Object.keys(value as object).some((key) => key.startsWith('$'));
+}
+
+function hideReviewRowsFromBroadReads(this: { getQuery: () => Record<string, unknown>; where: (clause: Record<string, unknown>) => void }): void {
+  const filter = this.getQuery() || {};
+  if (queryAlreadyScopesReview(filter)) return;
+  if (isDirectDocumentId(filter._id) || isDirectDocumentId(filter.orderNumber)) return;
+  this.where({ isAppReviewDemo: { $ne: true } });
+}
+
+orderSchema.pre('aggregate', function () {
+  const pipeline = this.pipeline();
+  if (JSON.stringify(pipeline).includes('isAppReviewDemo')) return;
+  pipeline.unshift({ $match: { isAppReviewDemo: { $ne: true } } });
+});
+
+orderSchema.pre('find', hideReviewRowsFromBroadReads);
+orderSchema.pre('findOne', hideReviewRowsFromBroadReads);
+orderSchema.pre('count', hideReviewRowsFromBroadReads);
+orderSchema.pre('countDocuments', hideReviewRowsFromBroadReads);
+orderSchema.pre('distinct', hideReviewRowsFromBroadReads);
 
 orderSchema.index({ userId: 1, createdAt: -1 });
 orderSchema.index({ orderNumber: 1 }, { unique: true });

@@ -546,7 +546,7 @@ async function decrementStockForLine(
  * Runs once per order, when the pick is completed (or on delivery if the pick never did).
  */
 export async function consumeInventoryForCompletedPick(order: IOrder): Promise<void> {
-  if (!order?._id || order.status === 'cancelled') return;
+  if (!order?._id || order.status === 'cancelled' || order.isAppReviewDemo) return;
   const claimed = await Order.findOneAndUpdate(
     { _id: order._id, stockConsumedAt: null },
     { $set: { stockConsumedAt: new Date() } },
@@ -682,6 +682,18 @@ export async function tryAutoAssignRiderForOrder(
   order: IOrder,
   opts: { force?: boolean } = {},
 ): Promise<void> {
+  if (order.isAppReviewDemo) {
+    const offerExpiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    await Order.findByIdAndUpdate(order._id, {
+      $set: {
+        riderStage: 'offered',
+        offerHubKey: order.offerHubKey || DEFAULT_HUB_KEY,
+        offerExpiresAt,
+        pickerId: null,
+      },
+    });
+    return;
+  }
   if (order.pickerId) return;
   if (order.riderStage && ['accepted', 'at_store', 'picked_up', 'delivered'].includes(order.riderStage)) {
     return;
@@ -1229,6 +1241,7 @@ export async function notifyCustomerOrderLifecycle(
   status: string,
   _opts?: { actor?: string; note?: string },
 ): Promise<void> {
+  if ((order as IOrder).isAppReviewDemo === true) return;
   const userId = String((order as IOrder).userId || (order as { userId?: unknown }).userId || '');
   const orderNumber = String((order as IOrder).orderNumber || '');
   const orderId = String((order as IOrder)._id || '');

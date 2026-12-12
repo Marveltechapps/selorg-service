@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { isAppReviewPhone } from '../app-review/app-review.identity';
 
 // ─── Picker User ──────────────────────────────────────────────────────────────
 
@@ -125,6 +126,11 @@ export interface IPickerUser extends Document {
   loginMethod?: 'mobile' | 'whatsapp' | 'email';
   /** Which workforce app this account belongs to. Legacy rows may be unset. */
   workforceRole?: WorkforceRole;
+  /**
+   * App Store / Play Store review account. Only the dedicated review phone
+   * may set this. Live accounts omit the field so the phone unique index still applies.
+   */
+  isAppReviewDemo?: boolean;
   name?: string;
   age?: number;
   dob?: Date;
@@ -204,7 +210,8 @@ export interface IPickerUser extends Document {
 const PickerUserSchema = new Schema<IPickerUser>(
   {
     uniqueId: { type: String },
-    phone: { type: String, required: true, unique: true },
+    phone: { type: String, required: true },
+    isAppReviewDemo: { type: Boolean, default: false },
     status: {
       type: String,
       enum: ['PENDING', 'UNDER_REVIEW', 'DOCS_REQUIRED', 'ACTIVE', 'INACTIVE', 'REJECTED', 'SUSPENDED', 'BLOCKED', 'DELETION_PENDING'],
@@ -331,6 +338,10 @@ PickerUserSchema.index({ isOnline: 1, currentLocationId: 1, deliveryMode: 1 });
 PickerUserSchema.pre('validate', function () {
   const raw = this.get('emergencyContact.relation') as unknown;
   if (raw == null) this.set('emergencyContact.relation', '');
+  const phone = String(this.get('phone') || '');
+  if (isAppReviewPhone(phone) && this.get('isAppReviewDemo') !== true) {
+    throw new Error('This mobile number is reserved for app review accounts');
+  }
 });
 
 export const PickerUser = mongoose.models.PickerUser || mongoose.model<IPickerUser>('PickerUser', PickerUserSchema);

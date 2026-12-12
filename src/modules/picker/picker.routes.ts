@@ -8,6 +8,7 @@ import { pickerDocumentUpload, pickerPhotoUpload, pickerUploadErrorHandler } fro
 import * as v from './picker.rider.validation';
 import * as ctrl from './picker.controller';
 import * as mapsCtrl from './picker.maps.controller';
+import { resetReviewOrders } from '../app-review/app-review.controller';
 
 const router = Router();
 const authed = [authenticatePicker];
@@ -37,6 +38,7 @@ router.post('/auth/send-otp-email', validate(v.sendOtpEmailSchema), ctrl.sendOtp
 router.post('/auth/resend-otp-email', validate(v.sendOtpEmailSchema), ctrl.resendOtpEmail);
 router.post('/auth/verify-otp-email', validate(v.verifyOtpEmailSchema), ctrl.verifyOtpEmail);
 router.post('/auth/logout', ...authed, ctrl.logout);
+router.post('/app-review/reset', ...authed, resetReviewOrders);
 router.post('/auth/refresh', authenticatePickerForRefresh, ctrl.refreshToken);
 
 // ─── Config / legal / FAQ (public) ────────────────────────────────────────────

@@ -31,6 +31,7 @@ import { alignHhdOrderId, claimHhdOrder, findHhdOrderByRef, listAvailableHhdOrde
 import { hydrateHhdItemsForOrder } from './hhd.catalog';
 import { notifyHhdOrderAssignment } from './hhd.notification.service';
 import { assertHhdPickerAssignable, hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket, recentExpiredAssignments } from './hhd.shift-assign';
+import { isAppReviewHhdUser } from './hhd.review-access';
 import { buildHhdAvailability } from './hhd.availability.controller';
 import { syncHsdStatusToOrder } from '../../services/hsdSync.service';
 
@@ -444,12 +445,15 @@ export async function getOrderQueue(
 ): Promise<void> {
   try {
     const userId = requireUserId(req);
-    const onShift = await isHhdUserOnShift(userId);
+    const demoViewer = await isAppReviewHhdUser(userId);
+    const onShift = demoViewer || await isHhdUserOnShift(userId);
     const owned = onShift
       ? await HHDOrder.find({
           userId,
           status: { $in: QUEUE_STATUSES },
-          ...hsdBusinessDayClause(),
+          ...(demoViewer
+            ? { isAppReviewDemo: true }
+            : { isAppReviewDemo: { $ne: true }, ...hsdBusinessDayClause() }),
         }).sort({ assignedAt: 1, createdAt: 1 })
       : [];
 

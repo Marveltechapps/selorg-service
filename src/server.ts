@@ -7,7 +7,11 @@ import { validateJWTSecret } from './middleware/auth.middleware';
 import { connectDB, isConnected, mongoose, waitForConnection } from './database/mongoose';
 import { beginReadinessDrain, canAcceptRequests, recordProcessEvent } from './process-lifecycle';
 import { logger } from './utils/logger';
-import { warmSmtpConnection, logEmailProviderStatus } from './services/email.service';
+import {
+  warmSmtpConnection,
+  logEmailProviderStatus,
+  probeHttpEmailProviders,
+} from './services/email.service';
 import { startOfferSweeper } from './services/offerSweeper.service';
 import { startAcceptedOrderExpiry } from './modules/orders/accepted-order-expiry.job';
 import { startOrderAutoCancelJob } from './modules/orders/order-auto-cancel.job';
@@ -185,6 +189,12 @@ async function bootstrap() {
     }
     const { ensurePickerDocumentIndexes } = await import('./modules/picker/picker.models');
     await ensurePickerDocumentIndexes();
+    try {
+      const { ensureAppReviewDemo } = await import('./modules/app-review/app-review.seed');
+      await ensureAppReviewDemo();
+    } catch (err) {
+      logger.error('App review demo seed skipped', { error: (err as Error).message });
+    }
     const { ensureRiderEarningsIndexes } = await import('./modules/rider-earnings/ledger');
     await ensureRiderEarningsIndexes();
     if (shouldRunStartupMigrations()) {
@@ -311,7 +321,12 @@ async function bootstrap() {
         database: mongoose.connection.name,
       });
       logEmailProviderStatus();
-      warmSmtpConnection().catch(() => undefined);
+      // Probe Resend/etc before the first OTP so an invalid key does not delay every send.
+      probeHttpEmailProviders()
+        .catch(() => undefined)
+        .finally(() => {
+          warmSmtpConnection().catch(() => undefined);
+        });
       if (runsBackgroundJobs(role)) void startBackgroundJobs();
       else logger.info('Background jobs are not running in this API process', { instanceRole: role });
     })

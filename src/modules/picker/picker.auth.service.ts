@@ -38,6 +38,7 @@ import {
 import { logger } from '../../utils/logger';
 import { claimPublicId, workforcePublicPrefix } from '../../utils/publicUserId';
 import { emitOpsUpdate } from '../../services/realtime.service';
+import { fixedOtpForAppReviewPhone, isAppReviewPhone } from '../app-review/app-review.identity';
 
 /**
  * Picker (rider) authentication: OTP issue/verify over SMS, WhatsApp and email,
@@ -388,9 +389,8 @@ function resolveNextScreen(status: string, submitted: boolean): PickerNextScreen
 }
 
 /**
- * Signup/login separation for clients that send `intent` (Picker App).
- * Omitted intent keeps the previous behaviour so the Rider App, which does not
- * send intent on OTP send, is unchanged.
+ * Signup/login separation for clients that send `intent` (Picker + Rider email).
+ * Omitted intent keeps legacy behaviour for callers that only gate on verify.
  */
 function gateExplicitIntent(
   rawIntent: unknown,
@@ -494,17 +494,49 @@ export function settleOtpSend(raced: RacedOtpDelivery, channel: string): PickerA
  * Issue phone OTP using the same SMS/WhatsApp providers as Customer auth.
  * The response does not stay open for the whole provider chain.
  */
-export async function sendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
+export async function sendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string; workforceRole?: WorkforceRole } = {}): Promise<PickerAuthResult> {
   const trimmed = normalizePhone(phone);
   if (!trimmed) {
     return { success: false, message: 'Please provide a valid 10-digit mobile number.', errorCode: 'INVALID_PHONE', statusCode: 400 };
   }
 
-  const gated = gateExplicitIntent(options.intent, Boolean(await PickerUser.exists({ phone: trimmed })), 'phone');
+  const reviewPhone = isAppReviewPhone(trimmed);
+  if (reviewPhone) {
+    try {
+      const { ensureAppReviewDemo } = await import('../app-review/app-review.seed');
+      await ensureAppReviewDemo();
+    } catch (err) {
+      logger.error('[PickerAuth] app review demo seed failed', { error: (err as Error).message });
+      return {
+        success: false,
+        message: 'Review sign-in is temporarily unavailable. Please try again.',
+        errorCode: 'APP_REVIEW_UNAVAILABLE',
+        statusCode: 503,
+      };
+    }
+  }
+
+  const accountQuery = reviewPhone
+    ? {
+        phone: trimmed,
+        isAppReviewDemo: true,
+        ...(options.workforceRole ? { workforceRole: options.workforceRole } : {}),
+      }
+    : { phone: trimmed, isAppReviewDemo: { $ne: true } };
+  const gated = gateExplicitIntent(options.intent, Boolean(await PickerUser.exists(accountQuery)), 'phone');
   if (gated) return gated;
 
   const isWhatsApp = String(options.preferredChannel || 'sms').toLowerCase() === 'whatsapp';
   const channel = isWhatsApp ? 'whatsapp' : 'sms';
+
+  if (reviewPhone && fixedOtpForAppReviewPhone(trimmed)) {
+    await storeOtp(trimmed, fixedOtpForAppReviewPhone(trimmed) as string);
+    logger.info('[PickerAuth] app review OTP stored without SMS', {
+      phoneMasked: `${trimmed.slice(0, 2)}******${trimmed.slice(-2)}`,
+      workforceRole: options.workforceRole || null,
+    });
+    return { success: true, message: 'OTP sent successfully', channel, deliveryStatus: 'sent' };
+  }
 
   const slot = await reserveSendSlot(trimmed);
   if (!slot.allowed) {
@@ -534,7 +566,7 @@ export async function sendOtp(phone: unknown, options: { preferredChannel?: stri
   return settleOtpSend(raced, channel);
 }
 
-export async function resendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string } = {}): Promise<PickerAuthResult> {
+export async function resendOtp(phone: unknown, options: { preferredChannel?: string; ip?: string; intent?: string; workforceRole?: WorkforceRole } = {}): Promise<PickerAuthResult> {
   return sendOtp(phone, options);
 }
 
@@ -551,8 +583,10 @@ export async function verifyOtp(
   const trimmed = normalizePhone(phone);
   if (!trimmed) return { success: false, message: 'Invalid phone number.', errorCode: 'INVALID_PHONE', statusCode: 400 };
 
-  const limited = await guardOtpVerify(trimmed, options.ip);
-  if (limited) return limited;
+  if (!isAppReviewPhone(trimmed)) {
+    const limited = await guardOtpVerify(trimmed, options.ip);
+    if (limited) return limited;
+  }
 
   const check = await matchOtp(trimmed, otpStr);
   if (!check.ok) {
@@ -567,8 +601,23 @@ export async function verifyOtp(
   }
 
   const loginMethod = String(options.preferredChannel || 'sms').toLowerCase() === 'whatsapp' ? 'whatsapp' : 'mobile';
-  let user = await PickerUser.findOne({ phone: trimmed });
+  const reviewPhone = isAppReviewPhone(trimmed);
+  if (reviewPhone && !options.workforceRole) {
+    return {
+      success: false,
+      message: 'Open the Picker or Rider app to sign in with this review number.',
+      errorCode: 'APP_REVIEW_CLIENT_REQUIRED',
+      statusCode: 400,
+    };
+  }
+  let user = reviewPhone
+    ? await PickerUser.findOne({ phone: trimmed, isAppReviewDemo: true, workforceRole: options.workforceRole })
+    : await PickerUser.findOne({ phone: trimmed, isAppReviewDemo: { $ne: true } });
   const isNewUser = !user;
+
+  if (reviewPhone && !user) {
+    return { success: false, message: 'No account found for this number.', errorCode: 'ACCOUNT_NOT_FOUND', statusCode: 404 };
+  }
 
   // `intent: 'login'` means the picker tapped "Log in", so an absent account is an
   // error the app surfaces as a Create-Account banner — not a silent signup.

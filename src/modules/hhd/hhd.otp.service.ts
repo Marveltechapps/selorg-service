@@ -80,11 +80,12 @@ export async function createOTP(
   identifier: string,
   channel: OtpChannel = 'sms',
   otpOverride?: string,
+  options?: { skipRateLimit?: boolean },
 ): Promise<string> {
   const normalized = String(identifier).trim().toLowerCase();
   logger.info(`[OTP Service] Creating OTP for ${channel}:${normalized}`);
 
-  await assertCanSend(normalized);
+  if (!options?.skipRateLimit) await assertCanSend(normalized);
 
   const otp = otpOverride != null ? String(otpOverride).trim() : generateOTP();
   const expiresAt = new Date();

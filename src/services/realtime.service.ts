@@ -6,6 +6,8 @@ import { isAllowedOrigin } from '../config/cors';
 import { getRedisClient } from '../database/redis';
 import { eventBus } from '../events/eventBus';
 import { EVENT_TYPES } from '../events/eventTypes';
+import { isAppReviewEventPayload } from '../modules/app-review/app-review.identity';
+import { appReviewActors } from '../modules/app-review/app-review.runtime';
 import { Alert } from '../modules/shared/shared.models';
 import { NotificationAutomation, NotificationHistory, NotificationTemplate } from '../modules/admin/notification-campaign.model';
 import { AuditLogModel } from './audit.service';
@@ -265,6 +267,14 @@ export function initRealtime(httpServer: HttpServer): IOServer {
   RIDER_EVENTS.forEach(event => {
     eventBus.on(event, (payload: Record<string, unknown> = {}) => {
       if (!io) return;
+      if (isAppReviewEventPayload(payload)) {
+        const riderId = String(payload.pickerId || appReviewActors().riderId || '');
+        if (riderId) {
+          const reviewBody = { event, ...payload, ts: Date.now() };
+          io.to(`rider:${riderId}`).emit(event, reviewBody);
+        }
+        return;
+      }
       const body = { event, ...payload, ts: Date.now() };
       const hubKey = String(payload.hubKey || payload.offerHubKey || '');
       if (hubKey) io.to(`hub:${hubKey}`).emit(event, body);
@@ -306,6 +316,7 @@ export function initRealtime(httpServer: HttpServer): IOServer {
   ];
   OPS_ORDER_EVENTS.forEach((event) => {
     eventBus.on(event, (payload: Record<string, unknown> = {}) => {
+      if (isAppReviewEventPayload(payload)) return;
       const detail = { event, orderId: payload.orderId ? String(payload.orderId) : undefined };
       const scopes: OpsScope[] = ['alerts', 'exceptions', 'orders', 'darkstore'];
       if (
@@ -576,6 +587,11 @@ async function deliverOpsUpdate(scope: OpsScope, detail: Record<string, unknown>
 
 export function emitOrderStatus(orderId: string, payload: Record<string, unknown>): void {
   if (!io) return;
+  if (isAppReviewEventPayload(payload)) {
+    const riderId = String(payload.pickerId || payload.riderId || appReviewActors().riderId || '');
+    if (riderId) io.to(`rider:${riderId}`).emit('order:status', { orderId, ...payload, ts: Date.now() });
+    return;
+  }
   const body = { orderId, ...payload, ts: Date.now() };
   io.to(`order:${orderId}`).emit('order:status', body);
   const locations = locationHints(payload);
@@ -610,6 +626,12 @@ export function emitOrderAssigned(orderId: string, riderId: string, payload: obj
  */
 export function emitToHubRiders(hubKey: string, event: string, payload: object): void {
   if (!io || !hubKey) return;
+  const reviewPayload = payload as { isAppReviewDemo?: unknown; orderNumber?: unknown; pickerId?: unknown; riderId?: unknown };
+  if (isAppReviewEventPayload(reviewPayload)) {
+    const riderId = String(reviewPayload.pickerId || reviewPayload.riderId || appReviewActors().riderId || '');
+    if (riderId) io.to(`rider:${riderId}`).emit(event, { ...payload, ts: Date.now() });
+    return;
+  }
   io.to(`hub:${hubKey}`).emit(event, { ...payload, ts: Date.now() });
 }
 

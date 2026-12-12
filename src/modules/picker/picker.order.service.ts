@@ -289,7 +289,7 @@ async function toAvailableOrderDto(
     id: String(order._id),
     num,
     raw,
-    payout: Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
+    payout: order.isAppReviewDemo ? 0 : Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
     pickup: hub.name,
     bay,
     deliver: formatAddressLine(order.deliveryAddress),
@@ -380,15 +380,18 @@ export function availableOrdersFilter(
   riderHubKey: string,
   deliveryMode: string | null | undefined,
   hubAliases: string[] = [],
+  options?: { appReview?: 'only' | 'exclude' },
 ): Record<string, unknown> {
   // Hide orders already past the absolute max lifetime (auto-cancel will claim them).
   const maxLifetimeCreatedAfter = new Date(Date.now() - maxLifetimeCancelMinutes() * 60_000);
+  const reviewOnly = options?.appReview === 'only';
   return {
     pickerId: null,
     riderStage: 'offered',
     status: { $in: OFFERABLE_ORDER_STATUSES },
     deliveryType: deliveryMode === 'bulk' ? 'bulk' : 'standard',
-    createdAt: { $gt: maxLifetimeCreatedAfter },
+    isAppReviewDemo: reviewOnly ? true : { $ne: true },
+    ...(reviewOnly ? {} : { createdAt: { $gt: maxLifetimeCreatedAfter } }),
     $and: [
       riderHubClause(riderHubKey, hubAliases),
       {
@@ -408,6 +411,7 @@ export type RiderListPreload = {
   currentLocationId?: string | null;
   deliveryMode?: string | null;
   vehicleType?: string | null;
+  isAppReviewDemo?: boolean;
 };
 
 /** Extra offer-list counts used only for diagnostic logging (DEBUG_RIDER_OFFERS=true). */
@@ -431,9 +435,10 @@ export async function listAvailableOrders(
         currentLocationId: preloaded!.currentLocationId ?? null,
         deliveryMode: preloaded!.deliveryMode ?? 'standard',
         vehicleType: preloaded!.vehicleType ?? null,
+        isAppReviewDemo: preloaded!.isAppReviewDemo === true,
       }
     : ((await PickerUser.findById(pickerId)
-        .select('isOnline currentLocationId deliveryMode vehicleType')
+        .select('isOnline currentLocationId deliveryMode vehicleType isAppReviewDemo')
         .lean()) as any);
   if (!user) throw AppError.notFound('Picker');
 
@@ -458,12 +463,21 @@ export async function listAvailableOrders(
   // Drop week-old holds before the list is built. The job does the same while the app is closed.
   await expireOverdueAcceptedOrders({ pickerId, limit: 20 });
 
+  const reviewOnly = (user as { isAppReviewDemo?: boolean }).isAppReviewDemo === true
+    || preloaded?.isAppReviewDemo === true;
+  const reviewClause = reviewOnly ? { isAppReviewDemo: true } : { isAppReviewDemo: { $ne: true } };
   const mineFilter = {
     pickerId: userId,
     riderStage: { $in: ['offered', 'accepted', 'at_store', 'picked_up'] },
+    ...reviewClause,
     ...visibleActiveHoldClause(new Date()),
   };
-  const availableFilter = availableOrdersFilter(riderHubKey, riderOrderKind(user), riderHubAliases);
+  const availableFilter = availableOrdersFilter(
+    riderHubKey,
+    riderOrderKind(user),
+    riderHubAliases,
+    { appReview: reviewOnly ? 'only' : 'exclude' },
+  );
 
   let query: Record<string, unknown>;
   if (params.scope === 'mine') query = mineFilter;
@@ -628,6 +642,10 @@ export async function listAvailableOrders(
 async function loadOrderForRider(orderId: string, pickerId: string, opts: { mustOwn?: boolean } = {}): Promise<any> {
   const order = await Order.findById(orderId);
   if (!order) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+  const rider = (await PickerUser.findById(pickerId).select('isAppReviewDemo').lean()) as { isAppReviewDemo?: boolean } | null;
+  if ((order.isAppReviewDemo === true) !== (rider?.isAppReviewDemo === true)) {
+    throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+  }
 
   const isMine = String(order.pickerId || '') === pickerId;
   if (opts.mustOwn && !isMine) {
@@ -829,7 +847,7 @@ export async function getOrderDetail(orderId: string, pickerId: string) {
       latitude: dropPin?.latitude ?? null,
       longitude: dropPin?.longitude ?? null,
     },
-    payout: Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
+    payout: order.isAppReviewDemo ? 0 : Math.round(order.riderPayout || computeRiderPayout(distanceKm).total),
     paymentMode: paymentModeOf(order),
     codAmount: codAmountOf(order),
     distanceKm,
@@ -961,7 +979,7 @@ const MAX_CONCURRENT_ORDERS = Math.max(
 async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStatusResultDto> {
   const userId = new mongoose.Types.ObjectId(pickerId);
 
-  const user = (await PickerUser.findById(pickerId).select('isOnline status currentLocationId workforceRole').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('isOnline status currentLocationId workforceRole isAppReviewDemo').lean()) as any;
   if (!user?.isOnline) throw new AppError('Go online before accepting orders.', 403, 'RIDER_OFFLINE');
   if (user.workforceRole === 'picker') {
     throw new AppError('This account cannot take deliveries.', 403, 'ROLE_MISMATCH');
@@ -985,7 +1003,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
     );
   }
 
-  const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey offerExpiresAt distanceKm deliveryAddress deliveryType').lean();
+  const existing = await Order.findById(orderId).select('pickerId riderStage status orderNumber offerHubKey offerExpiresAt distanceKm deliveryAddress deliveryType isAppReviewDemo').lean();
   if (!existing) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   if ((existing as any).status === 'cancelled') {
     throw new AppError('This order has been cancelled', 409, 'ORDER_CANCELLED');
@@ -1033,6 +1051,11 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   if ((existing as any).offerExpiresAt && new Date((existing as any).offerExpiresAt).getTime() < Date.now()) {
     throw AppError.conflict('This offer has expired.', 'OFFER_CLOSED');
   }
+  const reviewOrder = (existing as { isAppReviewDemo?: boolean }).isAppReviewDemo === true;
+  const reviewRider = user.isAppReviewDemo === true;
+  if (reviewOrder !== reviewRider) {
+    throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+  }
   const { assertWithinMaxOrderLifetime } = await import('../orders/order-auto-cancel.service');
   assertWithinMaxOrderLifetime(existing as { createdAt?: Date; status?: string; orderNumber?: string });
   await assertRiderCanTakeHub(pickerId, user.currentLocationId, (existing as any).offerHubKey);
@@ -1051,7 +1074,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
       riderStage: 'offered',
       status: { $in: OFFERABLE_ORDER_STATUSES },
       // Race with the 60m auto-cancel sweeper: refuse accept if createdAt is already past the lifetime.
-      createdAt: { $gt: maxLifetimeCreatedAfter },
+      ...(reviewOrder ? {} : { createdAt: { $gt: maxLifetimeCreatedAfter } }),
     },
     {
       $set: {
@@ -1061,8 +1084,8 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
         assignedAt: acceptedAt,
         deliveryDeadlineAt,
         offerExpiresAt: null,
-        riderPayout: payout.total,
-        riderEarningBreakdown: { base: payout.base, distance: payout.distance },
+        riderPayout: reviewOrder ? 0 : payout.total,
+        riderEarningBreakdown: reviewOrder ? { base: 0, distance: 0, incentive: 0 } : { base: payout.base, distance: payout.distance },
         ...(distanceKm != null ? { distanceKm, etaMinutes: computeEtaMinutes(distanceKm) } : {}),
         ...(hub.key ? { offerHubKey: hub.key } : {}),
         bagCode: bagCodeFor(existing as any),
@@ -1090,6 +1113,7 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   // otherwise they keep a dead card on screen until its timer runs out and tap
   // Accept straight into a 409. Fire-and-forget: the claim is already committed.
   void (async () => {
+    if (reviewOrder) return;
     const hub = String((existing as any).offerHubKey || DEFAULT_HUB_KEY);
     const orderKind =
       (existing as any).deliveryType === 'bulk' ? 'bulk' : 'standard';
@@ -1619,7 +1643,7 @@ export async function completeDelivery(
     });
   }
 
-  if (expectedCod != null && expectedCod > 0) {
+  if (!claimed.isAppReviewDemo && expectedCod != null && expectedCod > 0) {
     try {
       await recordCodCollection({
         pickerId,
@@ -1637,7 +1661,7 @@ export async function completeDelivery(
 
   if (proof.pendingReview) alertDeliveryReview(claimed, proof.reason);
 
-  if (claimed.riderPayout) {
+  if (!claimed.isAppReviewDemo && claimed.riderPayout) {
     try {
       await creditEarnings(
         pickerId,
@@ -1654,6 +1678,7 @@ export async function completeDelivery(
     }
   }
 
+  if (!claimed.isAppReviewDemo) {
   try {
     await creditTipForDeliveredOrder(claimed.toObject(), { pending: proof.pendingReview });
   } catch (err) {
@@ -1662,13 +1687,16 @@ export async function completeDelivery(
       error: (err as Error).message,
     });
   }
+  }
 
   await PickerUser.updateOne(
     { _id: userId },
-    {
-      $set: { activeOrderId: null, lastSeenAt: deliveredAt },
-      $inc: { totalTrips: 1, ...(onTime ? { onTimeDeliveries: 1 } : { lateDeliveries: 1 }) },
-    },
+    claimed.isAppReviewDemo
+      ? { $set: { activeOrderId: null, lastSeenAt: deliveredAt } }
+      : {
+          $set: { activeOrderId: null, lastSeenAt: deliveredAt },
+          $inc: { totalTrips: 1, ...(onTime ? { onTimeDeliveries: 1 } : { lateDeliveries: 1 }) },
+        },
   );
 
   void fulfillment.notifyDelivered(claimed);

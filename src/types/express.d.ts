@@ -46,6 +46,7 @@ export interface HHDAuthUser {
   id: string;
   mobile: string;
   role: string;
+  isAppReviewDemo?: boolean;
 }
 
 /**
@@ -65,6 +66,7 @@ export interface PickerAuthUser {
   /** ISO onlineSince from auth read — goOnline idempotent path reuses without a second findById. */
   onlineSince?: string | null;
   workforceRole?: 'picker' | 'rider' | null;
+  isAppReviewDemo?: boolean;
 }
 
 declare global {

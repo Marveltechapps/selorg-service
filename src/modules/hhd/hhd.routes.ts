@@ -31,6 +31,7 @@ import {
   assignOrderBodySchema,
 } from './hhd.validation';
 
+import { resetReviewOrders } from '../app-review/app-review.controller';
 import {
   sendOTP,
   resendOTP,
@@ -265,6 +266,7 @@ availabilityRouter.post('/shift/start', startAvailabilityShift);
 availabilityRouter.post('/shift/end', endAvailabilityShift);
 
 // ─── Mount all sub-routers ────────────────────────────────────────────────────
+router.post('/app-review/reset', protect, resetReviewOrders);
 router.use('/auth', authRouter);
 router.use('/availability', availabilityRouter);
 router.use('/orders', orderRouter);

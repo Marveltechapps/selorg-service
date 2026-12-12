@@ -16,6 +16,7 @@ export type OnShiftPicker = {
   hhdUserId: string;
   name: string;
   hubKeys: Set<string>;
+  demo: boolean;
 };
 
 let onShiftCache: { at: number; pickers: OnShiftPicker[] } | null = null;
@@ -92,7 +93,7 @@ async function queryOnShiftPickers(): Promise<OnShiftPicker[]> {
     workforceRole: { $ne: 'rider' },
     status: { $in: ['ACTIVE', 'active'] },
   })
-    .select('name hhdUserId currentLocationId')
+    .select('name hhdUserId currentLocationId isAppReviewDemo')
     .lean();
   const byId = new Map(users.map((user) => [String(user._id), user]));
   const hhdIds = users.map((user) => user.hhdUserId).filter(Boolean);
@@ -110,6 +111,7 @@ async function queryOnShiftPickers(): Promise<OnShiftPicker[]> {
       hhdUserId: String(user.hhdUserId),
       name: String(user.name || 'Picker'),
       hubKeys,
+      demo: (user as { isAppReviewDemo?: boolean }).isAppReviewDemo === true,
     });
   }
   return pickers;
@@ -136,7 +138,7 @@ async function leastBusy(pickers: OnShiftPicker[]): Promise<OnShiftPicker | null
  * one picker is on shift anywhere, that picker gets it.
  */
 export async function chooseOnShiftHhdPicker(orderHub?: string | null): Promise<OnShiftPicker | null> {
-  const pickers = await loadOnShiftPickers();
+  const pickers = (await loadOnShiftPickers()).filter((picker) => !picker.demo);
   if (!pickers.length) return null;
   const aliases = await hubAliasSet(orderHub);
   const matched = aliases.size ? pickers.filter((picker) => hubsOverlap(picker.hubKeys, aliases)) : pickers;
@@ -145,6 +147,8 @@ export async function chooseOnShiftHhdPicker(orderHub?: string | null): Promise<
 }
 
 export async function isHhdUserOnShift(hhdUserId: string): Promise<boolean> {
+  const { isAppReviewHhdUser } = await import('./hhd.review-access');
+  if (await isAppReviewHhdUser(hhdUserId)) return true;
   const pickers = await loadOnShiftPickers();
   return pickers.some((picker) => picker.hhdUserId === String(hhdUserId));
 }
@@ -182,6 +186,7 @@ export async function releaseStaleAssignedTickets(): Promise<void> {
   const stale = await HHDOrder.find({
     status: { $in: ['pending', 'received'] },
     userId: { $ne: null },
+    isAppReviewDemo: { $ne: true },
     createdAt: { $lt: hsdBusinessDayStart() },
   })
     .select('orderId userId hubKey')
@@ -197,6 +202,7 @@ export async function releaseOffShiftPending(): Promise<void> {
   const onShiftIds = pickers.map((picker) => new mongoose.Types.ObjectId(picker.hhdUserId));
   const held = await HHDOrder.find({
     status: { $in: ['pending', 'received'] },
+    isAppReviewDemo: { $ne: true },
     userId: { $ne: null, $nin: onShiftIds },
   })
     .select('orderId userId hubKey')
@@ -263,6 +269,7 @@ export function startHhdQueueMaintenance(): void {
 export async function assignOpenTicketsToShiftPickers(): Promise<void> {
   const open = await HHDOrder.find({
     status: { $in: ['pending', 'received'] },
+    isAppReviewDemo: { $ne: true },
     $or: [{ userId: null }, { userId: { $exists: false } }],
     // Only tickets for the current business day are pushed to pickers.
     ...hsdBusinessDayClause(),
@@ -321,7 +328,11 @@ export function hsdBusinessDayClause(now: Date = new Date()): Record<string, unk
   return { createdAt: { $gte: hsdBusinessDayStart(now) } };
 }
 
-export function isHsdBusinessDayTicket(ticket: { createdAt?: Date | string | null }, now: Date = new Date()): boolean {
+export function isHsdBusinessDayTicket(
+  ticket: { createdAt?: Date | string | null; isAppReviewDemo?: boolean },
+  now: Date = new Date(),
+): boolean {
+  if (ticket.isAppReviewDemo) return true;
   if (!ticket.createdAt) return true;
   return new Date(ticket.createdAt).getTime() >= hsdBusinessDayStart(now).getTime();
 }

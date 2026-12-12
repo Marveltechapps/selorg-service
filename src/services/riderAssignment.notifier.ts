@@ -234,6 +234,7 @@ export async function listOnlineRiderIds(
   const rows = (await PickerUser.find({
     isOnline: true,
     onBreak: { $ne: true },
+    isAppReviewDemo: { $ne: true },
     $or: [{ workforceRole: 'rider' }, { workforceRole: { $exists: false } }, { workforceRole: null }],
   })
     .select('_id vehicleType deliveryMode currentLocationId')

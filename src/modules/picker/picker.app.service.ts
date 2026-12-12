@@ -3283,7 +3283,12 @@ export async function getHomeSummary(
     settle(
       'hhdPending',
       HHDOrder.countDocuments({
-        status: { $in: ['pending', 'received', 'bag_scanned', 'picking'] },
+        status: {
+          $in: user.isAppReviewDemo
+            ? ['pending', 'received', 'bag_scanned', 'picking', 'photo_verified', 'rack_assigned']
+            : ['pending', 'received', 'bag_scanned', 'picking'],
+        },
+        ...(user.isAppReviewDemo ? { isAppReviewDemo: true, userId: user.hhdUserId || null } : { isAppReviewDemo: { $ne: true } }),
         $or: [
           { hubKey: user.currentLocationId || DEFAULT_HUB_KEY },
           { hubKey: null },
@@ -3296,6 +3301,7 @@ export async function getHomeSummary(
       'hubOrders',
       Order.countDocuments({
         status: { $in: ['confirmed', 'getting-packed'] },
+        ...(user.isAppReviewDemo ? { isAppReviewDemo: true } : { isAppReviewDemo: { $ne: true } }),
         $or: [
           { offerHubKey: user.currentLocationId || DEFAULT_HUB_KEY },
           { offerHubKey: null },

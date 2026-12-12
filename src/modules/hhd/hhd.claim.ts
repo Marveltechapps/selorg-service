@@ -17,6 +17,7 @@ import { Order } from '../orders/order.model';
 import { PickerShiftAssignment, PickerUser } from '../picker/picker.models';
 import { hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket } from './hhd.shift-assign';
 import { emitHhdAssignmentEvent } from './hhd.notification.service';
+import { isAppReviewHhdUser } from './hhd.review-access';
 
 export function effectiveHubKey(raw?: string | null): string {
   const v = String(raw || '').trim();
@@ -69,9 +70,17 @@ function hubEligible(orderHub: string | null | undefined, operatorHub: string): 
 }
 
 export async function listAvailableHhdOrders(userId: string, limit = 50): Promise<IHHDOrder[]> {
-  if (!(await isHhdUserOnShift(userId))) return [];
+  const demoViewer = await isAppReviewHhdUser(userId);
+  if (!demoViewer && !(await isHhdUserOnShift(userId))) return [];
   const operatorHub = await resolveOperatorHub(userId);
-  const rows = await HHDOrder.find(unassignedPendingFilter(operatorHub))
+  const pool = unassignedPendingFilter(operatorHub);
+  if (demoViewer) {
+    delete (pool as { createdAt?: unknown }).createdAt;
+    pool.isAppReviewDemo = true;
+  } else {
+    pool.isAppReviewDemo = { $ne: true };
+  }
+  const rows = await HHDOrder.find(pool)
     .sort({ createdAt: 1 })
     .limit(Math.min(100, Math.max(1, limit)));
 
@@ -146,13 +155,17 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
   if (!orderId) {
     throw new AppError('Order id is required', 400, 'VALIDATION_ERROR');
   }
-  if (!(await isHhdUserOnShift(userId))) {
+  const demoViewer = await isAppReviewHhdUser(userId);
+  if (!demoViewer && !(await isHhdUserOnShift(userId))) {
     throw new AppError('Start your shift before accepting orders', 403, 'NOT_ON_SHIFT');
   }
 
   const operatorHub = await resolveOperatorHub(userId);
   const existing = await findHhdOrderByRef(orderId);
   if (!existing) {
+    throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+  }
+  if ((existing.isAppReviewDemo === true) !== demoViewer) {
     throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   }
 

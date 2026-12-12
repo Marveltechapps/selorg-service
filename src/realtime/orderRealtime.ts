@@ -15,6 +15,8 @@ import { resolveCustomerFromToken } from '../middleware/auth.middleware';
 import { customerEmitRooms, customerRoom, orderRoom } from './customer-emit-rooms';
 import { shapeRealtimePayload, type RealtimeEventInput } from './customer-event-payload';
 import { attachSocketAdapter } from './socket-redis.adapter';
+import { appReviewActors } from '../modules/app-review/app-review.runtime';
+import { isAppReviewHhdUser } from '../modules/hhd/hhd.review-access';
 
 type ActorRole = 'hhd' | 'rider' | 'customer';
 
@@ -276,6 +278,18 @@ function emitToCustomer(userId: string | null | undefined, event: string, payloa
   customerIo.to(customerEmitRooms(String(userId), payload.orderId)).emit(event, body);
 }
 
+function isReviewEvent(payload: OrderEventPayload): boolean {
+  if (payload.isAppReviewDemo === true) return true;
+  return String(payload.orderNumber || '').startsWith('REV-DEMO-');
+}
+
+function emitReviewEvent(event: string, payload: OrderEventPayload): void {
+  const body = publicPayload(event, payload);
+  const actors = appReviewActors();
+  if (hhdIo && actors.hhdUserId) hhdIo.to(`hhd:${actors.hhdUserId}`).emit(event, body);
+  if (pickerIo && actors.riderId) pickerIo.to(riderRoom(actors.riderId)).emit(event, body);
+}
+
 function bindEventBridge(): void {
   if (listenersBound) return;
   listenersBound = true;
@@ -283,6 +297,10 @@ function bindEventBridge(): void {
   const bridge = (event: string) => {
     eventBus.on(event, (payload: OrderEventPayload = {}) => {
       try {
+        if (isReviewEvent(payload)) {
+          emitReviewEvent(event, payload);
+          return;
+        }
         const hub = payload.hubKey || payload.offerHubKey || DEFAULT_HUB_KEY;
         if (
           event === EVENT_TYPES.ORDER_CREATED ||
@@ -348,21 +366,35 @@ export function initOrderRealtime(httpServer: HttpServer): void {
   attachAuth(hhdIo, authHhd, (socket, data) => {
     if (data.hubKey) socket.join(hubRoom(data.hubKey));
     socket.join(`hhd:${data.userId}`);
+    void isAppReviewHhdUser(data.userId).then((demo) => {
+      if (demo && data.hubKey) socket.leave(hubRoom(data.hubKey));
+    });
     // Read live socket.data — hub may move after shift start / store reassignment.
     socket.on('subscribe:hub', (hubKey: string) => {
-      const own = String((socket.data as AuthedSocketData).hubKey || '');
-      if (typeof hubKey !== 'string' || !own || hubKey !== own) return;
-      socket.join(hubRoom(own));
+      void isAppReviewHhdUser(data.userId).then((demo) => {
+        if (demo) return;
+        const own = String((socket.data as AuthedSocketData).hubKey || '');
+        if (typeof hubKey !== 'string' || !own || hubKey !== own) return;
+        socket.join(hubRoom(own));
+      });
     });
   });
 
   attachAuth(pickerIo, authPicker, (socket, data) => {
     if (data.hubKey) socket.join(hubRoom(data.hubKey));
     socket.join(riderRoom(data.userId));
+    void PickerUser.findById(data.userId).select('isAppReviewDemo').lean().then((user) => {
+      const row = user as { isAppReviewDemo?: boolean } | null;
+      if (row?.isAppReviewDemo === true && data.hubKey) socket.leave(hubRoom(data.hubKey));
+    });
     socket.on('subscribe:hub', (hubKey: string) => {
-      const own = String(data.hubKey || '');
-      if (typeof hubKey !== 'string' || !own || hubKey !== own) return;
-      socket.join(hubRoom(own));
+      void PickerUser.findById(data.userId).select('isAppReviewDemo').lean().then((user) => {
+        const row = user as { isAppReviewDemo?: boolean } | null;
+        if (row?.isAppReviewDemo === true) return;
+        const own = String(data.hubKey || '');
+        if (typeof hubKey !== 'string' || !own || hubKey !== own) return;
+        socket.join(hubRoom(own));
+      });
     });
   });
 

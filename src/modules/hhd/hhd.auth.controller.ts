@@ -31,6 +31,7 @@ import {
   assertApprovedHhdUserOwnsMobile,
   evaluateHhdStagingTestOtpGate,
 } from './hhd.staging-test-otp';
+import { fixedOtpForAppReviewPhone, isAppReviewPhone } from '../app-review/app-review.identity';
 
 type VerifiedIdentity = { channel: OtpChannel; identifier: string };
 
@@ -63,6 +64,16 @@ async function linkPickerAccountOnHsdLogin(
 }
 
 async function findActivePicker(verified: VerifiedIdentity): Promise<{ _id: unknown; name?: string; hhdUserId?: unknown } | null> {
+  if (verified.channel === 'sms' && isAppReviewPhone(verified.identifier)) {
+    return PickerUser.findOne({
+      phone: verified.identifier,
+      isAppReviewDemo: true,
+      workforceRole: 'picker',
+      status: 'ACTIVE',
+    })
+      .select('_id name hhdUserId')
+      .lean() as Promise<{ _id: unknown; name?: string; hhdUserId?: unknown } | null>;
+  }
   const clause =
     verified.channel === 'sms'
       ? { $or: [{ phone: verified.identifier }, { phone: { $regex: `${verified.identifier}$` } }] }
@@ -97,7 +108,15 @@ async function resolveHhdUser(verified: VerifiedIdentity) {
       verified.channel === 'sms'
         ? normalizeMobile(String(linked.mobile || '')) === verified.identifier
         : String(linked.email || '').trim().toLowerCase() === verified.identifier;
-    return same ? linked : null;
+    if (same) return linked;
+    // Email OTP already proved ownership of the picker linked to this handheld.
+    // Phone-only HHD profiles need the verified email persisted so email login works.
+    if (verified.channel === 'email' && !String(linked.email || '').trim()) {
+      linked.email = verified.identifier;
+      await linked.save();
+      return linked;
+    }
+    return null;
   }
 
   const created = await HHDUser.create(
@@ -226,7 +245,54 @@ export async function sendOTP(req: Request, res: Response, next: NextFunction): 
       responseIdentity = { email: emailRaw };
     }
 
+    // Email login: reject unknown identities before generating/sending OTP.
+    // Phone path keeps existing staging / create-on-verify behaviour.
+    if (channel === 'email') {
+      const existing =
+        (await HHDUser.findOne({ email: identifier }).select('_id isActive').lean()) ||
+        (await findActivePicker({ channel: 'email', identifier }));
+      if (!existing) {
+        return next(
+          new AppError(
+            'No handheld account exists for this email. Ask a supervisor to create one.',
+            404,
+            'ACCOUNT_NOT_FOUND',
+          ),
+        );
+      }
+      if ('isActive' in existing && existing.isActive === false) {
+        return next(new AppError('User account is inactive', 403, 'USER_INACTIVE'));
+      }
+    }
+
     const deliveryChannel = channel === 'email' ? 'email' : preferred === 'whatsapp' ? 'whatsapp' : 'sms';
+    const reviewOtp = channel === 'sms' ? fixedOtpForAppReviewPhone(identifier) : null;
+    if (reviewOtp) {
+      try {
+        const { ensureAppReviewDemo } = await import('../app-review/app-review.seed');
+        await ensureAppReviewDemo();
+        await createOTP(identifier, channel, reviewOtp, { skipRateLimit: true });
+      } catch (e) {
+        if (e instanceof AppError) return next(e);
+        logger.error('[HHD Auth] app review OTP was not stored', { error: (e as Error).message });
+        return next(new AppError('Review sign-in is temporarily unavailable. Please try again.', 503, 'APP_REVIEW_UNAVAILABLE'));
+      }
+      logger.info('[HHD Auth] app review OTP stored without SMS', {
+        identifierMasked: `${identifier.slice(0, 2)}******${identifier.slice(-2)}`,
+      });
+      res.status(200).json(
+        ResponseFormatter.success(
+          {
+            ...responseIdentity,
+            channel: 'sms',
+            deliveryStatus: 'sent',
+            expiresInSeconds: OTP_EXPIRE_MINUTES * 60,
+          },
+          'OTP sent successfully',
+        ),
+      );
+      return;
+    }
     const stagingGate = channel === 'sms' ? evaluateHhdStagingTestOtpGate(identifier) : { ok: false as const, reason: 'email_unsupported' };
     const otp = stagingGate.ok ? stagingGate.otp : generateOtp(4);
 
@@ -416,12 +482,14 @@ export async function verifyOTPHandler(
       channel = 'email';
     }
 
-    try {
-      await assertOtpVerifyAllowed(identifier);
-      await assertOtpDailyVerifyAllowed(identifier);
-    } catch (e) {
-      if (e instanceof AppError) return next(e);
-      return next(new AppError('Unable to verify OTP. Please try again.', 500, 'OTP_RATE_CHECK_FAILED'));
+    if (!(channel === 'sms' && isAppReviewPhone(identifier))) {
+      try {
+        await assertOtpVerifyAllowed(identifier);
+        await assertOtpDailyVerifyAllowed(identifier);
+      } catch (e) {
+        if (e instanceof AppError) return next(e);
+        return next(new AppError('Unable to verify OTP. Please try again.', 500, 'OTP_RATE_CHECK_FAILED'));
+      }
     }
 
     let isValid: boolean;
@@ -452,7 +520,9 @@ export async function verifyOTPHandler(
     if (!user) {
       return next(
         new AppError(
-          'No handheld account exists for this number. Ask a supervisor to create one.',
+          channel === 'email'
+            ? 'No handheld account exists for this email. Ask a supervisor to create one.'
+            : 'No handheld account exists for this number. Ask a supervisor to create one.',
           403,
           'ACCOUNT_NOT_FOUND',
         ),

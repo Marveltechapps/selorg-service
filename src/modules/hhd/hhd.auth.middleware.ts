@@ -80,6 +80,7 @@ export async function protect(req: Request, res: Response, next: NextFunction): 
       id: (user._id as { toString(): string }).toString(),
       mobile: user.mobile || '',
       role: user.role,
+      isAppReviewDemo: user.isAppReviewDemo === true,
     };
 
     next();

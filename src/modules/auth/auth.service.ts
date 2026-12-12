@@ -289,6 +289,9 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
       resendCooldownSeconds: appConfig.otp.resendCooldownSeconds,
       otpLength: appConfig.otp.length,
       deliveryStatus: emailDeliveryStatus,
+      ...(devFallback && emailDeliveryStatus === 'failed'
+        ? { devNote: 'Email delivery failed — OTP is in the server console logs (search [DEV])' }
+        : {}),
     };
   }
 

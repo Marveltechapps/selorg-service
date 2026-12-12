@@ -1,4 +1,5 @@
 import { eventBus } from '../../events/eventBus';
+import { isAppReviewEventPayload } from '../app-review/app-review.identity';
 import { EVENT_TYPES } from '../../events/eventTypes';
 import { logger } from '../../utils/logger';
 import { safeNotify } from './admin-inbox.service';
@@ -61,6 +62,7 @@ export function startAdminInboxBridge(): void {
   for (const [busEvent, eventType] of Object.entries(BUS_EVENT)) {
     eventBus.on(busEvent, (payload: Record<string, unknown> = {}) => {
       try {
+        if (isAppReviewEventPayload(payload)) return;
         safeNotify(fromBus(eventType, payload));
       } catch (err) {
         logger.warn('[admin-inbox] bridge failed', { busEvent, error: (err as Error).message });

@@ -95,6 +95,7 @@ async function authenticatePickerInner(
           'isOnline',
           'onlineSince',
           'workforceRole',
+          'isAppReviewDemo',
           'uniqueId',
           'name',
           'email',
@@ -157,6 +158,7 @@ async function authenticatePickerInner(
       isOnline: Boolean(user.isOnline),
       onlineSince: user.onlineSince ? new Date(user.onlineSince).toISOString() : null,
       workforceRole: user.workforceRole === 'picker' || user.workforceRole === 'rider' ? user.workforceRole : null,
+      isAppReviewDemo: user.isAppReviewDemo === true,
     };
     req.pickerDoc = user;
     next();
@@ -224,7 +226,7 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
     }
 
     const user = (await PickerUser.findById(userId)
-      .select('_id sessionToken sessionStartedAt status deliveryMode vehicleType currentLocationId activeShiftId isOnline workforceRole')
+      .select('_id sessionToken sessionStartedAt status deliveryMode vehicleType currentLocationId activeShiftId isOnline workforceRole isAppReviewDemo')
       .lean()) as any;
     if (!user) {
       sendAuthError(res, 401, 'AUTH_USER_NOT_FOUND', 'User not found.');
@@ -263,6 +265,7 @@ export async function authenticatePickerForRefresh(req: Request, res: Response, 
       activeShiftId: user.activeShiftId ? String(user.activeShiftId) : null,
       isOnline: Boolean(user.isOnline),
       workforceRole: user.workforceRole === 'picker' || user.workforceRole === 'rider' ? user.workforceRole : null,
+      isAppReviewDemo: user.isAppReviewDemo === true,
     };
     next();
   } catch (error) {

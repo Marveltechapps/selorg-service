@@ -75,14 +75,16 @@ async function liveOnlineMinutes(user: { isOnline?: boolean; onlineSince?: Date 
  * include because it had its own hand-rolled copy of the query.
  */
 async function countAvailableOrders(pickerId: string): Promise<number> {
-  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode vehicleType').lean()) as any;
+  const user = (await PickerUser.findById(pickerId).select('isOnline currentLocationId deliveryMode vehicleType isAppReviewDemo').lean()) as any;
   if (!user?.isOnline) return 0;
   const { normalizeRiderHubKey } = await import('./picker.hub');
   const { availableOrdersFilter } = await import('./picker.order.service');
   const { deriveDeliveryMode } = await import('./picker.models');
   const riderHubKey = await normalizeRiderHubKey(pickerId, user.currentLocationId);
   const kind = user.vehicleType ? deriveDeliveryMode(user.vehicleType) : user.deliveryMode;
-  return Order.countDocuments(availableOrdersFilter(riderHubKey, kind));
+  return Order.countDocuments(availableOrdersFilter(riderHubKey, kind, [], {
+    appReview: user.isAppReviewDemo === true ? 'only' : 'exclude',
+  }));
 }
 
 // ─── API 24 ───────────────────────────────────────────────────────────────────

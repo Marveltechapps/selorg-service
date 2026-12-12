@@ -49,14 +49,24 @@ function sendAuthResult(res: Response, result: authService.PickerAuthResult): vo
 export async function sendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { phone, preferredChannel, intent } = req.body;
-    sendAuthResult(res, await authService.sendOtp(phone, { preferredChannel, intent, ip: clientIp(req) }));
+    sendAuthResult(res, await authService.sendOtp(phone, {
+      preferredChannel,
+      intent,
+      ip: clientIp(req),
+      workforceRole: clientWorkforceRole(req),
+    }));
   } catch (err) { next(err); }
 }
 
 export async function resendOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { phone, preferredChannel, intent } = req.body;
-    sendAuthResult(res, await authService.resendOtp(phone, { preferredChannel, intent, ip: clientIp(req) }));
+    sendAuthResult(res, await authService.resendOtp(phone, {
+      preferredChannel,
+      intent,
+      ip: clientIp(req),
+      workforceRole: clientWorkforceRole(req),
+    }));
   } catch (err) { next(err); }
 }
 
@@ -1059,6 +1069,7 @@ export async function getSharedOrders(req: Request, res: Response, next: NextFun
           currentLocationId: req.picker.currentLocationId ?? null,
           deliveryMode: req.picker.deliveryMode,
           vehicleType: req.picker.vehicleType ?? null,
+          isAppReviewDemo: req.picker.isAppReviewDemo === true,
         }
       : null;
     res.json(ResponseFormatter.success(await orderService.listAvailableOrders(pickerId, {

@@ -40,6 +40,7 @@ async function sweepOnce(): Promise<void> {
   const stale = (await Order.find({
     pickerId: null,
     riderStage: 'offered',
+    isAppReviewDemo: { $ne: true },
     offerExpiresAt: { $ne: null, $lte: now },
   })
     .select('_id orderNumber offerHubKey deliveryAddress deliveryFee etaMinutes items offerRounds deliveryType')

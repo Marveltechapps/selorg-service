@@ -55,6 +55,8 @@ export interface IHHDUser extends Document {
    */
   hubKey?: string | null;
   role: UserRole;
+  /** App Store / Play Store review operator. Live operators omit this. */
+  isAppReviewDemo?: boolean;
   password?: string;
   isActive: boolean;
   deviceId?: string;
@@ -92,6 +94,7 @@ const HHDUserSchema = new Schema<IHHDUser>(
       enum: Object.values(USER_ROLE),
       default: USER_ROLE.PICKER,
     },
+    isAppReviewDemo: { type: Boolean },
     password: { type: String, select: false },
     isActive: { type: Boolean, default: true },
     deviceId: { type: String },
@@ -192,6 +195,8 @@ export interface IHHDOrder extends Document {
   targetRiderId?: string;
   startedAt?: Date;
   completedAt?: Date;
+  /** App Store / Play Store review ticket. Hidden from live pickers. */
+  isAppReviewDemo?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -232,6 +237,7 @@ const HHDOrderSchema = new Schema<IHHDOrder>(
     targetRiderId: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },
+    isAppReviewDemo: { type: Boolean, index: true },
   },
   { timestamps: true, collection: 'hhd_orders' },
 );
@@ -239,6 +245,28 @@ const HHDOrderSchema = new Schema<IHHDOrder>(
 HHDOrderSchema.index({ userId: 1, status: 1 });
 HHDOrderSchema.index({ status: 1, createdAt: -1 });
 HHDOrderSchema.index({ hubKey: 1, status: 1, userId: 1 });
+
+function reviewQueryIsScoped(filter: unknown): boolean {
+  const text = JSON.stringify(filter ?? {});
+  return text.includes('isAppReviewDemo') || text.includes('REV-DEMO-');
+}
+
+function isDirectDocumentId(value: unknown): boolean {
+  if (value == null || typeof value !== 'object') return typeof value === 'string';
+  return !Object.keys(value as object).some((key) => key.startsWith('$'));
+}
+
+function hideReviewTickets(this: { getQuery: () => Record<string, unknown>; where: (clause: Record<string, unknown>) => void }): void {
+  const filter = this.getQuery() || {};
+  if (reviewQueryIsScoped(filter)) return;
+  if (isDirectDocumentId(filter._id) || isDirectDocumentId(filter.orderId)) return;
+  this.where({ isAppReviewDemo: { $ne: true } });
+}
+
+HHDOrderSchema.pre('find', hideReviewTickets);
+HHDOrderSchema.pre('findOne', hideReviewTickets);
+HHDOrderSchema.pre('count', hideReviewTickets);
+HHDOrderSchema.pre('countDocuments', hideReviewTickets);
 
 export const HHDOrder =
   (mongoose.models.HHDOrder as mongoose.Model<IHHDOrder>) ||

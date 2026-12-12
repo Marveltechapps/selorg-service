@@ -44,6 +44,11 @@ jest.mock('../../utils/publicUserId', () => ({
   workforcePublicPrefix: () => 'PKR',
 }));
 
+jest.mock('../app-review/app-review.seed', () => ({
+  ensureAppReviewDemo: jest.fn(async () => ({})),
+  resetAppReviewOrders: jest.fn(async () => ({})),
+}));
+
 jest.mock('../../services/otpDelivery.service', () => {
   const actual = jest.requireActual('../../services/otpDelivery.service') as typeof import('../../services/otpDelivery.service');
   return {
@@ -114,6 +119,22 @@ describe('picker login and signup send OTP', () => {
     expect(result.statusCode).toBeUndefined();
     expect(result.deliveryStatus).toBe('sent');
     expect(deliverPhone).toHaveBeenCalledTimes(1);
+  });
+
+  it('stores a fixed OTP for the review phone and does not call the SMS provider', async () => {
+    exists.mockResolvedValue(true);
+    const result = await sendOtp('8667769670', { intent: 'login', workforceRole: 'picker' });
+    expect(result.success).toBe(true);
+    expect(result.deliveryStatus).toBe('sent');
+    expect(deliverPhone).not.toHaveBeenCalled();
+    expect(storeOtp).toHaveBeenCalledWith(
+      { identifier: '8667769670' },
+      expect.objectContaining({
+        $set: expect.objectContaining({ identifier: '8667769670' }),
+      }),
+      expect.any(Object),
+    );
+    expect(JSON.stringify(result)).not.toContain('8667');
   });
 
   it('returns 200 for an existing picker login when SMS is accepted', async () => {

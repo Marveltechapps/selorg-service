@@ -56,6 +56,7 @@ jest.mock('../store/store.model', () => ({
 
 jest.mock('./picker.hub', () => ({
   normalizeRiderHubKey: (...args: unknown[]) => normalizeRiderHubKey(...args),
+  hubKeyAliases: async (key: string) => (key ? [key] : []),
 }));
 
 jest.mock('../../services/realtime.service', () => ({

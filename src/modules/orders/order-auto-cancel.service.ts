@@ -89,9 +89,10 @@ export function autoCancelDeadlines(
 
 /** Throws ORDER_EXPIRED when the absolute 60m lifetime has passed (blocks accept/claim). */
 export function assertWithinMaxOrderLifetime(
-  order: { createdAt?: Date | string; status?: string | null; orderNumber?: string },
+  order: { createdAt?: Date | string; status?: string | null; orderNumber?: string; isAppReviewDemo?: boolean },
   now: Date = new Date(),
 ): void {
+  if (order.isAppReviewDemo) return;
   if (!order.createdAt) return;
   if (String(order.status || '') === 'delivered' || String(order.status || '') === 'cancelled') return;
   const { pastMaxLifetime } = autoCancelDeadlines(order.createdAt, now.getTime());
@@ -110,6 +111,7 @@ function liveStandardBase(now: Date): Record<string, unknown> {
     deliveryType: { $ne: 'bulk' },
     status: { $nin: ['delivered', 'cancelled'] },
     createdAt: { $lte: now },
+    isAppReviewDemo: { $ne: true },
   };
 }
 

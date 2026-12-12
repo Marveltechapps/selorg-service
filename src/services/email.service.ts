@@ -6,8 +6,52 @@ import { renderHsdVerificationEmail } from '../templates/hsdVerificationEmail';
 
 const APP_NAME = 'Selorg';
 const DEFAULT_FROM = `"${APP_NAME}" <admin@selorg.com>`;
-const FAST_TIMEOUT_MS = Math.max(2000, Math.min(8000, parseInt(process.env.EMAIL_FAST_TIMEOUT_MS || '6000', 10)));
+const FAST_TIMEOUT_MS = Math.max(1500, Math.min(8000, parseInt(process.env.EMAIL_FAST_TIMEOUT_MS || '4000', 10)));
 const SMTP_TIMEOUT_MS = Math.max(3000, Math.min(15000, parseInt(process.env.EMAIL_SEND_TIMEOUT_MS || '9000', 10)));
+/** GoDaddy/secureserver rejects concurrent SMTP sessions (421). Keep this at 1. */
+const SMTP_MAX_CONNECTIONS = Math.max(1, Math.min(2, parseInt(process.env.EMAIL_SMTP_MAX_CONNECTIONS || '1', 10)));
+const HTTP_CIRCUIT_COOLDOWN_MS = Math.max(
+  60_000,
+  Math.min(3_600_000, parseInt(process.env.EMAIL_HTTP_CIRCUIT_COOLDOWN_MS || '900000', 10)),
+);
+
+type PreferredProvider = 'auto' | 'http' | 'smtp';
+function preferredProvider(): PreferredProvider {
+  const raw = String(process.env.EMAIL_OTP_PREFERRED_PROVIDER || process.env.EMAIL_PREFERRED_PROVIDER || 'auto')
+    .trim()
+    .toLowerCase();
+  if (raw === 'smtp' || raw === 'http' || raw === 'auto') return raw;
+  return 'auto';
+}
+
+/** After auth failures (invalid API key), skip HTTP providers until cooldown elapses. */
+let httpCircuitOpenUntil = 0;
+let httpCircuitReason = '';
+
+function httpCircuitOpen(): boolean {
+  return Date.now() < httpCircuitOpenUntil;
+}
+
+function tripHttpCircuit(reason: string): void {
+  httpCircuitOpenUntil = Date.now() + HTTP_CIRCUIT_COOLDOWN_MS;
+  httpCircuitReason = reason;
+  logger.warn(`[Email] HTTP providers circuit OPEN for ${Math.round(HTTP_CIRCUIT_COOLDOWN_MS / 1000)}s — ${reason}`);
+}
+
+function isPermanentHttpAuthError(message: string): boolean {
+  return /api key is invalid|unauthorized|invalid api key|401|403|forbidden|authentication failed/i.test(message);
+}
+
+/** Serialize SMTP sends so GoDaddy does not queue/421 under concurrent OTP traffic. */
+let smtpSendChain: Promise<unknown> = Promise.resolve();
+function enqueueSmtp<T>(work: () => Promise<T>): Promise<T> {
+  const run = smtpSendChain.then(work, work);
+  smtpSendChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 export interface EmailResult {
   sent: boolean;
@@ -73,15 +117,19 @@ function getTransporter(): Transporter | null {
   if (!isSmtpConfigured()) return null;
   const port = parseInt(process.env.EMAIL_PORT || '587', 10);
   const tlsStrict = String(process.env.EMAIL_TLS_STRICT || '').toLowerCase() === 'true';
-  const key = buildTransporterKey();
+  const key = `${buildTransporterKey()}|${SMTP_MAX_CONNECTIONS}`;
   if (!cachedTransporter || cachedTransporterKey !== key) {
+    // GoDaddy (mail.*.com → secureserver.net) rate-limits concurrent SMTP sessions.
+    // A multi-connection pool caused 421s and multi-minute outbound queueing.
     cachedTransporter = nodemailer.createTransport({
       host: process.env.EMAIL_HOST,
       port,
       secure: port === 465,
       pool: true,
-      maxConnections: 5,
-      maxMessages: 100,
+      maxConnections: SMTP_MAX_CONNECTIONS,
+      maxMessages: 50,
+      rateDelta: 1000,
+      rateLimit: 1,
       connectionTimeout: 5000,
       greetingTimeout: 4000,
       socketTimeout: SMTP_TIMEOUT_MS,
@@ -98,8 +146,9 @@ export async function warmSmtpConnection(): Promise<boolean> {
   try {
     const transporter = getTransporter();
     if (!transporter) return false;
-    await transporter.verify();
-    logger.info('[Email] SMTP pool warmed');
+    // verify() under enqueue so it does not compete with OTP sends for the single slot.
+    await enqueueSmtp(() => transporter.verify());
+    logger.info(`[Email] SMTP pool warmed (maxConnections=${SMTP_MAX_CONNECTIONS})`);
     return true;
   } catch (err) {
     logger.warn(`[Email] SMTP warm-up skipped: ${(err as Error)?.message}`);
@@ -107,14 +156,59 @@ export async function warmSmtpConnection(): Promise<boolean> {
   }
 }
 
+/**
+ * One cheap Resend auth probe at boot. An invalid key must not sit on the hot
+ * path for every OTP (adds ~0.5–6s before GoDaddy SMTP even starts).
+ * Uses POST /emails — GET /domains can return non-401 errors that look "alive".
+ */
+export async function probeHttpEmailProviders(): Promise<void> {
+  if (!isResendConfigured()) return;
+  const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+  const started = Date.now();
+  try {
+    const response = await withTimeout(
+      fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from: 'probe@invalid.example',
+          to: ['probe@invalid.example'],
+          subject: 'auth-probe',
+          text: 'auth-probe',
+        }),
+      }),
+      Math.min(FAST_TIMEOUT_MS, 3000),
+      'Resend probe',
+    );
+    const body = (await response.json().catch(() => ({}))) as { message?: string };
+    if (response.status === 401 || response.status === 403) {
+      tripHttpCircuit(body.message || `Resend probe HTTP ${response.status}`);
+      return;
+    }
+    // 422 validation / domain errors mean the key authenticated — keep HTTP enabled.
+    logger.info(`[Email] Resend probe authenticated in ${Date.now() - started}ms (status=${response.status})`);
+  } catch (err) {
+    const message = (err as Error)?.message || String(err);
+    if (isPermanentHttpAuthError(message)) tripHttpCircuit(`Resend probe: ${message}`);
+    else logger.warn(`[Email] Resend probe inconclusive: ${message}`);
+  }
+}
+
 export function logEmailProviderStatus(): void {
   const fast = [isResendConfigured() && 'Resend', isBrevoConfigured() && 'Brevo', isSendGridConfigured() && 'SendGrid'].filter(Boolean);
+  const pref = preferredProvider();
+  if (httpCircuitOpen()) {
+    logger.warn(`[Email] HTTP circuit open until ${new Date(httpCircuitOpenUntil).toISOString()} (${httpCircuitReason})`);
+  }
   if (fast.length > 0) {
-    logger.info(`[Email] Fast providers: ${fast.join(', ')}`);
+    logger.info(`[Email] Fast providers: ${fast.join(', ')} (preferred=${pref})`);
   } else if (isSmtpConfigured()) {
-    logger.warn('[Email] Only SMTP configured — add BREVO_API_KEY or RESEND_API_KEY for faster delivery.');
+    logger.warn('[Email] Only SMTP configured — add a valid BREVO_API_KEY or RESEND_API_KEY for second-scale inbox delivery.');
   } else {
     logger.warn('[Email] No email provider configured (SMTP/Resend/Brevo/SendGrid).');
+  }
+  if (isSmtpConfigured()) {
+    logger.info(`[Email] SMTP fallback host=${process.env.EMAIL_HOST} port=${process.env.EMAIL_PORT || '587'} maxConnections=${SMTP_MAX_CONNECTIONS}`);
   }
 }
 
@@ -167,7 +261,13 @@ async function sendViaResend(payload: EmailPayload): Promise<EmailResult | null>
     'Resend',
   );
   const body = (await response.json().catch(() => ({}))) as { id?: string; message?: string; error?: string };
-  if (!response.ok) throw new Error(body?.message || body?.error || `Resend HTTP ${response.status}`);
+  if (!response.ok) {
+    const errMsg = body?.message || body?.error || `Resend HTTP ${response.status}`;
+    if (response.status === 401 || response.status === 403 || isPermanentHttpAuthError(errMsg)) {
+      tripHttpCircuit(errMsg);
+    }
+    throw new Error(errMsg);
+  }
   logger.info(`[Email] Resend → ${payload.to} in ${Date.now() - started}ms`);
   return { sent: true, channel: 'email', configured: true, provider: 'resend', messageId: body?.id };
 }
@@ -233,22 +333,28 @@ async function sendViaSmtp(payload: EmailPayload): Promise<EmailResult> {
   if (!transporter) {
     return { sent: false, configured: false, userMessage: 'Email is not configured on the server.' };
   }
-  const started = Date.now();
-  const info = await withTimeout(
-    transporter.sendMail({
-      from: payload.from,
-      to: payload.to,
-      subject: payload.subject,
-      html: payload.html,
-      text: payload.text,
-      priority: 'high',
-      headers: { 'X-Priority': '1', Importance: 'high', 'X-MSMail-Priority': 'High' },
-    }),
-    SMTP_TIMEOUT_MS,
-    'SMTP',
-  );
-  logger.info(`[Email] SMTP accepted ${payload.to} in ${Date.now() - started}ms`);
-  return { sent: true, channel: 'email', configured: true, provider: 'smtp', messageId: info.messageId };
+  const queuedAt = Date.now();
+  return enqueueSmtp(async () => {
+    const queueWaitMs = Date.now() - queuedAt;
+    const started = Date.now();
+    const info = await withTimeout(
+      transporter.sendMail({
+        from: payload.from,
+        to: payload.to,
+        subject: payload.subject,
+        html: payload.html,
+        text: payload.text,
+        priority: 'high',
+        headers: { 'X-Priority': '1', Importance: 'high', 'X-MSMail-Priority': 'High' },
+      }),
+      SMTP_TIMEOUT_MS,
+      'SMTP',
+    );
+    logger.info(
+      `[Email] SMTP accepted ${payload.to} in ${Date.now() - started}ms (queueWait=${queueWaitMs}ms)`,
+    );
+    return { sent: true, channel: 'email', configured: true, provider: 'smtp', messageId: info.messageId };
+  });
 }
 
 /** Races all configured fast HTTP providers; first success wins. */
@@ -332,19 +438,41 @@ function buildTransactionalEmailHtml(title: string, body: string, appName: strin
 }
 
 async function dispatch(payload: EmailPayload): Promise<EmailResult> {
+  const dispatchStarted = Date.now();
   if (!isEmailConfigured()) {
     return { sent: false, configured: false, userMessage: 'Email is not configured on the server.' };
   }
-  if (hasFastProvider()) {
+
+  const pref = preferredProvider();
+  const skipHttp = pref === 'smtp' || (pref === 'auto' && httpCircuitOpen());
+
+  if (!skipHttp && hasFastProvider()) {
     try {
       const result = await raceFastProviders(payload);
-      if (result?.sent) return result;
+      if (result?.sent) {
+        logger.info(`[Email] dispatch→${result.provider} total=${Date.now() - dispatchStarted}ms to=${payload.to}`);
+        return result;
+      }
     } catch (err) {
-      logger.warn(`[Email] Fast providers failed for ${payload.to}: ${(err as Error)?.message}`);
+      const message = (err as Error)?.message || String(err);
+      logger.warn(`[Email] Fast providers failed for ${payload.to}: ${message}`);
+      if (isPermanentHttpAuthError(message) && !httpCircuitOpen()) tripHttpCircuit(message);
     }
+  } else if (skipHttp && httpCircuitOpen()) {
+    logger.info(`[Email] Skipping HTTP providers (circuit open: ${httpCircuitReason})`);
   }
-  if (isSmtpConfigured()) return sendViaSmtp(payload);
-  return { sent: false, configured: true, userMessage: 'Failed to send email. Please try again.', internalError: 'No email provider available' };
+
+  if (isSmtpConfigured()) {
+    const result = await sendViaSmtp(payload);
+    logger.info(`[Email] dispatch→smtp total=${Date.now() - dispatchStarted}ms to=${payload.to} sent=${result.sent}`);
+    return result;
+  }
+  return {
+    sent: false,
+    configured: true,
+    userMessage: 'Failed to send email. Please try again.',
+    internalError: 'No email provider available',
+  };
 }
 
 export type OtpEmailTemplate = 'default' | 'rider' | 'hsd';
