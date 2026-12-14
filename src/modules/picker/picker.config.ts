@@ -51,7 +51,7 @@ export const pickerConfig = {
   /** Cash a rider may still hold when ending a shift. */
   get codOfflineCarryLimit() { return num('PICKER_COD_OFFLINE_CARRY_LIMIT', 0); },
 
-  get supportPhone() { return str('PICKER_SUPPORT_PHONE', '+91 1800 266 0800'); },
+  get supportPhone() { return str('PICKER_SUPPORT_PHONE', '+91 9444183378'); },
   get supportEmail() { return str('PICKER_SUPPORT_EMAIL', 'support@selorg.in'); },
   get supportHours() { return str('PICKER_SUPPORT_HOURS', '24×7'); },
   get supportEmailSlaHours() { return num('PICKER_SUPPORT_EMAIL_SLA_HOURS', 4); },

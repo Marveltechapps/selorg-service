@@ -32,6 +32,11 @@ export const logoutSchema = z.object({
 });
 export type LogoutInput = z.infer<typeof logoutSchema>;
 
+export const refreshSchema = z.object({
+  refreshToken: z.string().trim().min(1).optional(),
+});
+export type RefreshInput = z.infer<typeof refreshSchema>;
+
 export const sendLinkPhoneOtpSchema = z.object({
   phoneNumber: z.string().trim().min(1, 'phoneNumber required'),
   channel: z.enum(['sms', 'whatsapp']).optional(),

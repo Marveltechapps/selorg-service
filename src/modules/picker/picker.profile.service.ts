@@ -17,6 +17,7 @@ import { getCashInHand } from './picker.cash.service';
 import { storeKycDocument } from './picker.upload.service';
 import { ensureOperationalHubs, resolveWarehouseKey } from './picker.hub';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
+import { syncDarkStoreWorkLocation, type DarkStoreLike } from './work-location-sync';
 
 /**
  * Rider profile and onboarding (APIs 8–17).
@@ -52,8 +53,6 @@ async function resolveHub(warehouseKey?: string | null): Promise<{ id: string | 
   await ensureOperationalHubs();
   const key = await resolveWarehouseKey(warehouseKey, { fallbackToDefault: false });
   if (!key) return { id: null, name: null };
-  // Phase 29: default Adyar hub name is stable — skip WorkLocation findOne on the hot profile path.
-  if (key === DEFAULT_HUB_KEY) return { id: key, name: 'Adyar Darkstore' };
   const hub = (await PickerWorkLocation.findOne({ warehouseKey: key }).select('warehouseKey name').lean()) as { name?: string } | null;
   if (hub) return { id: key, name: hub.name || null };
   return { id: key, name: null };
@@ -292,27 +291,10 @@ async function ensureDefaultHubs(): Promise<void> {
  */
 async function syncAdminDarkstores(): Promise<void> {
   const stores = await DarkStore.find({ isActive: true })
-    .select('_id name address location')
+    .select('_id name address location isActive')
     .lean();
-
   for (const s of stores) {
-    const key = String(s._id);
-    const [lng, lat] = s.location?.coordinates ?? [];
-    const addrObj = s.address as { line1?: string; city?: string; state?: string } | undefined;
-    const addressStr = addrObj
-      ? [addrObj.line1, addrObj.city, addrObj.state].filter(Boolean).join(', ')
-      : null;
-    const update: Record<string, unknown> = {
-      name: s.name,
-      address: addressStr,
-      type: 'darkstore',
-      isActive: true,
-    };
-    if (lat != null && lng != null) {
-      update.coordinates = { latitude: lat, longitude: lng };
-      update.geo = { type: 'Point', coordinates: [lng, lat] };
-    }
-    await PickerWorkLocation.updateOne({ warehouseKey: key }, { $set: update }, { upsert: true });
+    await syncDarkStoreWorkLocation(s as DarkStoreLike);
   }
 }
 

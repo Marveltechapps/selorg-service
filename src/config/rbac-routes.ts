@@ -149,6 +149,9 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(approve|reject)$/, modules: ['picker-approvals'] },
   { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(request-info|resubmit)$/, modules: ['picker-approvals'], action: 'edit' },
   { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(documents|bank|upi|face-verification|request-info|resubmit)(\/|$)/, modules: ['picker-approvals'], read: ['picker-dir'] },
+  { pattern: /^\/admin\/picker\/hubs$/, modules: ['picker-dir', 'rider-dir', 'riders'], action: 'view' },
+  { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/hub-change$/, modules: PICKER_PEOPLE, action: 'edit' },
+  { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/hub$/, modules: PICKER_PEOPLE, action: 'edit' },
   { pattern: /^\/admin\/(picker\/)?pickers\/[^/]+\/(assignment|push|link-hhd|status)$/, modules: PICKER_PEOPLE, action: 'edit' },
   { pattern: /^\/admin\/(picker\/)?pickers(\/|$)/, modules: PICKER_PEOPLE, read: PICKER_READERS },
   { pattern: /^\/admin\/picker\/approvals(\/|$)/, modules: ['picker-approvals'] },
@@ -162,6 +165,8 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { pattern: /^\/admin\/(training-videos|picker-config|picker-action-logs)(\/|$)/, modules: PICKER_PEOPLE, read: ['picker-support'] },
   { pattern: /^\/admin\/riders\/earnings(\/|$)/, modules: ['rider-earn'], read: ['riders'], networkWide: true },
   { pattern: /^\/admin\/riders\/[^/]+\/earnings\/adjust$/, modules: ['rider-earn'], action: 'edit', networkWide: true },
+  { pattern: /^\/admin\/riders\/[^/]+\/hub-change$/, modules: RIDER_PEOPLE, action: 'edit' },
+  { pattern: /^\/admin\/riders\/[^/]+\/hub$/, modules: RIDER_PEOPLE, action: 'edit' },
   { pattern: /^\/admin\/riders\/[^/]+\/profile$/, modules: RIDER_PEOPLE, action: 'edit' },
   // Each handler also checks the grant for the run's own workforce (rider-earn / picker-earn).
   { pattern: /^\/admin\/workforce\/payout-runs(\/|$)/, modules: ['rider-earn', 'picker-earn'], networkWide: true },

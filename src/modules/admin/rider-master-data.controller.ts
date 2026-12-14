@@ -11,6 +11,7 @@ import { sendToTokens } from '../../services/fcm.service';
 import { getIO } from '../../services/realtime.service';
 import { ensurePublicIds } from '../../utils/publicUserId';
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
+import { collectHubKeys, summarizeHubChange } from '../picker/hub-change.service';
 import { assertChecksPassed, DECISION_COPY, logApproval, notifyWorker, openApprovalChecks, parseOrThrow } from './worker-approval.service';
 import {
   approveWorkerSchema,
@@ -120,6 +121,7 @@ function toDirectoryShape(p: any, hubNames: Map<string, string> = new Map()) {
     tab,
     isOnline,
     onlineSince: isOnline && p.onlineSince ? new Date(p.onlineSince).toISOString() : null,
+    hubChange: summarizeHubChange(p, hubNames),
   };
 }
 
@@ -154,7 +156,10 @@ export async function listRiders(req: Request, res: Response, next: NextFunction
     const riderFilter: Record<string, unknown> = { workforceRole: 'rider', ...(scoped ?? {}) };
     const pickerUsers = await PickerUser.find(riderFilter).sort({ createdAt: -1 }).limit(500).lean();
     await ensurePublicIds(PickerUser, pickerUsers, () => 'RDR');
-    const locationIds = [...new Set(pickerUsers.map((p: any) => String(p.currentLocationId || '')).filter(Boolean))];
+    const locationIds = [...new Set(pickerUsers.flatMap((p: any) => [
+      String(p.currentLocationId || ''),
+      ...collectHubKeys(p),
+    ]).filter(Boolean))];
     const locationObjectIds = locationIds.filter((id) => mongoose.isValidObjectId(id));
     const [hubDocs, storeDocs] = await Promise.all([
       locationIds.length

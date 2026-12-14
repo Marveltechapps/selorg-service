@@ -144,3 +144,30 @@ otpSessionSchema.index({ otpExpiresAt: 1 }, { expireAfterSeconds: 0 });
 export const OtpSession =
   (mongoose.models.CustomerOtpSession as mongoose.Model<IOtpSession>) ||
   mongoose.model<IOtpSession>('CustomerOtpSession', otpSessionSchema, 'customer_otp_sessions');
+
+export interface ICustomerRefreshToken extends Document {
+  userId: mongoose.Types.ObjectId;
+  tokenHash: string;
+  expiresAt: Date;
+  revokedAt: Date | null;
+  replacedBy: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const customerRefreshTokenSchema = new Schema<ICustomerRefreshToken>(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: 'CustomerUser', required: true, index: true },
+    tokenHash: { type: String, required: true, unique: true },
+    expiresAt: { type: Date, required: true },
+    revokedAt: { type: Date, default: null },
+    replacedBy: { type: String, default: null },
+  },
+  { timestamps: true, collection: 'customer_refresh_tokens' },
+);
+
+customerRefreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+export const CustomerRefreshToken =
+  (mongoose.models.CustomerRefreshToken as mongoose.Model<ICustomerRefreshToken>) ||
+  mongoose.model<ICustomerRefreshToken>('CustomerRefreshToken', customerRefreshTokenSchema, 'customer_refresh_tokens');

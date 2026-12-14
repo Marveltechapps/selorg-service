@@ -3,6 +3,7 @@ import { AppError } from '../../utils/AppError';
 import { DarkStore, DarkStoreStaff, StagingRack } from './dark-store.model';
 import { HHDRack, HHDUser } from '../hhd/hhd.models';
 import { PickerUser } from '../picker/picker.models';
+import { deactivateDarkStoreWorkLocation, syncDarkStoreWorkLocation } from '../picker/work-location-sync';
 import { DashboardLoginUser } from '../admin/admin-login.model';
 import { normalizeRoleKey } from '../../config/permissions';
 import { toScopeKey } from '../locations/location-registry.service';
@@ -447,6 +448,7 @@ export async function createStoreAdmin(req: Request, res: Response, next: NextFu
       await DarkStore.findByIdAndDelete(item._id);
       throw areaError;
     }
+    await syncDarkStoreWorkLocation(item.toObject());
     res.status(201).json({ success: true, data: item });
   } catch (error) { next(error); }
 }
@@ -477,6 +479,8 @@ export async function updateStoreAdmin(req: Request, res: Response, next: NextFu
     const item = await DarkStore.findByIdAndUpdate(req.params.id, { $set: body }, { new: true }).lean();
     if (!item) { res.status(404).json({ success: false, message: 'Store not found' }); return; }
     await syncStallAreaStore(item);
+    // Push the new name / address / pin to the rider and picker apps now.
+    await syncDarkStoreWorkLocation(item, { notify: true });
     res.status(200).json({ success: true, data: item });
   } catch (error) { next(error); }
 }
@@ -490,6 +494,7 @@ export async function deleteStoreAdmin(req: Request, res: Response, next: NextFu
     if (!current) { res.status(404).json({ success: false, message: 'Store not found' }); return; }
     await assertDarkStoreDeletable(current._id, current.name);
     await DarkStore.findByIdAndDelete(current._id);
+    await deactivateDarkStoreWorkLocation(current._id);
     res.status(200).json({ success: true, message: 'Store deleted' });
   } catch (error) { next(error); }
 }

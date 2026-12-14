@@ -7,6 +7,7 @@ import { authenticatePicker, authenticatePickerAllowSuspended, authenticatePicke
 import { pickerDocumentUpload, pickerPhotoUpload, pickerUploadErrorHandler } from './picker.upload.middleware';
 import * as v from './picker.rider.validation';
 import * as ctrl from './picker.controller';
+import * as hubChangeCtrl from './hub-change.controller';
 import * as mapsCtrl from './picker.maps.controller';
 import { resetReviewOrders } from '../app-review/app-review.controller';
 
@@ -60,6 +61,9 @@ router.get('/user/profile', ...authed, ctrl.getProfile);
 router.put('/user/profile', ...authed, validate(v.workforceUpdateProfileSchema), ctrl.updateProfile);
 router.put('/user/location-type', ...authed, validate(v.setLocationTypeSchema), ctrl.setLocationType);
 router.put('/user/upi', ...authed, validate(v.setUpiSchema), ctrl.setUpi);
+router.get('/hub-change', ...authed, hubChangeCtrl.getMine);
+router.post('/hub-change', ...authed, hubChangeCtrl.requestMine);
+router.post('/hub-change/acknowledge', ...authed, hubChangeCtrl.acknowledgeMine);
 router.get('/profile', ...authed, ctrl.getRiderProfile);
 router.put('/profile', ...authed, validate(v.updateProfileSchema), ctrl.updateRiderProfile);
 

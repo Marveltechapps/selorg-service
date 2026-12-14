@@ -18,6 +18,7 @@ import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { ensurePublicIds } from '../../utils/publicUserId';
 import { assertDarkStoreAccess, darkStoreStaffFilter } from './staff-scope';
+import { hubChangeFor } from '../picker/hub-change.service';
 import { updateRiderStatus } from './rider-master-data.controller';
 import { deriveDeliveryMode, sanitizeEmergencyRelation } from '../picker/picker.models';
 import { notifyWorker, parseOrThrow } from './worker-approval.service';
@@ -356,6 +357,7 @@ export async function getRiderHistory(req: Request, res: Response, next: NextFun
     for (const c of ledger) if (c.type === 'cod_collected') { const d = day(c.createdAt); if (d) d.cod += c.amount; }
     for (const s of sessions) { const d = day(s.start); if (d) d.onlineMinutes += s.minutes; }
 
+    const hubChange = await hubChangeFor(rider);
     const ratingAvg = (rider.ratingCount || 0) > 0 ? Math.round((rider.ratingSum / rider.ratingCount) * 10) / 10 : null;
     const lifetimeRated = (rider.onTimeDeliveries || 0) + (rider.lateDeliveries || 0);
     const latestPing = (pings as any[])[0];
@@ -385,6 +387,7 @@ export async function getRiderHistory(req: Request, res: Response, next: NextFun
         deletionRequestedAt: iso(rider.deletionRequestedAt),
         deletionReason: rider.deletionReason || null,
         hub: { key: rider.currentLocationId || null, name: (hub as any)?.name || null, address: (hub as any)?.address || null },
+        hubChange,
         vehicle: { type: rider.vehicleType || null, registration: rider.vehicleRegistrationNumber || null, deliveryMode: rider.deliveryMode || 'standard' },
         language: rider.preferences?.language || 'en',
         preferences: rider.preferences || {},

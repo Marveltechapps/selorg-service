@@ -7,6 +7,7 @@ import {
   verifyOtpSchema,
   resendOtpSchema,
   logoutSchema,
+  refreshSchema,
   sendLinkPhoneOtpSchema,
   verifyLinkPhoneOtpSchema,
   confirmDeleteAccountSchema,
@@ -33,6 +34,7 @@ router.post('/send-otp', validate(sendOtpSchema), authController.sendOtp);
 router.post('/verify-otp', validate(verifyOtpSchema), authController.verifyOtpController);
 
 router.post('/resend-otp', validate(resendOtpSchema), authController.resendOtp);
+router.post('/refresh', validate(refreshSchema), authController.refreshSession);
 router.post('/logout', validate(logoutSchema), authController.logout);
 
 // Authenticated: link/verify a phone number to the current account.

@@ -55,6 +55,10 @@ export async function invoice(req: Request, res: Response, next: NextFunction): 
       invoiceNumber: `INV-${String(order.orderNumber || orderId).toUpperCase()}`,
       orderNumber: order.orderNumber || orderId,
       orderDate: order.createdAt || new Date().toISOString(),
+      seller: {
+        legalName: 'SELORG TECHNOLOGIES PRIVATE LIMITED',
+        address: '1st Floor, No. 63, Lattice Bridge Road, Adyar, Chennai, Tamil Nadu – 600020',
+      },
       deliveryAddress: addressStr,
       paymentMethod: order.paymentMethodDisplay || 'N/A',
       items,
@@ -64,7 +68,6 @@ export async function invoice(req: Request, res: Response, next: NextFunction): 
       discount: order.discount || 0,
       totalAmount: order.totalBill || 0,
       taxInfo: {
-        gstNumber: 'GSTIN: 27AABCU9603R1ZM',
         note: 'Prices are inclusive of all applicable taxes',
       },
     };

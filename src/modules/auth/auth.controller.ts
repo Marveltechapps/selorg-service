@@ -2,7 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { ResponseFormatter } from '../../utils/response';
 import { AppError } from '../../utils/AppError';
 import * as authService from './auth.service';
-import type { SendOtpInput, VerifyOtpInput, ResendOtpInput, LogoutInput, SendLinkPhoneOtpInput, VerifyLinkPhoneOtpInput, ConfirmDeleteAccountInput } from './auth.validation';
+import type { SendOtpInput, VerifyOtpInput, ResendOtpInput, LogoutInput, RefreshInput, SendLinkPhoneOtpInput, VerifyLinkPhoneOtpInput, ConfirmDeleteAccountInput } from './auth.validation';
 
 function requesterIp(req: Request): string | undefined {
   return req.ip || req.socket?.remoteAddress || String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
@@ -44,6 +44,32 @@ export async function resendOtp(req: Request, res: Response, next: NextFunction)
     const { sessionId } = req.body as ResendOtpInput;
     const result = await authService.resendOtp(sessionId, req.customer?._id, requesterIp(req));
     res.status(200).json(ResponseFormatter.success(result, otpSentMessage(result.deliveryStatus)));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /auth/refresh
+ * Body `{ refreshToken }` rotates the session.
+ * A still-valid access token with an empty body mints the first refresh token
+ * for installs that logged in before refresh tokens existed.
+ */
+export async function refreshSession(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { refreshToken } = (req.body || {}) as RefreshInput;
+    if (refreshToken) {
+      const result = await authService.refreshCustomerSession(refreshToken);
+      res.status(200).json(ResponseFormatter.success(result));
+      return;
+    }
+    const header = req.headers.authorization;
+    const accessToken = header?.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    if (!accessToken) {
+      throw new AppError('refreshToken is required', 400, 'VALIDATION_ERROR');
+    }
+    const result = await authService.bootstrapCustomerRefresh(accessToken);
+    res.status(200).json(ResponseFormatter.success(result));
   } catch (err) {
     next(err);
   }

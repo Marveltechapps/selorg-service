@@ -1,6 +1,6 @@
 import { AppError } from '../../utils/AppError';
 import { appConfig } from '../../config/env';
-import { generateOtp, verifyOtp as verifyOtpHash, signCustomerToken, revokeToken, hashOtp, getOtpExpiryDate } from '../../utils/auth';
+import { generateOtp, verifyOtp as verifyOtpHash, revokeToken, hashOtp, getOtpExpiryDate } from '../../utils/auth';
 import { assertOtpSendAllowed, assertOtpVerifyAllowed, recordFailedOtpSession } from './otp-rate-limit';
 import { sendOtpSms, sendOtpWhatsApp } from '../../services/sms.service';
 import { sendOtpEmail, isEmailConfigured } from '../../services/email.service';
@@ -9,9 +9,20 @@ import { sanitizeCustomerEmail } from '../../utils/customerDisplay';
 import { logger } from '../../utils/logger';
 import * as authRepo from './auth.repository';
 import { ICustomerUser, IOtpSession, OtpSession } from './auth.model';
+import {
+  bootstrapCustomerRefresh,
+  issueCustomerSession,
+  refreshCustomerSession,
+  revokeAllCustomerRefreshTokens,
+  revokeCustomerRefreshToken,
+} from './auth.refresh';
 
-/** Matches the webapp session cookie (7 days). Override with JWT_ACCESS_EXPIRES_SECONDS. */
-const ACCESS_EXPIRES_SECONDS = Number(process.env.JWT_ACCESS_EXPIRES_SECONDS) || 7 * 24 * 60 * 60;
+export {
+  bootstrapCustomerRefresh,
+  refreshCustomerSession,
+  revokeAllCustomerRefreshTokens,
+  revokeCustomerRefreshToken,
+};
 
 /**
  * Verifies `otp` against `session`. A wrong guess never marks the session verified, so a
@@ -371,6 +382,8 @@ export async function sendOtp(params: SendOtpParams): Promise<SendOtpResult> {
 
 export interface VerifyOtpResult {
   accessToken: string;
+  refreshToken: string;
+  expiresInSeconds: number;
   isNewUser: boolean;
   user: { _id: string; phoneNumber?: string; email: string | null; name: string; phoneVerified: boolean };
 }
@@ -438,12 +451,13 @@ export async function verifyOtp(
     userAgent: context.userAgent,
   });
 
+  const issued = await issueCustomerSession(user);
   const publicEmail = sanitizeCustomerEmail(user.email);
-  const payload = { sub: String(user._id), phoneNumber: user.phoneNumber, email: publicEmail || undefined };
-  const accessToken = signCustomerToken(payload, ACCESS_EXPIRES_SECONDS);
 
   return {
-    accessToken,
+    accessToken: issued.accessToken,
+    refreshToken: issued.refreshToken,
+    expiresInSeconds: issued.expiresInSeconds,
     isNewUser,
     user: {
       _id: String(user._id),
@@ -526,9 +540,12 @@ export async function resendOtp(sessionId: string, requesterId?: string, ip?: st
   };
 }
 
-/** Revokes the current access/refresh token so it is rejected by auth middleware. Never throws — logout must always succeed for the client. */
+/** Revokes the current access JWT and, when sent, the refresh session. Never throws — logout must always succeed for the client. */
 export async function logout(accessToken?: string, refreshToken?: string): Promise<void> {
-  await Promise.all([revokeToken(accessToken || ''), revokeToken(refreshToken || '')]);
+  await Promise.all([
+    revokeToken(accessToken || ''),
+    revokeCustomerRefreshToken(refreshToken || ''),
+  ]);
 }
 
 export async function sendLinkPhoneOtp(
@@ -757,5 +774,8 @@ export async function confirmDeleteAccount(customerId: string, sessionId: string
   const { CustomerWallet } = await import('../wallet/wallet.model');
   await CustomerWallet.updateOne({ customerId: userObjectId }, { $set: { isActive: false } });
 
-  await revokeToken(accessToken || '');
+  await Promise.all([
+    revokeToken(accessToken || ''),
+    revokeAllCustomerRefreshTokens(userObjectId),
+  ]);
 }

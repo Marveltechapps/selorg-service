@@ -164,6 +164,23 @@ export interface IPickerUser extends Document {
   trainingCompleted: boolean;
   trainingCompletedAt?: Date;
   currentLocationId?: string;
+  hubChangeRequest?: {
+    status?: 'pending' | 'approved' | 'rejected';
+    fromHubKey?: string | null;
+    toHubKey?: string;
+    reason?: string;
+    requestedAt?: Date;
+    decidedAt?: Date | null;
+    decidedBy?: string | null;
+    decisionNote?: string;
+  } | null;
+  hubChangeNotice?: {
+    fromHubKey?: string | null;
+    toHubKey?: string;
+    changedAt?: Date;
+    source?: 'request' | 'admin';
+    acknowledgedAt?: Date | null;
+  } | null;
   upiId?: string;
   upiName?: string;
   upiPayoutVerificationStatus: 'none' | 'pending' | 'verified' | 'rejected';
@@ -288,6 +305,23 @@ const PickerUserSchema = new Schema<IPickerUser>(
     trainingCompleted: { type: Boolean, default: false },
     trainingCompletedAt: { type: Date },
     currentLocationId: { type: String },
+    hubChangeRequest: {
+      status: { type: String, enum: ['pending', 'approved', 'rejected'] },
+      fromHubKey: { type: String, default: null },
+      toHubKey: { type: String },
+      reason: { type: String, default: '' },
+      requestedAt: { type: Date },
+      decidedAt: { type: Date, default: null },
+      decidedBy: { type: String, default: null },
+      decisionNote: { type: String, default: '' },
+    },
+    hubChangeNotice: {
+      fromHubKey: { type: String, default: null },
+      toHubKey: { type: String },
+      changedAt: { type: Date },
+      source: { type: String, enum: ['request', 'admin'] },
+      acknowledgedAt: { type: Date, default: null },
+    },
     upiId: { type: String },
     upiName: { type: String },
     upiPayoutVerificationStatus: { type: String, enum: ['none', 'pending', 'verified', 'rejected'], default: 'none', index: true },
@@ -334,6 +368,7 @@ PickerUserSchema.index({ email: 1 }, { sparse: true });
 PickerUserSchema.index({ uniqueId: 1 }, { unique: true, sparse: true });
 // Order offer fan-out: online riders at a hub on a given delivery mode.
 PickerUserSchema.index({ isOnline: 1, currentLocationId: 1, deliveryMode: 1 });
+PickerUserSchema.index({ 'hubChangeRequest.status': 1, workforceRole: 1 });
 
 PickerUserSchema.pre('validate', function () {
   const raw = this.get('emergencyContact.relation') as unknown;

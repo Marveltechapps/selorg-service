@@ -657,7 +657,10 @@ export async function refreshSession(
     );
     if (!stored) {
       const replayed = await HHDRefreshToken.findOne({ tokenHash }).select('userId revokedAt').lean();
-      if (replayed?.revokedAt) {
+      // Parallel refreshes present the same token once. Only a later reuse
+      // (outside 30s) is treated as theft and ends every session for the user.
+      const reusedAgo = replayed?.revokedAt ? now.getTime() - new Date(replayed.revokedAt).getTime() : 0;
+      if (replayed?.revokedAt && reusedAgo > 30_000) {
         await HHDRefreshToken.updateMany(
           { userId: replayed.userId, revokedAt: null },
           { $set: { revokedAt: new Date() } },
@@ -680,7 +683,13 @@ export async function refreshSession(
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
 
-    const user = await HHDUser.findById(stored.userId);
+    let user;
+    try {
+      user = await HHDUser.findById(stored.userId);
+    } catch (lookupError) {
+      await HHDRefreshToken.updateOne({ _id: stored._id }, { $set: { revokedAt: null, replacedBy: null } });
+      throw lookupError;
+    }
     if (!user) {
       return next(new AppError('Invalid or expired refresh token', 401, 'REFRESH_TOKEN_INVALID'));
     }
@@ -694,12 +703,17 @@ export async function refreshSession(
     const token = user.getSignedJwtToken();
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + REFRESH_TTL_DAYS);
-    await HHDRefreshToken.create({
-      userId: user._id,
-      tokenHash: newHash,
-      deviceId: deviceId || stored.deviceId,
-      expiresAt,
-    });
+    try {
+      await HHDRefreshToken.create({
+        userId: user._id,
+        tokenHash: newHash,
+        deviceId: deviceId || stored.deviceId,
+        expiresAt,
+      });
+    } catch (createError) {
+      await HHDRefreshToken.updateOne({ _id: stored._id }, { $set: { revokedAt: null, replacedBy: null } });
+      throw createError;
+    }
 
     res.status(200).json(
       ResponseFormatter.success({

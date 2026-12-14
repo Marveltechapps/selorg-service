@@ -29,6 +29,7 @@ import { ResponseFormatter } from '../../utils/response';
 import { assertChecksPassed, DECISION_COPY, logApproval, notifyWorker, openApprovalChecks, parseOrThrow } from './worker-approval.service';
 import { approveWorkerSchema, rejectWorkerSchema, requestWorkerInfoSchema, workerIdParamsSchema } from './worker-approval.validation';
 import { actorAdminId } from '../hhd/hhd-picker-link.service';
+import { collectHubKeys, hubNameMap, summarizeHubChange } from '../picker/hub-change.service';
 
 function logAdminAction(pickerId: string, action: string, details: Record<string, unknown>, req: Request) {
   const adminId = actorAdminId(req);
@@ -145,9 +146,12 @@ async function shapePickers(pickers: any[]) {
     }
   }
 
-  const shifts = shiftIdSet.size
-    ? await PickerShift.find({ _id: { $in: [...shiftIdSet] } }).select('name startTime endTime time').lean()
-    : [];
+  const [shifts, hubNames] = await Promise.all([
+    shiftIdSet.size
+      ? PickerShift.find({ _id: { $in: [...shiftIdSet] } }).select('name startTime endTime time').lean()
+      : [],
+    hubNameMap(pickers.flatMap((picker) => collectHubKeys(picker))),
+  ]);
   const shiftById = new Map((shifts as any[]).map((shift) => [String(shift._id), shift]));
   const attendanceByUser = new Map((openAttendance as any[]).map((row) => [String(row.userId), row]));
   const today = hubDateKey();
@@ -198,6 +202,7 @@ async function shapePickers(pickers: any[]) {
       breakAllowanceSeconds,
       shiftName,
       shiftTime,
+      hubChange: summarizeHubChange(picker, hubNames),
     };
   });
 }

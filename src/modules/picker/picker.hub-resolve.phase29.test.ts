@@ -1,5 +1,7 @@
 /**
- * Phase 29 — rider profile resolveHub short-circuits DEFAULT_HUB_KEY without findOne.
+ * Phase 29 used to hard-code the default hub's name ("Adyar Darkstore") on the
+ * profile path. That hid dashboard renames, so the name now always comes from
+ * PickerWorkLocation, which the admin dark-store editor keeps in sync.
  */
 const ensureOperationalHubs = jest.fn();
 const resolveWarehouseKey = jest.fn();
@@ -53,7 +55,7 @@ import { getRiderProfile } from './picker.profile.service';
 
 const PICKER_ID = '507f1f77bcf86cd799439011';
 
-describe('Phase 29 resolveHub default short-circuit', () => {
+describe('resolveHub reads the default hub from PickerWorkLocation', () => {
   beforeEach(() => {
     ensureOperationalHubs.mockResolvedValue(undefined);
     resolveWarehouseKey.mockResolvedValue('DS-Adyar-01');
@@ -72,7 +74,10 @@ describe('Phase 29 resolveHub default short-circuit', () => {
     });
   });
 
-  it('does not query PickerWorkLocation for DEFAULT_HUB_KEY', async () => {
+  it('returns the dashboard name for DEFAULT_HUB_KEY, not a hard-coded one', async () => {
+    workLocFindOne.mockReturnValue({
+      select: () => ({ lean: () => Promise.resolve({ warehouseKey: 'DS-Adyar-01', name: 'Adyar Hub (renamed)' }) }),
+    });
     const dto = await getRiderProfile(PICKER_ID, {
       _id: PICKER_ID,
       uniqueId: 'RDR-1',
@@ -90,7 +95,7 @@ describe('Phase 29 resolveHub default short-circuit', () => {
       ratingSum: 0,
       ratingCount: 0,
     });
-    expect(workLocFindOne).not.toHaveBeenCalled();
-    expect(dto.hub).toEqual({ id: 'DS-Adyar-01', name: 'Adyar Darkstore' });
+    expect(workLocFindOne).toHaveBeenCalledWith({ warehouseKey: 'DS-Adyar-01' });
+    expect(dto.hub).toEqual({ id: 'DS-Adyar-01', name: 'Adyar Hub (renamed)' });
   });
 });
