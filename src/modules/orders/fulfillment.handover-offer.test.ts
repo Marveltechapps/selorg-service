@@ -2,8 +2,8 @@
  * HSD handover must renew open-offer TTL and hub-broadcast (first-accept-wins).
  * Does NOT pre-assign a single rider.
  */
-const mockBroadcastOfferToHub = jest.fn(async () => ({ riders: 5, pushed: 5 }));
-const mockListOnlineRiderIds = jest.fn(async () => [
+const mockBroadcastOfferToHub = jest.fn(async (..._args: any[]) => ({ riders: 5, pushed: 5 }));
+const mockListOnlineRiderIds = jest.fn(async (..._args: any[]) => [
   'rider-a',
   'rider-b',
   'rider-c',
@@ -18,7 +18,7 @@ jest.mock('../../services/riderAssignment.notifier', () => ({
   notifyRiderOrderCancelled: jest.fn(),
 }));
 
-const orderUpdate = jest.fn(async () => ({ _id: 'ord1' }));
+const orderUpdate = jest.fn(async (..._args: any[]) => ({ _id: 'ord1' }));
 
 jest.mock('./order.model', () => ({
   Order: {

@@ -135,7 +135,7 @@ async function main(): Promise<void> {
       lineCount: 1,
       unitCount: 1,
       targetTime: 10,
-      priority: ORDER_PRIORITY.NORMAL,
+      priority: ORDER_PRIORITY.MEDIUM,
       status: ORDER_STATUS.COMPLETED,
       recommendedBagSize: 'M',
     } as any);

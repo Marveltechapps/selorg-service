@@ -34,7 +34,7 @@ async function main(): Promise<void> {
   const hhdWrong = await verifyOTP(phones.hhd, '0000');
 
   const listed = await listAvailableOrders(second.riderId, { scope: 'available', page: 1, limit: 20 });
-  const listedNumbers = listed.orders.map((order) => order.orderNumber).sort();
+  const listedNumbers = listed.orders.map((order) => order.num.replace(/^#/, '')).sort();
   const queue = await HHDOrder.find({
     userId: second.hhdUserId,
     isAppReviewDemo: true,

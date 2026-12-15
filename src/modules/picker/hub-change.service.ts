@@ -17,6 +17,7 @@ import { PickerBulkBatch } from './picker.rider.models';
 import {
   collectHubKeys,
   summarizeHubChange,
+  type HubChangeCarrier,
   type HubChangeView,
 } from './hub-change.shape';
 
@@ -97,7 +98,7 @@ async function loadWorker(userId: string) {
     hhdUserId?: unknown;
     name?: string;
     hubChangeRequest?: {
-      status?: string;
+      status?: 'pending' | 'approved' | 'rejected' | null;
       fromHubKey?: string | null;
       toHubKey?: string;
       reason?: string;
@@ -314,7 +315,7 @@ async function applyHub(
 
   const updated = await PickerUser.findByIdAndUpdate(user._id, { $set }, { new: true })
     .select('hhdUserId workforceRole currentLocationId hubChangeRequest hubChangeNotice name')
-    .lean() as { hhdUserId?: unknown; name?: string } | null;
+    .lean() as (HubChangeCarrier & { hhdUserId?: unknown; name?: string }) | null;
 
   const fromName = fromKey ? (await hubNameMap([fromKey])).get(fromKey) || fromKey : 'no hub';
   const body = source === 'request'
@@ -392,7 +393,7 @@ export async function decideHubChange(
       },
     },
     { new: true },
-  ).select('workforceRole currentLocationId hubChangeRequest hubChangeNotice name').lean();
+  ).select('workforceRole currentLocationId hubChangeRequest hubChangeNotice name').lean() as HubChangeCarrier | null;
 
   PickerNotification.create({
     userId: user._id,
