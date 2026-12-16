@@ -256,7 +256,13 @@ export async function scanRack(req: Request, res: Response, next: NextFunction):
         await assertOrderLinesResolved(ticketId);
         await assertVerifiedHandoverPhoto(ticketId, order.bagId);
 
-        const hub = await fulfillment.resolveHhdHub(userId);
+        // Prefer the pick ticket hub (same as CustomerOrder.offerHubKey) over the
+        // operator warehouse string so auto-assign targets the correct dark store.
+        const operatorHub = await fulfillment.resolveHhdHub(userId);
+        const hub =
+          (await fulfillment.canonicalizeHubKey(order.hubKey, { fallbackToDefault: false })) ||
+          (await fulfillment.canonicalizeHubKey(operatorHub, { fallbackToDefault: false })) ||
+          operatorHub;
         await fulfillment.assertReadyForHandover(ticketId, hub);
 
         let rack = await HHDRack.findOne({ storeCode, rackIdentifier, slotNumber });

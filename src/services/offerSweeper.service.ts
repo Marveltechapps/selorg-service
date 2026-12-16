@@ -74,21 +74,30 @@ async function sweepOnce(): Promise<void> {
     if (riderIds.length === 0) {
       // Nobody online: extend the window and try again next tick rather than
       // burning a round.
+      const nextExpiry = new Date(Date.now() + OFFER_TTL_MS);
       await Order.updateOne(
         { _id: order._id },
-        { $set: { offerExpiresAt: new Date(Date.now() + OFFER_TTL_MS) } },
+        { $set: { offerExpiresAt: nextExpiry } },
       );
+      logger.info('[offer-sweep] expired offer extended — no eligible riders online', {
+        orderId: String(order._id),
+        orderNumber: order.orderNumber,
+        hubKey,
+        orderKind,
+        offerExpiresAt: nextExpiry,
+      });
       continue;
     }
 
     // Re-arm before broadcasting so a slow push cannot cause a double sweep.
+    const nextExpiry = new Date(Date.now() + OFFER_TTL_MS);
     await Order.updateOne(
       { _id: order._id },
-      { $set: { offerExpiresAt: new Date(Date.now() + OFFER_TTL_MS), offerRounds: rounds } },
+      { $set: { offerExpiresAt: nextExpiry, offerRounds: rounds } },
     );
 
     const addr = order.deliveryAddress;
-    await broadcastOfferToHub(hubKey, riderIds, String(order._id), {
+    const result = await broadcastOfferToHub(hubKey, riderIds, String(order._id), {
       orderNum: order.orderNumber,
       pickup: hubKey,
       deliver: [addr?.line1, addr?.line2, addr?.city].filter(Boolean).join(', ') || '',
@@ -102,8 +111,11 @@ async function sweepOnce(): Promise<void> {
       orderId: String(order._id),
       orderNumber: order.orderNumber,
       hubKey,
+      orderKind,
       round: rounds,
       ridersOnline: riderIds.length,
+      devicesPushed: result.pushed,
+      offerExpiresAt: nextExpiry,
     });
   }
 }

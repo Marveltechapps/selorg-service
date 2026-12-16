@@ -1183,6 +1183,10 @@ export async function goOnline(
 
   // Already online — idempotent success (HomeScreen re-taps / reconnect).
   if (user.isOnline) {
+    // Re-push open offers in case socket missed handover while the app slept.
+    void import('../../services/riderAssignment.notifier')
+      .then(({ pushOpenOffersToRider }) => pushOpenOffersToRider(pickerId))
+      .catch(() => { /* non-blocking */ });
     const active = await hasActiveStartedAssignment(pickerId);
     return {
       isOnline: true,
@@ -1212,6 +1216,12 @@ export async function goOnline(
   PickerActionLog.create({ userId, action: 'WENT_ONLINE', entityType: 'presence', details: { location: location ?? null } })
     .catch(() => { /* non-blocking */ });
   notifyWorkforcePresence(pickerId, true);
+
+  // Push live open offers at this hub so the rider does not wait for sweeper TTL
+  // when handover happened while nobody was online.
+  void import('../../services/riderAssignment.notifier')
+    .then(({ pushOpenOffersToRider }) => pushOpenOffersToRider(pickerId))
+    .catch(() => { /* non-blocking */ });
 
   const active = await hasActiveStartedAssignment(pickerId);
   return {

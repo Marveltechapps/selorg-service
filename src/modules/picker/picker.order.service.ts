@@ -1104,10 +1104,23 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
     if (latest) {
       assertWithinMaxOrderLifetime(latest);
     }
+    logger.warn('[rider-accept] claim lost — another rider won the race', {
+      orderId,
+      orderNumber: (existing as any).orderNumber,
+      riderId: pickerId,
+    });
     throw AppError.conflict('Another rider has already accepted this order.', 'ORDER_ALREADY_ASSIGNED');
   }
 
   await PickerUser.updateOne({ _id: userId }, { $set: { activeOrderId: String(claimed._id) } });
+
+  logger.info('[rider-accept] assignment success', {
+    orderId: String(claimed._id),
+    orderNumber: claimed.orderNumber,
+    riderId: pickerId,
+    offerHubKey: claimed.offerHubKey || (existing as any).offerHubKey || null,
+    riderStage: 'accepted',
+  });
 
   // Every other rider at the hub was shown this offer, so withdraw it now —
   // otherwise they keep a dead card on screen until its timer runs out and tap

@@ -694,11 +694,27 @@ export async function tryAutoAssignRiderForOrder(
     });
     return;
   }
-  if (order.pickerId) return;
-  if (order.riderStage && ['accepted', 'at_store', 'picked_up', 'delivered'].includes(order.riderStage)) {
+  if (order.pickerId) {
+    logger.info('[fulfillment] auto-assign skipped — rider already assigned', {
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      pickerId: String(order.pickerId),
+    });
     return;
   }
-  const hubKey = order.offerHubKey || DEFAULT_HUB_KEY;
+  if (order.riderStage && ['accepted', 'at_store', 'picked_up', 'delivered'].includes(order.riderStage)) {
+    logger.info('[fulfillment] auto-assign skipped — rider stage not offerable', {
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      riderStage: order.riderStage,
+    });
+    return;
+  }
+  const rawHub = order.offerHubKey || DEFAULT_HUB_KEY;
+  const hubKey =
+    (await canonicalizeHubKey(rawHub, { fallbackToDefault: false })) ||
+    (await canonicalizeHubKey(rawHub, { fallbackToDefault: true })) ||
+    DEFAULT_HUB_KEY;
 
   // B5: HHD claim and rack handoff can both call this. If the order is already
   // offered with a live TTL, skip re-broadcast to avoid duplicate rider offers —
@@ -708,6 +724,7 @@ export async function tryAutoAssignRiderForOrder(
       orderId: String(order._id),
       orderNumber: order.orderNumber,
       offerExpiresAt: order.offerExpiresAt,
+      hubKey,
     });
     return;
   }
@@ -726,11 +743,23 @@ export async function tryAutoAssignRiderForOrder(
     $set: { riderStage: 'offered', offerHubKey: hubKey, offerExpiresAt, pickerId: null },
   });
 
+  logger.info('[fulfillment] open offer created', {
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    hubKey,
+    hubRaw: rawHub,
+    orderKind,
+    eligibleRiderCount: matched.length,
+    offerExpiresAt,
+    force: !!opts.force,
+  });
+
   if (!matched.length) {
-    logger.warn('[fulfillment] no riders online at hub — order left open for the sweeper', {
+    logger.warn('[fulfillment] no eligible riders online at hub — order left open for sweeper / go-online', {
       hubKey,
       orderId: String(order._id),
       orderNumber: order.orderNumber,
+      orderKind,
       force: !!opts.force,
     });
     return;
@@ -761,6 +790,7 @@ export async function tryAutoAssignRiderForOrder(
     hubKey,
     ridersOnline: result.riders,
     devicesPushed: result.pushed,
+    socketTargeted: matched.length,
     offerExpiresAt,
     force: !!opts.force,
   });
@@ -979,6 +1009,25 @@ export async function releaseCollectedDispatchRacks(): Promise<void> {
   await Promise.all(collected.map((order) => releaseDispatchRack(order)));
 }
 
+/**
+ * Collapse warehouse / darkstore / ObjectId / code aliases to the same key used on
+ * CustomerOrder.offerHubKey and rider currentLocationId. Returns null when unresolved
+ * (caller decides whether to fall back to DEFAULT_HUB_KEY).
+ */
+export async function canonicalizeHubKey(
+  raw?: string | null,
+  opts: { fallbackToDefault?: boolean } = {},
+): Promise<string | null> {
+  const value = String(raw || '').trim();
+  if (!value) {
+    return opts.fallbackToDefault === false ? null : DEFAULT_HUB_KEY;
+  }
+  const { resolveWarehouseKey } = await import('../picker/picker.hub');
+  return resolveWarehouseKey(value, {
+    fallbackToDefault: opts.fallbackToDefault !== false,
+  });
+}
+
 /** Read-only handover checks; run before claiming a rack slot so a rejected scan holds nothing. */
 export async function assertReadyForHandover(hhdOrderId: string, hub?: string | null) {
   const customer = await findCustomerOrderByHhdOrderId(hhdOrderId);
@@ -1005,8 +1054,21 @@ export async function assertReadyForHandover(hhdOrderId: string, hub?: string | 
     throw new AppError(`Order is ${customer.status} and can't be racked`, 409, 'WRONG_STATUS');
   }
 
-  if (hub && customer.offerHubKey && hub !== customer.offerHubKey) {
-    throw new AppError('This order does not belong to this hub', 409, 'WRONG_HUB');
+  // Compare canonical hubs (ObjectId vs code vs warehouse alias) — strict string
+  // equality previously rejected valid same-store handovers and blocked auto-assign.
+  if (hub && customer.offerHubKey) {
+    const operatorHub = await canonicalizeHubKey(hub, { fallbackToDefault: false });
+    const orderHub = await canonicalizeHubKey(customer.offerHubKey, { fallbackToDefault: false });
+    if (operatorHub && orderHub && operatorHub !== orderHub) {
+      logger.warn('[fulfillment] handover hub mismatch', {
+        orderNumber: customer.orderNumber,
+        operatorHubRaw: hub,
+        operatorHub,
+        orderHubRaw: customer.offerHubKey,
+        orderHub,
+      });
+      throw new AppError('This order does not belong to this hub', 409, 'WRONG_HUB');
+    }
   }
   return customer;
 }
@@ -1031,6 +1093,12 @@ export async function completeHandover(input: {
 
   const keepAssignedRider =
     customer.riderStage === 'accepted' || customer.riderStage === 'at_store';
+  // Prefer the order's existing hub, then the HSD operator hub, then default —
+  // always canonicalize so listOnlineRiderIds / assignorders match the same key.
+  const canonicalOfferHub =
+    (await canonicalizeHubKey(customer.offerHubKey, { fallbackToDefault: false })) ||
+    (await canonicalizeHubKey(input.hub, { fallbackToDefault: false })) ||
+    DEFAULT_HUB_KEY;
   // Renew open-offer TTL immediately so GET assignorders includes this order
   // for every eligible hub rider without waiting for the sweeper. Packing
   // usually exceeds the early HSD-accept TTL, which previously left offers
@@ -1053,7 +1121,7 @@ export async function completeHandover(input: {
         ...(keepAssignedRider ? {} : { pickerId: null }),
         bagCode,
         ...(dispatchBay ? { dispatchBay } : {}),
-        offerHubKey: input.hub || customer.offerHubKey || DEFAULT_HUB_KEY,
+        offerHubKey: canonicalOfferHub,
         deliveryOtp: customer.deliveryOtp || generateDeliveryOtp(),
         ...(offerExpiresAt ? { offerExpiresAt } : {}),
       },
@@ -1075,7 +1143,7 @@ export async function completeHandover(input: {
     throw new AppError('Order already handed over', 409, 'ALREADY_HANDED_OVER');
   }
 
-  logger.info('[fulfillment] completeHandover offered to riders', {
+  logger.info('[fulfillment] rack handover completed', {
     orderId: String(claimed._id),
     orderNumber: claimed.orderNumber,
     previousStatus: customer.status,
@@ -1087,6 +1155,9 @@ export async function completeHandover(input: {
     dispatchBay: claimed.dispatchBay || null,
     deliveryType: claimed.deliveryType || null,
     hubInput: input.hub || null,
+    canonicalOfferHub,
+    keepAssignedRider,
+    willAutoAssign: !keepAssignedRider && !claimed.pickerId,
     scannedBy: input.scannedBy,
   });
 
@@ -1130,6 +1201,21 @@ export async function completeHandover(input: {
 
   await consumeInventoryForCompletedPick(claimed);
 
+  // Auto-assign must not depend on customer/inbox notify succeeding — those
+  // failures previously swallowed the hub broadcast and left riders without
+  // socket/FCM while the DB offer was already open.
+  if (!keepAssignedRider && !claimed.pickerId) {
+    fireAndForget('auto-assign-after-handover', async () => {
+      logger.info('[fulfillment] auto-assign triggered after rack handover', {
+        orderId: String(claimed._id),
+        orderNumber: claimed.orderNumber,
+        offerHubKey: claimed.offerHubKey || canonicalOfferHub,
+        force: true,
+      });
+      await tryAutoAssignRiderForOrder(claimed, { force: true });
+    });
+  }
+
   fireAndForget('notify-handover', async () => {
     await notifyCustomerOrderLifecycle(claimed, 'getting-packed', { actor: 'darkstore', note: 'ready' });
     await notifyHubRiders(
@@ -1139,12 +1225,6 @@ export async function completeHandover(input: {
         ? `Order ${claimed.orderNumber} ready at ${dispatchBay}`
         : `Order ${claimed.orderNumber} is ready for pickup`,
     );
-    // Hub-wide open offer (first-accept-wins). force=true renews TTL + pushes
-    // order:assigned even if an earlier HSD-accept offer TTL was still live.
-    // Does NOT set pickerId — Admin manual assign remains the exclusive path.
-    if (!keepAssignedRider && !claimed.pickerId) {
-      await tryAutoAssignRiderForOrder(claimed, { force: true });
-    }
     const { tryFormBulkBatch } = await import('../delivery/bulk-detect.service');
     await tryFormBulkBatch(claimed.offerHubKey || DEFAULT_HUB_KEY);
   });

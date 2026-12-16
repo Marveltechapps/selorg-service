@@ -221,6 +221,14 @@ export async function notifyDispatchRiderAssigned(
   }
 }
 
+export type OnlineRiderExclusion = {
+  riderId: string;
+  reason: 'vehicle_mismatch' | 'hub_mismatch' | 'hub_unresolved';
+  vehicleMode?: string;
+  riderHubRaw?: string | null;
+  riderHubResolved?: string | null;
+};
+
 /**
  * Online riders whose vehicle matches the order: auto is bulk, bike / scooty / cycle are single.
  * When `hubKey` is set, only riders whose `currentLocationId` resolves to that hub are returned
@@ -245,20 +253,33 @@ export async function listOnlineRiderIds(
     currentLocationId?: string | null;
   }>;
 
+  const excluded: OnlineRiderExclusion[] = [];
   let matched = rows.filter((row) => {
     const mode = row.vehicleType
       ? deriveDeliveryMode(row.vehicleType)
       : row.deliveryMode === 'bulk'
         ? 'bulk'
         : 'standard';
-    return mode === orderKind;
+    if (mode !== orderKind) {
+      excluded.push({
+        riderId: String(row._id),
+        reason: 'vehicle_mismatch',
+        vehicleMode: mode,
+      });
+      return false;
+    }
+    return true;
   });
 
   const hub = String(hubKey || '').trim();
   if (hub) {
     const { resolveWarehouseKey } = await import('../modules/picker/picker.hub');
+    // Resolve order hub without inventing the default when the key is orphan —
+    // otherwise Adyar riders get offers tagged with an unrelated raw hub string.
     const targetHub =
-      (await resolveWarehouseKey(hub, { fallbackToDefault: true })) || hub;
+      (await resolveWarehouseKey(hub, { fallbackToDefault: false })) ||
+      (await resolveWarehouseKey(hub, { fallbackToDefault: true })) ||
+      hub;
     const hubResolved = await Promise.all(
       matched.map(async (row) => {
         // Do NOT fall back unknown rider hubs to the default dark store — that
@@ -268,13 +289,130 @@ export async function listOnlineRiderIds(
         });
         const raw = String(row.currentLocationId || '').trim();
         const resolved = riderHub || (raw === targetHub ? raw : null);
-        return { id: String(row._id), ok: resolved === targetHub };
+        const ok = resolved === targetHub;
+        if (!ok) {
+          excluded.push({
+            riderId: String(row._id),
+            reason: resolved ? 'hub_mismatch' : 'hub_unresolved',
+            riderHubRaw: raw || null,
+            riderHubResolved: resolved,
+          });
+        }
+        return { id: String(row._id), ok };
       }),
     );
-    return hubResolved.filter((r) => r.ok).map((r) => r.id);
+    const ids = hubResolved.filter((r) => r.ok).map((r) => r.id);
+    logger.info('[offer] eligible online riders at hub', {
+      hubKey: targetHub,
+      hubRaw: hub,
+      orderKind,
+      onlineCandidates: rows.length,
+      eligible: ids.length,
+      excluded: excluded.length,
+      exclusionSample: excluded.slice(0, 8),
+    });
+    return ids;
   }
 
-  return matched.map((row) => String(row._id));
+  const ids = matched.map((row) => String(row._id));
+  if (excluded.length) {
+    logger.info('[offer] eligible online riders (no hub filter)', {
+      orderKind,
+      eligible: ids.length,
+      excluded: excluded.length,
+      exclusionSample: excluded.slice(0, 8),
+    });
+  }
+  return ids;
+}
+
+/**
+ * When a rider goes online, push currently open hub offers to them immediately
+ * so they do not wait for offer TTL expiry + sweeper (handover-with-no-riders case).
+ */
+export async function pushOpenOffersToRider(riderId: string): Promise<{ offered: number }> {
+  if (!riderId) return { offered: 0 };
+  try {
+    const { Order } = await import('../modules/orders/order.model');
+    const { deriveDeliveryMode } = await import('../modules/picker/picker.models');
+    const {
+      normalizeRiderHubKey,
+      hubKeyAliases,
+    } = await import('../modules/picker/picker.hub');
+    const {
+      availableOrdersFilter,
+    } = await import('../modules/picker/picker.order.service');
+
+    const user = (await PickerUser.findById(riderId)
+      .select('isOnline onBreak vehicleType deliveryMode currentLocationId isAppReviewDemo')
+      .lean()) as {
+      isOnline?: boolean;
+      onBreak?: boolean;
+      vehicleType?: string | null;
+      deliveryMode?: string | null;
+      currentLocationId?: string | null;
+      isAppReviewDemo?: boolean;
+    } | null;
+    if (!user?.isOnline || user.onBreak) return { offered: 0 };
+    if (user.isAppReviewDemo) return { offered: 0 };
+
+    const orderKind = user.vehicleType
+      ? deriveDeliveryMode(user.vehicleType)
+      : user.deliveryMode === 'bulk'
+        ? 'bulk'
+        : 'standard';
+    const hubKey = await normalizeRiderHubKey(riderId, user.currentLocationId);
+    const aliases = await hubKeyAliases(hubKey);
+    const filter = availableOrdersFilter(hubKey, orderKind, aliases);
+    const open = (await Order.find(filter)
+      .select('_id orderNumber deliveryAddress deliveryFee etaMinutes items offerHubKey')
+      .sort({ offerExpiresAt: 1 })
+      .limit(20)
+      .lean()) as Array<{
+      _id: unknown;
+      orderNumber?: string;
+      deliveryAddress?: { line1?: string; line2?: string; city?: string };
+      deliveryFee?: number;
+      etaMinutes?: number;
+      items?: unknown[];
+      offerHubKey?: string | null;
+    }>;
+
+    if (!open.length) {
+      logger.info('[offer] go-online — no open offers at hub', { riderId, hubKey, orderKind });
+      return { offered: 0 };
+    }
+
+    for (const order of open) {
+      const addr = order.deliveryAddress;
+      const deliverLabel =
+        [addr?.line1, addr?.line2, addr?.city].filter(Boolean).join(', ') || '';
+      // Open-offer path (not exclusive assign) — same channels as handover broadcast.
+      await broadcastOfferToHub(hubKey, [riderId], String(order._id), {
+        orderNum: order.orderNumber,
+        pickup: order.offerHubKey || hubKey,
+        deliver: deliverLabel,
+        payout: order.deliveryFee ?? 0,
+        distance: '',
+        time: String(order.etaMinutes ?? 30),
+        items: Array.isArray(order.items) ? order.items.length : 0,
+      });
+    }
+
+    logger.info('[offer] go-online pushed open offers to rider', {
+      riderId,
+      hubKey,
+      orderKind,
+      offered: open.length,
+    });
+    return { offered: open.length };
+  } catch (err) {
+    logger.warn('[offer] go-online open-offer push failed', {
+      riderId,
+      error: (err as Error).message,
+    });
+    return { offered: 0 };
+  }
 }
 
 /**

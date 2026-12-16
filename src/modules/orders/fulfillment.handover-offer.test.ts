@@ -16,6 +16,18 @@ jest.mock('../../services/riderAssignment.notifier', () => ({
   listOnlineRiderIds: (...args: unknown[]) => mockListOnlineRiderIds(...args),
   notifyRiderAssigned: jest.fn(),
   notifyRiderOrderCancelled: jest.fn(),
+  pushOpenOffersToRider: jest.fn(),
+}));
+
+jest.mock('../picker/picker.hub', () => ({
+  resolveWarehouseKey: async (raw?: string | null) => {
+    const v = String(raw || '').trim();
+    return v || null;
+  },
+  normalizeRiderHubKey: async (_id: string, raw?: string | null) =>
+    String(raw || 'DS-Adyar-01'),
+  hubKeyAliases: async (raw?: string | null) => [String(raw || 'DS-Adyar-01')],
+  ensureOperationalHubs: async () => undefined,
 }));
 
 const orderUpdate = jest.fn(async (..._args: any[]) => ({ _id: 'ord1' }));
@@ -84,13 +96,14 @@ describe('handover open-offer rebroadcast', () => {
   });
 
   it('skips duplicate broadcast when a live offer already exists (non-force)', async () => {
+    const liveUntil = Date.now() + 60_000;
     const order: any = {
       _id: 'ord1',
       orderNumber: '1001',
       pickerId: null,
       riderStage: 'offered',
       offerHubKey: 'DS-Adyar-01',
-      offerExpiresAt: new Date(now + 30_000),
+      offerExpiresAt: new Date(liveUntil),
       deliveryType: 'standard',
       deliveryFee: 40,
       etaMinutes: 20,
@@ -100,6 +113,7 @@ describe('handover open-offer rebroadcast', () => {
 
     await tryAutoAssignRiderForOrder(order, { force: false });
 
+    expect(shouldSkipDuplicateRiderOffer(order, Date.now())).toBe(true);
     expect(shouldSkipDuplicateRiderOffer(order, now)).toBe(true);
     expect(mockBroadcastOfferToHub).not.toHaveBeenCalled();
     expect(orderUpdate).not.toHaveBeenCalled();
