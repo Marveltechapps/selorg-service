@@ -477,10 +477,12 @@ export async function broadcastOfferToHub(
 /**
  * Withdraws an offer once a rider has claimed it.
  *
- * Two channels, because they clear two different things:
- *   socket → removes the card from apps that are awake
- *   push   → cancels the heads-up/full-screen alert on phones whose app is
- *            backgrounded or killed, which the socket cannot reach at all
+ * Three channels, because they clear three different things:
+ *   hub socket  → removes the card for anyone correctly joined to hub:{key}
+ *   rider socket → personal `rider:{id}` rooms (hub-key aliases often diverge
+ *                  from offerHubKey, so losers would keep a dead alert without this)
+ *   push        → cancels the heads-up/full-screen alert on phones whose app is
+ *                 backgrounded or killed, which the socket cannot reach at all
  *
  * `losingRiderIds` should exclude the winner so their own alert is not pulled
  * out from under them mid-accept.
@@ -491,13 +493,17 @@ export async function withdrawOffer(
   takenByRiderId: string,
   losingRiderIds: string[] = [],
 ): Promise<void> {
+  const others = losingRiderIds.filter((id) => String(id) !== String(takenByRiderId));
   try {
     emitOrderTaken(hubKey, orderId, takenByRiderId);
+    // First-accept-wins: every other online rider must drop the card immediately.
+    for (const riderId of others) {
+      emitToPicker(riderId, 'order:taken', { orderId, takenBy: takenByRiderId });
+    }
   } catch (err) {
     logger.warn('[offer] withdraw socket failed', { hubKey, orderId, error: (err as Error).message });
   }
 
-  const others = losingRiderIds.filter((id) => String(id) !== String(takenByRiderId));
   if (others.length === 0) return;
 
   try {

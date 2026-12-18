@@ -164,7 +164,18 @@ async function workforceIdentity(payload: jwt.JwtPayload): Promise<RealtimeIdent
       throw new Error('Auth failed: account inactive');
     }
     hubKey = String(user.currentLocationId || '');
-    if (hubKey) hubCache.set(userId, { at: Date.now(), hub: hubKey });
+    // Collapse ObjectId / code aliases so hub-room joins match offer broadcasts
+    // (offers are tagged with the canonical store code, e.g. DS-Adyar-01).
+    if (hubKey) {
+      try {
+        const { resolveWarehouseKey } = await import('../modules/picker/picker.hub');
+        hubKey =
+          (await resolveWarehouseKey(hubKey, { fallbackToDefault: false })) || hubKey;
+      } catch {
+        // Keep the raw location id if the hub registry is unavailable.
+      }
+      hubCache.set(userId, { at: Date.now(), hub: hubKey });
+    }
   }
   return {
     userId,

@@ -302,6 +302,9 @@ export async function assignOpenTicketsToShiftPickers(): Promise<void> {
       note: 'Assigned to the picker who is on shift',
     });
     await notifyHhdOrderAssignment(updated.orderId, picker.hhdUserId);
+    // Auto-assign skips the HSD Accept screen — open the hub rider offer now.
+    const { openHubRiderOfferOnPickerAssigned } = await import('../orders/fulfillment.service');
+    await openHubRiderOfferOnPickerAssigned(updated.orderId);
   }
 }
 

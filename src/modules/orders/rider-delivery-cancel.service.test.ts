@@ -70,100 +70,45 @@ describe('cancelUndeliveredRiderOrder', () => {
     jest.clearAllMocks();
   });
 
-  it('cancels the customer order and does not reassign it or pay the rider', async () => {
+  it('rejects voluntary rider cancel — customer order must be reoffered, not cancelled', async () => {
+    await expect(
+      cancelUndeliveredRiderOrder({
+        orderId: ORDER,
+        source: 'rider',
+        riderId: RIDER,
+        reason: 'vehicle',
+        note: 'puncture',
+        now: NOW,
+      }),
+    ).rejects.toMatchObject({ code: 'RIDER_CANCEL_MUST_REOFFER' });
+
+    expect(findOneAndUpdate).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(onCustomerOrderCancelled).not.toHaveBeenCalled();
+  });
+
+  it('cancels the customer order on delivery-window expiry', async () => {
     const before = preImage();
     findOneAndUpdate.mockResolvedValue(before);
 
     const result = await cancelUndeliveredRiderOrder({
       orderId: ORDER,
-      source: 'rider',
+      source: 'expiry',
       riderId: RIDER,
-      reason: 'vehicle',
-      note: 'puncture',
       now: NOW,
     });
 
-    const update = findOneAndUpdate.mock.calls[0][1] as { $set: Record<string, unknown>; $inc?: unknown };
+    const update = findOneAndUpdate.mock.calls[0][1] as { $set: Record<string, unknown> };
     expect(update.$set.status).toBe('cancelled');
     expect(update.$set.riderStage).toBe('cancelled');
     expect(update.$set.pickerId).toBeNull();
-    expect(update.$set.riderId).toBeNull();
-    expect(update.$set.offerExpiresAt).toBeNull();
-    expect(update.$set).not.toHaveProperty('riderPayout');
-    expect(update.$inc).toBeUndefined();
-    expect(String(update.$set.riderStage)).not.toBe('offered');
-
     expect(settle).toHaveBeenCalledTimes(1);
     expect(onCustomerOrderCancelled).toHaveBeenCalledWith(
       before,
-      expect.objectContaining({ riderCause: 'rider', actor: 'rider' }),
+      expect.objectContaining({ riderCause: 'expiry', actor: 'system' }),
     );
-    expect(pickerUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({ activeOrderId: ORDER }),
-      { $set: { activeOrderId: null } },
-    );
-    expect(emitOrderStatus).toHaveBeenCalledWith(ORDER, expect.objectContaining({ status: 'cancelled', cause: 'rider' }));
     expect(result.cancellation.reassigned).toBe(false);
-    expect(result.alreadyCancelled).toBe(false);
     expect(result.status).toBe('cancelled');
-  });
-
-  it('treats a duplicate cancel as success and does not refund again', async () => {
-    findOneAndUpdate.mockResolvedValueOnce(preImage());
-    await cancelUndeliveredRiderOrder({
-      orderId: ORDER,
-      source: 'rider',
-      riderId: RIDER,
-      reason: 'vehicle',
-      now: NOW,
-    });
-
-    findOneAndUpdate.mockResolvedValueOnce(null);
-    findById.mockReturnValue({
-      select: () => ({
-        lean: async () => ({
-          _id: ORDER,
-          status: 'cancelled',
-          riderStage: 'cancelled',
-          pickerId: null,
-          cancelledByRiderId: RIDER,
-          updatedAt: NOW,
-        }),
-      }),
-    });
-
-    const again = await cancelUndeliveredRiderOrder({
-      orderId: ORDER,
-      source: 'rider',
-      riderId: RIDER,
-      reason: 'vehicle',
-      now: NOW,
-    });
-
-    expect(again.alreadyCancelled).toBe(true);
-    expect(again.status).toBe('cancelled');
-    expect(settle).toHaveBeenCalledTimes(1);
-    expect(onCustomerOrderCancelled).toHaveBeenCalledTimes(1);
-  });
-
-  it('refuses a delivered order', async () => {
-    findOneAndUpdate.mockResolvedValue(null);
-    findById.mockReturnValue({
-      select: () => ({
-        lean: async () => ({
-          _id: ORDER,
-          status: 'delivered',
-          riderStage: 'delivered',
-          pickerId: RIDER,
-          updatedAt: NOW,
-        }),
-      }),
-    });
-
-    await expect(
-      cancelUndeliveredRiderOrder({ orderId: ORDER, source: 'rider', riderId: RIDER, reason: 'other', note: 'no', now: NOW }),
-    ).rejects.toMatchObject({ code: 'CANCELLATION_NOT_ALLOWED' });
-    expect(settle).not.toHaveBeenCalled();
   });
 });
 

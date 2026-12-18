@@ -679,6 +679,10 @@ export async function assignPickerToOrder(req: Request, res: Response, next: Nex
     });
     await notifyPickerChange(orderId, picker._id, prevPickerId);
 
+    // Picker assigned from dashboard → alert hub riders immediately.
+    const { openHubRiderOfferOnPickerAssigned } = await import('../orders/fulfillment.service');
+    await openHubRiderOfferOnPickerAssigned(orderId);
+
     res.status(200).json(ResponseFormatter.success({
       orderId,
       action: isReassign ? 'reassigned' : 'assigned',
@@ -728,6 +732,10 @@ export async function autoAssignPickerToOrder(req: Request, res: Response, next:
       note: 'Assigned to the picker who is on shift',
     });
     await notifyPickerChange(orderId, best.hhdUserId, prevPickerId);
+
+    // On-shift picker attached → alert hub riders immediately.
+    const { openHubRiderOfferOnPickerAssigned } = await import('../orders/fulfillment.service');
+    await openHubRiderOfferOnPickerAssigned(orderId);
 
     res.status(200).json(ResponseFormatter.success({
       orderId,

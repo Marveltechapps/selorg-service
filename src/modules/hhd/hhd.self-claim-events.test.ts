@@ -63,6 +63,7 @@ jest.mock('../orders/fulfillment.service', () => ({
   assertCustomerOrderPickable: jest.fn(async () => undefined),
   markCustomerPicking: jest.fn(async () => undefined),
   offerOrderWhenPickerAccepts: jest.fn(async () => undefined),
+  openHubRiderOfferOnPickerAssigned: jest.fn(async () => undefined),
 }));
 
 jest.mock('./hhd.shift-assign', () => ({
@@ -83,6 +84,7 @@ describe('REG-03 claimHhdOrder self-claim events', () => {
     jest.mocked(fulfillment.assertCustomerOrderPickable).mockClear();
     jest.mocked(fulfillment.markCustomerPicking).mockClear();
     jest.mocked(fulfillment.offerOrderWhenPickerAccepts).mockClear();
+    jest.mocked(fulfillment.openHubRiderOfferOnPickerAssigned).mockClear();
 
     const existing = {
       orderId,
@@ -122,5 +124,8 @@ describe('REG-03 claimHhdOrder self-claim events', () => {
 
     // notifyHhdOrderAssignment would also emit notification:new after create — must stay absent
     expect(emits.some((e) => e.event === 'notification:new')).toBe(false);
+
+    // Picker claim must open the hub rider offer immediately.
+    expect(fulfillment.openHubRiderOfferOnPickerAssigned).toHaveBeenCalledWith(orderId);
   });
 });

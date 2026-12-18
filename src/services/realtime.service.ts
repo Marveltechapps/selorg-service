@@ -180,7 +180,20 @@ export function initRealtime(httpServer: HttpServer): IOServer {
     }
     if (role === 'picker') {
       s.join(`rider:${userId}`);
-      if (s.data.hubKey) s.join(`hub:${s.data.hubKey}`);
+      if (s.data.hubKey) {
+        s.join(`hub:${s.data.hubKey}`);
+        // Join every ObjectId/code alias for this hub so open-offer broadcasts
+        // and order:taken withdrawals reach the rider even when the offer was
+        // tagged with a different string form of the same dark store.
+        void import('../modules/picker/picker.hub')
+          .then(async ({ hubKeyAliases }) => {
+            const aliases = await hubKeyAliases(s.data.hubKey);
+            for (const key of aliases) {
+              if (key) s.join(`hub:${key}`);
+            }
+          })
+          .catch(() => undefined);
+      }
       // Emit the actual workforce role ('rider' or 'picker') so the app and
       // debug panel see the correct label instead of the JWT audience name.
       const displayRole = s.data.workforceRole || role;
@@ -204,10 +217,8 @@ export function initRealtime(httpServer: HttpServer): IOServer {
             if (!mongoose.isValidObjectId(userId) || String(order.userId || '') !== userId) return;
           } else if (role === 'picker') {
             const mine = String(order.pickerId || '') === userId || String(order.riderId || '') === userId;
-            const open =
-              !order.pickerId &&
-              order.riderStage === 'offered' &&
-              (!order.offerExpiresAt || new Date(order.offerExpiresAt).getTime() > Date.now());
+            // Open hub offer — TTL only paces rebroadcast, not claimability.
+            const open = !order.pickerId && order.riderStage === 'offered';
             const { DEFAULT_HUB_KEY } = await import('../modules/orders/fulfillment.service');
             const atHub =
               open &&
@@ -226,12 +237,28 @@ export function initRealtime(httpServer: HttpServer): IOServer {
       if (typeof orderId === 'string' && orderId) s.leave(`order:${orderId}`);
     });
 
-    // Riders may only listen to their own hub.
+    // Riders may only listen to their own hub (including ObjectId/code aliases).
     s.on('subscribe:hub', (hubKey: string) => {
       if (role !== 'picker' || typeof hubKey !== 'string' || !hubKey) return;
       const own = String(s.data.hubKey || '');
-      if (!own || hubKey !== own) return;
-      s.join(`hub:${own}`);
+      if (!own) return;
+      if (hubKey === own) {
+        s.join(`hub:${own}`);
+        return;
+      }
+      void import('../modules/picker/picker.hub')
+        .then(async ({ hubKeyAliases }) => {
+          const [ownAliases, requested] = await Promise.all([
+            hubKeyAliases(own),
+            hubKeyAliases(hubKey),
+          ]);
+          const ownSet = new Set(ownAliases);
+          if (!requested.some((key) => ownSet.has(key))) return;
+          for (const key of ownAliases) {
+            if (key) s.join(`hub:${key}`);
+          }
+        })
+        .catch(() => undefined);
     });
 
     // Application-level heartbeat — rider app sends ping, expects pong within 8s.
@@ -632,7 +659,17 @@ export function emitToHubRiders(hubKey: string, event: string, payload: object):
     if (riderId) io.to(`rider:${riderId}`).emit(event, { ...payload, ts: Date.now() });
     return;
   }
-  io.to(`hub:${hubKey}`).emit(event, { ...payload, ts: Date.now() });
+  const body = { ...payload, ts: Date.now() };
+  io.to(`hub:${hubKey}`).emit(event, body);
+  // Fan out to ObjectId/code aliases of the same dark store.
+  void import('../modules/picker/picker.hub')
+    .then(async ({ hubKeyAliases }) => {
+      const aliases = await hubKeyAliases(hubKey);
+      for (const key of aliases) {
+        if (key && key !== hubKey) io.to(`hub:${key}`).emit(event, body);
+      }
+    })
+    .catch(() => undefined);
 }
 
 /**
@@ -642,7 +679,17 @@ export function emitToHubRiders(hubKey: string, event: string, payload: object):
 export function emitOrderTaken(hubKey: string, orderId: string, takenBy: string): void {
   if (!io) return;
   const body = { orderId, takenBy, ts: Date.now() };
-  if (hubKey) io.to(`hub:${hubKey}`).emit('order:taken', body);
+  if (hubKey) {
+    io.to(`hub:${hubKey}`).emit('order:taken', body);
+    void import('../modules/picker/picker.hub')
+      .then(async ({ hubKeyAliases }) => {
+        const aliases = await hubKeyAliases(hubKey);
+        for (const key of aliases) {
+          if (key && key !== hubKey) io.to(`hub:${key}`).emit('order:taken', body);
+        }
+      })
+      .catch(() => undefined);
+  }
   emitAdmin(io, 'orders', 'order:taken', body, hubKey ? [hubKey] : []);
 }
 

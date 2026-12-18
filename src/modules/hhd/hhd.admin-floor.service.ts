@@ -187,7 +187,7 @@ export async function startPicking(orderId: string, input: z.infer<typeof startP
     await notifyHhdOrderAssignment(orderId, pickerId, previous).catch(() => undefined);
   }
   await fulfillment.onHhdStatusChanged(orderId, ORDER_STATUS.PICKING);
-  void fulfillment.offerOrderWhenPickerAccepts(orderId).catch(() => undefined);
+  await fulfillment.openHubRiderOfferOnPickerAssigned(orderId);
   void syncHsdStatusToOrder(orderId, ORDER_STATUS.PICKING);
 
   await audit('pick_start_admin', orderId, actor, {

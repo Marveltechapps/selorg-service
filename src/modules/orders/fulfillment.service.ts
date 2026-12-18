@@ -893,11 +893,56 @@ export async function runPostOrderIntegrations(
   }
 }
 
-/** Rider sees the order once a picker has accepted it. The rack is sent later, after the bag is placed. */
-export async function offerOrderWhenPickerAccepts(hhdOrderId: string): Promise<void> {
+/** Rider sees the order once a picker has accepted / started it. The rack is sent later, after the bag is placed. */
+export async function offerOrderWhenPickerAccepts(
+  hhdOrderId: string,
+  opts: { force?: boolean } = {},
+): Promise<void> {
   const order = await findCustomerOrderByHhdOrderId(hhdOrderId);
-  if (!order || order.status === 'cancelled') return;
-  await tryAutoAssignRiderForOrder(order);
+  if (!order) {
+    logger.warn('[fulfillment] rider offer skipped — customer order not found', { hhdOrderId });
+    return;
+  }
+  if (order.status === 'cancelled') {
+    logger.warn('[fulfillment] rider offer skipped — customer order cancelled', {
+      hhdOrderId,
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+    });
+    return;
+  }
+  // Prefer HHD ticket hub when customer offerHubKey is missing so riders at that
+  // dark store still match listOnlineRiderIds / hub rooms.
+  if (!order.offerHubKey) {
+    const ticket = await HHDOrder.findOne({ orderId: hhdOrderId }).select('hubKey').lean();
+    const hubFromTicket = String((ticket as { hubKey?: string } | null)?.hubKey || '').trim();
+    if (hubFromTicket) {
+      order.offerHubKey = hubFromTicket;
+      await Order.updateOne({ _id: order._id }, { $set: { offerHubKey: hubFromTicket } });
+    }
+  }
+  await tryAutoAssignRiderForOrder(order, opts);
+}
+
+/**
+ * Single entry point: whenever an HHD ticket is assigned to a picker (auto,
+ * dashboard, Accept, or floor start), open the hub-wide rider offer immediately.
+ */
+export async function openHubRiderOfferOnPickerAssigned(hhdOrderId: string): Promise<void> {
+  const id = String(hhdOrderId || '').trim();
+  if (!id) return;
+  try {
+    await markCustomerPicking(id);
+    // force: true so a prior silent "offered with no riders" still rebroadcasts
+    // the moment a picker is attached and riders are online.
+    await offerOrderWhenPickerAccepts(id, { force: true });
+    logger.info('[fulfillment] hub rider offer opened on picker assignment', { hhdOrderId: id });
+  } catch (err) {
+    logger.warn('[fulfillment] hub rider offer on picker assignment failed', {
+      hhdOrderId: id,
+      error: (err as Error).message,
+    });
+  }
 }
 
 export async function markCustomerPicking(hhdOrderId: string): Promise<void> {
@@ -940,6 +985,17 @@ export async function onHhdStatusChanged(hhdOrderId: string, hhdStatus: string):
   if (PICKING_HHD_STATUSES.has(hhdStatus) || hhdStatus === ORDER_STATUS.PENDING) {
     if (hhdStatus !== ORDER_STATUS.PENDING) {
       await markCustomerPicking(hhdOrderId);
+      // Covers HSD resume / start-picking paths that never hit claimHhdOrder.
+      // tryAutoAssignRiderForOrder is idempotent (B5 skip when offer already live).
+      try {
+        await offerOrderWhenPickerAccepts(hhdOrderId);
+      } catch (err) {
+        logger.warn('[fulfillment] rider offer on HHD status change failed', {
+          hhdOrderId,
+          hhdStatus,
+          error: (err as Error).message,
+        });
+      }
     }
   }
   if (STOCK_CONSUME_HHD_STATUSES.has(hhdStatus)) {

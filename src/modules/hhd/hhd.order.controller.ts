@@ -1046,6 +1046,10 @@ export async function assignOrder(
       await notifyHhdOrderAssignment(orderId, assigneeId, previousUserId);
     }
 
+    // Picker assigned → alert every eligible online rider at this hub immediately.
+    const { openHubRiderOfferOnPickerAssigned } = await import('../orders/fulfillment.service');
+    await openHubRiderOfferOnPickerAssigned(orderId);
+
     logger.info('[HHD Order] Assigned', { orderId, userId: assigneeId });
     res.status(200).json(ResponseFormatter.success(mapOrderView(order), 'Order assigned'));
   } catch (error) {

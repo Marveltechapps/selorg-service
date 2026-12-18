@@ -178,8 +178,7 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
       if (!existing.assignedAt) existing.assignedAt = new Date();
       await existing.save();
     }
-    await fulfillment.markCustomerPicking(orderId);
-    await fulfillment.offerOrderWhenPickerAccepts(orderId);
+    await fulfillment.openHubRiderOfferOnPickerAssigned(orderId);
     return existing;
   }
   if (owner) {
@@ -222,7 +221,6 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
 
   // Socket only — self-claim must not create an "assigned to you" inbox row.
   emitHhdAssignmentEvent(userId, 'assigned', { orderId: claimed.orderId, status: 'assigned' });
-  await fulfillment.markCustomerPicking(orderId);
-  await fulfillment.offerOrderWhenPickerAccepts(orderId);
+  await fulfillment.openHubRiderOfferOnPickerAssigned(orderId);
   return claimed;
 }

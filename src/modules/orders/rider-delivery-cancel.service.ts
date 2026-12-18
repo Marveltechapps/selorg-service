@@ -50,9 +50,9 @@ function resultFrom(order: { _id?: unknown; status?: string; riderStage?: string
 /**
  * Cancels a rider-held order that has not been delivered.
  *
- * The customer order is cancelled. It is not returned to the offer pool, rider
- * payout is not credited, and a repeat call does not refund twice. Bulk batches
- * keep their own exception flow.
+ * Used only for the 2-hour delivery-window expiry sweeper. Voluntary rider
+ * cancel must go through `releaseRiderHoldAndReoffer` in picker.order.service
+ * so the customer order stays live and is rebroadcast to other hub riders.
  */
 export async function cancelUndeliveredRiderOrder(input: {
   orderId: string;
@@ -66,10 +66,16 @@ export async function cancelUndeliveredRiderOrder(input: {
   const orderId = String(input.orderId || '');
   if (!mongoose.isValidObjectId(orderId)) throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
 
-  const riderId = input.riderId && mongoose.isValidObjectId(input.riderId) ? input.riderId : null;
-  if (input.source === 'rider' && !riderId) {
-    throw new AppError('This order is not assigned to you.', 403, 'NOT_ASSIGNED_TO_RIDER');
+  // Defense in depth: rider-initiated cancel must never cancel the customer order.
+  if (input.source === 'rider') {
+    throw new AppError(
+      'Rider cancel must release and reoffer the order; it cannot cancel the customer order.',
+      409,
+      'RIDER_CANCEL_MUST_REOFFER',
+    );
   }
+
+  const riderId = input.riderId && mongoose.isValidObjectId(input.riderId) ? input.riderId : null;
 
   const claim: Record<string, unknown> = {
     _id: new mongoose.Types.ObjectId(orderId),

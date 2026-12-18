@@ -30,15 +30,17 @@ import {
 import { orderFilter } from '../orders/order.repository';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { deliveryDeadlineFromAcceptance, RIDER_DELIVERY_WINDOW_MS, visibleActiveHoldClause } from '../orders/delivery-window';
-import { cancelUndeliveredRiderOrder, expireOverdueAcceptedOrders } from '../orders/rider-delivery-cancel.service';
+import { expireOverdueAcceptedOrders } from '../orders/rider-delivery-cancel.service';
 
 /**
  * Standard (single-drop) delivery flow: APIs 26–31 and 45.
  *
  * The rider lifecycle lives on `Order.riderStage`, alongside the customer-facing
- * `Order.status`. Pickup is the point `status` becomes `on-the-way`. If the rider
- * cancels before delivery, or 2 hours pass after acceptance without delivery, the
- * customer order is cancelled and is not offered to another rider.
+ * `Order.status`. Pickup is the point `status` becomes `on-the-way`.
+ *
+ * If a rider cancels after accepting, the customer order stays live and the
+ * offer is rebroadcast to other hub riders (first-accept-wins). Only the
+ * 2-hour delivery-window sweeper cancels the customer order.
  */
 
 /** Order states whose parcel is physically ready for a rider to take. */
@@ -392,16 +394,10 @@ export function availableOrdersFilter(
     deliveryType: deliveryMode === 'bulk' ? 'bulk' : 'standard',
     isAppReviewDemo: reviewOnly ? true : { $ne: true },
     ...(reviewOnly ? {} : { createdAt: { $gt: maxLifetimeCreatedAfter } }),
-    $and: [
-      riderHubClause(riderHubKey, hubAliases),
-      {
-        $or: [
-          { offerExpiresAt: null },
-          { offerExpiresAt: { $exists: false } },
-          { offerExpiresAt: { $gt: new Date() } },
-        ],
-      },
-    ],
+    // Hub match only — do not hide on offerExpiresAt. TTL drives sweeper
+    // rebroadcast cadence; once a picker has opened the hub offer, every
+    // eligible online rider should keep seeing it until first-accept-wins.
+    $and: [riderHubClause(riderHubKey, hubAliases)],
   };
 }
 
@@ -661,7 +657,7 @@ function offerIsOpen(order: { pickerId?: unknown; riderStage?: string | null; st
   if (order.pickerId) return false;
   if ((order.riderStage || 'offered') !== 'offered') return false;
   if (!OFFERABLE_ORDER_STATUSES.includes(String(order.status || ''))) return false;
-  if (order.offerExpiresAt && new Date(order.offerExpiresAt).getTime() < Date.now()) return false;
+  // offerExpiresAt only paces sweeper rebroadcasts — first-accept-wins stays open.
   return true;
 }
 
@@ -1048,9 +1044,8 @@ async function acceptOrder(pickerId: string, orderId: string): Promise<OrderStat
   if (!OFFERABLE_ORDER_STATUSES.includes((existing as any).status)) {
     throw AppError.conflict('This order is no longer available.', 'INVALID_TRANSITION');
   }
-  if ((existing as any).offerExpiresAt && new Date((existing as any).offerExpiresAt).getTime() < Date.now()) {
-    throw AppError.conflict('This offer has expired.', 'OFFER_CLOSED');
-  }
+  // Do not refuse on offerExpiresAt — that clock only triggers hub rebroadcast.
+  // The conditional claim below is the real first-accept-wins gate.
   const reviewOrder = (existing as { isAppReviewDemo?: boolean }).isAppReviewDemo === true;
   const reviewRider = user.isAppReviewDemo === true;
   if (reviewOrder !== reviewRider) {
@@ -1356,28 +1351,46 @@ async function confirmPickup(
 }
 
 /**
- * Bulk holds stay on the batch exception flow: release this rider and put the
- * order back in the hub pool. Standard orders do not use this path.
+ * Rider cancel before delivery: release this rider's hold and rebroadcast the
+ * open offer to other eligible riders at the same hub. The customer order stays
+ * live (`getting-packed`) — it is never cancelled on voluntary rider cancel.
  */
-async function releaseBulkHold(
+async function releaseRiderHoldAndReoffer(
   pickerId: string,
-  order: { _id: unknown; orderNumber?: string; riderStage?: string | null },
+  order: {
+    _id: unknown;
+    orderNumber?: string;
+    riderStage?: string | null;
+    offerHubKey?: string | null;
+    deliveryType?: string | null;
+  },
   reason: RiderCancelReason,
   note?: string,
 ): Promise<OrderStatusResultDto> {
   const cancelledAt = new Date();
   const stage = order.riderStage || 'offered';
-  await Order.updateOne(
-    { _id: order._id },
+  const reasonCode = reason || 'other';
+
+  const released = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      pickerId: new mongoose.Types.ObjectId(pickerId),
+      riderStage: { $in: ['accepted', 'at_store', 'picked_up'] },
+      status: { $nin: ['delivered', 'cancelled'] },
+    },
     {
       $set: {
         pickerId: null,
+        riderId: null,
         riderStage: 'offered',
         acceptedAt: null,
+        arrivedAtStoreAt: null,
         pickedUpAt: null,
-        riderCancellationReason: reason,
+        deliveryDeadlineAt: null,
+        riderCancellationReason: reasonCode,
         riderCancellationNote: note || '',
         riderCancelledAt: cancelledAt,
+        // Customer-facing status stays packing — never cancel on rider drop.
         status: 'getting-packed',
         offerExpiresAt: null,
       },
@@ -1387,35 +1400,91 @@ async function releaseBulkHold(
           status: 'rider_cancelled',
           timestamp: cancelledAt,
           actor: 'rider',
-          note: `Rider cancelled (${reason})${note ? `: ${note}` : ''}`,
+          note: `Rider cancelled (${reasonCode})${note ? `: ${note}` : ''} — reoffered to hub`,
         },
       },
     },
+    { new: true },
   );
-  await PickerUser.updateOne({ _id: new mongoose.Types.ObjectId(pickerId), activeOrderId: String(order._id) }, { $set: { activeOrderId: null } });
+
+  if (!released) {
+    // Lost the race (another cancel / expiry) — surface current state.
+    const latest = await Order.findById(order._id).select('status riderStage updatedAt pickerId').lean();
+    if (!latest) throw AppError.notFound('Order');
+    if (String((latest as { pickerId?: unknown }).pickerId || '') === pickerId) {
+      throw AppError.conflict('Could not release this order. Please try again.', 'CANCEL_FAILED');
+    }
+    return {
+      id: String(order._id),
+      riderStage: 'cancelled',
+      status: String((latest as { status?: string }).status || 'getting-packed'),
+      updatedAt: new Date((latest as { updatedAt?: Date }).updatedAt || cancelledAt).toISOString(),
+      cancellation: { reason: reasonCode, note: note || null, reassigned: true },
+    };
+  }
+
+  await PickerUser.updateOne(
+    { _id: new mongoose.Types.ObjectId(pickerId), activeOrderId: String(order._id) },
+    { $set: { activeOrderId: null } },
+  );
+
   Promise.resolve(
     PickerActionLog.create({
       userId: new mongoose.Types.ObjectId(pickerId),
       action: 'ORDER_CANCELLED',
       entityType: 'order',
       entityId: String(order._id),
-      details: { orderNumber: order.orderNumber, stage, reason, note: note || '' },
+      details: {
+        orderNumber: order.orderNumber,
+        stage,
+        reason: reasonCode,
+        note: note || '',
+        reassigned: true,
+      },
     }),
   ).catch(() => undefined);
-  const updated = await Order.findById(order._id).select('status updatedAt').lean();
+
+  // Tell the cancelling rider their hold is gone (customer order is still live).
+  emitOrderStatus(String(order._id), {
+    status: 'getting-packed',
+    riderStage: 'offered',
+    orderNumber: order.orderNumber,
+    cause: 'rider_reassign',
+    note: `Released by rider (${reasonCode})`,
+  });
+
+  // First-accept-wins rebroadcast to every eligible online rider at this hub.
+  try {
+    await fulfillment.tryAutoAssignRiderForOrder(released as IOrder, { force: true });
+  } catch (err) {
+    logger.warn('[rider-cancel] hub reoffer failed after rider release', {
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      error: (err as Error).message,
+    });
+  }
+
+  logger.info('[rider-cancel] released hold and reoffered to hub', {
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    previousRiderId: pickerId,
+    reason: reasonCode,
+    hubKey: released.offerHubKey || order.offerHubKey || null,
+  });
+
   return {
     id: String(order._id),
     riderStage: 'cancelled',
-    status: (updated as { status?: string } | null)?.status || 'getting-packed',
-    updatedAt: new Date((updated as { updatedAt?: Date } | null)?.updatedAt || cancelledAt).toISOString(),
-    cancellation: { reason, note: note || null, reassigned: true },
+    status: 'getting-packed',
+    updatedAt: new Date(released.updatedAt || cancelledAt).toISOString(),
+    cancellation: { reason: reasonCode, note: note || null, reassigned: true },
   };
 }
 
 /**
- * Rider cancellation before delivery. Standard orders are cancelled for the
- * customer (refund, no reassignment, no rider payout). Bulk batches keep the
- * batch exception flow and are not closed here.
+ * Rider cancellation before delivery. Releases the rider hold and reoffers the
+ * order to other hub riders. The customer order is not cancelled here — only
+ * the 2-hour delivery-window sweeper cancels via `cancelUndeliveredRiderOrder`.
  */
 async function cancelOrder(
   pickerId: string,
@@ -1432,7 +1501,7 @@ async function cancelOrder(
     return {
       id: orderId,
       riderStage: 'cancelled',
-      status: 'cancelled',
+      status: String(order.status || 'cancelled'),
       updatedAt: new Date(order.updatedAt).toISOString(),
       cancellation: { reason: input.reason || null, note: input.note || null, reassigned: false },
     };
@@ -1440,24 +1509,13 @@ async function cancelOrder(
   if (!ALLOWED_TRANSITIONS[stage]?.includes('cancelled')) {
     throw AppError.conflict(`Cannot cancel from stage "${stage}".`, 'CANCELLATION_NOT_ALLOWED');
   }
-  if (order.deliveryType === 'bulk') {
-    return releaseBulkHold(pickerId, order, input.reason as RiderCancelReason, input.note);
-  }
 
-  const result = await cancelUndeliveredRiderOrder({
-    orderId,
-    source: 'rider',
-    riderId: pickerId,
-    reason: input.reason,
-    note: input.note,
-  });
-  return {
-    id: result.id,
-    riderStage: 'cancelled',
-    status: result.status,
-    updatedAt: result.updatedAt,
-    cancellation: result.cancellation,
-  };
+  return releaseRiderHoldAndReoffer(
+    pickerId,
+    order,
+    (input.reason || 'other') as RiderCancelReason,
+    input.note,
+  );
 }
 
 // ─── Proof-of-delivery photo (API 29) ────────────────────────────────────────
