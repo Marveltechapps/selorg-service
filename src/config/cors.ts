@@ -1,11 +1,12 @@
 import { logger } from '../utils/logger';
+import { brandHttpsOriginPattern, getBrand } from './brand';
 
-const PRODUCTION_DEFAULT_ORIGINS = [
-  'https://dashboard.selorg.com',
-  'https://www.dashboard.selorg.com',
-];
+/** Brand admin dashboard origins (Selorg: dashboard.selorg.com + www.dashboard.selorg.com). */
+function productionDefaultOrigins(): string[] {
+  return [...getBrand().domains.adminOrigins];
+}
 
-const DEV_DEFAULT_ORIGINS = [
+const DEV_LOCAL_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:5000',
   'http://localhost:3333',
@@ -22,8 +23,11 @@ const DEV_DEFAULT_ORIGINS = [
   'http://127.0.0.1:4173',
   'http://127.0.0.1:8081',
   'http://127.0.0.1:19006',
-  ...PRODUCTION_DEFAULT_ORIGINS,
 ];
+
+function devDefaultOrigins(): string[] {
+  return [...DEV_LOCAL_ORIGINS, ...productionDefaultOrigins()];
+}
 
 function parseOrigins(value?: string): string[] {
   if (!value) return [];
@@ -38,7 +42,7 @@ function isProductionEnv(): boolean {
 }
 
 export function getAllowedOrigins(): string[] {
-  const defaults = isProductionEnv() ? PRODUCTION_DEFAULT_ORIGINS : DEV_DEFAULT_ORIGINS;
+  const defaults = isProductionEnv() ? productionDefaultOrigins() : devDefaultOrigins();
   return Array.from(
     new Set([...defaults, ...parseOrigins(process.env.ALLOWED_ORIGINS), ...parseOrigins(process.env.CORS_ORIGIN)]),
   );
@@ -58,9 +62,17 @@ function isExpoOrMobileOrigin(origin: string): boolean {
   return origin.trim().startsWith('exp://') || origin.trim().startsWith('http://localhost');
 }
 
-/** Production dashboard/API hosts on selorg.com (https only). */
+/** Production dashboard/API hosts on selorg.com (https only). Brand-independent helper; kept for callers/tests. */
 export function isSelorgHttpsOrigin(origin: string): boolean {
   return /^https:\/\/([a-z0-9-]+\.)*selorg\.com(:\d+)?\/?$/i.test(origin.trim());
+}
+
+/**
+ * HTTPS hosts on this deployment's own brand domain (Selorg: *.selorg.com).
+ * A Sodakku deployment therefore never auto-allows Selorg origins.
+ */
+export function isBrandHttpsOrigin(origin: string): boolean {
+  return brandHttpsOriginPattern().test(origin.trim());
 }
 
 export function isAllowedOrigin(origin?: string | null): boolean {
@@ -73,7 +85,7 @@ export function isAllowedOrigin(origin?: string | null): boolean {
   if (!isProd && (isLocalOrigin(normalized) || isLanOrigin(normalized) || isExpoOrMobileOrigin(normalized))) {
     return true;
   }
-  if (isSelorgHttpsOrigin(normalized)) {
+  if (isBrandHttpsOrigin(normalized)) {
     return true;
   }
   if (!isProd) {

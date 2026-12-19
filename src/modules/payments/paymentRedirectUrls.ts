@@ -1,4 +1,5 @@
 import { logger } from '../../utils/logger';
+import { brandCustomerWebHostPattern, brandWorldlineReturnUrl, getBrand } from '../../config/brand';
 
 /**
  * Ported field-for-field from legacy `customer-backend/utils/paymentRedirectUrls.js`.
@@ -13,13 +14,25 @@ import { logger } from '../../utils/logger';
  * production web app (www.selorg.com) after Cancel/Success/Failure.
  */
 
+/** Selorg production constants (unchanged exports). Runtime fallbacks use the active brand below. */
 const PRODUCTION_WEB_APP_URL = 'https://www.selorg.com';
 const PRODUCTION_API_RETURN_URL = 'https://api.selorg.com/api/v1/customer/payments/worldline/return';
 
+/**
+ * Fallbacks for THIS deployment's brand (Selorg: the constants above). A Sodakku
+ * deployment can never fall back to a Selorg URL; its placeholder fallback uses the
+ * non-resolvable `.invalid` TLD and production startup refuses placeholders.
+ */
+function brandWebAppFallback(): string {
+  return getBrand().domains.customerWebUrl;
+}
+
+function brandApiReturnFallback(): string {
+  return brandWorldlineReturnUrl();
+}
+
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|::1)$/i;
 const PRIVATE_IP_RE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
-/** Open-redirect allowlist: only Selorg customer web hosts. */
-const SELORG_WEB_HOST_RE = /^(www\.)?selorg\.com$/i;
 
 function trimEnv(value: unknown): string | null {
   const s = String(value ?? '').trim();
@@ -88,7 +101,7 @@ export function sanitizeCheckoutOrigin(candidate: unknown, log = logger): string
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
 
   const host = url.hostname;
-  if (SELORG_WEB_HOST_RE.test(host)) {
+  if (brandCustomerWebHostPattern().test(host)) {
     return `https://${host}`;
   }
 
@@ -96,7 +109,7 @@ export function sanitizeCheckoutOrigin(candidate: unknown, log = logger): string
     if (!allowsLocalRedirectUrls()) {
       log?.warn?.('Ignoring local checkoutOrigin for Paynimo redirect', {
         candidate: trimmed,
-        fallback: PRODUCTION_WEB_APP_URL,
+        fallback: brandWebAppFallback(),
         hint: 'Set ALLOW_LOCAL_PAYNIMO_REDIRECT=true only for local Paynimo testing',
       });
       return null;
@@ -123,7 +136,7 @@ export function sanitizeCheckoutOrigin(candidate: unknown, log = logger): string
 
   log?.warn?.('Ignoring non-Selorg checkoutOrigin for Paynimo redirect', {
     candidate: trimmed,
-    fallback: PRODUCTION_WEB_APP_URL,
+    fallback: brandWebAppFallback(),
   });
   return null;
 }
@@ -143,7 +156,7 @@ export function resolveWebAppBaseUrl(log = logger, preferredOrigin?: unknown): s
       if (!allowLocal) {
         log?.warn?.('Ignoring local customer web URL for Paynimo redirect', {
           candidate: base,
-          fallback: PRODUCTION_WEB_APP_URL,
+          fallback: brandWebAppFallback(),
           nodeEnv: process.env.NODE_ENV || null,
           hint: 'Set ALLOW_LOCAL_PAYNIMO_REDIRECT=true only for local Paynimo testing',
         });
@@ -153,7 +166,7 @@ export function resolveWebAppBaseUrl(log = logger, preferredOrigin?: unknown): s
     return base;
   }
 
-  return PRODUCTION_WEB_APP_URL;
+  return brandWebAppFallback();
 }
 
 /** Merchant return URL registered with Worldline for non-web / API callbacks. */
@@ -168,7 +181,7 @@ export function resolveWorldlineApiReturnUrl(log = logger): string {
     }
     log?.warn?.('Ignoring local WORLDLINE_RETURN_URL in hosted/production deployment', {
       candidate: cleaned,
-      fallback: PRODUCTION_API_RETURN_URL,
+      fallback: brandApiReturnFallback(),
     });
   }
 
@@ -181,7 +194,7 @@ export function resolveWorldlineApiReturnUrl(log = logger): string {
     return fromEnv.replace(/\/$/, '');
   }
 
-  return PRODUCTION_API_RETURN_URL;
+  return brandApiReturnFallback();
 }
 
 /**
