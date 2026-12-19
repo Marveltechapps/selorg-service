@@ -2,6 +2,7 @@ import dns from 'dns';
 import net from 'net';
 import mongoose, { ConnectOptions } from 'mongoose';
 import { logger } from '../utils/logger';
+import { getBrand } from '../config/brand';
 
 // Fail fast when DB is down instead of buffering queries for 10s (e.g. login lookups).
 mongoose.set('bufferCommands', false);
@@ -472,7 +473,7 @@ export function getConnectionPoolHealth() {
 export async function connectDB(): Promise<void> {
   try {
     const rawUri =
-      process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/selorg';
+      process.env.MONGO_URI || process.env.MONGODB_URI || getBrand().infrastructure.localMongoUri;
     const uri = await prepareMongoUri(rawUri);
 
     const connectOpts = buildConnectOptions(uri);

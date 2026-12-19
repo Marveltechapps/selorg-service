@@ -2,6 +2,7 @@ import type { Server } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
 import Redis from 'ioredis';
 import { isRedisConfigured } from '../database/redis';
+import { getBrand } from '../config/brand';
 import { logger } from '../utils/logger';
 
 type AdapterFactory = ReturnType<typeof createAdapter>;
@@ -59,7 +60,10 @@ async function loadAdapter(): Promise<AdapterFactory | null> {
     pubClient = pub;
     subClient = sub;
     logger.info('[socket-adapter] redis pub/sub ready (shared across Socket.IO servers)');
-    return createAdapter(pub, sub);
+    // Brand channel: Selorg keeps the library default ('socket.io'); other brands
+    // use their own channel so events can never fan out across brands.
+    const channel = getBrand().infrastructure.socketIoChannel;
+    return channel === 'socket.io' ? createAdapter(pub, sub) : createAdapter(pub, sub, { key: channel });
   } catch (err) {
     pub.disconnect();
     sub.disconnect();

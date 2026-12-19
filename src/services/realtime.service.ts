@@ -3,7 +3,7 @@ import mongoose, { Schema } from 'mongoose';
 import { Server as IOServer, Socket } from 'socket.io';
 import { logger } from '../utils/logger';
 import { isAllowedOrigin } from '../config/cors';
-import { getRedisClient } from '../database/redis';
+import { getRedisClient, prefixedScanPattern, stripRedisKeyPrefix } from '../database/redis';
 import { eventBus } from '../events/eventBus';
 import { EVENT_TYPES } from '../events/eventTypes';
 import { isAppReviewEventPayload } from '../modules/app-review/app-review.identity';
@@ -750,10 +750,11 @@ async function scanRiderPositionKeys(redis: NonNullable<ReturnType<typeof getRed
   let cursor = '0';
   const maxKeys = Math.min(10_000, Math.max(100, Number(process.env.RIDER_POS_SCAN_MAX) || 5_000));
   do {
-    const [next, batch] = await redis.scan(cursor, 'MATCH', 'rider:pos:*', 'COUNT', 200);
+    const [next, batch] = await redis.scan(cursor, 'MATCH', prefixedScanPattern('rider:pos:*'), 'COUNT', 200);
     cursor = next;
     for (const key of batch) {
-      keys.push(key);
+      // Logical key: MGET re-applies the client keyPrefix, and callers parse `rider:pos:<id>`.
+      keys.push(stripRedisKeyPrefix(key));
       if (keys.length >= maxKeys) return keys;
     }
   } while (cursor !== '0');

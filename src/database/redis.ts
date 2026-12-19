@@ -1,5 +1,29 @@
 import Redis from 'ioredis';
 import { logger } from '../utils/logger';
+import { getBrand } from '../config/brand';
+
+/**
+ * Brand key prefix applied by ioredis to every key of the shared client
+ * (Selorg: '' — keys are unchanged; Sodakku: 'sodakku:'). Defence in depth only:
+ * each brand must still use its own Redis deployment.
+ */
+export function redisKeyPrefix(): string {
+  return getBrand().infrastructure.redisKeyPrefix;
+}
+
+/**
+ * ioredis does not prefix SCAN/KEYS MATCH patterns and returns full (prefixed)
+ * key names. Use these two helpers around every SCAN so callers keep working
+ * with logical (unprefixed) keys.
+ */
+export function prefixedScanPattern(pattern: string): string {
+  return `${redisKeyPrefix()}${pattern}`;
+}
+
+export function stripRedisKeyPrefix(key: string): string {
+  const prefix = redisKeyPrefix();
+  return prefix && key.startsWith(prefix) ? key.slice(prefix.length) : key;
+}
 
 function isRedisDisabled(): boolean {
   const v = String(process.env.DISABLE_REDIS || '').trim().toLowerCase();
@@ -39,7 +63,9 @@ export function getRedisClient(): Redis | null {
   // "Stream isn't writeable" on every command during that window, and a spike
   // then misses cache and stampedes Mongo. commandTimeout stops a dead Redis
   // from holding the request. retryStrategy caps reconnect attempts.
+  const keyPrefix = redisKeyPrefix();
   const options = {
+    ...(keyPrefix ? { keyPrefix } : {}),
     lazyConnect: true,
     maxRetriesPerRequest: 1,
     enableOfflineQueue: true,

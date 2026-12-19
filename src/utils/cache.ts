@@ -1,4 +1,4 @@
-import { getRedisClient, isRedisConfigured } from '../database/redis';
+import { getRedisClient, isRedisConfigured, prefixedScanPattern, stripRedisKeyPrefix } from '../database/redis';
 import { isPerfInstrumentationEnabled } from '../observability/perf.config';
 import { recordRedisCommand } from '../observability/redis-metrics';
 import { logger } from './logger';
@@ -198,8 +198,10 @@ class CacheService {
           let scanned = 0;
           const maxKeys = Math.min(50_000, Math.max(100, Number(process.env.CACHE_DEL_PATTERN_MAX) || 10_000));
           do {
-            const [next, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+            const [next, rawKeys] = await redis.scan(cursor, 'MATCH', prefixedScanPattern(pattern), 'COUNT', 100);
             cursor = next;
+            // SCAN returns prefixed names; DEL re-applies the client keyPrefix, so strip it first.
+            const keys = rawKeys.map(stripRedisKeyPrefix);
             if (keys.length) {
               redisDeleted += await redis.del(...keys);
               scanned += keys.length;
