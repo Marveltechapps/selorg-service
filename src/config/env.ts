@@ -2,6 +2,7 @@ import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
 import { getBrand } from './brand';
+import { collectBrandEnvironmentIssues } from './brand-isolation';
 
 // Load env vars before anything else reads process.env.
 const rootDir = path.resolve(__dirname, '../..');
@@ -158,6 +159,11 @@ export function validateEnvironment(): void {
   } else if (process.env.TZ !== 'Asia/Kolkata') {
     warnings.push(`TZ=${process.env.TZ} — business-day calculations still use Asia/Kolkata helpers; prefer TZ=Asia/Kolkata for deployment`);
   }
+
+  // White-label isolation: APP_BRAND validity, cross-brand infrastructure, placeholders, shared secrets.
+  const brandIssues = collectBrandEnvironmentIssues(process.env);
+  errors.push(...brandIssues.errors);
+  warnings.push(...brandIssues.warnings);
 
   warnings.forEach((w) => console.warn(`[env] ${w}`));
 

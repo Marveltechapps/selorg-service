@@ -21,7 +21,14 @@ import { startPickerShiftTemplateSync } from './modules/picker/picker.shift-temp
 import { startPickerShiftLifecycle } from './modules/picker/picker.shift-lifecycle.job';
 import { initRealtime } from './services/realtime.service';
 import { resolveInstanceRole, runsBackgroundJobs, runsHttp } from './config/instance-role';
-import { claimJobLeader, renewJobLeader, releaseJobLeader, JOB_LEADER_TTL_SECONDS } from './services/job-leader';
+import { claimJobLeader, renewJobLeader, releaseJobLeader, JOB_LEADER_TTL_SECONDS, JOB_LEADER_KEY } from './services/job-leader';
+import { getBrand } from './config/brand';
+import {
+  verifyDatabaseBrand,
+  verifyRedisBrand,
+  type BrandMarkerDb,
+  type RedisEvalClient,
+} from './config/brand-isolation';
 import { getRedisClient, quitRedis, warmRedisConnection, isRedisConfigured } from './database/redis';
 
 function httpWorkerCount(): number {
@@ -184,8 +191,14 @@ async function bootstrap() {
   try {
     await connectDB();
     await waitForConnection(30000);
+    // White-label: bind this database to the deployment brand (read-only for Selorg).
+    await verifyDatabaseBrand(mongoose.connection.db as unknown as BrandMarkerDb, getBrand(), logger);
     if (isRedisConfigured()) {
       await warmRedisConnection();
+      const redis = getRedisClient();
+      if (redis) {
+        await verifyRedisBrand(redis as unknown as RedisEvalClient, getBrand(), JOB_LEADER_KEY, logger);
+      }
     }
     const { ensurePickerDocumentIndexes } = await import('./modules/picker/picker.models');
     await ensurePickerDocumentIndexes();
