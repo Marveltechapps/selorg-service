@@ -1,5 +1,6 @@
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { randomUUID } from 'crypto';
+import { brandBucketFallback } from '../config/brand';
 
 // Falls back to the default AWS credential provider chain (IAM role, shared config, etc.)
 // when explicit keys aren't set, instead of passing `undefined` fields the SDK's types reject.
@@ -57,19 +58,19 @@ export async function uploadBufferToS3(buffer: Buffer, bucket: string, folder: s
 }
 
 export function uploadPickerProfileImage(userId: string, base64Data: string) {
-  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_PICKER_PROFILE || 'selorg-picker-profile', `profiles/${userId}`);
+  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_PICKER_PROFILE || brandBucketFallback('pickerProfile'), `profiles/${userId}`);
 }
 
 export function uploadRiderProfileImage(userId: string, base64Data: string) {
-  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_RIDER_PROFILE || 'selorg-rider-profile', `profiles/${userId}`);
+  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_RIDER_PROFILE || brandBucketFallback('riderProfile'), `profiles/${userId}`);
 }
 
 export function uploadProductImage(base64Data: string) {
-  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images', 'products');
+  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || brandBucketFallback('productImages'), 'products');
 }
 
 export function getFinanceDocumentsBucket(): string {
-  return process.env.AWS_S3_BUCKET_FINANCE_DOCUMENTS || process.env.AWS_S3_BUCKET_COMPLIANCE || 'selorg-finance-documents';
+  return process.env.AWS_S3_BUCKET_FINANCE_DOCUMENTS || process.env.AWS_S3_BUCKET_COMPLIANCE || brandBucketFallback('financeDocuments');
 }
 
 export function uploadVendorPaymentDocument(buffer: Buffer, hubKey: string | undefined, paymentId: string, fileName: string, contentType: string) {
@@ -77,12 +78,12 @@ export function uploadVendorPaymentDocument(buffer: Buffer, hubKey: string | und
 }
 
 export function uploadCustomerAvatarImage(userId: string, base64Data: string) {
-  const bucket = process.env.AWS_S3_BUCKET_CUSTOMER_AVATARS || process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images';
+  const bucket = process.env.AWS_S3_BUCKET_CUSTOMER_AVATARS || process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || brandBucketFallback('productImages');
   return uploadBase64ImageToS3(base64Data, bucket, `customer-avatars/${userId}`);
 }
 
 export function uploadCmsIllustrationImage(base64Data: string, folder = 'cms-images') {
-  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images', folder);
+  return uploadBase64ImageToS3(base64Data, process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || brandBucketFallback('productImages'), folder);
 }
 
 /** Best-effort delete by public bucket URL — silently no-ops if the URL isn't a recognized S3 URL for `bucket`. */

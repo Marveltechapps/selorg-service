@@ -3,9 +3,10 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { uploadBufferToS3, deleteObjectFromS3ByUrl } from '../../services/s3.service';
 import { logger } from '../../utils/logger';
+import { brandBucketFallback } from '../../config/brand';
 
 export function getComplianceBucket(): string {
-  return process.env.AWS_S3_BUCKET_COMPLIANCE || process.env.AWS_S3_BUCKET || 'selorg-compliance-documents';
+  return process.env.AWS_S3_BUCKET_COMPLIANCE || process.env.AWS_S3_BUCKET || brandBucketFallback('complianceDocuments');
 }
 
 function hasS3Credentials(): boolean {

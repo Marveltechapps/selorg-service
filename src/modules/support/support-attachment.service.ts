@@ -6,11 +6,12 @@ import { uploadBufferToS3 } from '../../services/s3.service';
 import { logger } from '../../utils/logger';
 import { SupportAttachment } from './support-attachment.schema';
 import { AppError } from '../../utils/AppError';
+import { brandBucketFallback } from '../../config/brand';
 
 /** Upload support attachments to S3, with local disk fallback when S3 is unavailable. */
 
 function getSupportBucket(): string {
-  return process.env.AWS_S3_BUCKET_SUPPORT || process.env.AWS_S3_BUCKET || 'selorg-support-attachments';
+  return process.env.AWS_S3_BUCKET_SUPPORT || process.env.AWS_S3_BUCKET || brandBucketFallback('supportAttachments');
 }
 
 function hasS3Credentials(): boolean {

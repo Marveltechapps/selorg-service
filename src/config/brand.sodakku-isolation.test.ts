@@ -61,6 +61,20 @@ describe('Sodakku CORS', () => {
   });
 });
 
+describe('Sodakku S3 buckets', () => {
+  beforeEach(() => {
+    sodakkuEnv();
+    for (const key of Object.keys(process.env)) if (key.startsWith('AWS_S3_BUCKET')) delete process.env[key];
+  });
+
+  it('refuses to upload when the bucket env var is unset instead of using a Selorg bucket', async () => {
+    const s3 = await import('../services/s3.service');
+    expect(() => s3.uploadProductImage('aGVsbG8=')).toThrow(/AWS_S3_BUCKET_PRODUCT_IMAGES/);
+    expect(() => s3.uploadPickerProfileImage('u1', 'aGVsbG8=')).toThrow(/AWS_S3_BUCKET_PICKER_PROFILE/);
+    expect(() => s3.uploadRiderProfileImage('u1', 'aGVsbG8=')).toThrow(/AWS_S3_BUCKET_RIDER_PROFILE/);
+  });
+});
+
 describe('Sodakku payment redirects', () => {
   beforeEach(() => sodakkuEnv());
 

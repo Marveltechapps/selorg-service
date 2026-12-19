@@ -4,6 +4,7 @@ import { uploadBase64ImageToS3 } from '../../services/s3.service';
 import * as onboardingRepo from './onboarding.repository';
 import { IOnboardingPage } from './onboarding.model';
 import type { CreateOnboardingPageInput, UpdateOnboardingPageInput } from './onboarding.validation';
+import { brandBucketFallback } from '../../config/brand';
 
 function toPageDto(doc: Pick<IOnboardingPage, '_id' | 'pageNumber' | 'title' | 'description' | 'imageUrl' | 'ctaText' | 'isActive' | 'order' | 'createdAt' | 'updatedAt'>) {
   return {
@@ -137,7 +138,7 @@ export async function adminUploadImage(id: string, base64Image: string) {
   const page = await onboardingRepo.findPageById(id);
   if (!page) throw AppError.notFound('Onboarding page');
 
-  const bucket = process.env.AWS_S3_BUCKET || 'selorg-assets';
+  const bucket = process.env.AWS_S3_BUCKET || brandBucketFallback('assets');
   const imageUrl = await uploadBase64ImageToS3(base64Image, bucket, 'onboarding');
   page.imageUrl = imageUrl;
   await page.save();

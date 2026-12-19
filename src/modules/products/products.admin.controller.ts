@@ -20,6 +20,7 @@ import {
   limitConcurrentUploads,
   materializeUploadBuffers,
 } from '../../middleware/upload-disk';
+import { brandBucketFallback } from '../../config/brand';
 
 const upload = createDiskMulter({ maxFileSizeBytes: 10 * 1024 * 1024, maxFiles: 1 });
 export const uploadMiddleware = [limitConcurrentUploads(), cleanupUploadTempsOnFinish, upload.single('file'), materializeUploadBuffers];
@@ -95,7 +96,7 @@ export async function uploadProductImage(req: Request, res: Response, next: Next
     }
     const { uploadBufferToS3 } = await import('../../services/s3.service');
     const { randomUUID } = await import('crypto');
-    const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images';
+    const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || brandBucketFallback('productImages');
     const url = await uploadBufferToS3(
       req.file.buffer,
       bucket,

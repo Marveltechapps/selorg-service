@@ -8,6 +8,7 @@ import { uploadBufferToS3 } from '../../services/s3.service';
 import { Banner } from '../banners/banners.model';
 import { HomeSection, HomeSectionDefinition } from './home.models';
 import { bannerImageFingerprint, isTestBanner } from '../../utils/testBanner';
+import { brandBucketFallback } from '../../config/brand';
 
 const IMAGE_COMPONENTS = new Set(['Hero banner', 'Strip banner', 'Scroll banner', 'Promotional card', 'Content block', 'Image']);
 const PURE_BANNER_COMPONENTS = new Set(['Hero banner', 'Strip banner', 'Scroll banner', 'Promotional card', 'Image']);
@@ -830,7 +831,7 @@ export async function storeBuilderImage(file: Express.Multer.File): Promise<stri
   }
   const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : mime.includes('gif') ? 'gif' : 'jpg';
   const diskName = `${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`;
-  const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images';
+  const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || brandBucketFallback('productImages');
 
   if (hasS3Credentials()) {
     try {

@@ -10,6 +10,7 @@ import {
   limitConcurrentUploads,
   materializeUploadBuffers,
 } from '../../middleware/upload-disk';
+import { brandBucketFallback } from '../../config/brand';
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
@@ -102,7 +103,7 @@ export async function uploadPickerBuffer(
   const ext = path.extname(original) || '.jpg';
   const storedName = `${purpose}-${randomUUID()}${ext}`;
   const folder = `picker/${userId}/${purpose}`;
-  const bucket = process.env.AWS_S3_BUCKET_PICKER_PROFILE || process.env.AWS_S3_BUCKET || 'selorg-picker-profile';
+  const bucket = process.env.AWS_S3_BUCKET_PICKER_PROFILE || process.env.AWS_S3_BUCKET || brandBucketFallback('pickerProfile');
 
   if (hasS3Credentials()) {
     try {

@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { uploadBufferToS3 } from '../../services/s3.service';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
+import { brandBucketFallback } from '../../config/brand';
 
 /**
  * Stores picker-uploaded files (KYC documents, proof-of-delivery photos) on S3,
@@ -19,7 +20,7 @@ export interface StoredFile {
 }
 
 function getBucket(): string {
-  return process.env.AWS_S3_BUCKET_PICKER_DOCUMENTS || process.env.AWS_S3_BUCKET || 'selorg-picker-documents';
+  return process.env.AWS_S3_BUCKET_PICKER_DOCUMENTS || process.env.AWS_S3_BUCKET || brandBucketFallback('pickerDocuments');
 }
 
 function hasS3Credentials(): boolean {

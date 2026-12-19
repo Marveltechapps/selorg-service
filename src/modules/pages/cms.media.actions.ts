@@ -13,6 +13,7 @@ import { OnboardingPage } from '../onboarding/onboarding.model';
 import { PricingCoupon } from '../coupons/coupon.model';
 import { syncPublishedImageUrl } from '../home/home.publish.service';
 import { recordAuditLog } from '../../services/audit.service';
+import { brandBucketFallback } from '../../config/brand';
 
 export type VideoPlayMode = 'autoplay' | 'click' | 'hover';
 
@@ -571,7 +572,7 @@ async function storeMediaFile(file: Express.Multer.File): Promise<{ name: string
   const mime = file.mimetype && file.mimetype !== 'application/octet-stream'
     ? file.mimetype
     : described.kind === 'video' ? `video/${described.ext === 'mov' ? 'quicktime' : described.ext}` : `image/${described.ext === 'jpg' ? 'jpeg' : described.ext}`;
-  const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || 'selorg-product-images';
+  const bucket = process.env.AWS_S3_BUCKET_PRODUCT_IMAGES || brandBucketFallback('productImages');
 
   if (hasS3Credentials()) {
     try {
