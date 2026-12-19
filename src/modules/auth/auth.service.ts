@@ -16,6 +16,7 @@ import {
   revokeAllCustomerRefreshTokens,
   revokeCustomerRefreshToken,
 } from './auth.refresh';
+import { brandText } from '../../config/brand';
 
 export {
   bootstrapCustomerRefresh,
@@ -665,7 +666,7 @@ async function assertAccountCanBeDeleted(customerId: string): Promise<void> {
   const wallet = await CustomerWallet.findOne({ customerId: userObjectId }).select('balance').lean();
   if (wallet && Number(wallet.balance) > 0) {
     throw new AppError(
-      'Use your Selorg Wallet balance before deleting your account.',
+      brandText('Use your Selorg Wallet balance before deleting your account.'),
       409,
       'WALLET_BALANCE_REMAINING',
     );

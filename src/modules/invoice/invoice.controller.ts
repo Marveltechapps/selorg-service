@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
 import { ResponseFormatter } from '../../utils/response';
 import { getOrderById } from '../orders/orders.service';
+import { getBrand } from '../../config/brand';
 
 /**
  * Ported from legacy `customer-backend/controllers/invoiceController.js`. Reuses the same
@@ -56,8 +57,8 @@ export async function invoice(req: Request, res: Response, next: NextFunction): 
       orderNumber: order.orderNumber || orderId,
       orderDate: order.createdAt || new Date().toISOString(),
       seller: {
-        legalName: 'SELORG TECHNOLOGIES PRIVATE LIMITED',
-        address: '1st Floor, No. 63, Lattice Bridge Road, Adyar, Chennai, Tamil Nadu – 600020',
+        legalName: getBrand().legal.entityName,
+        address: getBrand().legal.registeredAddress,
       },
       deliveryAddress: addressStr,
       paymentMethod: order.paymentMethodDisplay || 'N/A',

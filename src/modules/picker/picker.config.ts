@@ -1,3 +1,4 @@
+import { getBrand } from '../../config/brand';
 /**
  * Rider-app remote configuration. Every value here is hard-coded in the app's
  * `src/config/environment.ts` today; serving it from the API means a helpline
@@ -51,8 +52,8 @@ export const pickerConfig = {
   /** Cash a rider may still hold when ending a shift. */
   get codOfflineCarryLimit() { return num('PICKER_COD_OFFLINE_CARRY_LIMIT', 0); },
 
-  get supportPhone() { return str('PICKER_SUPPORT_PHONE', '+91 9444183378'); },
-  get supportEmail() { return str('PICKER_SUPPORT_EMAIL', 'support@selorg.in'); },
+  get supportPhone() { return str('PICKER_SUPPORT_PHONE', getBrand().contact.workforceSupportPhone); },
+  get supportEmail() { return str('PICKER_SUPPORT_EMAIL', getBrand().contact.workforceSupportEmail); },
   get supportHours() { return str('PICKER_SUPPORT_HOURS', '24×7'); },
   get supportEmailSlaHours() { return num('PICKER_SUPPORT_EMAIL_SLA_HOURS', 4); },
   /** Live-chat staffing window in IST, `HH:MM-HH:MM` (may wrap midnight) or `24x7`. */

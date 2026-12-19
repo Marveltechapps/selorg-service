@@ -1,3 +1,4 @@
+import { getBrand } from '../config/brand';
 const GENERIC_NAMES = new Set(['customer', 'unknown', 'user', '']);
 
 /** Synthetic emails assigned historically to phone-only OTP users. */
@@ -16,7 +17,9 @@ export function isPlaceholderCustomerEmail(email?: string | null): boolean {
   if (!trimmed) return true;
   if (PLACEHOLDER_EMAIL_RE.test(trimmed)) return true;
   if (trimmed.includes('no-email')) return true;
+  // `@selorg.com` placeholders exist in stored Selorg tickets; keep recognising them on every brand.
   if (trimmed.startsWith('customer-') && trimmed.endsWith('@selorg.com')) return true;
+  if (trimmed.startsWith('customer-') && trimmed.endsWith(`@${getBrand().contact.supportPlaceholderEmailDomain}`)) return true;
   return false;
 }
 

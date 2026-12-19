@@ -5,6 +5,7 @@ import { Order } from '../orders/order.model';
 import { AppError } from '../../utils/AppError';
 import { pickerConfig } from './picker.config';
 import { rupees, signedRupees, timeOfDayDisplay, hubDayStart, hubDayEnd, parseHubDate, formatHhMm } from './picker.format';
+import { brandText } from '../../config/brand';
 
 /**
  * Floating cash — the COD money a rider is physically holding (APIs 46–48).
@@ -194,7 +195,7 @@ export async function listCashTransactions(
     type: row.type,
     amount: row.amount,
     direction: row.direction,
-    label: row.label || (row.type === 'deposit' ? 'Deposit to Selorg wallet' : 'COD collected'),
+    label: row.label || (row.type === 'deposit' ? brandText('Deposit to Selorg wallet') : 'COD collected'),
     amountDisplay: signedRupees(row.amount, row.direction),
     time: timeOfDayDisplay(new Date(row.createdAt)),
     createdAt: new Date(row.createdAt).toISOString(),
@@ -397,7 +398,7 @@ export async function recordDeposit(
     type: 'deposit',
     amount: input.amount,
     direction: 'out',
-    label: input.label || 'Deposit to Selorg wallet',
+    label: input.label || brandText('Deposit to Selorg wallet'),
     method: input.method,
     ref,
     hubKey,

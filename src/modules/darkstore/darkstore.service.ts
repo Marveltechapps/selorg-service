@@ -12,6 +12,7 @@ import {
 } from './darkstore.models';
 import { AppError } from '../../utils/AppError';
 import { emitOpsUpdate } from '../../services/realtime.service';
+import { getBrand } from '../../config/brand';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -840,11 +841,11 @@ export async function getAuditLogs(storeId: string | null, page = 1, limit = 50)
 // ─── Dashboard (extra) ────────────────────────────────────────────────────────
 
 export async function getStoreProfile(storeId: string) {
-  return { store_id: resolveStoreId(storeId), name: 'Selorg Darkstore', type: 'darkstore', status: 'active' };
+  return { store_id: resolveStoreId(storeId), name: getBrand().operations.darkstoreName, type: 'darkstore', status: 'active' };
 }
 
 export async function getWarehouseProfile(storeId: string) {
-  return { store_id: resolveStoreId(storeId), name: 'Selorg Warehouse', type: 'warehouse', status: 'active' };
+  return { store_id: resolveStoreId(storeId), name: getBrand().operations.warehouseName, type: 'warehouse', status: 'active' };
 }
 
 // ─── Outbound (extra) ─────────────────────────────────────────────────────────

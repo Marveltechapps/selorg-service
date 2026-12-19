@@ -23,6 +23,7 @@ import type {
   holdEarningSchema,
   payEarningSchema,
 } from './stall-network.validation';
+import { getBrand } from '../../config/brand';
 
 type In<S extends z.ZodTypeAny> = z.output<S>;
 
@@ -294,7 +295,7 @@ export async function payEarning(id: string, input: In<typeof payEarningSchema>,
   });
   notify(
     updated.employeeEmail || undefined,
-    `Selorg payslip ${updated.period}`,
+    `${getBrand().displayName} payslip ${updated.period}`,
     `Hi ${updated.employeeName}, your ${updated.period} earnings of ${rupees(updated.total)} were paid on ${input.paidOn}` +
       `${input.reference ? ` (ref ${input.reference})` : ''}. Fixed ${rupees(updated.fixedSalary)} + incentive ${rupees(updated.incentiveTotal)} − deduction ${rupees(updated.deduction)}.`,
   );

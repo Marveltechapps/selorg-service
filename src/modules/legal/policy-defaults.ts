@@ -1,6 +1,14 @@
+import { brandText } from '../../config/brand';
 /** Served by GET /legal/policies when no published CMS page overrides the section. */
 
-export const POLICY_DEFAULTS: Record<string, { title: string; updated: string; body: string }> = {
+type PolicyDefault = { title: string; updated: string; body: string };
+
+/**
+ * Selorg-authored default policy text. Other brands get a mechanical rebrand via
+ * brandText (names, support email, web host); their real policy text is a pending
+ * approval in the brand registry, and production refuses to start until it is approved.
+ */
+const SELORG_POLICY_DEFAULTS: Record<string, PolicyDefault> = {
   refund: {
     title: "Refund Policy",
     updated: "Effective for all Selorg customer orders on the web and app",
@@ -185,3 +193,10 @@ Nothing in these policies limits your statutory rights under applicable Indian c
 Phone, chat, and email details are listed on the Help & Support page and may be updated via Selorg’s live app configuration.`,
   },
 };
+
+export const POLICY_DEFAULTS: Record<string, PolicyDefault> = Object.fromEntries(
+  Object.entries(SELORG_POLICY_DEFAULTS).map(([key, p]) => [
+    key,
+    { title: brandText(p.title), updated: brandText(p.updated), body: brandText(p.body) },
+  ]),
+);

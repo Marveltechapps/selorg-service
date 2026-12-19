@@ -1,3 +1,4 @@
+import { brandText } from '../../config/brand';
 /** Customer-facing refund status. `approved` means the bank accepted it and has not paid it yet. */
 
 export function customerRefundStatus(status: string): 'completed' | 'processing' | 'rejected' | 'pending' {
@@ -41,7 +42,7 @@ export function customerTransactionId(refund: {
 }
 
 export function customerRefundDestination(method?: string): string {
-  if (method === 'wallet') return 'Selorg Wallet';
+  if (method === 'wallet') return brandText('Selorg Wallet');
   if (method === 'bank_transfer') return 'Bank account';
   return 'Original payment method';
 }

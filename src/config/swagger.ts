@@ -1,18 +1,19 @@
 import swaggerJsdoc from 'swagger-jsdoc';
+import { getBrand } from './brand';
 
 const options: swaggerJsdoc.Options = {
   definition: {
     openapi: '3.0.0',
     info: {
-      title: 'Selorg API',
+      title: `${getBrand().displayName} API`,
       version: process.env.API_VERSION || '1.0.0',
-      description: 'Selorg quick-commerce platform API documentation',
-      contact: { name: 'API Support', email: 'support@selorg.com' },
+      description: `${getBrand().displayName} quick-commerce platform API documentation`,
+      contact: { name: 'API Support', email: getBrand().contact.supportEmail },
       license: { name: 'ISC' },
     },
     servers: [
       { url: `http://localhost:${process.env.PORT || 3333}`, description: 'Development server' },
-      { url: 'https://api.selorg.com', description: 'Production server' },
+      { url: getBrand().domains.apiBaseUrl, description: 'Production server' },
     ],
     components: {
       securitySchemes: {

@@ -20,7 +20,7 @@ import {
   limitConcurrentUploads,
   materializeUploadBuffers,
 } from '../../middleware/upload-disk';
-import { brandBucketFallback } from '../../config/brand';
+import { brandBucketFallback, getBrand } from '../../config/brand';
 
 const upload = createDiskMulter({ maxFileSizeBytes: 10 * 1024 * 1024, maxFiles: 1 });
 export const uploadMiddleware = [limitConcurrentUploads(), cleanupUploadTempsOnFinish, upload.single('file'), materializeUploadBuffers];
@@ -490,7 +490,7 @@ export async function downloadTemplate(req: Request, res: Response, next: NextFu
 
     const buf = await wb.xlsx.writeBuffer();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', 'attachment; filename="selorg_product_upload_template.xlsx"');
+    res.setHeader('Content-Disposition', `attachment; filename="${getBrand().fileNamePrefix}_product_upload_template.xlsx"`);
     res.send(buf);
   } catch (err) {
     next(err);

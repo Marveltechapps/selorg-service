@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { getBrand } from '../../config/brand';
 
 /**
  * Full customer-app config schema, faithfully ported from legacy `AppConfig.js`.
@@ -78,7 +79,7 @@ const appConfigSchema = new Schema<IAppConfig>(
       splashLogoUrl: { type: String, default: '' },
       splashBgColor: { type: String, default: '#034703' },
       splashDurationMs: { type: Number, default: 1500 },
-      loginBrandName: { type: String, default: 'Selorg Organic' },
+      loginBrandName: { type: String, default: getBrand().appNames.loginBrandName },
       loginSubtitle: { type: String, default: 'Fresh organic groceries delivered' },
       loginSectionTitle: { type: String, default: 'Login or Sign Up' },
       loginSectionSubtitle: { type: String, default: 'Enter your mobile number to continue' },
@@ -143,8 +144,8 @@ const appConfigSchema = new Schema<IAppConfig>(
       forceUpdate: { type: Boolean, default: false },
       updateMessage: { type: String, default: 'A new version is available. Please update to continue.' },
       updateUrl: { type: String, default: '' },
-      playStoreUrl: { type: String, default: 'https://play.google.com/store/apps/details?id=com.selorg.com' },
-      appStoreUrl: { type: String, default: 'https://apps.apple.com/in/search?term=Selorg' },
+      playStoreUrl: { type: String, default: getBrand().storeListings.playStoreUrl },
+      appStoreUrl: { type: String, default: getBrand().storeListings.appStoreUrl },
     },
 
     maintenance: {
@@ -156,11 +157,11 @@ const appConfigSchema = new Schema<IAppConfig>(
     supportCategories: [supportCategorySchema],
 
     support: {
-      contactPhone: { type: String, default: '+919444183378' },
-      contactEmail: { type: String, default: 'support@selorg.com' },
-      supportPhone: { type: String, default: '+919444183378' },
-      supportEmail: { type: String, default: 'support@selorg.com' },
-      whatsappNumber: { type: String, default: '+919444183378' },
+      contactPhone: { type: String, default: getBrand().contact.supportPhone },
+      contactEmail: { type: String, default: getBrand().contact.supportEmail },
+      supportPhone: { type: String, default: getBrand().contact.supportPhone },
+      supportEmail: { type: String, default: getBrand().contact.supportEmail },
+      whatsappNumber: { type: String, default: getBrand().contact.supportPhone },
       workingHours: { type: String, default: 'Mon–Sat, 9:00 AM – 8:00 PM IST' },
       responseTime: { type: String, default: 'Typically within 2–4 hours on business days' },
       liveChatEnabled: { type: Boolean, default: true },
@@ -168,7 +169,7 @@ const appConfigSchema = new Schema<IAppConfig>(
 
     payment: {
       upiMerchantId: { type: String, default: 'merchant@upi' },
-      upiMerchantName: { type: String, default: 'SelOrg' },
+      upiMerchantName: { type: String, default: getBrand().upiMerchantName },
       upiApps: [
         {
           id: { type: String },

@@ -21,6 +21,7 @@ import { CATEGORIES } from '../notifications/notifications.constants';
 import { orderRealtime } from '../../realtime/orderRealtime';
 import { logger } from '../../utils/logger';
 import * as customerPayments from './customer-payments.service';
+import { brandText } from '../../config/brand';
 
 function genId(prefix: string) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
 
@@ -389,7 +390,7 @@ async function notifyRefundCustomer(refund: Record<string, any>, title: string, 
 const rupees = (amount: unknown) => `₹${(Number(amount) || 0).toLocaleString('en-IN')}`;
 
 async function notifyRefundCompleted(refund: Record<string, any>): Promise<void> {
-  const where = refund.refundMethod === 'wallet' ? 'your Selorg Wallet' : refund.refundMethod === 'bank_transfer' ? 'your bank account' : 'your original payment method';
+  const where = refund.refundMethod === 'wallet' ? brandText('your Selorg Wallet') : refund.refundMethod === 'bank_transfer' ? 'your bank account' : 'your original payment method';
   await notifyRefundCustomer(refund, 'Refund processed', `${rupees(refund.amount)} for order ${refund.orderNumber} has been refunded to ${where}.`);
 }
 
@@ -500,7 +501,7 @@ export async function initiateRefund(id: string, actorName: string) {
   if (refund.refundMethod === 'wallet') {
     const result = await creditWallet(String(refund.customerId), refund.amount, {
       source: 'refund',
-      description: `Selorg Wallet refund for cancelled order ${refund.orderNumber || refund.orderId}`,
+      description: brandText(`Selorg Wallet refund for cancelled order ${refund.orderNumber || refund.orderId}`),
       referenceId: `dash-refund-${refund._id}`,
       referenceType: 'order',
     });
@@ -509,7 +510,7 @@ export async function initiateRefund(id: string, actorName: string) {
     refund.transactionId = `dash-refund-${refund._id}`;
     refund.processedAt = new Date();
     refund.completedAt = new Date();
-    refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: 'Credited to Selorg Wallet from the dashboard' });
+    refund.timeline.push({ status: 'completed', timestamp: new Date(), actor: actorName, note: brandText('Credited to Selorg Wallet from the dashboard') });
     await refund.save();
     await syncOrderRefundStatus(refund.orderId, refund.orderNumber, 'processed');
     await notifyRefundCompleted(refund.toObject());

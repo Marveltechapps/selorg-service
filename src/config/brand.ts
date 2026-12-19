@@ -84,8 +84,14 @@ export interface BrandProfile {
 
   readonly contact: {
     readonly supportEmail: string;
+    /** Customer support / contact / WhatsApp phone default (app-config, system-config). */
+    readonly supportPhone: string;
     /** Rider / picker support email (picker.config fallback). */
     readonly workforceSupportEmail: string;
+    /** Rider / picker support phone (picker.config fallback). */
+    readonly workforceSupportPhone: string;
+    /** Placeholder email on rider/picker support tickets when the worker has no email. */
+    readonly workforceTicketPlaceholderEmail: string;
     /** Transactional email sender, RFC 5322 format. */
     readonly emailFrom: string;
     readonly emailReplyTo: string;
@@ -178,7 +184,10 @@ const SELORG: BrandProfile = {
   },
   contact: {
     supportEmail: 'support@selorg.com',
+    supportPhone: '+919444183378',
     workforceSupportEmail: 'support@selorg.in',
+    workforceSupportPhone: '+91 9444183378',
+    workforceTicketPlaceholderEmail: 'rider@selorg.in',
     emailFrom: '"Selorg" <admin@selorg.com>',
     emailReplyTo: 'admin@selorg.com',
     webPushContact: 'mailto:admin@selorg.com',
@@ -244,7 +253,11 @@ const SODAKKU: BrandProfile = {
   },
   contact: {
     supportEmail: `support@${PD}`,
+    supportPhone: `${P} support phone`,
     workforceSupportEmail: `support@${PD}`,
+    workforceSupportPhone: `${P} workforce support phone`,
+    // Non-routable on purpose: never delivered anywhere.
+    workforceTicketPlaceholderEmail: 'rider@sodakku.internal',
     emailFrom: `"Sodakku" <no-reply@${PD}>`,
     emailReplyTo: `support@${PD}`,
     webPushContact: `mailto:support@${PD}`,
@@ -290,7 +303,7 @@ const SODAKKU: BrandProfile = {
   pendingApprovals: [
     'domains (web, API, admin, CDN)',
     'legal entity name and registered address',
-    'support and sender email addresses',
+    'support and sender email addresses, support phone numbers',
     'store listing URLs',
     'UPI merchant name',
     'email colour palette',
@@ -385,6 +398,7 @@ export function brandText(text: string, brand: BrandProfile = getBrand()): strin
   const selorg = BRAND_PROFILES.selorg;
   const pairs: Array<[string, string]> = [
     [selorg.contact.supportEmail, brand.contact.supportEmail],
+    [selorg.contact.supportPhone, brand.contact.supportPhone],
     [selorg.contact.workforceSupportEmail, brand.contact.workforceSupportEmail],
     [selorg.contact.emailReplyTo, brand.contact.emailReplyTo],
     [selorg.domains.customerWebUrl, brand.domains.customerWebUrl],

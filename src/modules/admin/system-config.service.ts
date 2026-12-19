@@ -4,6 +4,7 @@ import { PaymentGateway } from './payment-gateway.model';
 import { FeatureFlag } from './feature-flag.model';
 import { Integration } from './integration.model';
 import { SystemApiKey, generateSystemApiKey } from './system-api-key.model';
+import { getBrand } from '../../config/brand';
 
 type ConfigSection = 'general' | 'delivery' | 'notifications' | 'tax' | 'advanced';
 
@@ -23,7 +24,7 @@ const DEFAULTS: Record<ConfigSection, Record<string, unknown>> = {
     primaryColor: '#e11d48',
     secondaryColor: '#0ea5e9',
     contactEmail: 'support@quickcommerce.com',
-    supportPhone: '+919444183378',
+    supportPhone: getBrand().contact.supportPhone,
   },
   delivery: {
     minOrderValue: 99,

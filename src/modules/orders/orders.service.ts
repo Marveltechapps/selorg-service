@@ -33,6 +33,7 @@ import {
 } from './order-pricing-guard';
 import { runWithPlacementLock } from './order-placement-lock';
 import { markOrderPaidAtomically } from './mark-order-paid';
+import { brandText } from '../../config/brand';
 
 export { canCustomerCancel };
 
@@ -710,11 +711,11 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
   if (walletCheckoutRequested) {
     const wallet = await getOrCreateWallet(userId);
     if (!wallet.isActive) {
-      return { error: 'Selorg Wallet is not available' };
+      return { error: brandText('Selorg Wallet is not available') };
     }
     const balance = roundInr(wallet.balance);
     if (!(balance > 0)) {
-      return { error: 'Insufficient wallet balance. Please add money to your Selorg Wallet.' };
+      return { error: brandText('Insufficient wallet balance. Please add money to your Selorg Wallet.') };
     }
     const bill = roundOrderMoney(totalBill);
     walletDeduction = roundOrderMoney(Math.min(balance, bill));
@@ -789,7 +790,7 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
 
       const timelineNote =
         storedMethodType === 'wallet'
-          ? 'Paid with Selorg Wallet'
+          ? brandText('Paid with Selorg Wallet')
           : walletDeduction > 0
             ? 'Partial wallet payment — awaiting online payment for remainder'
             : deferFulfillment

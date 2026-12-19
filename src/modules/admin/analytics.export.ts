@@ -3,6 +3,7 @@ import PDFDocument from 'pdfkit';
 import type { Range } from './analytics.service';
 import * as analytics from './analytics.service';
 import { AppError } from '../../utils/AppError';
+import { getBrand } from '../../config/brand';
 
 export type ExportFormat = 'xlsx' | 'csv' | 'pdf' | 'json';
 export type ExportReportId =
@@ -417,7 +418,7 @@ const NUM_FMT: Partial<Record<ColumnKind, string>> = {
 
 export async function renderXlsx(bundle: ExportBundle): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'Selorg';
+  workbook.creator = getBrand().displayName;
   workbook.created = bundle.generatedAt;
 
   const cover = workbook.addWorksheet('Cover');

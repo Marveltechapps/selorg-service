@@ -31,6 +31,7 @@ import { orderFilter } from '../orders/order.repository';
 import { geocodeAddress } from '../../services/geocoding.service';
 import { deliveryDeadlineFromAcceptance, RIDER_DELIVERY_WINDOW_MS, visibleActiveHoldClause } from '../orders/delivery-window';
 import { expireOverdueAcceptedOrders } from '../orders/rider-delivery-cancel.service';
+import { getBrand } from '../../config/brand';
 
 /**
  * Standard (single-drop) delivery flow: APIs 26–31 and 45.
@@ -162,7 +163,7 @@ async function ensureLatLng(
 ): Promise<{ latitude: number; longitude: number } | null> {
   if (coords) return coords;
   const key = label.trim().toLowerCase();
-  if (key.length < 8 || key === 'selorg darkstore') return null;
+  if (key.length < 8 || key === getBrand().operations.darkstoreName.toLowerCase()) return null;
   if (geoCache.has(key)) return geoCache.get(key) ?? null;
   const geo = await geocodeAddress(label);
   const pair = geo ? latLngPair(geo.latitude, geo.longitude) : null;
@@ -173,7 +174,7 @@ async function ensureLatLng(
 async function resolveHubForOrder(order: { offerHubKey?: string | null; storeId?: unknown }): Promise<{
   key: string | null; name: string; address: string | null; latitude: number | null; longitude: number | null;
 }> {
-  const fallback = { key: null, name: 'Selorg Darkstore', address: null, latitude: null, longitude: null };
+  const fallback = { key: null, name: getBrand().operations.darkstoreName, address: null, latitude: null, longitude: null };
   const key = String(order.offerHubKey || '').trim();
 
   if (key) {
@@ -595,7 +596,7 @@ export async function listAvailableOrders(
       legacyById.set(String(row._id), row);
     }
   }
-  const FALLBACK_HUB = { name: 'Selorg Darkstore', latitude: null as number | null, longitude: null as number | null };
+  const FALLBACK_HUB = { name: getBrand().operations.darkstoreName, latitude: null as number | null, longitude: null as number | null };
 
   // One lookup for the whole page — every card measures from the same position.
   const riderPos = await riderPosPromise;

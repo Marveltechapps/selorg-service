@@ -7,6 +7,7 @@ import { SupportAttachment } from './support-attachment.schema';
 import { SupportTicketDocument, TicketCategory } from './support-ticket.model';
 import { AppError } from '../../utils/AppError';
 import { publishCustomerSupportChat } from '../../services/realtime.service';
+import { getBrand } from '../../config/brand';
 
 /**
  * Ported from legacy `customer-backend/controllers/supportController.js`. `req.customer`
@@ -120,7 +121,11 @@ export async function createTicket(req: Request) {
   const bodyEmail = req.body.customerEmail && sanitizeText(req.body.customerEmail, 160);
   const profileEmail = profile?.email && String(profile.email).trim();
   const customerEmail =
-    bodyEmail || profileEmail || (customerPhone ? `customer-${customerPhone.replace(/\D/g, '')}@selorg.com` : `customer-${userId}@selorg.com`);
+    bodyEmail ||
+    profileEmail ||
+    (customerPhone
+      ? `customer-${customerPhone.replace(/\D/g, '')}@${getBrand().contact.supportPlaceholderEmailDomain}`
+      : `customer-${userId}@${getBrand().contact.supportPlaceholderEmailDomain}`);
 
   const subject = sanitizeText(req.body.subject, 200);
   const description = sanitizeText(req.body.description || req.body.message || '', 5000);

@@ -22,6 +22,7 @@ import {
   limitConcurrentUploads,
   materializeUploadBuffers,
 } from '../../middleware/upload-disk';
+import { getBrand } from '../../config/brand';
 
 const upload = createDiskMulter({ maxFileSizeBytes: 30 * 1024 * 1024, maxFiles: 1 });
 export const uploadMiddleware = [
@@ -1879,7 +1880,7 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
 
     const buf = Buffer.from(await wb.xlsx.writeBuffer());
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', 'attachment; filename="selorg_mastersheet_template.xlsx"');
+    res.setHeader('Content-Disposition', `attachment; filename="${getBrand().fileNamePrefix}_mastersheet_template.xlsx"`);
     res.send(buf);
   } catch (err) { next(err); }
 }

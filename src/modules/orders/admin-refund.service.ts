@@ -3,6 +3,7 @@ import { CustomerUser } from '../auth/auth.model';
 import { Order } from './order.model';
 import { orderFilter } from './order.repository';
 import { RefundRequest, type IRefundRequest } from './refund-request.model';
+import { brandText } from '../../config/brand';
 
 export type AdminRefundMethod = 'original_payment' | 'wallet';
 
@@ -39,7 +40,7 @@ export async function createAdminOrderRefund(orderIdOrNumber: string, input: Adm
     );
   }
   if (isCash && input.method === 'original_payment') {
-    throw AppError.badRequest('COD orders cannot be refunded to the original method; refund to the Selorg wallet');
+    throw AppError.badRequest(brandText('COD orders cannot be refunded to the original method; refund to the Selorg wallet'));
   }
 
   const existing = await RefundRequest.find({ orderId: String(order._id), status: { $in: ACTIVE_REFUND_STATUSES } })

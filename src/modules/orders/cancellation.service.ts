@@ -10,6 +10,7 @@ import { undeliveredRefundPlan } from './undelivered-refund';
 import { dispatchOriginalSourceRefund } from '../payments/refund-dispatch.service';
 import { logger } from '../../utils/logger';
 import * as orderRepo from './order.repository';
+import { brandText } from '../../config/brand';
 
 function roundMoney(amount: unknown): number {
   return Math.round((Number(amount) || 0) * 100) / 100;
@@ -52,7 +53,7 @@ async function getActivePolicy(paymentMethod?: string): Promise<EffectivePolicy>
 
 /**
  * Darkstore fulfillment-stage block (legacy checked `DarkstoreOrder.status` for
- * PICKING/PACKED/etc.) is deferred — the darkstore sub-app is out of scope for this pass, so
+ * PICKING/PACKED/etc.) is deferred ï¿½ the darkstore sub-app is out of scope for this pass, so
  * that extra guard is not ported. Policy-status + free-window + daily-cap checks below still
  * apply in full.
  */
@@ -101,7 +102,7 @@ async function createCancelRefundRequest(
 
   const note = meta?.note
     || (refundMethod === 'wallet'
-      ? 'Customer chose a Selorg Wallet refund'
+      ? brandText('Customer chose a Selorg Wallet refund')
       : refundMethod === 'bank_transfer'
         ? 'Customer chose a bank transfer and entered account details'
         : 'Auto-created from customer order cancellation');
@@ -190,11 +191,11 @@ function riderAlreadyPicked(order: { status?: string; riderStage?: string | null
 
 /**
  * Wallet crediting below uses `wallet.service.ts`'s `creditWallet` (session-idempotent,
- * atomic) — NOT legacy `cancellationService.js`'s import from `autoRefundService.js`.
+ * atomic) ï¿½ NOT legacy `cancellationService.js`'s import from `autoRefundService.js`.
  * `autoRefundService.creditWallet(customerId, amount, refundId, orderId)` is a real,
  * unfixed legacy bug: it does a non-atomic read-modify-write (`wallet.balance += amount;
  * wallet.save()`) with no session and no idempotency key, and its `orderId` parameter is
- * never even used — so concurrent credits can race and lose money, and retries double-credit.
+ * never even used ï¿½ so concurrent credits can race and lose money, and retries double-credit.
  * Deliberately not ported; using the safe `wallet.service.ts` version instead with distinct
  * `referenceId`s per case (`cancel-{orderId}` full refund, `cancel-wallet-{orderId}` partial
  * portion) for idempotency.
@@ -361,7 +362,7 @@ export async function executeCancellation(userId: string, orderId: string, reaso
   }
 
   // Order-status and refund-outcome notifications (legacy `sendOrderStatusNotification` /
-  // `sendRefundNotification`) deferred — see orders.service.ts's notifyOrderStatus doc comment.
+  // `sendRefundNotification`) deferred ï¿½ see orders.service.ts's notifyOrderStatus doc comment.
 
   return order;
 }

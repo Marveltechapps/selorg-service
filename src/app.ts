@@ -85,6 +85,7 @@ import warehouseAuditRouter from './modules/warehouse-audit/warehouse-audit.rout
 import stockTransferRouter from './modules/stock-transfer/stock-transfer.routes';
 import hhdAdminRouter from './modules/hhd/hhd.admin.routes';
 import { registerEventListeners } from './events/registerListeners';
+import { getBrand } from './config/brand';
 
 export function createApp() {
   const app = express();
@@ -353,7 +354,7 @@ export function createApp() {
 
   // API Documentation (Swagger).
   if (!appConfig.isProduction || process.env.ENABLE_SWAGGER === 'true') {
-    app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, { customSiteTitle: 'Selorg API Documentation' }));
+    app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, { customSiteTitle: `${getBrand().displayName} API Documentation` }));
     logger.info('Swagger documentation available at /api-docs');
   }
 

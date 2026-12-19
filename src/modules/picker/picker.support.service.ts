@@ -11,6 +11,7 @@ import * as legalRepo from '../legal/legal.repository';
 import * as supportRepo from '../support/support.repository';
 import * as chatService from '../support-chat/support-chat.service';
 import { getActiveAssignment } from './picker.shift.service';
+import { brandText, getBrand } from '../../config/brand';
 
 /**
  * Config, settings, support, FAQ and legal surfaces the rider app consumes
@@ -336,7 +337,7 @@ export async function createSupportTicket(
       channel: 'rider_app',
       customerId: String(pickerId),
       customerName: user.name || ((appRole ?? workforceRoleOf(user)) === 'rider' ? 'Rider' : 'Picker'),
-      customerEmail: user.email || 'rider@selorg.in',
+      customerEmail: user.email || getBrand().contact.workforceTicketPlaceholderEmail,
       customerPhone: user.phoneIsPlaceholder ? '' : user.phone || '',
       orderNumber: input.orderId,
       tags: input.batchId ? [`batch:${input.batchId}`] : [],
@@ -524,7 +525,7 @@ export function getLegalPrivacy(version?: string) {
 export async function getLegalConfig() {
   const config = await legalRepo.getLoginLegalConfig();
   return config?.loginLegal || {
-    preamble: "By continuing, you agree to Selorg's ",
+    preamble: brandText("By continuing, you agree to Selorg's "),
     terms: { label: 'Terms of Service', type: 'in_app', url: null },
     privacy: { label: 'Privacy Policy', type: 'in_app', url: null },
     connector: ' & ',

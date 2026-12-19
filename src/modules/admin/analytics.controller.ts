@@ -4,6 +4,7 @@ import { buildAnalyticsExport, renderCsv, renderPdf, renderXlsx, serializeBundle
 import type { RangeQuery, ExportQuery, CustomReportInput, PickerDrilldownQuery } from './analytics.validation';
 import { applyStoreScope } from './admin-orders.controller';
 import { darkStoreCandidates } from './staff-scope';
+import { getBrand } from '../../config/brand';
 
 function rangeOf(req: Request): RangeQuery['range'] {
   return (req.query as unknown as RangeQuery).range;
@@ -161,7 +162,7 @@ export async function exportReport(req: Request, res: Response, next: NextFuncti
   try {
     const { format = 'json', range, report = 'overview' } = req.query as unknown as ExportQuery;
     const bundle = await buildAnalyticsExport(report as ExportReportId, range, await storeScope(req));
-    const filename = `selorg-${bundle.id}-${bundle.range}`;
+    const filename = `${getBrand().fileNamePrefix}-${bundle.id}-${bundle.range}`;
 
     if (format === 'csv') {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');

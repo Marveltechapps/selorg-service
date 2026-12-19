@@ -120,6 +120,71 @@ describe('Sodakku notifications', () => {
   });
 });
 
+describe('Sodakku customer-visible copy', () => {
+  beforeEach(() => sodakkuEnv());
+
+  it('wallet labels and refund destinations show the Sodakku wallet', async () => {
+    const pmd = await import('../modules/orders/paymentMethodDisplay');
+    const view = await import('../modules/refunds/refunds.customer-view');
+    const presentation = pmd.buildPaymentMethodPresentation(
+      // Stored payment-method id stays 'selorg_wallet' (data contract); only the label is branded.
+      { paymentMethod: 'wallet', paymentMethodId: 'selorg_wallet', totalBill: 250 } as never,
+      null,
+    );
+    expect(JSON.stringify(presentation)).not.toMatch(/selorg/i);
+    expect(presentation.display).toBe('Sodakku Wallet');
+    expect(view.customerRefundDestination('wallet')).toBe('Sodakku Wallet');
+  });
+
+  it('legal policy defaults contain no Selorg name, email or host', async () => {
+    const { POLICY_DEFAULTS } = await import('../modules/legal/policy-defaults');
+    expect(JSON.stringify(POLICY_DEFAULTS)).not.toMatch(/selorg/i);
+    expect(Object.keys(POLICY_DEFAULTS)).toEqual([
+      'refund',
+      'cancellation',
+      'delivery',
+      'payments',
+      'wallet',
+      'quality',
+      'account',
+      'grievance',
+    ]);
+  });
+
+  it('API documentation is branded for Sodakku', async () => {
+    const { swaggerSpec } = await import('./swagger');
+    expect(JSON.stringify((swaggerSpec as { info: unknown }).info)).not.toMatch(/selorg/i);
+    expect(JSON.stringify((swaggerSpec as { servers: unknown }).servers)).not.toMatch(/selorg/i);
+  });
+
+  it('support placeholder emails are non-routable and still recognised', async () => {
+    const { getBrand } = await import('./brand');
+    const { isPlaceholderCustomerEmail } = await import('../utils/customerDisplay');
+    const domain = getBrand().contact.supportPlaceholderEmailDomain;
+    expect(domain).toBe('sodakku.internal');
+    expect(isPlaceholderCustomerEmail(`customer-9876543210@${domain}`)).toBe(true);
+    expect(getBrand().contact.workforceTicketPlaceholderEmail).toMatch(/@sodakku\.internal$/);
+  });
+
+  it('app-config, support phone and legal defaults never carry Selorg values', async () => {
+    const { getBrand } = await import('./brand');
+    const brand = getBrand();
+    const values = [
+      brand.contact.supportPhone,
+      brand.contact.workforceSupportPhone,
+      brand.legal.entityName,
+      brand.legal.registeredAddress,
+      brand.storeListings.playStoreUrl,
+      brand.storeListings.appStoreUrl,
+      brand.upiMerchantName,
+      brand.appNames.loginBrandName,
+    ];
+    for (const value of values) {
+      expect(value).not.toMatch(/selorg|9444183378/i);
+    }
+  });
+});
+
 describe('Sodakku payment redirects', () => {
   beforeEach(() => sodakkuEnv());
 

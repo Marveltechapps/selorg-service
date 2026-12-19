@@ -1,3 +1,4 @@
+import { brandText } from '../../config/brand';
 /**
  * Human-readable payment method labels for customer order APIs / invoices.
  * Prefer gateway instrument hints (Paynimo mode, bank code, UPI VPA) when present.
@@ -7,8 +8,8 @@
 const METHOD_TYPE_LABELS: Record<string, string> = {
   cash: 'Cash on Delivery',
   cod: 'Cash on Delivery',
-  wallet: 'Selorg Wallet',
-  selorg_wallet: 'Selorg Wallet',
+  wallet: brandText('Selorg Wallet'),
+  selorg_wallet: brandText('Selorg Wallet'),
   upi: 'UPI',
   card: 'Credit/Debit Card',
   cards: 'Credit/Debit Card',
@@ -271,8 +272,8 @@ export function buildPaymentMethodPresentation(order: OrderLike, worldlinePaymen
   if (normalizeKey(methodType) === 'wallet' || normalizeKey(paymentMethodId) === 'selorg_wallet') {
     if (!(onlineDue > 0)) {
       return {
-        display: 'Selorg Wallet',
-        lines: [{ label: 'Selorg Wallet', amount: walletPart > 0 ? walletPart : roundMoney(order?.totalBill) || null }],
+        display: brandText('Selorg Wallet'),
+        lines: [{ label: brandText('Selorg Wallet'), amount: walletPart > 0 ? walletPart : roundMoney(order?.totalBill) || null }],
         instrument: 'wallet',
         onlineLabel: '',
       };
@@ -281,11 +282,11 @@ export function buildPaymentMethodPresentation(order: OrderLike, worldlinePaymen
 
   if (isPartialWallet) {
     const lines = [
-      { label: 'Selorg Wallet', amount: walletPart },
+      { label: brandText('Selorg Wallet'), amount: walletPart },
       { label: onlineLabel, amount: onlineDue },
     ];
     const display = lines.map((l) => (l.amount != null && l.amount > 0 ? `${l.label} (${formatInr(l.amount)})` : l.label)).join('\n');
-    const compact = `Selorg Wallet + ${onlineLabel}`;
+    const compact = `${brandText('Selorg Wallet')} + ${onlineLabel}`;
     return {
       display: compact,
       detailDisplay: display,
