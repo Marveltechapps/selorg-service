@@ -44,3 +44,5 @@ describe('Sodakku Redis keys are namespaced', () => {
     expect(redis.stripRedisKeyPrefix('rider:pos:42')).toBe('rider:pos:42');
   });
 });
+
+export {};

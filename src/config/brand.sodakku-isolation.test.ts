@@ -147,3 +147,5 @@ describe('Sodakku payment redirects', () => {
     expect(pr.sanitizeCheckoutOrigin('https://www.sodakku.example', silent)).toBe('https://www.sodakku.example');
   });
 });
+
+export {};
