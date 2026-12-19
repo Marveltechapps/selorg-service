@@ -75,6 +75,51 @@ describe('Sodakku S3 buckets', () => {
   });
 });
 
+describe('Sodakku notifications', () => {
+  beforeEach(() => sodakkuEnv());
+
+  it('rebrands every outgoing email (rider, HSD, admin onboarding copy)', async () => {
+    const { renderRiderVerificationEmail } = await import('../templates/riderVerificationEmail');
+    const { renderHsdVerificationEmail } = await import('../templates/hsdVerificationEmail');
+    const { rebrandEmailPayload } = await import('../services/email.service');
+    const samples = [
+      renderRiderVerificationEmail({ otp: '123456', expiresInMinutes: 5, year: 2026 }),
+      renderHsdVerificationEmail({ otp: '123456', expiresInMinutes: 5, year: 2026 }),
+      {
+        subject: 'Your Selorg verification code',
+        text: 'Hi A, a Selorg admin is creating your dashboard account. Email support@selorg.com.',
+        html: '',
+      },
+    ];
+    for (const sample of samples) {
+      const out = rebrandEmailPayload({ ...sample, to: 'a@b.example', from: 'x@y.example' });
+      expect(`${out.subject}\n${out.text}\n${out.html}`).not.toMatch(/selorg/i);
+      expect(out.subject).toMatch(/Sodakku/);
+    }
+  });
+
+  it('passes Selorg emails through untouched', async () => {
+    sodakkuEnv();
+    process.env.APP_BRAND = 'selorg';
+    jest.resetModules();
+    const { rebrandEmailPayload } = await import('../services/email.service');
+    const payload = { to: 'a@b.example', from: 'x', subject: 'Selorg', text: 'Selorg', html: '<b>Selorg</b>' };
+    expect(rebrandEmailPayload(payload)).toBe(payload);
+  });
+
+  it('uses Sodakku app names, SMS template, push title and sender defaults', async () => {
+    // Empty (not deleted): env.ts runs dotenv, which would refill a deleted key from a local .env.
+    process.env.CUSTOMER_APP_NAME = '';
+    const { appConfig } = await import('./env');
+    const { getBrand } = await import('./brand');
+    const { normalizeVapidContact } = await import('../services/webpush.service');
+    expect(appConfig.customerAppName).toBe('Sodakku Customer');
+    expect(getBrand().messaging.smsOtpTemplate).not.toMatch(/selorg/i);
+    expect(getBrand().messaging.webPushTitle).toBe('Sodakku');
+    expect(normalizeVapidContact('')).not.toMatch(/selorg/i);
+  });
+});
+
 describe('Sodakku payment redirects', () => {
   beforeEach(() => sodakkuEnv());
 

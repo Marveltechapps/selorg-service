@@ -5,13 +5,14 @@
  */
 import webpush from 'web-push';
 import { logger } from '../utils/logger';
+import { getBrand } from '../config/brand';
 
 let configured = false;
 let configureError: string | null = null;
 
 /** Normalizes a VAPID contact to a single mailto: URI. Accepts bare email or "mailto:" prefixed. */
 export function normalizeVapidContact(raw?: string | null): string {
-  const fallback = 'mailto:admin@selorg.com';
+  const fallback = getBrand().contact.webPushContact;
   let value = String(raw || '').trim();
   if (!value) return fallback;
   while (/^mailto:/i.test(value)) {
@@ -84,7 +85,7 @@ export async function sendWebPush(subscription: WebPushSubscription, payload: We
   }
 
   const body = JSON.stringify({
-    title: payload.title || 'Selorg',
+    title: payload.title || getBrand().messaging.webPushTitle,
     body: payload.body || '',
     data: payload.data || {},
     icon: payload.icon || '/icons/icon-192.png',

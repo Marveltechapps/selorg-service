@@ -37,6 +37,7 @@ import {
   isAppReviewHhdPhone,
   isAppReviewWorkforcePhone,
 } from '../app-review/app-review.identity';
+import { getBrand } from '../../config/brand';
 
 type VerifiedIdentity = { channel: OtpChannel; identifier: string };
 
@@ -150,7 +151,7 @@ const OTP_EXPIRE_MINUTES = Math.max(
   Math.min(30, parseInt(process.env.OTP_EXPIRE_MINUTES || '5', 10)),
 );
 const IS_NON_PRODUCTION = process.env.NODE_ENV !== 'production';
-const HHD_APP_NAME = process.env.HHD_APP_NAME || 'Selorg HHD';
+const HHD_APP_NAME = process.env.HHD_APP_NAME || getBrand().appNames.hhd;
 
 function logDevOtp(target: string, channel: string, otp: string): void {
   if (IS_NON_PRODUCTION) {

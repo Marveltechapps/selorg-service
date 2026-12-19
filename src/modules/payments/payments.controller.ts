@@ -7,6 +7,7 @@ import { resolveWebAppBaseUrl } from './paymentRedirectUrls';
 import { logger } from '../../utils/logger';
 import type { AddPaymentMethodInput, UpdatePaymentMethodInput, CreateWorldlineSessionInput, CompleteWorldlinePaymentInput, AbortWorldlinePaymentInput } from './payments.validation';
 import { statusCodeOf } from '../orders/order-pricing-guard';
+import { getBrand } from '../../config/brand';
 
 function requireCustomerId(req: Request): string {
   if (!req.customer?._id) throw AppError.unauthorized();
@@ -316,12 +317,13 @@ function redirectToPaymentResultPage(
       : payload.status === 'cancelled'
         ? 'Payment cancelled'
         : 'Payment not completed';
+  const brandName = getBrand().displayName;
   const body =
     payload.status === 'success' || payload.status === 'pending'
-      ? 'Payment received. Returning to Selorg…'
+      ? `Payment received. Returning to ${brandName}…`
       : payload.status === 'cancelled'
-        ? 'Payment cancelled. Returning to Selorg…'
-        : 'Payment not completed. Returning to Selorg…';
+        ? `Payment cancelled. Returning to ${brandName}…`
+        : `Payment not completed. Returning to ${brandName}…`;
   res.status(200).type('html').send(buildWorldlineReturnDocument(redirectUrl, payload.status, title, body));
 }
 

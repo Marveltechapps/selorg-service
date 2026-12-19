@@ -3,9 +3,16 @@ import fetch from 'node-fetch';
 import { logger } from '../utils/logger';
 import { renderRiderVerificationEmail } from '../templates/riderVerificationEmail';
 import { renderHsdVerificationEmail } from '../templates/hsdVerificationEmail';
+import { brandEmailHtml, brandText, getBrand } from '../config/brand';
 
-const APP_NAME = 'Selorg';
-const DEFAULT_FROM = `"${APP_NAME}" <admin@selorg.com>`;
+/** Brand display name (Selorg: 'Selorg'). */
+function brandAppName(): string {
+  return getBrand().displayName;
+}
+/** Brand default sender (Selorg: '"Selorg" <admin@selorg.com>'). Env EMAIL_FROM / ADMIN_EMAIL_FROM wins. */
+function brandDefaultFrom(): string {
+  return getBrand().contact.emailFrom;
+}
 const FAST_TIMEOUT_MS = Math.max(1500, Math.min(8000, parseInt(process.env.EMAIL_FAST_TIMEOUT_MS || '4000', 10)));
 const SMTP_TIMEOUT_MS = Math.max(3000, Math.min(15000, parseInt(process.env.EMAIL_SEND_TIMEOUT_MS || '9000', 10)));
 /** GoDaddy/secureserver rejects concurrent SMTP sessions (421). Keep this at 1. */
@@ -64,7 +71,7 @@ export interface EmailResult {
   errorCode?: string;
 }
 
-interface EmailPayload {
+export interface EmailPayload {
   to: string;
   subject: string;
   html: string;
@@ -73,7 +80,7 @@ interface EmailPayload {
 }
 
 function getFromAddress(): string {
-  return process.env.EMAIL_FROM || process.env.ADMIN_EMAIL_FROM || DEFAULT_FROM;
+  return process.env.EMAIL_FROM || process.env.ADMIN_EMAIL_FROM || brandDefaultFrom();
 }
 
 function parseFromAddress(raw?: string): { name: string; email: string } {
@@ -82,7 +89,7 @@ function parseFromAddress(raw?: string): { name: string; email: string } {
   if (named) return { name: named[1].trim(), email: named[2].trim() };
   const bracketed = from.match(/^([^<]+)<([^>]+)>$/);
   if (bracketed) return { name: bracketed[1].trim(), email: bracketed[2].trim() };
-  return { name: APP_NAME, email: from.replace(/[<>"]/g, '') };
+  return { name: brandAppName(), email: from.replace(/[<>"]/g, '') };
 }
 
 function isSmtpConfigured(): boolean {
@@ -235,7 +242,7 @@ function getResendFrom(payloadFrom: string): string {
     return String(process.env.RESEND_FROM || '').trim() || payloadFrom;
   }
   const verifiedEmail = parseFromAddress(verifiedRaw).email;
-  const displayName = parseFromAddress(payloadFrom).name || APP_NAME;
+  const displayName = parseFromAddress(payloadFrom).name || brandAppName();
   return `"${displayName}" <${verifiedEmail}>`;
 }
 
@@ -251,7 +258,7 @@ async function sendViaResend(payload: EmailPayload): Promise<EmailResult | null>
       body: JSON.stringify({
         from,
         to: [payload.to],
-        reply_to: process.env.EMAIL_REPLY_TO || 'admin@selorg.com',
+        reply_to: process.env.EMAIL_REPLY_TO || getBrand().contact.emailReplyTo,
         subject: payload.subject,
         html: payload.html,
         text: payload.text,
@@ -437,7 +444,10 @@ function buildTransactionalEmailHtml(title: string, body: string, appName: strin
 </body></html>`;
 }
 
-async function dispatch(payload: EmailPayload): Promise<EmailResult> {
+async function dispatch(rawPayload: EmailPayload): Promise<EmailResult> {
+  // Single chokepoint for every outgoing email: re-brand Selorg-authored copy for
+  // non-Selorg deployments. Identity for Selorg (payload is passed through unchanged).
+  const payload = rebrandEmailPayload(rawPayload);
   const dispatchStarted = Date.now();
   if (!isEmailConfigured()) {
     return { sent: false, configured: false, userMessage: 'Email is not configured on the server.' };
@@ -475,6 +485,18 @@ async function dispatch(payload: EmailPayload): Promise<EmailResult> {
   };
 }
 
+/** Exported for tests. Identity for Selorg. */
+export function rebrandEmailPayload(payload: EmailPayload): EmailPayload {
+  const brand = getBrand();
+  if (brand.id === 'selorg') return payload;
+  return {
+    ...payload,
+    subject: brandText(payload.subject, brand),
+    text: brandText(payload.text, brand),
+    html: brandEmailHtml(payload.html, brand),
+  };
+}
+
 export type OtpEmailTemplate = 'default' | 'rider' | 'hsd';
 
 export async function sendOtpEmail(params: {
@@ -485,7 +507,7 @@ export async function sendOtpEmail(params: {
   from?: string;
   template?: OtpEmailTemplate;
 }): Promise<EmailResult> {
-  const { to, otp, expiresInMinutes = 5, appName = APP_NAME, from, template = 'default' } = params;
+  const { to, otp, expiresInMinutes = 5, appName = brandAppName(), from, template = 'default' } = params;
 
   if (template === 'rider') {
     const rider = renderRiderVerificationEmail({ otp, expiresInMinutes });
@@ -531,7 +553,7 @@ export async function sendTransactionalEmail(params: {
   if (!destination || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destination)) {
     return { sent: false, configured: true, userMessage: 'Invalid email address.' };
   }
-  const appName = params.appName || APP_NAME;
+  const appName = params.appName || brandAppName();
   const payload: EmailPayload = {
     to: destination,
     subject: String(params.subject || `${appName} notification`).slice(0, 200),

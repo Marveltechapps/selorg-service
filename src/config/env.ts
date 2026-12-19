@@ -1,6 +1,7 @@
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
+import { getBrand } from './brand';
 
 // Load env vars before anything else reads process.env.
 const rootDir = path.resolve(__dirname, '../..');
@@ -67,7 +68,7 @@ export const appConfig = {
     testOtp: String(process.env.OTP_TEST_OTP || ''),
   },
 
-  customerAppName: process.env.CUSTOMER_APP_NAME || 'Selorg Customer',
+  customerAppName: process.env.CUSTOMER_APP_NAME || getBrand().appNames.customer,
 } as const;
 
 /**

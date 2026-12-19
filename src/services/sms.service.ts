@@ -3,6 +3,7 @@ import https from 'https';
 import { loadOtpConfig, getTwilioConfig, getMsg91Config, getFast2SmsConfig } from '../config/otp';
 import { appConfig } from '../config/env';
 import { logger } from '../utils/logger';
+import { getBrand } from '../config/brand';
 
 export type OtpErrorCode =
   | 'SMS_INVALID_NUMBER'
@@ -196,7 +197,7 @@ function buildOtpMessage(otp: string): string {
   const template =
     activeOtpMessageTemplate ||
     (cfg.smsMessageTemplate && cfg.smsMessageTemplate.length > 0 ? cfg.smsMessageTemplate : null) ||
-    'Your Selorg verification code is {otp}. Valid for 5 minutes. Do not share.';
+    getBrand().messaging.smsOtpTemplate;
   return String(template).replace(/\{otp\}/gi, otp).replace(/\{#var#\}/gi, otp);
 }
 

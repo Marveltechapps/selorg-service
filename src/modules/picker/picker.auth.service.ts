@@ -43,6 +43,7 @@ import {
   isAppReviewHhdPhone,
   reviewWorkforceRoleForPhone,
 } from '../app-review/app-review.identity';
+import { getBrand } from '../../config/brand';
 
 /**
  * Picker (rider) authentication: OTP issue/verify over SMS, WhatsApp and email,
@@ -74,7 +75,7 @@ const OTP_EXPIRE_MINUTES = parseInt(process.env.OTP_EXPIRE_MINUTES || '5', 10);
 function isNonProduction(): boolean {
   return process.env.NODE_ENV !== 'production';
 }
-const RIDER_APP_NAME = process.env.RIDER_APP_NAME || 'Selorg Rider';
+const RIDER_APP_NAME = process.env.RIDER_APP_NAME || getBrand().appNames.rider;
 
 function riderEmailFrom(): string | undefined {
   return (
