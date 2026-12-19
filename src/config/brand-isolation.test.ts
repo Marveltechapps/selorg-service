@@ -263,6 +263,21 @@ describe('verifyRedisBrand', () => {
   });
 });
 
+describe('.env.sodakku.example', () => {
+  it('has no Selorg value and sets APP_BRAND=sodakku', async () => {
+    const fs = await import('fs');
+    const path = await import('path');
+    const text = fs.readFileSync(path.resolve(__dirname, '../../.env.sodakku.example'), 'utf8');
+    const assignments = text
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^#\s*/, '').trim())
+      .filter((line) => /^[A-Z][A-Z0-9_]*=/.test(line));
+    expect(assignments.length).toBeGreaterThan(40);
+    expect(assignments.filter((line) => /selorg/i.test(line))).toEqual([]);
+    expect(assignments).toContain('APP_BRAND=sodakku');
+  });
+});
+
 describe('approved Sodakku profile (simulated) passes once real values exist', () => {
   it('has no placeholder errors when all values are approved', async () => {
     // Guards against the check being impossible to satisfy once real values are supplied.
