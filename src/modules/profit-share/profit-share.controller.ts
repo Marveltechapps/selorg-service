@@ -46,7 +46,6 @@ export const estimate = wrap(async (req, res) => {
       productId: String(it.productId || ''),
       quantity: Number(it.quantity) || 0,
       price: Number(it.price) || 0,
-      gstRate: it.gstRate === undefined ? undefined : Number(it.gstRate) || 0,
     };
   });
   const r = await service.estimateForItems(items);

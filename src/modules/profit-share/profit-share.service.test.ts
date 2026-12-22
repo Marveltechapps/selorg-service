@@ -125,7 +125,7 @@ beforeEach(() => {
   db.shares.clear();
   db.accounts.clear();
   db.settings = null;
-  db.products.set(sid(p1), { _id: p1, costPrice: 60 });
+  db.products.set(sid(p1), { _id: p1, costPrice: 60, gstRate: 18 });
   db.products.set(sid(p2), { _id: p2, costPrice: 80 });
 });
 afterAll(() => {
@@ -240,7 +240,8 @@ describe('Sodakku profit share lifecycle', () => {
 
   it('estimates the checkout share without storing anything', async () => {
     await svc.updateSettings({ percent: 10 }, 'admin');
-    const r = await svc.estimateForItems([{ productId: sid(p1), quantity: 2, price: 118, gstRate: 18 }]);
+    // GST rate comes from the catalogue (18%), not from the client.
+    const r = await svc.estimateForItems([{ productId: sid(p1), quantity: 2, price: 118 }]);
     expect(r.share).toBe(8);
     expect(db.shares.size).toBe(0);
   });

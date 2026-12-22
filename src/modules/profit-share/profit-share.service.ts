@@ -132,13 +132,20 @@ function toLines(items: Array<Record<string, unknown>> = []): ProfitShareLineInp
   }));
 }
 
-export async function loadCostByProduct(productIds: string[]): Promise<Record<string, number>> {
+async function loadProductFacts(productIds: string[]): Promise<Record<string, { cost: number; gstRate: number }>> {
   const ids = [...new Set(productIds)].filter((id) => mongoose.isValidObjectId(id));
   if (!ids.length) return {};
-  const rows = await Product.find({ _id: { $in: ids } }, { costPrice: 1 }).lean<Array<{ _id: Types.ObjectId; costPrice?: number }>>();
-  const out: Record<string, number> = {};
-  for (const r of rows) out[String(r._id)] = Number(r.costPrice) || 0;
+  const rows = await Product.find({ _id: { $in: ids } }, { costPrice: 1, gstRate: 1 }).lean<
+    Array<{ _id: Types.ObjectId; costPrice?: number; gstRate?: number }>
+  >();
+  const out: Record<string, { cost: number; gstRate: number }> = {};
+  for (const r of rows) out[String(r._id)] = { cost: Number(r.costPrice) || 0, gstRate: Number(r.gstRate) || 0 };
   return out;
+}
+
+export async function loadCostByProduct(productIds: string[]): Promise<Record<string, number>> {
+  const facts = await loadProductFacts(productIds);
+  return Object.fromEntries(Object.entries(facts).map(([id, f]) => [id, f.cost]));
 }
 
 export async function refundedAmountForOrder(orderId: Types.ObjectId | string): Promise<number> {
@@ -152,19 +159,23 @@ export async function refundedAmountForOrder(orderId: Types.ObjectId | string): 
   return roundMoney(refunds.reduce((sum, r) => sum + (Number(r.amount) || 0), 0));
 }
 
-/** Estimate for a cart / checkout (nothing is stored). */
+/**
+ * Estimate for a cart / checkout (nothing is stored). Cost and GST rate come from the
+ * catalogue, as at order creation, never from the client.
+ */
 export async function estimateForItems(
-  items: Array<{ productId: string; quantity: number; price: number; taxAmount?: number; gstRate?: number }>,
+  items: Array<{ productId: string; quantity: number; price: number }>,
 ): Promise<ProfitShareResult & { enabled: boolean }> {
   assertBrand();
   const settings = await getSettings();
-  const costByProduct = await loadCostByProduct(items.map((i) => String(i.productId)));
+  const facts = await loadProductFacts(items.map((i) => String(i.productId)));
+  const costByProduct = Object.fromEntries(Object.entries(facts).map(([id, f]) => [id, f.cost]));
   const lines: ProfitShareLineInput[] = items.map((i) => {
     const quantity = Number(i.quantity) || 0;
     const price = Number(i.price) || 0;
-    const gstRate = Number(i.gstRate) || 0;
+    const gstRate = facts[String(i.productId)]?.gstRate || 0;
     const lineTotal = price * quantity;
-    const taxAmount = i.taxAmount !== undefined ? Number(i.taxAmount) || 0 : lineTotal * (gstRate / (100 + gstRate));
+    const taxAmount = lineTotal * (gstRate / (100 + gstRate));
     return { productId: String(i.productId), quantity, price, taxAmount };
   });
   const result = computeProfitShare({ lines, costByProduct, percent: settings.percent });
