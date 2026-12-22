@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import mongoose, { Schema } from 'mongoose';
 import { AppError } from '../../utils/AppError';
+import { brandText } from '../../config/brand';
 import { recordAuditLog } from '../../services/audit.service';
 import { getIO } from '../../services/realtime.service';
 import { OPS_EFFECTS } from './ops-effects';
@@ -9,7 +10,8 @@ import formsJson from './data/action-forms.json';
 import type { ActionForm, Cell, FlatRecord, OpsLogEntry, OpsRouteState, Row, ScreenSeed, Tone } from './ops-types';
 
 const SCREENS = screensJson as unknown as Record<string, ScreenSeed>;
-const FORMS = formsJson as unknown as Record<string, ActionForm>;
+// Form copy (e.g. the "Selorg wallet" refund option) follows the deployed brand; identity for Selorg.
+const FORMS = JSON.parse(brandText(JSON.stringify(formsJson))) as Record<string, ActionForm>;
 
 const TERMINAL = /^(completed|all delivered|delivered|cancelled|retired|expired|ended|trip closed|resolved|paid|inactive|reconciled|refunded)\b/i;
 const AFTER_CLOSE = /^(Change status|Create new version|Mark available|Flag as invalid|Reattribute conversion|Refund delivery|Refund order|Review performance|Report stop issue)$/;
