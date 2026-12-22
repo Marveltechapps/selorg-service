@@ -70,6 +70,11 @@ export interface BrandProfile {
 
   /** Label of the prepaid wallet shown to customers, riders and admins. */
   readonly walletLabel: string;
+  /** Brand-only business features. Selorg keeps every flag off (its flows are unchanged). */
+  readonly features: {
+    /** 5–10% profit share on delivered orders, paid to the customer bank / UPI account. */
+    readonly profitShare: boolean;
+  };
 
   readonly domains: {
     /** Apex domain owned by the brand (drives CORS + payment redirect allowlists). */
@@ -176,6 +181,7 @@ const SELORG: BrandProfile = {
     loginBrandName: 'Selorg Organic',
   },
   walletLabel: 'Selorg Wallet',
+  features: { profitShare: false },
   domains: {
     primary: 'selorg.com',
     customerWebUrl: 'https://www.selorg.com',
@@ -245,6 +251,7 @@ const SODAKKU: BrandProfile = {
     loginBrandName: 'Sodakku',
   },
   walletLabel: 'Sodakku Wallet',
+  features: { profitShare: true },
   domains: {
     primary: PD,
     customerWebUrl: `https://www.${PD}`,

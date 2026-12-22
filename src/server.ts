@@ -78,6 +78,10 @@ async function startBackgroundJobs(): Promise<void> {
   startPickerShiftLifecycle();
   const { startWeeklyRiderPayouts } = await import('./modules/rider-earnings/weekly-payout.job');
   startWeeklyRiderPayouts();
+  if (getBrand().features.profitShare) {
+    const { startProfitShareSync } = await import('./modules/profit-share/profit-share.job');
+    startProfitShareSync();
+  }
   void import('./modules/hhd/hhd.shift-assign').then((mod) => mod.startHhdQueueMaintenance());
   const renewMs = Math.max(5_000, Math.floor((JOB_LEADER_TTL_SECONDS * 1000) / 2));
   jobLeaderRenewTimer = setInterval(() => {
@@ -95,6 +99,10 @@ async function startBackgroundJobs(): Promise<void> {
 }
 
 async function stopBackgroundJobs(): Promise<void> {
+  if (getBrand().features.profitShare) {
+    const { stopProfitShareSync } = await import('./modules/profit-share/profit-share.job');
+    stopProfitShareSync();
+  }
   if (jobLeaderRenewTimer) {
     clearInterval(jobLeaderRenewTimer);
     jobLeaderRenewTimer = null;

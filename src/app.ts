@@ -53,6 +53,7 @@ import pickerRoutes, { pickerAdminRouter } from './modules/picker/picker.routes'
 import darkstoreRoutes from './modules/darkstore/darkstore.routes';
 import vendorRoutes from './modules/vendor/vendor.routes';
 import financeRoutes from './modules/finance/finance.routes';
+import { mountProfitShareRoutes } from './modules/profit-share/profit-share.routes';
 import homeRoutes, { adminRouter as homeAdminRoutes } from './modules/home/home.routes';
 import sectionsRoutes from './modules/home/sections.routes';
 import staffRoutes from './modules/staff/staff.routes';
@@ -300,6 +301,8 @@ export function createApp() {
   app.use('/api/v1/admin/picker', pickerAdminRouter);
   app.use('/api/v1/darkstore', darkstoreRoutes);
   app.use('/api/v1/admin/vendor', vendorRoutes);
+  // Sodakku only: profit share. Never mounted for Selorg (these paths 404 there).
+  mountProfitShareRoutes(app);
   app.use('/api/v1/admin/finance', financeRoutes);
 
   // New modules from migration

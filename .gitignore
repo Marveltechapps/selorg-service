@@ -6,6 +6,10 @@ logs/
 .env.staging.runtime
 .env.staging*
 !.env.example
+# Sodakku secrets (local / deployment only). The template stays tracked.
+.env.sodakku
+.env.sodakku.*
+!.env.sodakku.example
 *.log
 .DS_Store
 coverage/
