@@ -20,6 +20,7 @@ import { getCashInHand, recordDeposit } from '../picker/picker.cash.service';
 import { pickerConfig } from '../picker/picker.config';
 import { DEPOSIT_METHODS, type DepositMethod } from '../picker/picker.rider.models';
 import { logger } from '../../utils/logger';
+import { brandNoEmailAddress } from '../../config/brand';
 import {
   trimEnv,
   parseAlgoToken,
@@ -1171,7 +1172,7 @@ export async function alertAndRefundPaidCancelledOrder(order: IOrder, txnId: str
       orderNumber: order.orderNumber || '',
       customerId: String(order.userId),
       customerName: (user as { name?: string } | null)?.name || order.customerName || 'Customer',
-      customerEmail: (user as { email?: string } | null)?.email || 'no-email@selorg.internal',
+      customerEmail: (user as { email?: string } | null)?.email || brandNoEmailAddress(),
       reasonCode: 'other',
       reasonText: 'Payment captured after the order was cancelled. Automatic refund request.',
       amount,

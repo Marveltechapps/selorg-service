@@ -10,7 +10,12 @@ const defaultEnvPath = path.resolve(rootDir, '.env');
 const prodEnvPath = path.resolve(rootDir, '.env.production');
 const overrideEnvPath = process.env.DOTENV_PATH ? path.resolve(process.env.DOTENV_PATH) : null;
 const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
-const selectedEnvPath = overrideEnvPath || (isProd && fs.existsSync(prodEnvPath) ? prodEnvPath : defaultEnvPath);
+const sodakkuBrand = String(process.env.APP_BRAND || '').trim().toLowerCase() === 'sodakku';
+const sodakkuEnvPath = path.resolve(rootDir, isProd ? '.env.sodakku.production' : '.env.sodakku');
+const selectedEnvPath =
+  overrideEnvPath ||
+  (sodakkuBrand && fs.existsSync(sodakkuEnvPath) ? sodakkuEnvPath : null) ||
+  (isProd && fs.existsSync(prodEnvPath) ? prodEnvPath : defaultEnvPath);
 dotenv.config({ path: selectedEnvPath });
 
 function int(value: string | undefined, fallback: number): number {

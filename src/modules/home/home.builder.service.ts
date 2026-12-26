@@ -9,6 +9,7 @@ import { Banner } from '../banners/banners.model';
 import { HomeSection, HomeSectionDefinition } from './home.models';
 import { bannerImageFingerprint, isTestBanner } from '../../utils/testBanner';
 import { brandBucketFallback } from '../../config/brand';
+import { allowLocalUploadFallback, hasS3Credentials } from '../../config/s3-credentials';
 
 const IMAGE_COMPONENTS = new Set(['Hero banner', 'Strip banner', 'Scroll banner', 'Promotional card', 'Content block', 'Image']);
 const PURE_BANNER_COMPONENTS = new Set(['Hero banner', 'Strip banner', 'Scroll banner', 'Promotional card', 'Image']);
@@ -814,10 +815,6 @@ export async function deleteBuilderSection(id: string): Promise<void> {
   await definition.deleteOne();
 }
 
-function hasS3Credentials(): boolean {
-  return Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
-}
-
 function publicBase(): string {
   const base = process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3333}`;
   return String(base).replace(/\/$/, '');
@@ -837,10 +834,14 @@ export async function storeBuilderImage(file: Express.Multer.File): Promise<stri
     try {
       return await uploadBufferToS3(file.buffer, bucket, 'home-banners', diskName, mime);
     } catch (err) {
+      if (!allowLocalUploadFallback()) throw err;
       logger.warn('[home-builder] S3 upload failed, storing the banner locally', { error: (err as Error).message });
     }
   }
 
+  if (!allowLocalUploadFallback()) {
+    throw AppError.badRequest('S3 upload is required for this brand in production');
+  }
   const folder = path.join(process.cwd(), 'uploads', 'home-banners');
   fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(path.join(folder, diskName), file.buffer);

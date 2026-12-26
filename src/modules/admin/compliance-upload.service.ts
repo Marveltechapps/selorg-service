@@ -4,13 +4,10 @@ import { v4 as uuidv4 } from 'uuid';
 import { uploadBufferToS3, deleteObjectFromS3ByUrl } from '../../services/s3.service';
 import { logger } from '../../utils/logger';
 import { brandBucketFallback } from '../../config/brand';
+import { allowLocalUploadFallback, hasS3Credentials } from '../../config/s3-credentials';
 
 export function getComplianceBucket(): string {
   return process.env.AWS_S3_BUCKET_COMPLIANCE || process.env.AWS_S3_BUCKET || brandBucketFallback('complianceDocuments');
-}
-
-function hasS3Credentials(): boolean {
-  return Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
 }
 
 function sanitizeFileName(name?: string): string {
@@ -41,10 +38,14 @@ export async function uploadComplianceFile(file: Express.Multer.File): Promise<{
       const url = await uploadBufferToS3(file.buffer, getComplianceBucket(), 'compliance', fileName, file.mimetype || 'application/octet-stream');
       return { url, size: formatFileSize(file.size || 0) };
     } catch (err) {
+      if (!allowLocalUploadFallback()) throw err;
       logger.warn('[Compliance] S3 upload failed, falling back to local', { error: (err as Error).message });
     }
   }
 
+  if (!allowLocalUploadFallback()) {
+    throw new Error('S3 upload is required for this brand in production');
+  }
   const url = await uploadLocal(file.buffer, file.originalname || fileName);
   return { url, size: formatFileSize(file.size || 0) };
 }

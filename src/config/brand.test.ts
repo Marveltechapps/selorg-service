@@ -88,14 +88,19 @@ describe('Sodakku profile isolation', () => {
     expect(sodakku.infrastructure.socketIoChannel).not.toBe(BRAND_PROFILES.selorg.infrastructure.socketIoChannel);
   });
 
-  it('placeholder domains use the reserved .invalid TLD', () => {
-    expect(sodakku.domains.primary).toBe(SODAKKU_PLACEHOLDER_DOMAIN);
-    expect(sodakku.domains.primary.endsWith('.invalid')).toBe(true);
+  it('uses the documented Sodakku domains', () => {
+    expect(sodakku.domains.primary).toBe('sodakku.com');
+    expect(sodakku.domains.customerWebUrl).toBe('https://www.sodakku.com');
+    expect(sodakku.domains.apiBaseUrl).toBe('https://api.sodakku.com');
+    expect(sodakku.domains.adminOrigins).toEqual(['https://admin.sodakku.com']);
+    expect(sodakku.domains.primary).not.toBe(SODAKKU_PLACEHOLDER_DOMAIN);
   });
 
   it('lists its placeholder fields and pending approvals', () => {
     const fields = findPlaceholderFields(sodakku);
-    expect(fields).toEqual(expect.arrayContaining(['domains.primary', 'legal.entityName', 'contact.emailFrom']));
+    expect(fields).toEqual(expect.arrayContaining(['contact.supportEmail', 'legal.entityName']));
+    expect(fields).not.toEqual(expect.arrayContaining(['domains.primary']));
+    expect(fields).not.toEqual(expect.arrayContaining(['contact.emailFrom']));
     expect(sodakku.pendingApprovals.length).toBeGreaterThan(0);
   });
 

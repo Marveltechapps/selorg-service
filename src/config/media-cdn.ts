@@ -30,6 +30,14 @@ export function toCdnMediaUrl(url: string | null | undefined): string {
     if (parsed.pathname.startsWith('/uploads/')) {
       return `${cdn}${parsed.pathname}${parsed.search}`;
     }
+    // Sodakku: rewrite this brand's S3 object URLs onto the approved CDN.
+    if (
+      String(process.env.APP_BRAND || '').trim().toLowerCase() === 'sodakku' &&
+      /\.s3[.-][a-z0-9-]+\.amazonaws\.com$/i.test(parsed.hostname) &&
+      /sodakku/i.test(parsed.hostname)
+    ) {
+      return `${cdn}${parsed.pathname}${parsed.search}`;
+    }
     return raw;
   } catch {
     return raw;

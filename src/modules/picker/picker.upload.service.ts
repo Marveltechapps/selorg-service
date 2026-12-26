@@ -5,6 +5,7 @@ import { uploadBufferToS3 } from '../../services/s3.service';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
 import { brandBucketFallback } from '../../config/brand';
+import { allowLocalUploadFallback, hasS3Credentials } from '../../config/s3-credentials';
 
 /**
  * Stores picker-uploaded files (KYC documents, proof-of-delivery photos) on S3,
@@ -21,10 +22,6 @@ export interface StoredFile {
 
 function getBucket(): string {
   return process.env.AWS_S3_BUCKET_PICKER_DOCUMENTS || process.env.AWS_S3_BUCKET || brandBucketFallback('pickerDocuments');
-}
-
-function hasS3Credentials(): boolean {
-  return Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
 }
 
 function sanitizeFileName(name?: string): string {
@@ -68,10 +65,14 @@ async function store(file: Express.Multer.File, folder: string, s3Folder: string
       const url = await uploadBufferToS3(file.buffer, getBucket(), s3Folder, diskName, mimeType);
       return { url, fileName: originalName, mimeType, sizeBytes: file.size || file.buffer.length };
     } catch (err) {
+      if (!allowLocalUploadFallback()) throw err;
       logger.warn('[PickerUpload] S3 upload failed, falling back to local disk', { error: (err as Error).message });
     }
   }
 
+  if (!allowLocalUploadFallback()) {
+    throw AppError.badRequest('S3 upload is required for this brand in production');
+  }
   return storeLocally(file.buffer, folder, diskName, originalName, mimeType);
 }
 

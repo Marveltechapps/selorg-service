@@ -11,13 +11,10 @@ import {
   materializeUploadBuffers,
 } from '../../middleware/upload-disk';
 import { brandBucketFallback } from '../../config/brand';
+import { allowLocalUploadFallback, hasS3Credentials } from '../../config/s3-credentials';
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
-
-function hasS3Credentials(): boolean {
-  return Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
-}
 
 function sanitizeFileName(name?: string): string {
   return String(name || 'file')
@@ -110,10 +107,14 @@ export async function uploadPickerBuffer(
       const url = await uploadBufferToS3(buffer, bucket, folder, storedName, mimeType);
       return { url, fileName: original, mimeType, sizeBytes: buffer.length };
     } catch (err) {
+      if (!allowLocalUploadFallback()) throw err;
       logger.warn('[PickerUpload] S3 failed, using local fallback', { error: (err as Error).message });
     }
   }
 
+  if (!allowLocalUploadFallback()) {
+    throw AppError.badRequest('S3 upload is required for this brand in production');
+  }
   return uploadLocal(buffer, original, mimeType);
 }
 

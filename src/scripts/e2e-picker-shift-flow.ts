@@ -21,7 +21,9 @@ import { syncShiftLifecycle } from '../modules/picker/picker.shift.service';
 import { adminUpdatePickerShift } from '../modules/picker/picker.controller';
 import { hubDayStart } from '../modules/picker/picker.format';
 
-const API = process.env.E2E_API_BASE || 'http://127.0.0.1:3333/api/v1/picker';
+const API =
+  process.env.E2E_API_BASE ||
+  (process.env.APP_BRAND === 'sodakku' ? 'http://127.0.0.1:3334/api/v1/picker' : 'http://127.0.0.1:3333/api/v1/picker');
 const ORIGIN = new URL(API).origin;
 const TAG = `E2E-SHIFT-${Date.now().toString().slice(-8)}`;
 const HUB = TAG.toLowerCase();

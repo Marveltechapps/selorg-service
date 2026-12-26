@@ -10,7 +10,7 @@ import { undeliveredRefundPlan } from './undelivered-refund';
 import { dispatchOriginalSourceRefund } from '../payments/refund-dispatch.service';
 import { logger } from '../../utils/logger';
 import * as orderRepo from './order.repository';
-import { brandText } from '../../config/brand';
+import { brandNoEmailAddress, brandText } from '../../config/brand';
 
 function roundMoney(amount: unknown): number {
   return Math.round((Number(amount) || 0) * 100) / 100;
@@ -114,7 +114,7 @@ async function createCancelRefundRequest(
     orderNumber: order.orderNumber || '',
     customerId: String(order.userId),
     customerName: (user as { name?: string; email?: string; phoneNumber?: string })?.name || (user as { email?: string })?.email || (user as { phoneNumber?: string })?.phoneNumber || 'Customer',
-    customerEmail: (user as { email?: string })?.email || 'no-email@selorg.internal',
+    customerEmail: (user as { email?: string })?.email || brandNoEmailAddress(),
     customerPhone: (user as { phoneNumber?: string })?.phoneNumber || '',
     reasonCode: meta?.reasonCode || 'customer_cancelled',
     reasonText: reason || 'Cancelled by customer',

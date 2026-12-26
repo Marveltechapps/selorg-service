@@ -253,10 +253,10 @@ const SODAKKU: BrandProfile = {
   walletLabel: 'Sodakku Wallet',
   features: { profitShare: true },
   domains: {
-    primary: PD,
-    customerWebUrl: `https://www.${PD}`,
-    apiBaseUrl: `https://api.${PD}`,
-    adminOrigins: [`https://admin.${PD}`],
+    primary: 'sodakku.com',
+    customerWebUrl: 'https://www.sodakku.com',
+    apiBaseUrl: 'https://api.sodakku.com',
+    adminOrigins: ['https://admin.sodakku.com'],
   },
   contact: {
     supportEmail: `support@${PD}`,
@@ -265,8 +265,8 @@ const SODAKKU: BrandProfile = {
     workforceSupportPhone: `${P} workforce support phone`,
     // Non-routable on purpose: never delivered anywhere.
     workforceTicketPlaceholderEmail: 'rider@sodakku.internal',
-    emailFrom: `"Sodakku" <no-reply@${PD}>`,
-    emailReplyTo: `support@${PD}`,
+    emailFrom: '"Sodakku" <admin@sodakku.com>',
+    emailReplyTo: 'admin@sodakku.com',
     webPushContact: `mailto:support@${PD}`,
     // Non-routable on purpose (RFC 6762 / ICANN-reserved `.internal`): never delivered anywhere.
     supportPlaceholderEmailDomain: 'sodakku.internal',
@@ -308,9 +308,9 @@ const SODAKKU: BrandProfile = {
   },
   emailPalette: {},
   pendingApprovals: [
-    'domains (web, API, admin, CDN)',
+    'CDN domain (cdn.sodakku.com DNS)',
     'legal entity name and registered address',
-    'support and sender email addresses, support phone numbers',
+    'support email addresses and support phone numbers',
     'store listing URLs',
     'UPI merchant name',
     'email colour palette',
@@ -411,6 +411,9 @@ export function brandText(text: string, brand: BrandProfile = getBrand()): strin
     [selorg.domains.customerWebUrl, brand.domains.customerWebUrl],
     [selorg.domains.apiBaseUrl, brand.domains.apiBaseUrl],
     [`www.${selorg.domains.primary}`, `www.${brand.domains.primary}`],
+    [selorg.domains.primary, brand.domains.primary],
+    ['selorg.in', brand.domains.primary],
+    ['selorg.internal', brand.contact.supportPlaceholderEmailDomain],
     [selorg.legal.entityName, brand.legal.entityName],
     [selorg.walletLabel, brand.walletLabel],
     ['SELORG', brand.displayName.toUpperCase()],
@@ -430,6 +433,12 @@ export function brandEmailHtml(html: string, brand: BrandProfile = getBrand()): 
     out = out.split(from).join(to).split(from.toUpperCase()).join(to);
   }
   return out;
+}
+
+/** Placeholder mailbox for a customer with no email on file. Selorg keeps its historical value. */
+export function brandNoEmailAddress(brand: BrandProfile = getBrand()): string {
+  if (brand.id === 'selorg') return 'no-email@selorg.internal';
+  return `no-email@${brand.contact.supportPlaceholderEmailDomain}`;
 }
 
 /** Fields of a profile that still hold a Sodakku placeholder value (dot paths). */

@@ -14,6 +14,7 @@ import {
   customerTransactionId,
 } from './refunds.customer-view';
 import { submitCustomerBankAccount, type BankAccountInput } from '../payments/refund-dispatch.service';
+import { brandNoEmailAddress } from '../../config/brand';
 
 /**
  * Ported from legacy `customer-backend/services/refundsService.js`. RefundRequest itself is
@@ -227,7 +228,7 @@ export async function triggerAutoRefundForMissingItems(
     orderNumber: order.orderNumber,
     customerId: String(order.userId),
     customerName: user?.name || user?.email || 'Customer',
-    customerEmail: user?.email || 'no-email@selorg.internal',
+    customerEmail: user?.email || brandNoEmailAddress(),
     reasonCode: 'item_not_available',
     reasonText: `${missingItems.length} item(s) not available during picking`,
     amount: refundAmount,

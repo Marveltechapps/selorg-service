@@ -14,6 +14,7 @@ import { PricingCoupon } from '../coupons/coupon.model';
 import { syncPublishedImageUrl } from '../home/home.publish.service';
 import { recordAuditLog } from '../../services/audit.service';
 import { brandBucketFallback } from '../../config/brand';
+import { allowLocalUploadFallback, hasS3Credentials } from '../../config/s3-credentials';
 
 export type VideoPlayMode = 'autoplay' | 'click' | 'hover';
 
@@ -546,10 +547,6 @@ function describeUpload(file: Express.Multer.File): StoredKind | null {
   return UPLOAD_BY_EXT[suffix] || null;
 }
 
-function hasS3Credentials(): boolean {
-  return Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
-}
-
 function publicBase(): string {
   const base = process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3333}`;
   return String(base).replace(/\/$/, '');
@@ -579,10 +576,14 @@ async function storeMediaFile(file: Express.Multer.File): Promise<{ name: string
       const url = await uploadBufferToS3(file.buffer, bucket, 'home-banners', diskName, mime);
       return { name: diskName, url, format: described.format, kind: described.kind };
     } catch (err) {
+      if (!allowLocalUploadFallback()) throw err;
       logger.warn('[cms-media] S3 upload failed, storing the file locally', { error: (err as Error).message });
     }
   }
 
+  if (!allowLocalUploadFallback()) {
+    throw new AppError('S3 upload is required for this brand in production', 500, 'S3_REQUIRED');
+  }
   const folder = uploadsDir();
   fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(path.join(folder, diskName), file.buffer);

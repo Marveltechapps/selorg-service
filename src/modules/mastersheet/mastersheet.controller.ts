@@ -23,6 +23,12 @@ import {
   materializeUploadBuffers,
 } from '../../middleware/upload-disk';
 import { getBrand } from '../../config/brand';
+import {
+  adaptSodakkuMastersheet,
+  findSodakkuSelorgReferences,
+  isSodakkuBannerCode,
+  isSodakkuMastersheet,
+} from './sodakku-mastersheet';
 
 const upload = createDiskMulter({ maxFileSizeBytes: 30 * 1024 * 1024, maxFiles: 1 });
 export const uploadMiddleware = [
@@ -654,7 +660,12 @@ function extractBannerCodes(...texts: string[]): string[] {
   for (const text of texts) {
     if (!text) continue;
     for (const ref of text.split(/[,\n\r;/|]+/).map((r) => r.trim()).filter(Boolean)) {
-      if (!/^Ban-?\s*\d+/i.test(ref) && !/^Ban\d+/i.test(ref)) continue;
+      const sodakkuCode = isSodakkuMastersheet() && isSodakkuBannerCode(ref);
+      if (!sodakkuCode && !/^Ban-?\s*\d+/i.test(ref) && !/^Ban\d+/i.test(ref)) continue;
+      if (sodakkuCode && /^SOD-BAN/i.test(ref)) {
+        out.push(ref.replace(/\s+/g, '').toUpperCase().replace(/^SOD-BAN-?/, 'SOD-BAN-'));
+        continue;
+      }
       const normalizedId = ref
         .replace(/^Ban\s*/i, 'Ban-')
         .replace(/^Ban-+/i, 'Ban-')
@@ -1581,6 +1592,16 @@ export async function prepareUpload(req: Request, res: Response, next: NextFunct
       throw AppError.badRequest('Invalid Excel file — no sheets found in workbook');
     }
 
+    if (isSodakkuMastersheet()) {
+      const selorgHits = findSodakkuSelorgReferences(sheets);
+      if (selorgHits.length) {
+        throw AppError.validation(
+          `Sodakku master sheet cannot contain Selorg hosts or brand names. ${selorgHits.join(' | ')}`,
+        );
+      }
+      adaptSodakkuMastersheet(sheets, headers);
+    }
+
     const structureIssues = validateMasterSheetStructure(sheets, headers);
     const contentIssues = validateMasterSheetContent(sheets, headers);
     // Reject broken structure, empty critical sheets, duplicates, and invalid required values.
@@ -1832,13 +1853,16 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
       ['SKU Code','SKU Name','Brand Code','SKU UOM','Country Of Origin','Hierarchy Code','MSRP/MRP','Sale Price','Base Cost','HSN Code','Tax %'].includes(h)
         ? 'Mandatory' : 'Optional',
     );
+    const sodakkuTemplate = isSodakkuMastersheet();
+    const sampleBrand = sodakkuTemplate ? 'Sodakku' : 'Selorg';
+    const sampleCdn = sodakkuTemplate ? 'https://cdn.sodakku.com' : 'https://cdn.selorg.com';
     const SKU_SAMPLE: (string | number)[] = [
-      'S10','Papaya - 5 pcs',1,'Style','Organic','','','','Selorg','',
+      'S10','Papaya - 5 pcs',1,'Style','Organic','','','',sampleBrand,'',
       '5 pcs','EACH','','',0,0,0,0,0,'','India','A01',
       59,49,34.5,'08072000',5,'','','','','','','','','',
       'Soft tropical fruit rich in digestive enzymes','High in vitamin C','Procured from India','Improves digestion','',
       '','','','','','No',0,0,0,'No','','',0,0,
-      'https://cdn.selorg.com/img.webp','','','','',
+      `${sampleCdn}/img.webp`,'','','','',
       'papaya,fruit,fresh','Quantity',1,4,'N/A','Yes','N/A',4,'N/A','Yes','Qty','',
     ];
     addSheet('SKU Master', SKU_HEADERS, SKU_HINTS, SKU_SAMPLE);
@@ -1854,28 +1878,28 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
       'Category Display Image',
       ['Category Level','Category Name','Display Image URL','Hierarchy Code Ref'],
       ['Category / Sub Category','e.g. Fruits','https://cdn…/image.webp','Prefer hierarchy code (stable)'],
-      ['Category','Fruits','https://cdn.selorg.com/fruits.webp','A01'],
+      ['Category','Fruits',`${sampleCdn}/fruits.webp`,'A01'],
     );
 
     addSheet(
       'Banner Details',
       ['Banner ID','Banner URL','Banner Type','Banner Name','Banner Size','Name','Section 1','Section 2','Section 3','Section 4','Section 5','Section 6','Section 7','Section 8'],
       ['e.g. Ban-001','https://cdn…/img.webp','clickable / static','Display name','198 H-355 w (Medium)','Optional','Ref','','','','','','',''],
-      ['Ban-001','https://cdn.selorg.com/banner.webp','clickable','Native Fruits Promo','198 H-355 w (Medium)','','Ban-002','','','','','','',''],
+      ['Ban-001',`${sampleCdn}/banner.webp`,'clickable','Native Fruits Promo','198 H-355 w (Medium)','','Ban-002','','','','','','',''],
     );
 
     addSheet(
       'Home Page Content',
       ['Section Type','Section Name','Required Details','video link'],
       ['e.g. Hero Video','Label or URL','Banner ID or SKU codes','https://youtube.com/…'],
-      ['hero section banner','https://cdn.selorg.com/hero.webp','Ban-051',''],
+      ['hero section banner',`${sampleCdn}/hero.webp`,'Ban-051',''],
     );
 
     addSheet(
       'Subcategories',
       ['Banner ID','Sub-Category Banner URL','Sub-Category Banner Name','Hierarchy Code',' video',' youtube video link','Section 2','Section 3','Section 4','Section 5','Section 6','Section 7','Section 8'],
       ['e.g. Ban-001','https://cdn…/img.webp','Exact L2 category name','Prefer hierarchy code','https://cdn…/video.mp4','https://youtube.com/…','','','','','','',''],
-      ['Ban-001','https://cdn.selorg.com/native-fruits.webp','Native Fruits','A01','https://cdn.selorg.com/native.mp4','https://youtube.com/shorts/xxx','','','','','','',''],
+      ['Ban-001',`${sampleCdn}/native-fruits.webp`,'Native Fruits','A01',`${sampleCdn}/native.mp4`,'https://youtube.com/shorts/xxx','','','','','','',''],
     );
 
     const buf = Buffer.from(await wb.xlsx.writeBuffer());

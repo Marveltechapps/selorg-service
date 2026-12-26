@@ -194,9 +194,45 @@ Phone, chat, and email details are listed on the Help & Support page and may be 
   },
 };
 
+const SODAKKU_REQUIRED_SECTIONS: Record<string, string> = {
+  refund: 'eligibility, timelines, original payment method, and contact',
+  cancellation: 'when an order can be stopped, fees, and refund handling',
+  delivery: 'coverage, slots, failed delivery, and contact',
+  payments: 'accepted methods, failed payments, and UPI merchant name',
+  wallet: 'top-up, spend, refund to wallet, and expiry',
+  quality: 'freshness promise, returns, and evidence needed',
+  account: 'profile data, deletion, and security',
+  grievance: 'officer identity, timelines, and escalation',
+};
+
+function pendingSodakkuPolicy(id: string, title: string): PolicyDefault {
+  return {
+    title,
+    updated: 'SODAKKU_PLACEHOLDER · pending approval',
+    body: `The Sodakku ${title} has not been published yet. Required sections still pending: ${SODAKKU_REQUIRED_SECTIONS[id]}. This placeholder is not a legal document.`,
+  };
+}
+
+const SODAKKU_POLICY_DEFAULTS: Record<string, PolicyDefault> = {
+  refund: pendingSodakkuPolicy('refund', 'Refund Policy'),
+  cancellation: pendingSodakkuPolicy('cancellation', 'Cancellation Policy'),
+  delivery: pendingSodakkuPolicy('delivery', 'Delivery Policy'),
+  payments: pendingSodakkuPolicy('payments', 'Payments Policy'),
+  wallet: pendingSodakkuPolicy('wallet', 'Wallet Policy'),
+  quality: pendingSodakkuPolicy('quality', 'Quality & Returns'),
+  account: pendingSodakkuPolicy('account', 'Account Policy'),
+  grievance: pendingSodakkuPolicy('grievance', 'Grievance Redressal'),
+};
+
 export const POLICY_DEFAULTS: Record<string, PolicyDefault> = Object.fromEntries(
-  Object.entries(SELORG_POLICY_DEFAULTS).map(([key, p]) => [
+  Object.entries(
+    String(process.env.APP_BRAND || '').trim().toLowerCase() === 'sodakku'
+      ? SODAKKU_POLICY_DEFAULTS
+      : SELORG_POLICY_DEFAULTS,
+  ).map(([key, p]) => [
     key,
-    { title: brandText(p.title), updated: brandText(p.updated), body: brandText(p.body) },
+    String(process.env.APP_BRAND || '').trim().toLowerCase() === 'sodakku'
+      ? p
+      : { title: brandText(p.title), updated: brandText(p.updated), body: brandText(p.body) },
   ]),
 );

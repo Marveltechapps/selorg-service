@@ -3,7 +3,7 @@ import { CustomerUser } from '../auth/auth.model';
 import { Order } from './order.model';
 import { orderFilter } from './order.repository';
 import { RefundRequest, type IRefundRequest } from './refund-request.model';
-import { brandText } from '../../config/brand';
+import { brandNoEmailAddress, brandText } from '../../config/brand';
 
 export type AdminRefundMethod = 'original_payment' | 'wallet';
 
@@ -62,7 +62,7 @@ export async function createAdminOrderRefund(orderIdOrNumber: string, input: Adm
     orderNumber: order.orderNumber || '',
     customerId: String(order.userId),
     customerName: customer?.name || customer?.email || customer?.phoneNumber || 'Customer',
-    customerEmail: customer?.email || 'no-email@selorg.internal',
+    customerEmail: customer?.email || brandNoEmailAddress(),
     customerPhone: customer?.phoneNumber || '',
     reasonCode: input.reasonCode,
     reasonText: input.reasonText,

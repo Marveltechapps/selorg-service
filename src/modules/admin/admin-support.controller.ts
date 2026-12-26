@@ -22,6 +22,7 @@ import { orderRealtime } from '../../realtime/orderRealtime';
 import { sendTransactionalEmail } from '../../services/email.service';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/AppError';
+import { brandNoEmailAddress } from '../../config/brand';
 import { publishCustomerSupportChat } from '../../services/realtime.service';
 
 const TICKET_STATUSES: TicketStatus[] = ['open', 'in_progress', 'waiting_for_customer', 'resolved', 'closed'];
@@ -32,7 +33,7 @@ const REFUND_REASON_CODES = new Set([
   'item_damaged', 'expired', 'late_delivery', 'wrong_item', 'customer_cancelled',
   'item_not_available', 'quality_issue', 'partial_delivery', 'other',
 ]);
-const NO_EMAIL = 'no-email@selorg.internal';
+const noEmail = () => brandNoEmailAddress();
 
 function actor(req: Request) {
   return { id: req.user?.userId || 'system', name: req.user?.name || req.user?.email || 'Admin' };
@@ -135,7 +136,7 @@ async function notifyCustomerOfReply(
     });
     orderRealtime.publishInboxNotification(ticket.customerId, created);
   }
-  if (ticket.customerEmail && ticket.customerEmail !== NO_EMAIL) {
+  if (ticket.customerEmail && ticket.customerEmail !== noEmail()) {
     await sendTransactionalEmail({
       to: ticket.customerEmail,
       subject: `${title}: ${ticket.subject}`,
@@ -392,7 +393,7 @@ export async function createTicket(req: Request, res: Response, next: NextFuncti
       priority: body.priority || 'medium',
       channel: body.channel || 'phone',
       customerName: customerName || customerPhone || customerEmail,
-      customerEmail: customerEmail || NO_EMAIL,
+      customerEmail: customerEmail || noEmail(),
       customerPhone,
       customerId,
       orderId,
@@ -607,7 +608,7 @@ export async function refundTicket(req: Request, res: Response, next: NextFuncti
       orderNumber: order.orderNumber,
       customerId: String(order.userId),
       customerName: ticket.customerName || order.customerName || 'Customer',
-      customerEmail: ticket.customerEmail || NO_EMAIL,
+      customerEmail: ticket.customerEmail || noEmail(),
       customerPhone: ticket.customerPhone || order.customerPhone || '',
       reasonCode,
       reasonText,

@@ -127,6 +127,13 @@ export const NON_DEFAULT_BRAND_REQUIRED_ENV: readonly string[] = [
   // Dedicated JWT secrets: otherwise customer/rider tokens fall back to the admin JWT_SECRET.
   'CUSTOMER_JWT_SECRET',
   'PICKER_JWT_SECRET',
+  'MEDIA_CDN_BASE|CDN_BASE_URL',
+  'FIREBASE_PROJECT_ID',
+  'FIREBASE_CLIENT_EMAIL',
+  'FIREBASE_PRIVATE_KEY',
+  'WEB_PUSH_VAPID_PUBLIC_KEY',
+  'WEB_PUSH_VAPID_PRIVATE_KEY',
+  'FOREIGN_SECRET_FINGERPRINTS',
 ];
 
 /** Optional: comma-separated SHA-256 hex digests of another brand's secrets. */
@@ -222,6 +229,33 @@ export function collectBrandEnvironmentIssues(env: NodeJS.ProcessEnv = process.e
     for (const key of ['CUSTOMER_JWT_SECRET', 'PICKER_JWT_SECRET']) {
       if (jwt && trimmed(env, key) === jwt) {
         problems.push(`${key} must differ from JWT_SECRET for brand "${brand.id}".`);
+      }
+    }
+    const smtp = Boolean(trimmed(env, 'EMAIL_HOST') && trimmed(env, 'EMAIL_USER') && trimmed(env, 'EMAIL_PASS'));
+    const resend = Boolean(trimmed(env, 'RESEND_API_KEY'));
+    if (!smtp && !resend) {
+      problems.push(`An email provider is required for brand "${brand.id}" (SMTP or RESEND_API_KEY).`);
+    }
+    const smsUrl = trimmed(env, 'SMS_VENDOR_URL');
+    if (smsUrl) {
+      try {
+        const parsed = new URL(smsUrl);
+        if (!parsed.searchParams.get('sender')) {
+          problems.push(`SMS_VENDOR_URL needs brand "${brand.id}" DLT sender (sender=).`);
+        }
+        if (!parsed.searchParams.get('t_id')) {
+          problems.push(`SMS_VENDOR_URL needs brand "${brand.id}" DLT template id (t_id=).`);
+        }
+      } catch {
+        problems.push('SMS_VENDOR_URL is not a valid URL.');
+      }
+    } else {
+      problems.push(`SMS_VENDOR_URL is required for brand "${brand.id}" until another Sodakku SMS provider is configured.`);
+    }
+    const worldlineOn = ['1', 'true', 'yes', 'on'].includes(trimmed(env, 'WORLDLINE_ENABLED').toLowerCase());
+    if (worldlineOn) {
+      for (const key of ['WORLDLINE_MERCHANT_ID', 'WORLDLINE_MERCHANT_CODE', 'WORLDLINE_SCHEME_CODE', 'WORLDLINE_SALT']) {
+        if (!trimmed(env, key)) problems.push(`${key} is required when WORLDLINE_ENABLED is on for brand "${brand.id}".`);
       }
     }
   }

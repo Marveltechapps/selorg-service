@@ -7,15 +7,12 @@ import { logger } from '../../utils/logger';
 import { SupportAttachment } from './support-attachment.schema';
 import { AppError } from '../../utils/AppError';
 import { brandBucketFallback } from '../../config/brand';
+import { allowLocalUploadFallback, hasS3Credentials } from '../../config/s3-credentials';
 
 /** Upload support attachments to S3, with local disk fallback when S3 is unavailable. */
 
 function getSupportBucket(): string {
   return process.env.AWS_S3_BUCKET_SUPPORT || process.env.AWS_S3_BUCKET || brandBucketFallback('supportAttachments');
-}
-
-function hasS3Credentials(): boolean {
-  return Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
 }
 
 function sanitizeFileName(name?: string): string {
@@ -64,10 +61,14 @@ export async function uploadSupportFile(file: Express.Multer.File, meta: Support
       const url = await uploadBufferToS3(file.buffer, getSupportBucket(), folder, fileName, mimeType);
       return { url, fileName: original, mimeType, sizeBytes: file.size || file.buffer.length };
     } catch (err) {
+      if (!allowLocalUploadFallback()) throw err;
       logger.warn('[SupportAttachment] S3 upload failed, falling back to local', { error: (err as Error).message });
     }
   }
 
+  if (!allowLocalUploadFallback()) {
+    throw AppError.badRequest('S3 upload is required for this brand in production');
+  }
   return uploadLocal(file.buffer, original, mimeType);
 }
 

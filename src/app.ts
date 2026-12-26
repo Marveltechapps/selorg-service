@@ -131,7 +131,7 @@ export function createApp() {
       ResponseFormatter.success({
         status: 'healthy',
         uptime: process.uptime(),
-        service: 'selorg-service',
+        service: getBrand().id === 'sodakku' ? 'sodakku-service' : 'selorg-service',
         version: appConfig.apiVersion,
       }),
     );

@@ -216,7 +216,10 @@ function toE164India(phone: string): string | null {
 }
 
 const MAX_REDIRECTS = 2;
-const SMS_HEADERS = { 'User-Agent': 'Mozilla/5.0 (compatible; SelorgService-SMS/1.0)', Accept: '*/*' };
+const SMS_HEADERS = {
+  'User-Agent': `Mozilla/5.0 (compatible; ${getBrand().displayName}Service-SMS/1.0)`,
+  Accept: '*/*',
+};
 
 function httpRequestWithRedirects(
   method: 'GET' | 'POST',

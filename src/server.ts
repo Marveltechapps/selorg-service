@@ -346,7 +346,13 @@ async function bootstrap() {
       probeHttpEmailProviders()
         .catch(() => undefined)
         .finally(() => {
-          warmSmtpConnection().catch(() => undefined);
+          warmSmtpConnection()
+            .then((ok) => {
+              if (String(process.env.APP_BRAND || '').trim().toLowerCase() === 'sodakku') {
+                console.log(ok ? '[Email] Sodakku SMTP verification succeeded' : '[Email] Sodakku SMTP verification failed');
+              }
+            })
+            .catch(() => undefined);
         });
       if (runsBackgroundJobs(role)) void startBackgroundJobs();
       else logger.info('Background jobs are not running in this API process', { instanceRole: role });
