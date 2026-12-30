@@ -271,8 +271,8 @@ const SODAKKU: BrandProfile = {
     supportPlaceholderEmailDomain: 'sodakku.internal',
   },
   legal: {
-    entityName: `${P} legal entity name`,
-    registeredAddress: `${P} registered address`,
+    entityName: 'Sodakku Technology Private Limited',
+    registeredAddress: 'No. 2, Basement Floor, 1st Main Road, Indira Nagar, Adyar, Chennai, Tamil Nadu – 600020',
   },
   storeListings: {
     playStoreUrl: `https://play.google.com/store/apps/details?id=com.sodakku.customer&${P}`,

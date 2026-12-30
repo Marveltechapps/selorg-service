@@ -98,7 +98,12 @@ describe('Sodakku profile isolation', () => {
 
   it('lists its placeholder fields and pending approvals', () => {
     const fields = findPlaceholderFields(sodakku);
-    expect(fields).toEqual(expect.arrayContaining(['legal.entityName']));
+    expect(fields).toEqual(expect.arrayContaining(['upiMerchantName']));
+    expect(fields.filter((field) => field.startsWith('legal.'))).toEqual([]);
+    expect(sodakku.legal.entityName).toBe('Sodakku Technology Private Limited');
+    expect(sodakku.legal.registeredAddress).toBe(
+      'No. 2, Basement Floor, 1st Main Road, Indira Nagar, Adyar, Chennai, Tamil Nadu – 600020',
+    );
     expect(sodakku.contact.supportEmail).toBe('support@sodakku.com');
     expect(sodakku.contact.supportPhone).toBe('+919498050649');
     expect(fields).not.toEqual(expect.arrayContaining(['domains.primary']));
