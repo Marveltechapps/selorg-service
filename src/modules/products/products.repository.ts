@@ -99,14 +99,12 @@ function buildRegexOr(query: string): Record<string, unknown>[] {
  * Single aggregation round-trip: $facet returns page + total together.
  * Uses product_text_search index when safe; otherwise narrowed $regex $or.
  */
-export async function searchProducts(query: string, filter: Record<string, unknown>, skip: number, limit: number) {
-  const trimmed = String(query || '').trim();
-  const useText = canUseTextSearch(trimmed);
-
-  const match: Record<string, unknown> = useText
-    ? { ...filter, $text: { $search: trimmed } }
-    : { ...filter, $or: buildRegexOr(trimmed) };
-
+async function runSearchPipeline(
+  match: Record<string, unknown>,
+  useText: boolean,
+  skip: number,
+  limit: number,
+) {
   const dataStages: PipelineStage.FacetPipelineStage[] = [];
   if (useText) {
     dataStages.push({ $addFields: { score: { $meta: 'textScore' } } });
@@ -130,6 +128,24 @@ export async function searchProducts(query: string, filter: Record<string, unkno
   const rawProducts = (row?.data || []) as unknown[];
   const total = Number(row?.meta?.[0]?.total || 0);
   return { rawProducts, total };
+}
+
+export async function searchProducts(query: string, filter: Record<string, unknown>, skip: number, limit: number) {
+  const trimmed = String(query || '').trim();
+  const useText = canUseTextSearch(trimmed);
+
+  try {
+    return await runSearchPipeline(
+      useText ? { ...filter, $text: { $search: trimmed } } : { ...filter, $or: buildRegexOr(trimmed) },
+      useText,
+      skip,
+      limit,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!useText || !/text index required/i.test(message)) throw err;
+    return runSearchPipeline({ ...filter, $or: buildRegexOr(trimmed) }, false, skip, limit);
+  }
 }
 
 export async function searchSuggestions(query: string, limit = 5) {

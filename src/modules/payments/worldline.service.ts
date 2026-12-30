@@ -6,6 +6,7 @@ import { CustomerUser } from '../auth/auth.model';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { matchOrderPayment, PRICING_MISMATCH_MESSAGE } from '../orders/order-pricing-guard';
 import { WorldlinePayment } from './worldline-payment.model';
+import { isEnabled } from './worldline.enabled';
 import { inquiryGatewayRefs, resolveWorldlineInquiry } from './worldline-refund.service';
 import { releaseOrderFulfillment, voidUnpaidOnlineOrder } from '../orders/orders.service';
 import { markOrderPaidAtomically } from '../orders/mark-order-paid';
@@ -69,10 +70,7 @@ function notifyPaymentOutcome(_order: IOrder | null, _outcome: string): void {
   // Deferred — see module doc comment above.
 }
 
-export function isEnabled(): boolean {
-  const raw = String(process.env.WORLDLINE_ENABLED || '').trim().toLowerCase();
-  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
-}
+export { isEnabled };
 
 /**
  * Paynimo feature flags for hosted checkout.

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isStaffEmailAllowed, staffEmailError } from '../../config/staff-email';
 
 export const adminLoginSchema = z.object({
   email: z.string().trim().email('Valid email address required'),
@@ -127,7 +128,7 @@ export const updatePermissionSchema = z.object({
 export type UpdatePermissionInput = z.infer<typeof updatePermissionSchema>;
 
 export const createUserSchema = z.object({
-  email: z.string().trim().email(),
+  email: z.string().trim().email().refine((v) => isStaffEmailAllowed(v), staffEmailError),
   password: z.string().min(8, 'Password must be at least 8 characters'),
   name: z.string().trim().min(1),
   department: z.string().trim().optional(),
@@ -186,7 +187,7 @@ export const bulkUserActionSchema = z.object({
 export type BulkUserActionInput = z.infer<typeof bulkUserActionSchema>;
 
 export const sendCreateUserOtpSchema = z.object({
-  email: z.string().trim().email('Email is required'),
+  email: z.string().trim().email('Email is required').refine((v) => isStaffEmailAllowed(v), staffEmailError),
   name: z.string().trim().min(1).optional(),
 });
 export type SendCreateUserOtpInput = z.infer<typeof sendCreateUserOtpSchema>;

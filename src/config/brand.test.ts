@@ -98,7 +98,9 @@ describe('Sodakku profile isolation', () => {
 
   it('lists its placeholder fields and pending approvals', () => {
     const fields = findPlaceholderFields(sodakku);
-    expect(fields).toEqual(expect.arrayContaining(['contact.supportEmail', 'legal.entityName']));
+    expect(fields).toEqual(expect.arrayContaining(['legal.entityName']));
+    expect(sodakku.contact.supportEmail).toBe('support@sodakku.com');
+    expect(sodakku.contact.supportPhone).toBe('+919498050649');
     expect(fields).not.toEqual(expect.arrayContaining(['domains.primary']));
     expect(fields).not.toEqual(expect.arrayContaining(['contact.emailFrom']));
     expect(sodakku.pendingApprovals.length).toBeGreaterThan(0);

@@ -1,5 +1,6 @@
 import mongoose, { Document, Schema } from 'mongoose';
 import { getBrand } from '../../config/brand';
+import { brandConfigText } from './app-config.copy';
 
 /**
  * Full customer-app config schema, faithfully ported from legacy `AppConfig.js`.
@@ -74,13 +75,13 @@ const appConfigSchema = new Schema<IAppConfig>(
     key: { type: String, required: true, unique: true, default: 'default' },
 
     branding: {
-      splashTitle: { type: String, default: 'Avoid poison on your plate' },
-      splashSubtitle: { type: String, default: "India's first lab-tested organic grocery app" },
+      splashTitle: { type: String, default: brandConfigText('Avoid poison on your plate') },
+      splashSubtitle: { type: String, default: brandConfigText("India's first lab-tested organic grocery app") },
       splashLogoUrl: { type: String, default: '' },
       splashBgColor: { type: String, default: '#034703' },
       splashDurationMs: { type: Number, default: 1500 },
       loginBrandName: { type: String, default: getBrand().appNames.loginBrandName },
-      loginSubtitle: { type: String, default: 'Fresh organic groceries delivered' },
+      loginSubtitle: { type: String, default: brandConfigText('Fresh organic groceries delivered') },
       loginSectionTitle: { type: String, default: 'Login or Sign Up' },
       loginSectionSubtitle: { type: String, default: 'Enter your mobile number to continue' },
       loginOtpNote: { type: String, default: "We'll send you an OTP to verify your number" },
@@ -109,9 +110,9 @@ const appConfigSchema = new Schema<IAppConfig>(
       deliveryInstructions: [{ type: String }],
       cancelReasons: [{ type: String }],
       ratingTags: [{ type: String }],
-      emptyCartTitle: { type: String, default: "Don't Risk Your Health" },
-      emptyCartDescription: { type: String, default: 'Avoid poison on your plate. Choose clean, organic food for your family.' },
-      emptyCartCta: { type: String, default: 'Browse healthy products' },
+      emptyCartTitle: { type: String, default: brandConfigText("Don't Risk Your Health") },
+      emptyCartDescription: { type: String, default: brandConfigText('Avoid poison on your plate. Choose clean, organic food for your family.') },
+      emptyCartCta: { type: String, default: brandConfigText('Browse healthy products') },
       paymentInfoText: { type: String, default: 'All payments are secure and encrypted' },
     },
 

@@ -99,6 +99,16 @@ const PLACEHOLDER = /SODAKKU_PLACEHOLDER|\.invalid\b|your-|<[^>]+>|change-me|pla
 const SELORG = /selorg/i;
 const WEAK = new Set(['your-secret-key', 'change-me', 'secret', 'password', '123456', 'selorg-admin-otp']);
 const SHARED_SMS_SENDERS = new Set(['EVOLGN']);
+/**
+ * Shared DLT registration the owner approved for Sodakku (30 Dec 2026).
+ * The sender is accepted only with this template id and this exact text,
+ * because DLT rejects any message that differs from the registered template.
+ */
+const APPROVED_SHARED_SMS = {
+  sender: 'EVOLGN',
+  templateId: '1707166841244742343',
+  text: 'Dear Applicant, Your OTP for Mobile No. Verification is {otp}. MJPTBCWREIS - EVOLGN',
+};
 
 function argValue(name) {
   const i = process.argv.indexOf(name);
@@ -288,6 +298,7 @@ export function checkSodakkuEnv(env) {
   if (production) {
     fail(!truthy(val(env, 'OTP_DEV_MODE')), 'OTP_DEV_MODE must be off in production');
     fail(!truthy(val(env, 'ALLOW_CUSTOMER_TEST_OTP')), 'ALLOW_CUSTOMER_TEST_OTP must be off in production');
+    fail(!truthy(val(env, 'ALLOW_ADMIN_TEST_OTP')), 'ALLOW_ADMIN_TEST_OTP must be off in production');
     fail(!truthy(val(env, 'ALLOW_LOCAL_PAYNIMO_REDIRECT')), 'ALLOW_LOCAL_PAYNIMO_REDIRECT must be off in production');
     fail(!truthy(val(env, 'PAYMENT_STANDALONE_INITIATE')), 'PAYMENT_STANDALONE_INITIATE must be off in production');
   }
@@ -357,6 +368,7 @@ export function checkSodakkuEnv(env) {
 
   // SMS
   const sms = val(env, 'SMS_VENDOR_URL');
+  let approvedSharedSms = false;
   const altSms = Boolean(val(env, 'MSG91_AUTH_KEY') || val(env, 'FAST2SMS_API_KEY') || val(env, 'TWILIO_AUTH_TOKEN'));
   need(Boolean(sms || altSms), 'An SMS provider is required');
   if (sms) {
@@ -365,12 +377,13 @@ export function checkSodakkuEnv(env) {
     else {
       fail(url.protocol === 'https:', 'SMS_VENDOR_URL must use https');
       const sender = url.searchParams.get('sender') || '';
-      need(Boolean(sender), 'SMS_VENDOR_URL needs Sodakku\'s own DLT sender (sender=)');
+      const templateId = url.searchParams.get('t_id') || '';
+      approvedSharedSms = sender === APPROVED_SHARED_SMS.sender && templateId === APPROVED_SHARED_SMS.templateId;
+      need(Boolean(sender), 'SMS_VENDOR_URL needs a DLT sender (sender=)');
       if (sender) {
-        fail(!SHARED_SMS_SENDERS.has(sender.toUpperCase()), 'SMS sender is the Selorg sender ID');
+        fail(approvedSharedSms || !SHARED_SMS_SENDERS.has(sender.toUpperCase()), 'SMS sender is the Selorg sender ID');
         fail(/^[A-Za-z]{6}$/.test(sender), 'SMS sender must be a 6-letter DLT sender ID');
       }
-      const templateId = url.searchParams.get('t_id') || '';
       need(Boolean(templateId), 'SMS_VENDOR_URL needs the DLT template id (t_id=)');
       if (templateId) fail(/^\d{10,}$/.test(templateId), 'SMS DLT template id (t_id) must be numeric');
       fail(Boolean(url.searchParams.get('user')) && Boolean(url.searchParams.get('pass')), 'SMS_VENDOR_URL must include the Sodakku SMS user and password');
@@ -380,7 +393,13 @@ export function checkSodakkuEnv(env) {
   need(Boolean(template), 'SMS_MESSAGE_TEMPLATE is required');
   if (template) {
     fail(/\{otp\}|\{#var#\}/i.test(template), 'SMS_MESSAGE_TEMPLATE must contain {otp}');
-    fail(/sodakku/i.test(template), 'SMS_MESSAGE_TEMPLATE must name Sodakku');
+    if (approvedSharedSms) {
+      const normalized = template.replace(/\{#var#\}|\{otp\}/gi, '{otp}');
+      fail(normalized === APPROVED_SHARED_SMS.text, 'SMS_MESSAGE_TEMPLATE must match the registered EVOLGN DLT template');
+      warnings.push('SMS uses the shared EVOLGN sender; OTP messages do not name Sodakku');
+    } else {
+      fail(/sodakku/i.test(template), 'SMS_MESSAGE_TEMPLATE must name Sodakku');
+    }
   }
   if (val(env, 'SMS_USERNAME') || val(env, 'SMS_PASSWORD')) {
     warnings.push('SMS_USERNAME / SMS_PASSWORD are not read; credentials belong in SMS_VENDOR_URL');

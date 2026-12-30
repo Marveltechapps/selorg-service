@@ -135,6 +135,8 @@ export async function searchProducts(query: string, options: { page: number; lim
         const plan = planStoreSearch(rows);
         if (plan.mode === 'in') {
           filter._id = { $in: plan.ids };
+        } else if (plan.mode === 'notIn') {
+          filter._id = { $nin: plan.ids };
         } else {
           oversizedStore = true;
         }

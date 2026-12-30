@@ -13,8 +13,8 @@ function getUploadDir(): string {
   return process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
 }
 
-function getFileUrl(filename: string): string {
-  const baseUrl = process.env.FILE_BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
+export function getFileUrl(filename: string): string {
+  const baseUrl = process.env.FILE_BASE_URL || process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
   return `${baseUrl}/uploads/${filename}`;
 }
 

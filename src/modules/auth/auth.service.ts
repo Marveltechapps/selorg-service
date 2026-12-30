@@ -96,6 +96,10 @@ interface OtpDeliveryResult {
 
 /** Sends an OTP over SMS or WhatsApp; returns a provider-agnostic result. */
 async function deliverOtpToPhone(digits: string, otp: string, channel: string): Promise<OtpDeliveryResult> {
+  // The test number has a known code, so no provider message is sent to whoever owns that number.
+  if (pickTestOtp(digits)) {
+    return { sent: true, channel: String(channel || 'sms').toLowerCase() === 'whatsapp' ? 'whatsapp' : 'sms', provider: 'test' };
+  }
   const result =
     String(channel || 'sms').toLowerCase() === 'whatsapp' ? await sendOtpWhatsApp(digits, otp) : await sendOtpSms(digits, otp);
   return { sent: result.sent, channel: result.channel, provider: result.provider, message: result.userMessage || result.internalLog };

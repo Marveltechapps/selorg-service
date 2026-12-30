@@ -25,6 +25,7 @@ import { ResponseFormatter } from './utils/response';
 import { apiEnvelopeMiddleware, errorHandlerMiddleware, notFoundMiddleware } from './middleware/error.middleware';
 import { authenticateAdmin } from './middleware/auth.middleware';
 import { rbacGuard } from './middleware/rbac.middleware';
+import { ignoreUnknownServingStore } from './middleware/servingStore';
 import { getConnectionPoolHealth } from './database/mongoose';
 import { isReadinessDraining } from './process-lifecycle';
 import { endpointPerfMiddleware, getPerfSnapshot, isPerfInstrumentationEnabled } from './observability';
@@ -265,6 +266,7 @@ export function createApp() {
 
   // --- Module routes ---------------------------------------------------------
   app.use(rbacGuard);
+  app.use('/api/v1/customer', ignoreUnknownServingStore);
   app.use('/api/v1/customer/auth', authRoutes);
   app.use('/api/v1/customer/legal', legalRoutes);
   app.use('/api/v1/customer/admin/legal', legalAdminRoutes);

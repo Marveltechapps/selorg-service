@@ -107,6 +107,20 @@ describe('Sodakku preflight', () => {
     expect(result.errors.join('\n')).toMatch(/SMS sender is the Selorg sender ID/);
   });
 
+  it('accepts the approved shared EVOLGN sender only with its registered template', () => {
+    const env = withVapid(baseEnv());
+    env.SMS_VENDOR_URL = 'https://sms.example/api?user=u&pass=p&sender=EVOLGN&t_id=1707166841244742343&';
+    env.SMS_MESSAGE_TEMPLATE =
+      'Dear Applicant, Your OTP for Mobile No. Verification is {otp}. MJPTBCWREIS - EVOLGN';
+    const approved = runPreflight(env);
+    expect(approved.errors.join('\n')).not.toMatch(/SMS/);
+    expect(approved.warnings.join('\n')).toMatch(/shared EVOLGN sender/);
+
+    env.SMS_MESSAGE_TEMPLATE = 'Your Sodakku verification code is {otp}.';
+    const wrongText = runPreflight(env);
+    expect(wrongText.errors.join('\n')).toMatch(/must match the registered EVOLGN DLT template/);
+  });
+
   it('refuses reused Sodakku secrets', () => {
     const env = withVapid(baseEnv());
     env.CUSTOMER_JWT_SECRET = env.JWT_SECRET;
@@ -142,10 +156,10 @@ describe('Sodakku preflight', () => {
     expect(result.status).toBe(0);
   });
 
-  it('reports Customer Firebase ID mismatches without printing secrets', () => {
+  it('accepts the Customer Android and iOS Firebase IDs without printing secrets', () => {
     const result = runPreflight(withVapid(baseEnv()));
-    expect(result.errors.join('\n')).toMatch(/Customer Android Firebase does not register com\.sodakku\.customer/);
-    expect(result.errors.join('\n')).toMatch(/Customer iOS Firebase bundle ID is not com\.sodakku\.customer/);
+    expect(result.errors.join('\n')).not.toMatch(/Customer Android Firebase does not register com\.sodakku\.customer/);
+    expect(result.errors.join('\n')).not.toMatch(/Customer iOS Firebase bundle ID is not com\.sodakku\.customer/);
     expect(result.output).not.toMatch(/AIza/);
   });
 });

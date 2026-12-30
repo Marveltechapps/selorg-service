@@ -350,10 +350,10 @@ export async function getCategoryProductsBySlug(
 
   if (storeId) {
     // Cap huge dark-store inventories — same plan as search (indexed $in vs post-filter).
-    const availableItems = await categoriesRepo.findAvailableStoreProductIds(storeId, STORE_SEARCH_ID_CAP + 1);
-    const plan = planStoreSearch(availableItems);
-    if (plan.mode === 'in') {
-      query._id = { $in: plan.ids };
+    const storeRows = await categoriesRepo.findStoreListingRows(storeId, STORE_SEARCH_ID_CAP + 1);
+    const plan = planStoreSearch(storeRows);
+    if (plan.mode !== 'postfilter') {
+      query._id = plan.mode === 'in' ? { $in: plan.ids } : { $nin: plan.ids };
       storeSellableListing = true;
     }
     // postfilter: leave taxonomy query unbounded and rely on live stock attach below

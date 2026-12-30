@@ -3,13 +3,15 @@ import { Category } from './categories.model';
 import { Product } from '../products/products.model';
 import { StoreInventory } from '../products/store-inventory.model';
 import { Banner } from '../banners/banners.model';
+import { getBrandId } from '../../config/brand';
+import { categoryDisplaySort } from './categories.sort';
 
 export function findTopLevelActiveCategories() {
-  return Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort({ order: 1 }).lean();
+  return Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort(categoryDisplaySort()).lean();
 }
 
 export function findAllCategories() {
-  return Category.find({}).sort({ order: 1 }).lean();
+  return Category.find({}).sort(categoryDisplaySort()).lean();
 }
 
 export function findCategoryByIdActive(id: string) {
@@ -17,7 +19,7 @@ export function findCategoryByIdActive(id: string) {
 }
 
 export function findSubcategories(parentId: unknown) {
-  return Category.find({ parentId, isActive: true }).sort({ order: 1 }).lean();
+  return Category.find({ parentId, isActive: true }).sort(categoryDisplaySort()).lean();
 }
 
 export function findCategoryBySlugL1(slugNorm: string) {
@@ -147,8 +149,10 @@ export async function countListingFacets(query: Record<string, unknown>): Promis
   };
 }
 
-export function findAvailableStoreProductIds(storeId: string, limit?: number) {
-  const q = StoreInventory.find({ storeId, isAvailable: true, quantity: { $gt: 0 } })
+/** Rows for `planStoreSearch`. Sodakku also needs the sold-out rows, because those are the ones it hides. */
+export function findStoreListingRows(storeId: string, limit?: number) {
+  const filter = getBrandId() === 'sodakku' ? { storeId } : { storeId, isAvailable: true, quantity: { $gt: 0 } };
+  const q = StoreInventory.find(filter)
     .select('productId quantity reservedQty isAvailable')
     .lean();
   if (limit && limit > 0) q.limit(limit);

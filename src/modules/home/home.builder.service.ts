@@ -292,12 +292,13 @@ async function attachPreviewItems(
   const { enrichCategory, enrichProduct } = await import('../../utils/mediaEnrichment');
   const { filterCatalogLabels } = await import('../../utils/catalogHygiene');
   const { dedupeTopCategoriesByFingerprint } = await import('../categories/categories.taxonomy');
+  const { categoryDisplaySort } = await import('../categories/categories.sort');
   const { resolveCollectionProducts } = await import('../collections/collections.service');
 
   const [categoryRows, homeRows, collectionEntries] = await Promise.all([
     needsCategories
       ? Category.find({ isActive: true, parentId: { $in: [null, undefined] } })
-          .sort({ order: 1 })
+          .sort(categoryDisplaySort())
           .select('name imageUrl cardImageUrl thumbnailUrl')
           .lean()
       : Promise.resolve([]),

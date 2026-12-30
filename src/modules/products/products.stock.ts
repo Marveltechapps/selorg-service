@@ -1,5 +1,9 @@
 import mongoose from 'mongoose';
+import { getBrandId } from '../../config/brand';
 import { StoreInventory } from './store-inventory.model';
+
+/** Sellable qty used for Sodakku catalog rows that have never been given a store inventory record. */
+export const SODAKKU_UNPROVISIONED_STOCK = 99;
 
 interface ProductStockFields {
   _id?: unknown;
@@ -45,7 +49,7 @@ export function sellableFromInventoryRow(row: { isAvailable?: boolean; quantity?
 const inflightSellableQty = new Map<string, Promise<Map<string, number>>>();
 /** Short browse TTL only. Checkout still uses atomic reserveInventoryForOrder. */
 const SELLABLE_QTY_TTL_MS = Math.min(5_000, Math.max(0, Number(process.env.STOCK_ATTACH_TTL_MS) || 1_500));
-const sellableQtyCache = new Map<string, { expiresAt: number; map: Map<string, number> }>();
+const sellableQtyCache = new Map<string, { expiresAt: number; map: Map<string, number>; present: Set<string> }>();
 /** Bumped by bulk stock load so an in-flight lookup cannot repopulate a stale map. */
 let sellableQtyEpoch = 0;
 
@@ -60,11 +64,14 @@ function sellableQtyFlightKey(ids: mongoose.Types.ObjectId[], storeId: string | 
   return `${storeId || '*'}|${sorted.join(',')}`;
 }
 
+type StoreInventorySnapshot = { qty: Map<string, number>; present: Set<string> };
+
 async function loadStoreSellableQtyMap(
   ids: mongoose.Types.ObjectId[],
   storeId: string | null,
-): Promise<Map<string, number>> {
+): Promise<StoreInventorySnapshot> {
   const map = new Map<string, number>();
+  const present = new Set<string>();
   // Phase 29: match on indexed identity fields only (productId / storeId+productId).
   // Availability and quantity are applied in JS via sellableFromInventoryRow so the planner
   // can use productId indexes instead of COLLSCAN / storeId+isAvailable fan-out.
@@ -78,6 +85,7 @@ async function loadStoreSellableQtyMap(
 
   for (const row of rows) {
     const key = String(row.productId);
+    present.add(key);
     const sellable = sellableFromInventoryRow(row);
     if (sellable <= 0) continue;
     if (storeId) {
@@ -86,7 +94,7 @@ async function loadStoreSellableQtyMap(
       map.set(key, Math.max(map.get(key) || 0, sellable));
     }
   }
-  return map;
+  return { qty: map, present };
 }
 
 /**
@@ -94,7 +102,15 @@ async function loadStoreSellableQtyMap(
  * the best available qty across stores.
  */
 export async function getStoreSellableQtyMap(productIds: unknown[], storeId: string | null = null): Promise<Map<string, number>> {
-  const ids = [
+  const ids = toProductObjectIds(productIds);
+  if (ids.length === 0) return new Map();
+
+  const snapshot = await getStoreInventorySnapshot(ids, storeId);
+  return snapshot.qty;
+}
+
+function toProductObjectIds(productIds: unknown[]): mongoose.Types.ObjectId[] {
+  return [
     ...new Set(
       (productIds || [])
         .map((id) => {
@@ -104,20 +120,30 @@ export async function getStoreSellableQtyMap(productIds: unknown[], storeId: str
         .filter((v): v is mongoose.Types.ObjectId => v !== null),
     ),
   ];
-  if (ids.length === 0) return new Map();
+}
 
+async function getStoreInventorySnapshot(
+  ids: mongoose.Types.ObjectId[],
+  storeId: string | null,
+): Promise<StoreInventorySnapshot> {
   const flightKey = sellableQtyFlightKey(ids, storeId);
   if (SELLABLE_QTY_TTL_MS > 0) {
     const hit = sellableQtyCache.get(flightKey);
-    if (hit && hit.expiresAt > Date.now()) return new Map(hit.map);
+    if (hit && hit.expiresAt > Date.now()) {
+      return { qty: new Map(hit.map), present: new Set(hit.present) };
+    }
   }
   let pending = inflightSellableQty.get(flightKey);
   if (!pending) {
     const epoch = sellableQtyEpoch;
     pending = loadStoreSellableQtyMap(ids, storeId)
-      .then((map) => {
+      .then((snapshot) => {
         if (epoch === sellableQtyEpoch && SELLABLE_QTY_TTL_MS > 0) {
-          sellableQtyCache.set(flightKey, { expiresAt: Date.now() + SELLABLE_QTY_TTL_MS, map });
+          sellableQtyCache.set(flightKey, {
+            expiresAt: Date.now() + SELLABLE_QTY_TTL_MS,
+            map: snapshot.qty,
+            present: snapshot.present,
+          });
           if (sellableQtyCache.size > 2_000) {
             const now = Date.now();
             for (const [k, v] of sellableQtyCache) {
@@ -125,15 +151,17 @@ export async function getStoreSellableQtyMap(productIds: unknown[], storeId: str
             }
           }
         }
-        return map;
+        return snapshot.qty;
       })
       .finally(() => {
         inflightSellableQty.delete(flightKey);
       });
     inflightSellableQty.set(flightKey, pending);
   }
-  const shared = await pending;
-  return new Map(shared);
+  await pending;
+  const cached = sellableQtyCache.get(flightKey);
+  if (cached) return { qty: new Map(cached.map), present: new Set(cached.present) };
+  return loadStoreSellableQtyMap(ids, storeId);
 }
 
 /** Live sellable units = max(catalog Fixed Stock, store inventory) — store inventory is the operational source of truth. */
@@ -176,15 +204,23 @@ export async function attachLiveSellableStock<T extends ProductStockFields>(
   // A known serving store must match checkout: sellable units at that store only.
   // Catalog Fixed Stock and other dark stores must not show an item as in stock.
   const inventoryOnly = options.inventoryOnly === true || Boolean(storeId);
-  const ids = list.map((p) => p?._id || p?.id).filter(Boolean);
-  const qtyById =
-    inventoryOnly && !storeId ? new Map<string, number>() : await getStoreSellableQtyMap(ids, storeId);
+  const ids = toProductObjectIds(list.map((p) => p?._id || p?.id).filter(Boolean));
+  const snapshot =
+    inventoryOnly && !storeId
+      ? { qty: new Map<string, number>(), present: new Set<string>() }
+      : await getStoreInventorySnapshot(ids, storeId);
+  const sodakkuBrowseFallback = getBrandId() === 'sodakku';
 
   return list.map((p) => {
     const id = String(p._id || p.id || '');
     const catalog = resolveCatalogStock(p);
-    const storeStock = qtyById.get(id) || 0;
-    const available = inventoryOnly ? storeStock : Math.max(catalog, storeStock);
+    const storeStock = snapshot.qty.get(id) || 0;
+    let available = inventoryOnly ? storeStock : Math.max(catalog, storeStock);
+    // Mastersheet import creates catalog rows before dark-store inventory exists.
+    // Until a StoreInventory row is written, keep Sodakku products shoppable.
+    if (sodakkuBrowseFallback && available <= 0 && !snapshot.present.has(id)) {
+      available = catalog > 0 ? catalog : SODAKKU_UNPROVISIONED_STOCK;
+    }
     return { ...p, catalogStockQuantity: catalog, storeStock, availableStock: available, stockQuantity: available, stock: available };
   });
 }
@@ -193,8 +229,8 @@ export async function resolveAvailableStockForProduct(product?: ProductStockFiel
   if (!product) return 0;
   const id = product._id || product.id;
   if (!id) return resolveAvailableStock(product);
-  const map = await getStoreSellableQtyMap([id], options.storeId || null);
-  return resolveAvailableStock(product, map.get(String(id)) || 0);
+  const [withStock] = await attachLiveSellableStock([product], { storeId: options.storeId || null });
+  return Number(withStock?.availableStock) || 0;
 }
 
 /** Master Sheet MaxOrderLimit — null/missing/<=0 means unlimited. */
@@ -270,22 +306,67 @@ export function assertStoreSellable(product: ProductStockFields | null | undefin
   return { available, stock: available, inStock: true, maxOrderLimit: limitCheck.maxOrderLimit };
 }
 
+/**
+ * Sodakku only: write the inventory row that browse and checkout already assume exists,
+ * so the atomic reservation has something to reserve against. Existing rows, including
+ * rows at zero, are never changed.
+ */
+export async function provisionMissingStoreInventory(
+  lines: Array<{ productId: string; product?: ProductStockFields | null }>,
+  storeId: string,
+): Promise<void> {
+  if (getBrandId() !== 'sodakku' || !mongoose.Types.ObjectId.isValid(storeId)) return;
+  const valid = lines.filter((line) => mongoose.Types.ObjectId.isValid(line.productId));
+  if (valid.length === 0) return;
+
+  let created = false;
+  for (const { productId, product } of valid) {
+    try {
+      const result = await StoreInventory.updateOne(
+        { storeId: new mongoose.Types.ObjectId(storeId), productId: new mongoose.Types.ObjectId(productId) },
+        {
+          $setOnInsert: {
+            quantity: resolveCatalogStock(product) || SODAKKU_UNPROVISIONED_STOCK,
+            reservedQty: 0,
+            isAvailable: true,
+            lowStockThreshold: 5,
+          },
+        },
+        { upsert: true },
+      );
+      if (result.upsertedCount > 0) created = true;
+    } catch (err) {
+      // Another checkout created the same row first; the unique index kept only one.
+      if ((err as { code?: number })?.code !== 11000) throw err;
+      created = true;
+    }
+  }
+  if (created) clearSellableStockCache();
+}
+
 /** Above this, a store-scoped search must not put every product id into one `$in`. */
 export const STORE_SEARCH_ID_CAP = 4_000;
 
 export type StoreSearchPlan =
   | { mode: 'in'; ids: unknown[] }
+  | { mode: 'notIn'; ids: unknown[] }
   | { mode: 'postfilter' };
 
 /**
  * Small stores keep an indexed `$in` of sellable product ids.
  * Large stores search the catalog text index, then drop rows with no live stock.
+ * On Sodakku a product with no inventory row is still for sale, so only the
+ * sold-out rows are excluded.
  */
 export function planStoreSearch(
   rows: Array<{ productId?: unknown; quantity?: number; reservedQty?: number; isAvailable?: boolean }>,
   cap = STORE_SEARCH_ID_CAP,
 ): StoreSearchPlan {
   if (rows.length > cap) return { mode: 'postfilter' };
+  if (getBrandId() === 'sodakku') {
+    const soldOut = rows.filter((row) => row?.productId && sellableFromInventoryRow(row) <= 0);
+    return { mode: 'notIn', ids: soldOut.map((row) => row.productId) };
+  }
   const ids: unknown[] = [];
   for (const row of rows) {
     if (!row?.productId) continue;
@@ -306,8 +387,14 @@ export async function assertStockAllowsAsync(
   if (!product) return { error: 'Product not found' };
   if (options.inventoryOnly) {
     if (!options.storeId) return { error: 'This address is not covered by a dark store.' };
-    const map = await getStoreSellableQtyMap([product._id || product.id], options.storeId);
-    const available = map.get(String(product._id || product.id || '')) || 0;
+    const id = String(product._id || product.id || '');
+    const ids = toProductObjectIds([product._id || product.id]);
+    const snapshot = await getStoreInventorySnapshot(ids, options.storeId);
+    let available = snapshot.qty.get(id) || 0;
+    // Same Sodakku rule as browse: missing inventory is unprovisioned, not sold out.
+    if (available <= 0 && getBrandId() === 'sodakku' && !snapshot.present.has(id)) {
+      available = resolveCatalogStock(product) || SODAKKU_UNPROVISIONED_STOCK;
+    }
     return assertStoreSellable(product, requestedQty, existingCartQty, mode, available);
   }
   const available = await resolveAvailableStockForProduct(product, options);

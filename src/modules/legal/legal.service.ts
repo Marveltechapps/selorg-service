@@ -4,6 +4,7 @@ import { Page } from '../pages/pages.model';
 import * as legalRepo from './legal.repository';
 import { ILegalDocument, LegalDocType, LegalDocument } from './legal.model';
 import { POLICY_DEFAULTS } from './policy-defaults';
+import { sodakkuLegalDefault } from './sodakku-legal-defaults';
 import type { CreateLegalDocInput, UpdateLegalDocInput, UpdateLegalConfigInput } from './legal.validation';
 
 function toLoginLegalDto(doc: Awaited<ReturnType<typeof legalRepo.getLoginLegalConfig>>) {
@@ -53,8 +54,12 @@ export async function getLoginLegalConfig() {
 
 async function getDocOrThrow(type: LegalDocType, version: string | undefined, notFoundLabel: string) {
   const doc = await legalRepo.findCurrentOrVersioned(type, version);
-  if (!doc) throw AppError.notFound(notFoundLabel);
-  return toLegalDocumentDto(doc as unknown as ILegalDocument);
+  if (doc) return toLegalDocumentDto(doc as unknown as ILegalDocument);
+  if ((type === 'terms' || type === 'privacy') && (!version || version === '1.0')) {
+    const fallback = sodakkuLegalDefault(type);
+    if (fallback) return fallback;
+  }
+  throw AppError.notFound(notFoundLabel);
 }
 
 export function getTerms(version?: string) {

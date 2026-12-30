@@ -8,6 +8,10 @@ import { Integration } from '../modules/admin/integration.model';
  */
 const GEOCODE_BASE = 'https://maps.googleapis.com/maps/api/geocode/json';
 const PLACES_AUTOCOMPLETE_BASE = 'https://maps.googleapis.com/maps/api/place/autocomplete/json';
+const PLACES_DETAILS_BASE = 'https://maps.googleapis.com/maps/api/place/details/json';
+const PLACES_NEW_AUTOCOMPLETE = 'https://places.googleapis.com/v1/places:autocomplete';
+const PLACES_NEW_DETAILS = 'https://places.googleapis.com/v1/places/';
+const ROUTES_NEW = 'https://routes.googleapis.com/directions/v2:computeRoutes';
 const GEOLOCATE_BASE = 'https://www.googleapis.com/geolocation/v1/geolocate';
 
 /** Process-level Google Maps key cache — avoids Integration.findOne on every geocode under assignorders. */
@@ -43,6 +47,264 @@ export interface AddressComponent {
   long_name: string;
   short_name?: string;
   types: string[];
+}
+
+export interface GooglePlaceSuggestion {
+  placeId: string;
+  description: string;
+  mainText: string;
+  secondaryText: string;
+}
+
+export interface GooglePlaceDetails {
+  latitude: number;
+  longitude: number;
+  formattedAddress: string;
+  components: AddressComponent[];
+}
+
+function finiteBias(options: { latitude?: number; longitude?: number }): { latitude: number; longitude: number } | null {
+  const latitude = Number(options.latitude);
+  const longitude = Number(options.longitude);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  return { latitude, longitude };
+}
+
+async function searchPlacesNew(
+  key: string,
+  query: string,
+  options: { latitude?: number; longitude?: number },
+): Promise<GooglePlaceSuggestion[] | null> {
+  const bias = finiteBias(options);
+  const body: Record<string, unknown> = {
+    input: query,
+    includedRegionCodes: ['in'],
+  };
+  if (bias) {
+    body.locationBias = {
+      circle: {
+        center: { latitude: bias.latitude, longitude: bias.longitude },
+        radius: 50000,
+      },
+    };
+  }
+  const res = await globalThis.fetch(PLACES_NEW_AUTOCOMPLETE, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask':
+        'suggestions.placePrediction.placeId,suggestions.placePrediction.text,suggestions.placePrediction.structuredFormat',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as {
+    suggestions?: Array<{
+      placePrediction?: {
+        placeId?: string;
+        text?: { text?: string };
+        structuredFormat?: { mainText?: { text?: string }; secondaryText?: { text?: string } };
+      };
+    }>;
+  };
+  return (data.suggestions || [])
+    .map((row) => {
+      const prediction = row.placePrediction;
+      const placeId = String(prediction?.placeId || '').trim();
+      const description = String(prediction?.text?.text || '').trim();
+      if (!placeId || !description) return null;
+      return {
+        placeId,
+        description,
+        mainText: String(prediction?.structuredFormat?.mainText?.text || description).trim(),
+        secondaryText: String(prediction?.structuredFormat?.secondaryText?.text || '').trim(),
+      };
+    })
+    .filter((row): row is GooglePlaceSuggestion => Boolean(row));
+}
+
+/** Place suggestions. Uses Places API (New) when the legacy autocomplete API is not enabled. */
+export async function lookupPlaceSuggestions(
+  query: string,
+  options: { latitude?: number; longitude?: number; types?: string } = {},
+): Promise<GooglePlaceSuggestion[] | null> {
+  const trimmed = String(query || '').trim();
+  if (trimmed.length < 2) return [];
+  const key = await getGoogleMapsApiKey();
+  if (!key) return null;
+
+  try {
+    const url = new URL(PLACES_AUTOCOMPLETE_BASE);
+    url.searchParams.set('input', trimmed);
+    url.searchParams.set('key', key);
+    url.searchParams.set('components', 'country:in');
+    if (options.types) url.searchParams.set('types', options.types);
+    const bias = finiteBias(options);
+    if (bias) {
+      url.searchParams.set('location', `${bias.latitude},${bias.longitude}`);
+      url.searchParams.set('radius', '50000');
+    }
+    const res = await fetch(url.toString());
+    const data = (await res.json()) as {
+      status?: string;
+      predictions?: Array<{
+        place_id?: string;
+        description?: string;
+        structured_formatting?: { main_text?: string; secondary_text?: string };
+      }>;
+    };
+    if (data.status === 'ZERO_RESULTS') return [];
+    if (data.status === 'OK' && Array.isArray(data.predictions)) {
+      return data.predictions
+        .map((prediction) => {
+          const placeId = String(prediction.place_id || '').trim();
+          const description = String(prediction.description || '').trim();
+          if (!placeId || !description) return null;
+          return {
+            placeId,
+            description,
+            mainText: String(prediction.structured_formatting?.main_text || description).trim(),
+            secondaryText: String(prediction.structured_formatting?.secondary_text || '').trim(),
+          };
+        })
+        .filter((row): row is GooglePlaceSuggestion => Boolean(row));
+    }
+  } catch (err) {
+    logger.warn('Legacy places autocomplete failed', { error: (err as Error).message });
+  }
+
+  try {
+    return await searchPlacesNew(key, trimmed, options);
+  } catch (err) {
+    logger.warn('Places API autocomplete failed', { error: (err as Error).message });
+    return null;
+  }
+}
+
+function mapNewAddressComponents(
+  components: Array<{ longText?: string; shortText?: string; types?: string[] }> | undefined,
+): AddressComponent[] {
+  return (components || [])
+    .map((component) => ({
+      long_name: String(component.longText || '').trim(),
+      short_name: String(component.shortText || '').trim() || undefined,
+      types: Array.isArray(component.types) ? component.types : [],
+    }))
+    .filter((component) => component.long_name);
+}
+
+/** Place details. Uses Places API (New) when the legacy details API is not enabled. */
+export async function lookupPlaceDetails(placeId: string): Promise<GooglePlaceDetails | null> {
+  const id = String(placeId || '').trim();
+  if (!id) return null;
+  const key = await getGoogleMapsApiKey();
+  if (!key) return null;
+
+  try {
+    const url = new URL(PLACES_DETAILS_BASE);
+    url.searchParams.set('place_id', id);
+    url.searchParams.set('fields', 'geometry,address_component,formatted_address');
+    url.searchParams.set('key', key);
+    const res = await fetch(url.toString());
+    const data = (await res.json()) as {
+      status?: string;
+      result?: {
+        geometry?: { location?: { lat: number; lng: number } };
+        address_components?: AddressComponent[];
+        formatted_address?: string;
+      };
+    };
+    const lat = Number(data.result?.geometry?.location?.lat);
+    const lng = Number(data.result?.geometry?.location?.lng);
+    if (data.status === 'OK' && Number.isFinite(lat) && Number.isFinite(lng)) {
+      return {
+        latitude: lat,
+        longitude: lng,
+        formattedAddress: String(data.result?.formatted_address || '').trim(),
+        components: data.result?.address_components || [],
+      };
+    }
+  } catch (err) {
+    logger.warn('Legacy place details failed', { error: (err as Error).message });
+  }
+
+  try {
+    const res = await globalThis.fetch(`${PLACES_NEW_DETAILS}${encodeURIComponent(id)}`, {
+      headers: {
+        'X-Goog-Api-Key': key,
+        'X-Goog-FieldMask': 'id,formattedAddress,location,addressComponents',
+      },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      formattedAddress?: string;
+      location?: { latitude?: number; longitude?: number };
+      addressComponents?: Array<{ longText?: string; shortText?: string; types?: string[] }>;
+    };
+    const lat = Number(data.location?.latitude);
+    const lng = Number(data.location?.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    return {
+      latitude: lat,
+      longitude: lng,
+      formattedAddress: String(data.formattedAddress || '').trim(),
+      components: mapNewAddressComponents(data.addressComponents),
+    };
+  } catch (err) {
+    logger.warn('Places API details failed', { error: (err as Error).message });
+    return null;
+  }
+}
+
+function parseDurationSeconds(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.round(value));
+  const match = String(value || '').trim().match(/^(\d+(?:\.\d+)?)s$/);
+  if (!match) return 0;
+  return Math.max(0, Math.round(Number(match[1])));
+}
+
+async function fetchDrivingRouteNew(
+  key: string,
+  origin: { latitude: number; longitude: number },
+  destination: { latitude: number; longitude: number },
+): Promise<DrivingRoute | null> {
+  const res = await globalThis.fetch(ROUTES_NEW, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask':
+        'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.localizedValues',
+    },
+    body: JSON.stringify({
+      origin: { location: { latLng: { latitude: origin.latitude, longitude: origin.longitude } } },
+      destination: { location: { latLng: { latitude: destination.latitude, longitude: destination.longitude } } },
+      travelMode: 'DRIVE',
+      polylineEncoding: 'ENCODED_POLYLINE',
+    }),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as {
+    routes?: Array<{
+      duration?: string;
+      distanceMeters?: number;
+      polyline?: { encodedPolyline?: string };
+      localizedValues?: { distance?: { text?: string }; duration?: { text?: string } };
+    }>;
+  };
+  const route = data.routes?.[0];
+  const encoded = String(route?.polyline?.encodedPolyline || '').trim();
+  if (!route || !encoded) return null;
+  const distanceMeters = Math.max(0, Math.round(Number(route.distanceMeters) || 0));
+  const durationSeconds = parseDurationSeconds(route.duration);
+  return {
+    encodedPolyline: encoded,
+    distanceMeters,
+    durationSeconds,
+    distanceText: route.localizedValues?.distance?.text || `${(distanceMeters / 1000).toFixed(1)} km`,
+    durationText: route.localizedValues?.duration?.text || `${Math.max(1, Math.round(durationSeconds / 60))} min`,
+  };
 }
 
 export interface ParsedAddress {
@@ -450,46 +712,22 @@ export async function searchAddressSuggestions(
   }
 
   try {
-    const url = new URL(PLACES_AUTOCOMPLETE_BASE);
-    url.searchParams.set('input', trimmed);
-    url.searchParams.set('key', key);
-    url.searchParams.set('components', 'country:in');
-    url.searchParams.set('types', 'geocode|establishment');
-
-    const { latitude, longitude } = options;
-    if (
-      latitude != null &&
-      longitude != null &&
-      !Number.isNaN(Number(latitude)) &&
-      !Number.isNaN(Number(longitude))
-    ) {
-      url.searchParams.set('location', `${latitude},${longitude}`);
-      url.searchParams.set('radius', '50000');
+    const predictions = await lookupPlaceSuggestions(trimmed, {
+      ...options,
+      types: 'geocode|establishment',
+    });
+    if (predictions && predictions.length > 0) {
+      return predictions.slice(0, 8).map((prediction) => ({
+        name: prediction.mainText || prediction.description || trimmed,
+        addr: prediction.secondaryText || prediction.description || '',
+        placeId: prediction.placeId,
+      }));
     }
-
-    const res = await fetch(url.toString());
-    const data = (await res.json()) as {
-      status: string;
-      predictions?: Array<{
-        structured_formatting?: { main_text?: string; secondary_text?: string };
-        description?: string;
-        place_id?: string;
-      }>;
-    };
-
-    if (data.status !== 'OK' || !Array.isArray(data.predictions)) {
-      if (data.status === 'ZERO_RESULTS') return [];
-      const geo = await geocodeAddress(trimmed);
-      if (!geo) return [];
-      const name = geo.line2 || geo.city || trimmed.split(',')[0].trim();
-      return [{ name, addr: geo.formattedAddress, latitude: geo.latitude, longitude: geo.longitude }];
-    }
-
-    return data.predictions.slice(0, 8).map((p) => ({
-      name: p.structured_formatting?.main_text || p.description || trimmed,
-      addr: p.structured_formatting?.secondary_text || p.description || '',
-      placeId: p.place_id,
-    }));
+    if (predictions && predictions.length === 0) return [];
+    const geo = await geocodeAddress(trimmed);
+    if (!geo) return [];
+    const name = geo.line2 || geo.city || trimmed.split(',')[0].trim();
+    return [{ name, addr: geo.formattedAddress, latitude: geo.latitude, longitude: geo.longitude }];
   } catch (err) {
     logger.error('Places autocomplete error', { error: (err as Error).message });
     return [];
@@ -573,19 +811,26 @@ export async function fetchDrivingRoute(
     };
     const route = data.routes?.[0];
     const encoded = route?.overview_polyline?.points;
-    if (data.status !== 'OK' || !route || !encoded) return null;
-    const legs = route.legs || [];
-    const distanceMeters = legs.reduce((sum, leg) => sum + (leg.distance?.value || 0), 0);
-    const durationSeconds = legs.reduce((sum, leg) => sum + (leg.duration?.value || 0), 0);
-    return {
-      encodedPolyline: encoded,
-      distanceMeters,
-      durationSeconds,
-      distanceText: legs[0]?.distance?.text || `${(distanceMeters / 1000).toFixed(1)} km`,
-      durationText: legs[0]?.duration?.text || `${Math.max(1, Math.round(durationSeconds / 60))} min`,
-    };
+    if (data.status === 'OK' && route && encoded) {
+      const legs = route.legs || [];
+      const distanceMeters = legs.reduce((sum, leg) => sum + (leg.distance?.value || 0), 0);
+      const durationSeconds = legs.reduce((sum, leg) => sum + (leg.duration?.value || 0), 0);
+      return {
+        encodedPolyline: encoded,
+        distanceMeters,
+        durationSeconds,
+        distanceText: legs[0]?.distance?.text || `${(distanceMeters / 1000).toFixed(1)} km`,
+        durationText: legs[0]?.duration?.text || `${Math.max(1, Math.round(durationSeconds / 60))} min`,
+      };
+    }
   } catch {
     logger.warn('Directions lookup failed');
+  }
+
+  try {
+    return await fetchDrivingRouteNew(key, origin, destination);
+  } catch {
+    logger.warn('Routes API lookup failed');
     return null;
   }
 }

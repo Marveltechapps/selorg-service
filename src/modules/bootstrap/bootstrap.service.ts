@@ -1,8 +1,10 @@
 import { AppConfig } from '../app-config/app-config.model';
+import { brandAppConfig } from '../app-config/app-config.copy';
 import { CustomerFeatureFlag, CustomerFlowConfig, CustomerPromotionRule } from './bootstrap.models';
 import { HomeConfig } from '../home/home.models';
 import { getHomePayload } from '../home/home.service';
 import { resolveFromCheckout } from '../../services/deliveryPricing.service';
+import { isEnabled as isOnlinePaymentEnabled } from '../payments/worldline.enabled';
 
 function isPromotionActive(rule: any, now: Date): boolean {
   if (!rule || !rule.isActive) return false;
@@ -84,11 +86,15 @@ export async function getBootstrapPayload(userId?: string) {
     };
   }
 
+  if (resolvedAppConfig) {
+    resolvedAppConfig = { ...resolvedAppConfig, onlinePaymentsEnabled: isOnlinePaymentEnabled() };
+  }
+
   return {
     pages: { home: legacy },
     legacy,
     homeConfig,
-    appConfig: resolvedAppConfig,
+    appConfig: brandAppConfig(resolvedAppConfig),
     featureFlags,
     flowConfig,
     activePromotions,

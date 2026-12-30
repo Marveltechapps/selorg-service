@@ -660,13 +660,14 @@ export function emitToHubRiders(hubKey: string, event: string, payload: object):
     return;
   }
   const body = { ...payload, ts: Date.now() };
-  io.to(`hub:${hubKey}`).emit(event, body);
+  const server = io;
+  server.to(`hub:${hubKey}`).emit(event, body);
   // Fan out to ObjectId/code aliases of the same dark store.
   void import('../modules/picker/picker.hub')
     .then(async ({ hubKeyAliases }) => {
       const aliases = await hubKeyAliases(hubKey);
       for (const key of aliases) {
-        if (key && key !== hubKey) io.to(`hub:${key}`).emit(event, body);
+        if (key && key !== hubKey) server.to(`hub:${key}`).emit(event, body);
       }
     })
     .catch(() => undefined);
@@ -680,12 +681,13 @@ export function emitOrderTaken(hubKey: string, orderId: string, takenBy: string)
   if (!io) return;
   const body = { orderId, takenBy, ts: Date.now() };
   if (hubKey) {
-    io.to(`hub:${hubKey}`).emit('order:taken', body);
+    const server = io;
+    server.to(`hub:${hubKey}`).emit('order:taken', body);
     void import('../modules/picker/picker.hub')
       .then(async ({ hubKeyAliases }) => {
         const aliases = await hubKeyAliases(hubKey);
         for (const key of aliases) {
-          if (key && key !== hubKey) io.to(`hub:${key}`).emit('order:taken', body);
+          if (key && key !== hubKey) server.to(`hub:${key}`).emit('order:taken', body);
         }
       })
       .catch(() => undefined);

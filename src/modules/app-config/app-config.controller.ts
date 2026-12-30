@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../../utils/AppError';
 import { AppConfig } from './app-config.model';
+import { brandAppConfig } from './app-config.copy';
 import { CancellationPolicy } from './cancellation-policy.model';
 import { resolveFromCheckout } from '../../services/deliveryPricing.service';
 
@@ -19,7 +20,7 @@ export async function getPublicConfig(req: Request, res: Response, next: NextFun
         checkout: { ...config.checkout, deliveryFee: pricing.deliveryFee, freeDeliveryMinAmount: pricing.freeDeliveryThreshold, handlingCharge: pricing.handlingCharge },
       };
     }
-    res.status(200).json({ success: true, data: config });
+    res.status(200).json({ success: true, data: brandAppConfig(config) });
   } catch (error) {
     next(error);
   }
@@ -33,7 +34,7 @@ export async function adminGetConfig(req: Request, res: Response, next: NextFunc
     if (!config) {
       config = await AppConfig.create({ key: 'default' }).then((d) => d.toObject()).catch(() => null);
     }
-    res.status(200).json({ success: true, data: config });
+    res.status(200).json({ success: true, data: brandAppConfig(config) });
   } catch (error) {
     next(error);
   }

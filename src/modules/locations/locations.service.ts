@@ -1,13 +1,13 @@
 import { Integration } from '../admin/integration.model';
 import {
+  lookupPlaceDetails,
+  lookupPlaceSuggestions,
   parseGoogleAddressComponents,
   reverseGeocode as reverseGeocodeCore,
   toLine1,
   type AddressComponent,
 } from '../../services/geocoding.service';
 
-const PLACES_AUTOCOMPLETE_BASE = 'https://maps.googleapis.com/maps/api/place/autocomplete/json';
-const PLACES_DETAILS_BASE = 'https://maps.googleapis.com/maps/api/place/details/json';
 const GEOLOCATE_BASE = 'https://www.googleapis.com/geolocation/v1/geolocate';
 
 async function getGoogleMapsApiKey(): Promise<string | null> {
@@ -31,36 +31,13 @@ export async function searchAddressSuggestions(
   q: string,
   opts: { latitude?: number; longitude?: number } = {},
 ): Promise<AddressSuggestion[]> {
-  const key = await getGoogleMapsApiKey();
-  if (!key) return [];
-
-  const url = new URL(PLACES_AUTOCOMPLETE_BASE);
-  url.searchParams.set('input', q);
-  url.searchParams.set('key', key);
-  url.searchParams.set('types', 'geocode');
-  url.searchParams.set('components', 'country:in');
-  if (opts.latitude != null && opts.longitude != null) {
-    url.searchParams.set('location', `${opts.latitude},${opts.longitude}`);
-    url.searchParams.set('radius', '50000');
-  }
-
-  const res = await fetch(url.toString());
-  const data = (await res.json()) as {
-    status: string;
-    predictions?: Array<{
-      place_id: string;
-      description: string;
-      structured_formatting?: { main_text?: string; secondary_text?: string };
-    }>;
-  };
-
-  if (data.status !== 'OK' && data.status !== 'ZERO_RESULTS') return [];
-
-  return (data.predictions || []).map((p) => ({
-    placeId: p.place_id,
-    description: p.description,
-    mainText: p.structured_formatting?.main_text || p.description,
-    secondaryText: p.structured_formatting?.secondary_text || '',
+  const predictions = await lookupPlaceSuggestions(q, { ...opts, types: 'geocode' });
+  if (!predictions) return [];
+  return predictions.map((prediction) => ({
+    placeId: prediction.placeId,
+    description: prediction.description,
+    mainText: prediction.mainText || prediction.description,
+    secondaryText: prediction.secondaryText,
   }));
 }
 
@@ -162,31 +139,13 @@ export async function getPlaceDetails(placeId: string): Promise<ReverseLocationR
   const id = String(placeId || '').trim();
   if (!id) return null;
 
-  const key = await getGoogleMapsApiKey();
-  if (!key) return null;
+  const details = await lookupPlaceDetails(id);
+  if (!details) return null;
 
-  const url = new URL(PLACES_DETAILS_BASE);
-  url.searchParams.set('place_id', id);
-  url.searchParams.set('fields', 'geometry,address_component,formatted_address');
-  url.searchParams.set('key', key);
-
-  const res = await fetch(url.toString());
-  const data = (await res.json()) as {
-    status: string;
-    result?: {
-      geometry?: { location?: { lat: number; lng: number } };
-      address_components?: AddressComponent[];
-      formatted_address?: string;
-    };
-  };
-  if (data.status !== 'OK' || !data.result?.geometry?.location) return null;
-
-  const lat = Number(data.result.geometry.location.lat);
-  const lng = Number(data.result.geometry.location.lng);
-  if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
-
-  const formatted = String(data.result.formatted_address || '').trim();
-  const components = data.result.address_components || [];
+  const lat = details.latitude;
+  const lng = details.longitude;
+  const formatted = details.formattedAddress;
+  const components = details.components;
 
   // Prefer structured Places components first (same parser as reverse geocode).
   if (components.length > 0) {

@@ -6,6 +6,7 @@
  */
 
 import { toCdnMediaUrl } from '../config/media-cdn';
+import { getBrandId } from '../config/brand';
 
 /** Stub/placeholder image hosts (seed data, not real CDN assets) that clients can't reliably load. */
 export function isStubImageUrl(url?: unknown): boolean {
@@ -59,6 +60,12 @@ export function normalizeSelorgCdnUrl(url: string): string {
   }
 }
 
+/** Sodakku master-sheet rows sometimes store the CDN host with a trailing "e". */
+function repairSodakkuClientImageUrl(url: string): string {
+  if (getBrandId() !== 'sodakku' || !url) return url;
+  return url.replace(/d2pbxu7v18h8ct\.cloudfront\.nete/gi, 'd2pbxu7v18h8ct.cloudfront.net');
+}
+
 /** Removes resize query params that break static CloudFront asset URLs. */
 function cleanClientImageUrl(url: string): string {
   if (typeof url !== 'string' || !url.trim()) return '';
@@ -88,11 +95,13 @@ export function sanitizeImageFields<T extends Record<string, unknown>>(doc: T): 
     if (isStubImageUrl(out[key])) {
       out[key] = '';
     } else if (typeof out[key] === 'string' && (out[key] as string).trim()) {
-      out[key] = cleanClientImageUrl(out[key] as string);
+      out[key] = repairSodakkuClientImageUrl(cleanClientImageUrl(out[key] as string));
     }
   }
   if (Array.isArray(out.images)) {
-    out.images = (out.images as unknown[]).filter((u): u is string => typeof u === 'string' && u.trim().length > 0 && !isStubImageUrl(u)).map((u) => cleanClientImageUrl(u));
+    out.images = (out.images as unknown[])
+      .filter((u): u is string => typeof u === 'string' && u.trim().length > 0 && !isStubImageUrl(u))
+      .map((u) => repairSodakkuClientImageUrl(cleanClientImageUrl(u)));
   }
   return out as T;
 }

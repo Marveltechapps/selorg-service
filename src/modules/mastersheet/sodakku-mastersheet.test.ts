@@ -2,6 +2,8 @@ import {
   adaptSodakkuMastersheet,
   findSodakkuSelorgReferences,
   isSodakkuBannerCode,
+  isSodakkuSkuCode,
+  repairSodakkuSkuNames,
   synthesizeSodakkuHomeBannerRows,
   synthesizeSodakkuSubcategories,
 } from './sodakku-mastersheet';
@@ -11,6 +13,11 @@ describe('Sodakku master sheet adaptation', () => {
     expect(isSodakkuBannerCode('SOD-BAN-01')).toBe(true);
     expect(isSodakkuBannerCode('BAN-131')).toBe(true);
     expect(isSodakkuBannerCode('Fruits')).toBe(false);
+  });
+
+  it('accepts every SKU prefix used in the sheet, but not banner codes or names', () => {
+    for (const code of ['S524', 'K17506', 'S3397-1', 'SKU-12']) expect(isSodakkuSkuCode(code)).toBe(true);
+    for (const other of ['BAN-131', 'Fruits', '']) expect(isSodakkuSkuCode(other)).toBe(false);
   });
 
   it('builds Subcategories from Banner Details subcategory artwork', () => {
@@ -69,6 +76,21 @@ describe('Sodakku master sheet adaptation', () => {
       ['SKU Master', [{ 'SKU Code': 'S1', 'SKU Name': 'Papaya', SKUimgURL: 'https://cdn.selorg.com/img.webp' }]],
     ]);
     expect(findSodakkuSelorgReferences(sheets).join('\n')).toMatch(/selorg\.com/);
+  });
+
+  it('fills a blank SKU Name from the hierarchy leaf', () => {
+    const sheets = new Map<string, Record<string, unknown>[]>([
+      [
+        'SKU Master',
+        [
+          { 'SKU Code': 'S3453', 'SKU Name': ' ', 'Hierarchy Code': 'Fruits|Berries|Acai Berries', Size: '' },
+          { 'SKU Code': 'S3824', 'SKU Name': ' ', 'Hierarchy Code': '' },
+        ],
+      ],
+    ]);
+    expect(repairSodakkuSkuNames(sheets)).toEqual(['S3453 → Acai Berries']);
+    expect(sheets.get('SKU Master')?.[0]?.['SKU Name']).toBe('Acai Berries');
+    expect(String(sheets.get('SKU Master')?.[1]?.['SKU Name'] ?? '').trim()).toBe('');
   });
 
   it('adapts a workbook that has no Subcategories tab', () => {

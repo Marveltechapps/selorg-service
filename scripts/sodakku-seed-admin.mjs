@@ -108,6 +108,8 @@ await adminUsers.updateOne(
       status: 'active',
       emailVerified: true,
       twoFactorEnabled: false,
+      // Demo number for phone OTP login on local Sodakku (see .env.sodakku.example).
+      ...(env.ADMIN_OTP_TEST_MOBILE ? { 'metadata.phone': env.ADMIN_OTP_TEST_MOBILE } : {}),
     },
   },
   { upsert: true },

@@ -127,11 +127,46 @@ export function synthesizeSodakkuHomeBannerRows(
   return rows;
 }
 
+function setCell(row: Record<string, unknown>, name: string, value: string): void {
+  const keys = Object.keys(row);
+  const want = name.trim().toLowerCase();
+  const found = keys.find((k) => k.trim().toLowerCase() === want);
+  row[found ?? name] = value;
+}
+
+/**
+ * Fill a blank SKU Name from Hierarchy Code / Size when the rest of the row is present.
+ * Whitespace-only names (common in exported workbooks) are treated as blank.
+ */
+export function repairSodakkuSkuNames(
+  sheets: Map<string, Record<string, unknown>[]>,
+): string[] {
+  const notes: string[] = [];
+  const rows = sheetRows(sheets, 'SKU Master');
+  for (const row of rows) {
+    const sku = cell(row, 'SKU Code', 'sku', 'SKU');
+    const name = cell(row, 'SKU Name', 'name', 'Name');
+    if (!sku || name) continue;
+    const hierarchy = cell(row, 'Hierarchy Code', 'hierarchyCode');
+    const leaf = hierarchy.split('|').map((part) => part.trim()).filter(Boolean).pop() ?? '';
+    if (!leaf) continue;
+    const size = cell(row, 'Size', 'size');
+    const repaired = size && !leaf.toLowerCase().includes(size.toLowerCase()) ? `${leaf} - ${size}` : leaf;
+    setCell(row, 'SKU Name', repaired);
+    notes.push(`${sku} → ${repaired}`);
+  }
+  return notes;
+}
+
 export function adaptSodakkuMastersheet(
   sheets: Map<string, Record<string, unknown>[]>,
   headers: Map<string, string[]>,
 ): string[] {
   const notes: string[] = [];
+  const repaired = repairSodakkuSkuNames(sheets);
+  if (repaired.length) {
+    notes.push(`Filled blank SKU Name from hierarchy (${repaired.length}): ${repaired.slice(0, 8).join(', ')}`);
+  }
   if (!hasSheet(sheets, 'Subcategories')) {
     const rows = synthesizeSodakkuSubcategories(sheets);
     sheets.set('Subcategories', rows);
@@ -152,6 +187,11 @@ export function adaptSodakkuMastersheet(
     notes.push(`Added Home Page Content rows for unused home banners (${extraHome.length})`);
   }
   return notes;
+}
+
+/** Sodakku SKU codes use more than one prefix: "S524", "K17506", "S3397-1". */
+export function isSodakkuSkuCode(value: string): boolean {
+  return /^(?:[A-Z]|SKU[-_]?)\d+(?:-\d+)?$/i.test(value.trim());
 }
 
 export function isSodakkuBannerCode(value: string): boolean {

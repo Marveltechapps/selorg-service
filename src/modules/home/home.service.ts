@@ -5,6 +5,7 @@ import { Category } from '../categories/categories.model';
 import { enrichBanner, enrichCategory } from '../../utils/mediaEnrichment';
 import { filterCatalogLabels } from '../../utils/catalogHygiene';
 import { dedupeTopCategoriesByFingerprint } from '../categories/categories.taxonomy';
+import { categoryDisplaySort } from '../categories/categories.sort';
 import { HomeConfig, HomeSectionDefinition, HomeSection, LifestyleItem, PromoBlock } from './home.models';
 import { getPublishedHomeSource, type PublishedHomeSource } from './home.publish.service';
 import { bannerImageFingerprint, isTestBanner } from '../../utils/testBanner';
@@ -225,7 +226,7 @@ async function buildSharedHomePayload() {
   // same hygiene filter (drops smoke/test rows) and same L1 twin dedupe.
   const topCategories = filterCatalogLabels(
     dedupeTopCategoriesByFingerprint(
-      await Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort({ order: 1 }).lean() as any,
+      await Category.find({ isActive: true, parentId: { $in: [null, undefined] } }).sort(categoryDisplaySort()).lean() as any,
     ) as any[],
   ).map((c: any) => enrichCategory(c));
   const heroBanners = (await Banner.find({ slot: 'hero', isActive: true }).sort({ order: 1 }).lean())

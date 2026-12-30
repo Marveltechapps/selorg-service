@@ -123,6 +123,8 @@ export interface IProduct extends Document {
   isActive: boolean;
   order?: number;
   deletedAt: Date | null;
+  /** Hidden because the last Sodakku master sheet left it out. Never set for Selorg. */
+  delistedByMastersheet?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -275,6 +277,7 @@ const productSchema = new Schema<IProduct>(
     isActive: { type: Boolean, default: true },
     order: { type: Number },
     deletedAt: { type: Date, default: null },
+    delistedByMastersheet: { type: Boolean },
   },
   { timestamps: true },
 );

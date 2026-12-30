@@ -83,8 +83,7 @@ export async function cancelUndeliveredRiderOrder(input: {
     status: { $nin: ['delivered', 'cancelled'] },
     deliveryType: { $ne: 'bulk' },
   };
-  if (input.source === 'rider') claim.pickerId = new mongoose.Types.ObjectId(riderId as string);
-  if (input.source === 'expiry') Object.assign(claim, overdueTimeClause(now));
+  Object.assign(claim, overdueTimeClause(now));
 
   const text = reasonText(input.source, input.reason, input.note);
   const riderObjectId = riderId ? new mongoose.Types.ObjectId(riderId) : null;
@@ -98,7 +97,7 @@ export async function cancelUndeliveredRiderOrder(input: {
       riderId: null,
       riderStage: 'cancelled',
       offerExpiresAt: null,
-      riderCancellationReason: input.source === 'rider' ? input.reason || 'other' : null,
+      riderCancellationReason: null,
       riderCancellationNote: input.source === 'expiry' ? 'delivery_window_expired' : input.note || '',
       riderCancelledAt: now,
       cancelledByRiderId: riderObjectId,

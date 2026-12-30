@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { Order, IOrder } from './order.model';
 import { WorldlinePayment } from '../payments/worldline-payment.model';
+import { isEnabled as isOnlinePaymentEnabled } from '../payments/worldline.enabled';
 import { CustomerAddress } from '../addresses/addresses.model';
 import { PricingCoupon } from '../coupons/coupon.model';
 import { CouponRedemption } from '../coupons/coupon-redemption.model';
@@ -15,7 +16,7 @@ import { emitAdminStatusToCustomer } from './admin-status-customer-notify';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
 import { notifyRiderAssigned } from '../../services/riderAssignment.notifier';
 import { geocodeAddress } from '../../services/geocoding.service';
-import { assertStockAllowsAsync } from '../products/products.stock';
+import { assertStockAllowsAsync, provisionMissingStoreInventory } from '../products/products.stock';
 import { buildPaymentMethodPresentation, buildEstimatedDeliveryMessage } from './paymentMethodDisplay';
 import * as orderRepo from './order.repository';
 import { CustomerUser } from '../auth/auth.model';
@@ -766,7 +767,17 @@ async function placeOrderForUser(userId: string, body: CreateOrderBody): Promise
   });
 
   const deferFulfillment = isGatewayPrepayment(storedMethodType);
+  // Without a gateway the order could never be paid and would only hold stock.
+  if (deferFulfillment && !isOnlinePaymentEnabled()) {
+    return { error: 'Online payment is not available right now. Please choose Cash on Delivery.' };
+  }
   let paymentStatus: IOrder['paymentStatus'] = storedMethodType === 'cash' ? 'cod_pending' : 'pending';
+
+  // The stock check accepts Sodakku products with no inventory row; the reservation below needs one.
+  await provisionMissingStoreInventory(
+    preparedLines.map(({ snapshot }) => ({ productId: String(snapshot.lineProductId), product: snapshot.catalogProduct as never })),
+    String(matchedStoreObjectId),
+  );
 
   const session = await mongoose.startSession();
   let order!: IOrder;

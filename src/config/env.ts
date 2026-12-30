@@ -72,6 +72,12 @@ export const appConfig = {
       (process.env.OTP_DEV_MODE === '1' || process.env.OTP_DEV_MODE === 'true'),
     testMobile: String(process.env.OTP_TEST_MOBILE || '').replace(/\D/g, '').slice(-10),
     testOtp: String(process.env.OTP_TEST_OTP || ''),
+    // Dashboard phone login. Same rule as the customer test OTP: never in production.
+    allowAdminTestOtp:
+      (process.env.NODE_ENV || 'development') !== 'production' &&
+      String(process.env.ALLOW_ADMIN_TEST_OTP || '').toLowerCase() === 'true',
+    adminTestMobile: String(process.env.ADMIN_OTP_TEST_MOBILE || '').replace(/\D/g, '').slice(-10),
+    adminTestOtp: String(process.env.ADMIN_OTP_TEST_OTP || '').trim(),
   },
 
   customerAppName: process.env.CUSTOMER_APP_NAME || getBrand().appNames.customer,

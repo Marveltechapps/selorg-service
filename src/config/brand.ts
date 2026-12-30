@@ -238,7 +238,6 @@ const SELORG: BrandProfile = {
 };
 
 const P = SODAKKU_PLACEHOLDER;
-const PD = SODAKKU_PLACEHOLDER_DOMAIN;
 
 const SODAKKU: BrandProfile = {
   id: 'sodakku',
@@ -259,15 +258,15 @@ const SODAKKU: BrandProfile = {
     adminOrigins: ['https://admin.sodakku.com'],
   },
   contact: {
-    supportEmail: `support@${PD}`,
-    supportPhone: `${P} support phone`,
-    workforceSupportEmail: `support@${PD}`,
-    workforceSupportPhone: `${P} workforce support phone`,
+    supportEmail: 'support@sodakku.com',
+    supportPhone: '+919498050649',
+    workforceSupportEmail: 'support@sodakku.com',
+    workforceSupportPhone: '+919498050649',
     // Non-routable on purpose: never delivered anywhere.
     workforceTicketPlaceholderEmail: 'rider@sodakku.internal',
     emailFrom: '"Sodakku" <admin@sodakku.com>',
     emailReplyTo: 'admin@sodakku.com',
-    webPushContact: `mailto:support@${PD}`,
+    webPushContact: 'mailto:support@sodakku.com',
     // Non-routable on purpose (RFC 6762 / ICANN-reserved `.internal`): never delivered anywhere.
     supportPlaceholderEmailDomain: 'sodakku.internal',
   },
@@ -310,7 +309,6 @@ const SODAKKU: BrandProfile = {
   pendingApprovals: [
     'CDN domain (cdn.sodakku.com DNS)',
     'legal entity name and registered address',
-    'support email addresses and support phone numbers',
     'store listing URLs',
     'UPI merchant name',
     'email colour palette',

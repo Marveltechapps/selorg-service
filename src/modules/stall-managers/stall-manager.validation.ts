@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isStaffEmailAllowed, staffEmailError } from '../../config/staff-email';
 
 const phone = z
   .string()
@@ -37,7 +38,12 @@ export const createManagerSchema = z
       .min(2, 'Manager name is required')
       .max(80)
       .regex(/^[\p{L} .'-]+$/u, 'Name can only contain letters, spaces, dots and hyphens'),
-    email: z.string({ error: 'Work email is required' }).trim().toLowerCase().email('Enter a valid work email'),
+    email: z
+      .string({ error: 'Work email is required' })
+      .trim()
+      .toLowerCase()
+      .email('Enter a valid work email')
+      .refine((v) => isStaffEmailAllowed(v), staffEmailError),
     password,
     phone,
     stallIds: stallIds.optional(),

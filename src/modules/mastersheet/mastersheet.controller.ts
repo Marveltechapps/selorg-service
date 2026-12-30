@@ -23,12 +23,32 @@ import {
   materializeUploadBuffers,
 } from '../../middleware/upload-disk';
 import { getBrand } from '../../config/brand';
+import { invalidateCatalogCaches } from '../../utils/cache';
+import {
+  normalizeCategoryKey,
+  placeUnlinkedSkus,
+  subcategorySlug,
+  type CategorySheetLine,
+} from './mastersheet.category-link';
+import { repairSodakkuStorefrontCatalog, SODAKKU_CATEGORY_BANNER_BY_SLUG } from './sodakku-catalog-repair';
+import { syncSodakkuCatalogToSheet } from './sodakku-catalog-sync';
 import {
   adaptSodakkuMastersheet,
   findSodakkuSelorgReferences,
   isSodakkuBannerCode,
   isSodakkuMastersheet,
+  isSodakkuSkuCode,
 } from './sodakku-mastersheet';
+import { logger } from '../../utils/logger';
+
+function isSkuRef(value: string): boolean {
+  return isSodakkuMastersheet() ? isSodakkuSkuCode(value) : /^(S\d+|SKU[-_]?\d+)$/i.test(value);
+}
+
+function startsWithSkuRef(details: string): boolean {
+  const first = details.split(/[,\n\r]+/)[0] || '';
+  return isSodakkuMastersheet() ? isSodakkuSkuCode(first) : /^(S\d+|SKU[-_]?\d+)/i.test(first);
+}
 
 const upload = createDiskMulter({ maxFileSizeBytes: 30 * 1024 * 1024, maxFiles: 1 });
 export const uploadMiddleware = [
@@ -292,11 +312,16 @@ function validateMasterSheetContent(
       if (!sku && !name) continue;
       dataRows++;
       if (!sku) {
-        issues.push({ sheet: 'SKU Master', type: 'invalid_rows', message: `Row ${i + 2}: missing SKU Code` });
+        const excelRow = Number(row['__excelRow']) || i + 2;
+        issues.push({ sheet: 'SKU Master', type: 'invalid_rows', message: `Row ${excelRow}: missing SKU Code` });
         continue;
       }
       if (!name) {
-        issues.push({ sheet: 'SKU Master', type: 'invalid_rows', message: `Row ${i + 2} (${sku}): missing SKU Name` });
+        const excelRow = Number(row['__excelRow']) || i + 2;
+        // One blank Sodakku SKU must not reject the rest of the catalog.
+        if (!isSodakkuMastersheet()) {
+          issues.push({ sheet: 'SKU Master', type: 'invalid_rows', message: `Row ${excelRow} (${sku}): missing SKU Name` });
+        }
       }
       const key = sku.toUpperCase();
       if (seenSku.has(key)) {
@@ -601,7 +626,7 @@ async function parseAllSheets(buffer: Buffer): Promise<{
     for (let r = headerIdx + 1; r < aoa.length; r++) {
       const rowArr = aoa[r] ?? [];
       if (isBlankRow(rowArr)) continue;
-      const obj: Record<string, unknown> = {};
+      const obj: Record<string, unknown> = { __excelRow: r + 1 };
       headers.forEach((h, i) => { if (h) obj[h] = rowArr[i] ?? ''; });
       rows.push(obj);
     }
@@ -690,7 +715,13 @@ async function resolveBannerObjectIds(codes: string[]): Promise<{ ids: unknown[]
       .replace(/^Ban-0*/i, 'Ban-')
       .replace(/^Ban-(\d)$/, 'Ban-00$1')
       .replace(/^Ban-(\d\d)$/, 'Ban-0$1');
-    const candidates = [...new Set([code, normalizedId, normRef])];
+    const candidates = [...new Set(
+      [code, normalizedId, normRef].flatMap((value) => {
+        const raw = String(value || '').trim();
+        if (!raw) return [];
+        return [raw, raw.toUpperCase(), raw.replace(/^BAN-/i, 'Ban-'), raw.replace(/^Ban-/i, 'BAN-')];
+      }),
+    )];
     const banner = await Banner.findOne({ bannerId: { $in: candidates } }).select('_id bannerId').lean();
     if (banner) {
       ids.push(banner._id);
@@ -708,6 +739,8 @@ async function processSkuMaster(rows: Record<string, unknown>[], darkStoreId?: s
   const { Product } = await import('../products/products.model');
   const { WarehouseInventory, StoreInventory } = await import('../products/store-inventory.model');
   const { WarehouseLocation } = await import('../warehouse/warehouse.models');
+  const { DarkStore } = await import('../store/dark-store.model');
+  const { SODAKKU_UNPROVISIONED_STOCK } = await import('../products/products.stock');
   const result = emptyResult(rows.length);
 
   const warehouseCache = new Map<string, string | null>();
@@ -730,12 +763,17 @@ async function processSkuMaster(rows: Record<string, unknown>[], darkStoreId?: s
     }
 
     const name = String(row['SKU Name'] ?? row.name ?? row.Name ?? '').trim();
+    const excelRow = Number(row['__excelRow']) || i + 2;
     if (!sku) {
-      skip(result, i + 2, '(blank)', 'SKU Code is empty');
+      skip(result, excelRow, '(blank)', 'SKU Code is empty');
       continue;
     }
     if (!name) {
-      result.errors.push({ row: i + 2, ref: sku, error: 'Missing SKU Name' });
+      if (isSodakkuMastersheet()) {
+        skip(result, excelRow, sku, 'Missing SKU Name');
+      } else {
+        result.errors.push({ row: excelRow, ref: sku, error: 'Missing SKU Name' });
+      }
       continue;
     }
 
@@ -781,12 +819,47 @@ async function processSkuMaster(rows: Record<string, unknown>[], darkStoreId?: s
       }
 
       if (darkStoreId) {
+        // Selorg starts a new dark-store row at 0 until stock is received.
+        // Sodakku has no separate receiving step on upload, and a 0 row hides the
+        // product from the customer site once a delivery store is selected.
+        const seedQty = isSodakkuMastersheet()
+          ? Math.max(1, Number(payload.fixedStock) || Number(payload.stockQuantity) || SODAKKU_UNPROVISIONED_STOCK)
+          : 0;
         await StoreInventory.updateOne(
           { storeId: darkStoreId, productId },
-          { $setOnInsert: { storeId: darkStoreId, productId, quantity: 0, reservedQty: 0, isAvailable: true, lowStockThreshold: 5 } },
+          { $setOnInsert: { storeId: darkStoreId, productId, quantity: seedQty, reservedQty: 0, isAvailable: true, lowStockThreshold: 5 } },
           { upsert: true },
         );
+        if (seedQty > 0) {
+          // A previous upload wrote 0. Leave any quantity an admin has already set.
+          await StoreInventory.updateOne(
+            { storeId: darkStoreId, productId, quantity: { $lte: 0 }, reservedQty: { $not: { $gt: 0 } } },
+            { $set: { quantity: seedQty, isAvailable: true } },
+          );
+        }
         result.stocked = (result.stocked ?? 0) + 1;
+      } else if (isSodakkuMastersheet()) {
+        const stores = await DarkStore.find({ isActive: true }).select('_id').lean();
+        const seedQty = Math.max(
+          1,
+          Number(payload.fixedStock) || Number(payload.stockQuantity) || SODAKKU_UNPROVISIONED_STOCK,
+        );
+        for (const store of stores) {
+          await StoreInventory.updateOne(
+            { storeId: store._id, productId },
+            {
+              $setOnInsert: {
+                storeId: store._id,
+                productId,
+                quantity: seedQty,
+                reservedQty: 0,
+                isAvailable: true,
+                lowStockThreshold: 5,
+              },
+            },
+            { upsert: true },
+          );
+        }
       }
     } catch (err) {
       result.errors.push({ row: i + 2, ref: sku, error: (err as Error).message });
@@ -795,7 +868,10 @@ async function processSkuMaster(rows: Record<string, unknown>[], darkStoreId?: s
   return result;
 }
 
-/** Stock one dark store from the SKU Master tab of a master sheet. Existing quantities are left as they are. */
+/**
+ * Stock one dark store from the SKU Master tab of a master sheet.
+ * Existing quantities above zero are left as they are. On Sodakku, a row still at zero is filled.
+ */
 export async function importSkuMasterForDarkStore(buffer: Buffer, darkStoreId: string): Promise<SheetResult> {
   const { sheets } = await parseAllSheets(buffer);
   const rows = getSheetRows(sheets, 'SKU Master');
@@ -831,9 +907,16 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
   const result = emptyResult(rows.length);
   let currentL1Id: string | null = null;
   let currentL2Id: string | null = null;
+  let currentL1Name = '';
+  let currentL2Name = '';
+  const sheetLines: CategorySheetLine[] = [];
+  const unmatchedLines: CategorySheetLine[] = [];
+  const topIdsInSheetOrder = new Set<string>();
+  const subIdsInSheetOrder = new Set<string>();
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
+    const excelRow = Number(row['__excelRow']) || i + 2;
     const catName = str(row['Category']);
     const subCatName = str(row['Sub Category']);
     const productName = str(row['Products']);
@@ -841,7 +924,7 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
 
     // Header rows
     if (catName.toLowerCase() === 'category') {
-      skip(result, i + 2, catName, 'Header row');
+      skip(result, excelRow, catName, 'Header row');
       continue;
     }
 
@@ -852,7 +935,7 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
         const slug = slugify(catName);
         const existing = await Category.findOne({ slug }).lean();
         if (existing) {
-          await Category.updateOne({ slug }, { $set: { name: catName, level: 1, isActive: true } });
+          await Category.updateOne({ slug }, { $set: { name: catName, level: 1, parentId: null, isActive: true } });
           currentL1Id = String(existing._id);
           result.updated++;
         } else {
@@ -860,14 +943,19 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
           currentL1Id = String(created._id);
           result.created++;
         }
+        topIdsInSheetOrder.add(currentL1Id);
+        currentL1Name = catName;
         currentL2Id = null;
+        currentL2Name = '';
       } else if (subCatName) {
         if (!currentL1Id) {
-          skip(result, i + 2, subCatName, 'Sub-category row but no parent category found above it');
+          skip(result, excelRow, subCatName, 'Sub-category row but no parent category found above it');
           continue;
         }
-        const slug = slugify(subCatName);
-        const existing = await Category.findOne({ slug }).lean();
+        const baseSlug = slugify(subCatName);
+        const slugOwner = await Category.findOne({ slug: baseSlug }).select('_id parentId').lean();
+        const slug = subcategorySlug(baseSlug, Boolean(slugOwner && !slugOwner.parentId));
+        const existing = slug === baseSlug ? slugOwner : await Category.findOne({ slug }).select('_id').lean();
         if (existing) {
           await Category.updateOne({ slug }, { $set: { name: subCatName, level: 2, parentId: currentL1Id, isActive: true } });
           currentL2Id = String(existing._id);
@@ -877,7 +965,13 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
           currentL2Id = String(created._id);
           result.created++;
         }
+        subIdsInSheetOrder.add(currentL2Id);
+        currentL2Name = subCatName;
       } else if (productName && hierarchyCode) {
+        const line: CategorySheetLine | null = currentL1Id
+          ? { row: excelRow, productName, hierarchyCode, topId: currentL1Id, topName: currentL1Name, subId: currentL2Id, subName: currentL2Name }
+          : null;
+        if (line) sheetLines.push(line);
         const setPayload: Record<string, unknown> = { hierarchyCode };
         if (currentL2Id) setPayload['subcategoryId'] = currentL2Id;
         if (currentL1Id) setPayload['categoryId'] = currentL1Id;
@@ -894,30 +988,86 @@ async function processCategories(rows: Record<string, unknown>[]): Promise<Sheet
               { $addToSet: { hierarchyCodes: hierarchyCode.toUpperCase() } },
             );
           }
-        } else skip(result, i + 2, productName, `Product "${productName}" not found in DB — hierarchy code not applied`);
+        } else if (line && isSodakkuMastersheet()) unmatchedLines.push(line);
+        else skip(result, excelRow, productName, `Product "${productName}" not found in DB — hierarchy code not applied`);
       } else if (productName && !hierarchyCode) {
-        skip(result, i + 2, productName, 'Row has product name but missing Hierarchy Code');
+        skip(result, excelRow, productName, 'Row has product name but missing Hierarchy Code');
       }
     } catch (err) {
-      result.errors.push({ row: i + 2, ref: catName || subCatName || productName, error: (err as Error).message });
+      result.errors.push({ row: excelRow, ref: catName || subCatName || productName, error: (err as Error).message });
     }
+  }
+
+  if (isSodakkuMastersheet()) {
+    await linkRemainingSkus(result, sheetLines, unmatchedLines);
+    await saveSheetCategoryOrder([...topIdsInSheetOrder], [...subIdsInSheetOrder]);
   }
   return result;
 }
 
-function normalizeCategoryTokens(name: string): string[] {
-  const STOP = new Set(['and', 'the', 'of', 'a', 'category', 'mandi']);
-  return name.toLowerCase()
-    .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9\s]+/g, ' ')
-    .split(/\s+/)
-    .filter((t) => t && !STOP.has(t))
-    .map((t) => (t.length > 3 && t.endsWith('s') ? t.slice(0, -1) : t))
-    .sort();
+/**
+ * Sodakku shows categories in the order of the Categories tab. A sheet listing less than
+ * half of the live categories is a partial edit, so its order is not applied.
+ */
+async function saveSheetCategoryOrder(topIds: string[], subIds: string[]): Promise<void> {
+  const { Category } = await import('../categories/categories.model');
+  const liveTopCategories = await Category.countDocuments({ level: 1, isActive: true });
+  if (topIds.length * 2 < liveTopCategories) return;
+  for (const ids of [topIds, subIds]) {
+    for (const [index, id] of ids.entries()) {
+      await Category.updateOne({ _id: id }, { $set: { order: index + 1 } });
+    }
+  }
 }
 
-function normalizeCategoryKey(name: string): string {
-  return normalizeCategoryTokens(name).join('');
+/**
+ * Sodakku SKU names often differ from the Categories tab ("Mustard" / "Mustard Seeds").
+ * An exact name match replaces the SKU Master path with the sheet code, so a path that is
+ * still present marks a SKU the main pass could not link.
+ */
+async function linkRemainingSkus(
+  result: SheetResult,
+  sheetLines: CategorySheetLine[],
+  unmatchedLines: CategorySheetLine[],
+): Promise<void> {
+  const { Category } = await import('../categories/categories.model');
+  const { Product } = await import('../products/products.model');
+  const unlinked = await Product.find({
+    isActive: true,
+    $or: [{ hierarchyCode: /\|/ }, { categoryId: null }],
+  })
+    .select('_id name hierarchyCode')
+    .lean();
+  const placements = placeUnlinkedSkus(
+    unlinked.map((p) => ({ id: String(p._id), name: String(p.name || ''), hierarchyPath: String(p.hierarchyCode || '') })),
+    sheetLines,
+  );
+
+  const linkedRows = new Set<number>();
+  for (const { skuId, topId, subId, line } of placements) {
+    try {
+      const setPayload: Record<string, unknown> = { categoryId: topId };
+      if (subId) setPayload['subcategoryId'] = subId;
+      if (line) setPayload['hierarchyCode'] = line.hierarchyCode;
+      await Product.updateOne({ _id: skuId }, { $set: setPayload });
+      result.updated++;
+      if (!line) continue;
+      linkedRows.add(line.row);
+      if (line.subId) {
+        await Category.updateOne(
+          { _id: line.subId },
+          { $addToSet: { hierarchyCodes: line.hierarchyCode.toUpperCase() } },
+        );
+      }
+    } catch (err) {
+      result.errors.push({ row: line?.row ?? 0, ref: skuId, error: (err as Error).message });
+    }
+  }
+
+  for (const line of unmatchedLines) {
+    if (linkedRows.has(line.row)) continue;
+    skip(result, line.row, line.productName, `No SKU in SKU Master matches "${line.productName}" — add the SKU or correct the name`);
+  }
 }
 
 function levenshtein(a: string, b: string): number {
@@ -1175,7 +1325,7 @@ async function processHomePageContent(rows: Record<string, unknown>[], job?: Job
     if (!sectionName) {
       if (earlyBanCodes.length > 0) {
         sectionName = earlyBanCodes.length === 1 ? earlyBanCodes[0]! : sectionType;
-      } else if (/^(S\d+|SKU[-_]?\d+)/i.test(requiredDetails.split(/[,\n\r]+/)[0] || '')) {
+      } else if (startsWithSkuRef(requiredDetails)) {
         sectionName = sectionType;
       } else if (videoLink) {
         sectionName = sectionType;
@@ -1254,7 +1404,7 @@ async function processHomePageContent(rows: Record<string, unknown>[], job?: Job
         const skuRefs = requiredDetails
           .split(/[,\n\r]+/)
           .map((r) => r.trim())
-          .filter((r) => /^(S\d+|SKU[-_]?\d+)$/i.test(r))
+          .filter(isSkuRef)
           .map((r) => r.replace(/^SKU[-_]?/i, 'S'));
         if (skuRefs.length > 0) {
           importedSkuCodes.push(...skuRefs);
@@ -1476,11 +1626,19 @@ async function processSubcategories(rows: Record<string, unknown>[], job?: Job):
       const homeLocked = existingHome && ['hero', 'mid', 'large'].includes(String(existingHome.slot));
       const subBannerId = homeLocked ? `${sourceId}-subcat` : sourceId;
 
-      const resolved = await resolveLevel2Category({
-        bannerName,
-        hierarchyCode,
-        categoryId: categoryIdCol,
-      });
+      const approvedSlug = isSodakkuMastersheet()
+        ? Object.entries(SODAKKU_CATEGORY_BANNER_BY_SLUG).find(([, code]) => code === sourceId.toUpperCase())?.[0]
+        : undefined;
+      const approvedCat = approvedSlug
+        ? await Category.findOne({ slug: approvedSlug, level: 2 }).select('_id name slug').lean()
+        : null;
+      const resolved = approvedCat
+        ? { cat: approvedCat }
+        : await resolveLevel2Category({
+          bannerName,
+          hierarchyCode,
+          categoryId: categoryIdCol,
+        });
       if (resolved && 'ambiguous' in resolved) {
         result.errors.push({
           row: i + 2,
@@ -1857,7 +2015,7 @@ export async function downloadAllTemplate(_req: Request, res: Response, next: Ne
     const sampleBrand = sodakkuTemplate ? 'Sodakku' : 'Selorg';
     const sampleCdn = sodakkuTemplate ? 'https://cdn.sodakku.com' : 'https://cdn.selorg.com';
     const SKU_SAMPLE: (string | number)[] = [
-      'S10','Papaya - 5 pcs',1,'Style','Organic','','','',sampleBrand,'',
+      'S10','Papaya - 5 pcs',1,'Style',sodakkuTemplate ? 'Regular' : 'Organic','','','',sampleBrand,'',
       '5 pcs','EACH','','',0,0,0,0,0,'','India','A01',
       59,49,34.5,'08072000',5,'','','','','','','','','',
       'Soft tropical fruit rich in digestive enzymes','High in vitamin C','Procured from India','Improves digestion','',
@@ -2058,6 +2216,8 @@ export async function finalizeImport(req: Request, res: Response, next: NextFunc
     }
 
     let contentRevisionAfter: number | null = null;
+    let removed = { products: 0, categories: 0 };
+    const importWarnings: string[] = [];
 
     if (activate) {
       await MastersheetVersion.updateMany(
@@ -2068,15 +2228,28 @@ export async function finalizeImport(req: Request, res: Response, next: NextFunc
       // Soft-deactivate superseded banners/sections + bump contentRevision only on success
       try {
         contentRevisionAfter = await applyDeferredCleanup(job);
+        if (isSodakkuMastersheet()) {
+          const sync = await syncSodakkuCatalogToSheet(
+            getSheetRows(job.sheets, 'SKU Master'),
+            getSheetRows(job.sheets, 'Categories'),
+          );
+          removed = { products: sync.productsRemoved, categories: sync.categoriesRemoved };
+          importWarnings.push(...sync.warnings);
+          await repairSodakkuStorefrontCatalog();
+        }
         if (contentRevisionAfter == null) {
           const { bumpHomeContentRevision } = await import('../home/home.service');
           const cfg = await bumpHomeContentRevision(`mastersheet-version:${versionId}`);
           contentRevisionAfter =
             typeof cfg?.contentRevision === 'number' ? cfg.contentRevision : null;
         }
-      } catch {
-        /* non-fatal — row data already in DB */
+      } catch (err) {
+        // Non-fatal: row data is already in the DB. Report it, or a half-applied home page looks like success.
+        const reason = (err as Error).message;
+        logger.error('Mastersheet storefront update failed', { versionId, error: reason });
+        importWarnings.push(`Products were saved, but the storefront update did not finish: ${reason}`);
       }
+      await invalidateCatalogCaches().catch(() => undefined);
 
       await MastersheetVersion.updateOne(
         { versionId },
@@ -2187,6 +2360,8 @@ export async function finalizeImport(req: Request, res: Response, next: NextFunc
         totals,
         failedRowCount,
         failedSheets: uniqueFailed,
+        removed,
+        warnings: importWarnings,
         message: activate
           ? 'Master sheet import activated — Web App will serve this database data.'
           : `Import stored as failed and was not activated. ${uniqueFailed.join(', ')}`,
