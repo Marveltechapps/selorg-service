@@ -82,8 +82,12 @@ export const pickerConfig = {
   get bulkBatchBasePayout() { return num('RIDER_BULK_BATCH_BASE_INR', 120); },
 
   get estimatedReviewHours() { return num('PICKER_ONBOARDING_REVIEW_HOURS', 4); },
-  /** Delay before a submitted PENDING picker is auto-approved. Matches the app's under-review → successful animation. */
-  get autoApproveAfterMs() { return num('PICKER_AUTO_APPROVE_AFTER_MS', 5000); },
+  /**
+   * Delay before a submitted PENDING picker is auto-approved.
+   * Default `-1` leaves KYC on the admin Picker Approvals queue, matching rider review.
+   * Set a non-negative millisecond delay only for demo or local review-animation testing.
+   */
+  get autoApproveAfterMs() { return num('PICKER_AUTO_APPROVE_AFTER_MS', -1); },
   get minRatedTripsForRating() { return num('PICKER_MIN_RATED_TRIPS', 5); },
 
   /** Weekly payout run, 0 = Sunday. Default Monday, matching "Every Monday · UPI". */

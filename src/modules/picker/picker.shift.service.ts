@@ -571,10 +571,13 @@ async function countBookings(shiftIds: mongoose.Types.ObjectId[]): Promise<Map<s
 async function hubNames(warehouseKeys: string[]): Promise<Map<string, string>> {
   const keys = warehouseKeys.filter(Boolean);
   if (keys.length === 0) return new Map();
-  const hubs = (await PickerWorkLocation.find({ warehouseKey: { $in: keys } })
-    .select('warehouseKey name')
-    .lean()) as Array<{ warehouseKey: string; name: string }>;
-  return new Map(hubs.map((h) => [h.warehouseKey, h.name]));
+  const { findWorkLocationByHubRef } = await import('./picker.hub');
+  const names = new Map<string, string>();
+  await Promise.all(keys.map(async (key) => {
+    const hub = await findWorkLocationByHubRef(key);
+    if (hub?.name) names.set(key, hub.name);
+  }));
+  return names;
 }
 
 /** Builds the API 18 DTO for one shift, used by book/unbook to return the patched slot. */
@@ -967,7 +970,8 @@ async function assertWithinGeofence(
     throw new AppError('Your shift is not linked to a hub.', 400, 'HUB_REQUIRED');
   }
 
-  const hub = (await PickerWorkLocation.findOne({ warehouseKey }).select('coordinates geofenceRadius name').lean()) as any;
+  const { findWorkLocationByHubRef } = await import('./picker.hub');
+  const hub = await findWorkLocationByHubRef(warehouseKey);
   const assessed = assessClockLocation({
     latitude: location.latitude,
     longitude: location.longitude,

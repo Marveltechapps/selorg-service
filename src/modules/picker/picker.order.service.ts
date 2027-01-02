@@ -15,7 +15,7 @@ import { storeProofOfDeliveryPhoto } from './picker.upload.service';
 import { logger } from '../../utils/logger';
 import * as fulfillment from '../orders/fulfillment.service';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
-import { hubKeyAliases, normalizeRiderHubKey, resolveWarehouseKey } from './picker.hub';
+import { findWorkLocationByHubRef, hubKeyAliases, normalizeRiderHubKey, resolveWarehouseKey } from './picker.hub';
 import { maxLifetimeCancelMinutes } from '../orders/order-auto-cancel.constants';
 import { dropProximityProblem, pendingReviewForDrop, riderMayTakeHub } from './picker.delivery-proof';
 import { notifyOps } from '../admin-inbox/admin-inbox.service';
@@ -178,17 +178,15 @@ async function resolveHubForOrder(order: { offerHubKey?: string | null; storeId?
   const key = String(order.offerHubKey || '').trim();
 
   if (key) {
-    const hub = (await PickerWorkLocation.findOne({ warehouseKey: key })
-      .select('warehouseKey name address coordinates geo')
-      .lean()) as any;
+    const hub = await findWorkLocationByHubRef(key);
     const coords = pointFromRecord(hub);
     if (hub && coords) {
-      return { key: hub.warehouseKey, name: hub.name, address: hub.address || null, ...coords };
+      return { key: hub.warehouseKey, name: hub.name || hub.warehouseKey, address: hub.address || null, ...coords };
     }
     if (hub) {
       const pin = await ensureLatLng([hub.name, hub.address].filter(Boolean).join(', '), null);
       if (pin) {
-        return { key: hub.warehouseKey, name: hub.name, address: hub.address || null, ...pin };
+        return { key: hub.warehouseKey, name: hub.name || hub.warehouseKey, address: hub.address || null, ...pin };
       }
     }
   }

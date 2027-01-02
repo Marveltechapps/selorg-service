@@ -6,7 +6,7 @@ import { auditAdminAction } from '../admin/admin-audit';
 import { assertDarkStoreAccess } from '../admin/staff-scope';
 import { actorAdminId } from '../hhd/hhd-picker-link.service';
 import { workerHubIsLocked } from './picker.config';
-import { ensureOperationalHubs, resolveWarehouseKey } from './picker.hub';
+import { ensureOperationalHubs, findWorkLocationByHubRef, resolveWarehouseKey } from './picker.hub';
 import {
   PickerActionLog,
   PickerNotification,
@@ -68,13 +68,11 @@ function iso(value: Date | string | null | undefined): string | null {
 export async function hubNameMap(keys: string[]): Promise<Map<string, string>> {
   const unique = [...new Set(keys.map((key) => String(key || '').trim()).filter(Boolean))];
   if (unique.length === 0) return new Map();
-  const docs = await PickerWorkLocation.find({ warehouseKey: { $in: unique } })
-    .select('warehouseKey name')
-    .lean() as Array<{ warehouseKey?: string; name?: string }>;
   const names = new Map<string, string>();
-  for (const doc of docs) {
-    if (doc.warehouseKey && doc.name) names.set(String(doc.warehouseKey), doc.name);
-  }
+  await Promise.all(unique.map(async (key) => {
+    const hub = await findWorkLocationByHubRef(key);
+    if (hub?.name) names.set(key, hub.name);
+  }));
   return names;
 }
 
@@ -125,12 +123,10 @@ async function resolveHub(hubId: string): Promise<HubRow> {
   await ensureOperationalHubs();
   const key = await resolveWarehouseKey(hubId, { fallbackToDefault: false });
   if (!key) throw AppError.notFound('Hub', hubId);
-  const hub = await PickerWorkLocation.findOne({ warehouseKey: key })
-    .select('warehouseKey name address type isActive')
-    .lean() as { warehouseKey?: string; name?: string; address?: string; type?: string; isActive?: boolean } | null;
+  const hub = await findWorkLocationByHubRef(hubId);
   if (!hub?.warehouseKey) throw AppError.notFound('Hub', hubId);
   if (hub.isActive === false) throw AppError.conflict('That hub is no longer active. Choose another.', 'HUB_INACTIVE');
-  return { key: hub.warehouseKey, name: hub.name || hub.warehouseKey, address: hub.address || null, type: hub.type };
+  return { key, name: hub.name || key, address: hub.address || null, type: hub.type };
 }
 
 async function assertNoLiveJob(userId: mongoose.Types.ObjectId, activeOrderId?: string | null): Promise<void> {
@@ -194,10 +190,10 @@ export async function getAppHubChange(userId: string): Promise<AppHubChangeStatu
   const names = await namesFor(user);
   const key = await currentHubKey(user.currentLocationId);
   const current = key
-    ? await PickerWorkLocation.findOne({ warehouseKey: key }).select('warehouseKey name address').lean() as { warehouseKey?: string; name?: string; address?: string } | null
+    ? await findWorkLocationByHubRef(key)
     : null;
-  return appStatus(user, names, current?.warehouseKey
-    ? { key: current.warehouseKey, name: current.name || current.warehouseKey, address: current.address || null }
+  return appStatus(user, names, current?.warehouseKey && key
+    ? { key, name: current.name || key, address: current.address || null }
     : key
       ? { key, name: names.get(key) || key, address: null }
       : null);

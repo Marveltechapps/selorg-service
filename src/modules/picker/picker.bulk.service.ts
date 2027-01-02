@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { Order } from '../orders/order.model';
 import * as fulfillment from '../orders/fulfillment.service';
 import { Cluster } from '../rider/rider.models';
-import { PickerUser, PickerWorkLocation, deriveDeliveryMode } from './picker.models';
+import { PickerUser, deriveDeliveryMode } from './picker.models';
 import {
   PickerBulkBatch, PickerPodPhoto, type IBulkBatchStop, type IPickerBulkBatch,
 } from './picker.rider.models';
@@ -183,9 +183,7 @@ async function materializeFromCluster(pickerId: string): Promise<IPickerBulkBatc
     .select('currentLocationId vehicleType vehicleRegistrationNumber')
     .lean()) as any;
   const hub = user?.currentLocationId
-    ? ((await PickerWorkLocation.findOne({ warehouseKey: user.currentLocationId })
-        .select('warehouseKey name coordinates')
-        .lean()) as any)
+    ? await (await import('./picker.hub')).findWorkLocationByHubRef(user.currentLocationId)
     : null;
 
   const hubLat = hub?.coordinates?.latitude ?? cluster.center?.lat;
@@ -195,7 +193,7 @@ async function materializeFromCluster(pickerId: string): Promise<IPickerBulkBatc
     const dropLat = order.deliveryAddress?.latitude;
     const dropLng = order.deliveryAddress?.longitude;
     const distanceKm = hasCoords(hubLat, hubLng) && hasCoords(dropLat, dropLng)
-      ? Math.round(haversineKm(hubLat, hubLng, dropLat, dropLng) * 10) / 10
+      ? Math.round(haversineKm(Number(hubLat), Number(hubLng), Number(dropLat), Number(dropLng)) * 10) / 10
       : undefined;
     const etaMinutes = distanceKm != null
       ? Math.max(1, Math.round(distanceKm * pickerConfig.minutesPerKm + pickerConfig.minutesPerStopBuffer))

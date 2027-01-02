@@ -176,10 +176,8 @@ export function readCoords(body?: Record<string, unknown> | null): ClockFix | un
 
 async function resolveHub(warehouseKey?: string | null) {
   if (!warehouseKey) return null;
-  return PickerWorkLocation.findOne({ warehouseKey }).lean() as Promise<{
-    warehouseKey: string; name: string; address?: string;
-    coordinates?: { latitude?: number; longitude?: number }; geofenceRadius?: number;
-  } | null>;
+  const { findWorkLocationByHubRef } = await import('./picker.hub');
+  return findWorkLocationByHubRef(warehouseKey);
 }
 
 type ClockVerdict = {
@@ -548,9 +546,10 @@ function approvalTone(accountState: AppOnboardingState, submitted?: boolean): Ve
 }
 
 /**
- * Auto-activates a picker who submitted for review once the short review
- * window has elapsed. Status polling from the app is the trigger, so the
- * under-review screen can animate under review → pending → successful.
+ * Optional demo path: auto-activates a submitted picker after a short delay.
+ * Production default (`PICKER_AUTO_APPROVE_AFTER_MS=-1`) leaves the application
+ * PENDING until an admin reviews KYC on Picker Approvals. Riders never use this
+ * path; their applications stay on Rider Approvals.
  */
 export async function autoApproveSubmittedPicker(pickerId: string): Promise<boolean> {
   const delayMs = pickerConfig.autoApproveAfterMs;
@@ -558,6 +557,7 @@ export async function autoApproveSubmittedPicker(pickerId: string): Promise<bool
 
   const user = await PickerUser.findById(pickerId);
   if (!user) return false;
+  if (String(user.workforceRole || '').toLowerCase() === 'rider') return false;
   if (String(user.status || '').toUpperCase() !== 'PENDING') return false;
 
   const submittedAt = user.onboarding?.submittedForReviewAt;

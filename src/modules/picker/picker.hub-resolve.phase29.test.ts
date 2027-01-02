@@ -30,6 +30,14 @@ jest.mock('./picker.rider.models', () => ({
 jest.mock('./picker.hub', () => ({
   ensureOperationalHubs: (...args: unknown[]) => ensureOperationalHubs(...args),
   resolveWarehouseKey: (...args: unknown[]) => resolveWarehouseKey(...args),
+  findWorkLocationByHubRef: async (raw?: string | null) => {
+    const value = String(raw || '').trim();
+    if (!value) return null;
+    const query = workLocFindOne({ warehouseKey: value });
+    if (query && typeof query.select === 'function') return query.select().lean();
+    if (query && typeof query.lean === 'function') return query.lean();
+    return query ?? null;
+  },
 }));
 
 jest.mock('./picker.cash.service', () => ({

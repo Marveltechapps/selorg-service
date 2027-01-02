@@ -15,7 +15,7 @@ import { pickerConfig, toApiAccountStatus, VEHICLE_LABELS, workerHubIsLocked } f
 import { distanceDisplay, haversineKm, hasCoords, maskDocumentNumber } from './picker.format';
 import { getCashInHand } from './picker.cash.service';
 import { storeKycDocument } from './picker.upload.service';
-import { ensureOperationalHubs, resolveWarehouseKey } from './picker.hub';
+import { ensureOperationalHubs, findWorkLocationByHubRef, resolveWarehouseKey } from './picker.hub';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import { syncDarkStoreWorkLocation, type DarkStoreLike } from './work-location-sync';
 
@@ -53,7 +53,7 @@ async function resolveHub(warehouseKey?: string | null): Promise<{ id: string | 
   await ensureOperationalHubs();
   const key = await resolveWarehouseKey(warehouseKey, { fallbackToDefault: false });
   if (!key) return { id: null, name: null };
-  const hub = (await PickerWorkLocation.findOne({ warehouseKey: key }).select('warehouseKey name').lean()) as { name?: string } | null;
+  const hub = await findWorkLocationByHubRef(warehouseKey);
   if (hub) return { id: key, name: hub.name || null };
   return { id: key, name: null };
 }
@@ -193,7 +193,7 @@ export async function updateRiderProfile(
     await ensureOperationalHubs();
     const hubKey = await resolveWarehouseKey(input.hubId, { fallbackToDefault: false });
     if (!hubKey) throw AppError.notFound('Hub', input.hubId);
-    const hub = (await PickerWorkLocation.findOne({ warehouseKey: hubKey }).select('isActive type').lean()) as { isActive?: boolean; type?: string } | null;
+    const hub = await findWorkLocationByHubRef(input.hubId);
     if (!hub && hubKey !== DEFAULT_HUB_KEY) throw AppError.notFound('Hub', input.hubId);
     if (hub && !hub.isActive) throw AppError.conflict('That hub is no longer active. Please choose another.', 'HUB_INACTIVE');
     updates.currentLocationId = hubKey;
@@ -383,28 +383,20 @@ export async function listHubs(params: {
 }
 
 export async function getHubById(hubId: string): Promise<HubDto> {
-  const loc = (await PickerWorkLocation.findOne({
-    $or: [
-      { warehouseKey: hubId },
-      ...(mongoose.isValidObjectId(hubId) ? [{ _id: hubId }] : []),
-    ],
-  }).lean()) as {
-    warehouseKey: string; name: string; address?: string; type: 'warehouse' | 'darkstore';
-    isActive: boolean; coordinates?: { latitude?: number; longitude?: number }; dispatchBays?: number;
-  } | null;
+  const loc = await findWorkLocationByHubRef(hubId);
   if (!loc) throw AppError.notFound('Hub', hubId);
   const lat = loc.coordinates?.latitude ?? null;
   const lng = loc.coordinates?.longitude ?? null;
   return {
     id: loc.warehouseKey,
-    name: loc.name,
+    name: loc.name || loc.warehouseKey,
     address: loc.address || null,
-    type: loc.type,
+    type: loc.type || 'darkstore',
     coordinates: { latitude: lat, longitude: lng },
     distanceKm: null,
     distanceDisplay: null,
     dispatchBays: loc.dispatchBays ?? null,
-    isActive: loc.isActive,
+    isActive: loc.isActive !== false,
   };
 }
 
@@ -605,9 +597,7 @@ export async function acknowledgeKit(
   if (hubId) {
     await ensureOperationalHubs();
     const resolvedHub = await resolveWarehouseKey(hubId, { fallbackToDefault: false });
-    const hub = resolvedHub
-      ? ((await PickerWorkLocation.findOne({ warehouseKey: resolvedHub }).select('isActive').lean()) as { isActive?: boolean } | null)
-      : null;
+    const hub = resolvedHub ? await findWorkLocationByHubRef(hubId) : null;
     if (resolvedHub && ((hub?.isActive !== false && hub) || resolvedHub === DEFAULT_HUB_KEY)) {
       hubId = resolvedHub;
       await PickerUser.findByIdAndUpdate(pickerId, { $set: { currentLocationId: resolvedHub } });

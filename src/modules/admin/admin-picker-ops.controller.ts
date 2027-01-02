@@ -211,7 +211,16 @@ async function shapePickers(pickers: any[]) {
 
 export async function listPickerApprovals(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const pickers = await PickerUser.find({ status: { $in: ['PENDING', 'ACTIVE', 'REJECTED', 'SUSPENDED', 'UNDER_REVIEW', 'DOCS_REQUIRED'] }, workforceRole: { $ne: 'rider' } })
+    const pickers = await PickerUser.find({
+      workforceRole: { $ne: 'rider' },
+      status: { $in: ['PENDING', 'ACTIVE', 'REJECTED', 'SUSPENDED', 'UNDER_REVIEW', 'DOCS_REQUIRED'] },
+      // Incomplete signups stay PENDING until they submit KYC. Only submitted
+      // applications belong on Picker Approvals, same as rider review.
+      $or: [
+        { status: { $ne: 'PENDING' } },
+        { 'onboarding.submittedForReviewAt': { $exists: true, $ne: null } },
+      ],
+    })
       .sort({ createdAt: -1 })
       .limit(200)
       .lean();

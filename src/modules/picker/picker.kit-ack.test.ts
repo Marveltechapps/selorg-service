@@ -49,6 +49,7 @@ jest.mock('./picker.hub', () => ({
     const value = String(raw || '').trim();
     return value || null;
   },
+  findWorkLocationByHubRef: async () => ({ isActive: true, warehouseKey: 'hub-a' }),
 }));
 
 jest.mock('../store/dark-store.model', () => ({ DarkStore: {} }));

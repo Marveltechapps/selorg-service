@@ -130,6 +130,42 @@ export async function hubKeyAliases(raw?: string | null): Promise<string[]> {
   return [...keys];
 }
 
+export type WorkLocationRow = {
+  warehouseKey: string;
+  name?: string;
+  address?: string;
+  type?: 'warehouse' | 'darkstore';
+  isActive?: boolean;
+  coordinates?: { latitude?: number; longitude?: number };
+  geo?: { type?: string; coordinates?: number[] };
+  dispatchBays?: number;
+  geofenceRadius?: number;
+};
+
+/**
+ * Find the work-location row for any hub reference the apps send: store code,
+ * dark-store ObjectId, or `picker_work_locations.warehouseKey`. Admin dark stores
+ * are listed and synced under the Mongo id, while `resolveWarehouseKey` returns
+ * the store code — looking up only the code made a listed hub fail as "not found".
+ */
+export async function findWorkLocationByHubRef(
+  raw?: string | null,
+): Promise<WorkLocationRow | null> {
+  const value = String(raw || '').trim();
+  if (!value) return null;
+
+  const direct = (await PickerWorkLocation.findOne({ warehouseKey: value }).lean()) as WorkLocationRow | null;
+  if (direct) return direct;
+
+  const aliases = (await hubKeyAliases(value)).filter((alias) => alias !== value);
+  const or: Record<string, unknown>[] = [];
+  if (aliases.length > 0) or.push({ warehouseKey: { $in: aliases } });
+  if (mongoose.isValidObjectId(value)) or.push({ _id: value });
+  if (or.length === 0) return null;
+
+  return (await PickerWorkLocation.findOne({ $or: or }).lean()) as WorkLocationRow | null;
+}
+
 /**
  * Resolve any stored hub reference (warehouseKey OR PickerWorkLocation ObjectId)
  * to the canonical warehouseKey used on CustomerOrder.offerHubKey.
