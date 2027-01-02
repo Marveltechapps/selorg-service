@@ -27,7 +27,8 @@ export async function getProfile(req: Request, res: Response, next: NextFunction
       user.lastLogin = new Date();
     }
 
-    res.status(200).json(ResponseFormatter.success(mapUserView(user)));
+    const { mapUserViewWithHub } = await import('./hhd.mappers');
+    res.status(200).json(ResponseFormatter.success(await mapUserViewWithHub(user)));
   } catch (error) {
     next(error);
   }
@@ -72,7 +73,8 @@ export async function updateProfile(
     }
 
     await user.save();
-    res.status(200).json(ResponseFormatter.success(mapUserView(user)));
+    const { mapUserViewWithHub } = await import('./hhd.mappers');
+    res.status(200).json(ResponseFormatter.success(await mapUserViewWithHub(user)));
   } catch (error) {
     next(error);
   }

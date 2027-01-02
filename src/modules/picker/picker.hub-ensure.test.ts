@@ -2,9 +2,13 @@
  * Phase 21 Fix A — ensureOperationalHubs once-per-process / TTL + failure recovery.
  */
 const updateOne = jest.fn();
+const updateMany = jest.fn();
 
 jest.mock('../picker/picker.models', () => ({
-  PickerWorkLocation: { updateOne: (...args: unknown[]) => updateOne(...args) },
+  PickerWorkLocation: {
+    updateOne: (...args: unknown[]) => updateOne(...args),
+    updateMany: (...args: unknown[]) => updateMany(...args),
+  },
   PickerUser: { updateOne: jest.fn() },
 }));
 
@@ -20,10 +24,20 @@ import {
 } from './picker.hub';
 
 describe('ensureOperationalHubs memo', () => {
+  const previousBrand = process.env.APP_BRAND;
+
   beforeEach(() => {
+    process.env.APP_BRAND = 'selorg';
     __resetOperationalHubsEnsureForTests();
     updateOne.mockReset();
+    updateMany.mockReset();
     updateOne.mockResolvedValue({ acknowledged: true });
+    updateMany.mockResolvedValue({ acknowledged: true });
+  });
+
+  afterAll(() => {
+    if (previousBrand === undefined) delete process.env.APP_BRAND;
+    else process.env.APP_BRAND = previousBrand;
   });
 
   it('runs a single upsert for concurrent callers', async () => {

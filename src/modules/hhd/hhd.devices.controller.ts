@@ -25,7 +25,12 @@ export async function getCurrentDevice(
       return next(new AppError('User not found', 404, 'NOT_FOUND'));
     }
 
-    const darkstore = (hhdUser.darkstore as string) || (hhdUser.warehouse as string) || null;
+    const { resolveOperatorHub } = await import('./hhd.claim');
+    const darkstore =
+      String((await resolveOperatorHub(hhdUserId)) || '').trim() ||
+      (hhdUser.darkstore as string) ||
+      (hhdUser.warehouse as string) ||
+      null;
     const shift = {
       startTime: hhdUser.shift?.startTime || '09:00',
       endTime: hhdUser.shift?.endTime || '17:00',

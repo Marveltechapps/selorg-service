@@ -40,6 +40,18 @@ export async function hubAliasSet(raw?: string | null): Promise<Set<string>> {
   const hit = hubAliasCache.get(cacheKey);
   if (hit && Date.now() - hit.at < HUB_ALIAS_TTL_MS) return new Set(hit.keys);
   addAlias(set, value);
+  try {
+    const { resolveWarehouseKey, LEGACY_ADYAR_HUB_KEY } = await import('../picker/picker.hub');
+    const { DEFAULT_HUB_KEY } = await import('../orders/fulfillment.service');
+    const canonical = await resolveWarehouseKey(value, { fallbackToDefault: false });
+    addAlias(set, canonical);
+    if (canonical === DEFAULT_HUB_KEY || canonical === LEGACY_ADYAR_HUB_KEY) {
+      addAlias(set, DEFAULT_HUB_KEY);
+      addAlias(set, LEGACY_ADYAR_HUB_KEY);
+    }
+  } catch {
+    // Alias lookup stays best-effort; the raw key is already in the set.
+  }
 
   const idClause = mongoose.isValidObjectId(value) ? [{ _id: value }] : [];
   const store = await DarkStore.findOne({ $or: [{ code: value }, ...idClause] })
@@ -106,7 +118,7 @@ async function queryOnShiftPickers(): Promise<OnShiftPicker[]> {
   for (const assignment of assignments) {
     const user = byId.get(String(assignment.userId));
     if (!user?.hhdUserId || !activeHhd.has(String(user.hhdUserId))) continue;
-    const hubKeys = await hubAliasSet(String(assignment.warehouseKey || user.currentLocationId || ''));
+    const hubKeys = await hubAliasSet(String(user.currentLocationId || assignment.warehouseKey || ''));
     pickers.push({
       hhdUserId: String(user.hhdUserId),
       name: String(user.name || 'Picker'),
@@ -132,18 +144,21 @@ async function leastBusy(pickers: OnShiftPicker[]): Promise<OnShiftPicker | null
   )[0];
 }
 
+/** Pickers at this hub. A lone picker on another store must not receive the ticket. */
+export function pickersMatchingHub(pickers: OnShiftPicker[], aliases: Set<string>): OnShiftPicker[] {
+  if (!aliases.size) return pickers;
+  return pickers.filter((picker) => hubsOverlap(picker.hubKeys, aliases));
+}
+
 /**
  * The picker who should receive this order in the HSD app.
- * Match the order's store first. If nobody at that store is on shift and only
- * one picker is on shift anywhere, that picker gets it.
+ * Only a picker whose current hub matches the order store is eligible.
  */
 export async function chooseOnShiftHhdPicker(orderHub?: string | null): Promise<OnShiftPicker | null> {
   const pickers = (await loadOnShiftPickers()).filter((picker) => !picker.demo);
   if (!pickers.length) return null;
   const aliases = await hubAliasSet(orderHub);
-  const matched = aliases.size ? pickers.filter((picker) => hubsOverlap(picker.hubKeys, aliases)) : pickers;
-  const pool = matched.length ? matched : pickers.length === 1 ? pickers : [];
-  return leastBusy(pool);
+  return leastBusy(pickersMatchingHub(pickers, aliases));
 }
 
 export async function isHhdUserOnShift(hhdUserId: string): Promise<boolean> {

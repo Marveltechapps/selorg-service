@@ -3,7 +3,11 @@ import { PickerWorkLocation, PickerUser } from '../picker/picker.models';
 import { Store } from '../store/store.model';
 import { DarkStore } from '../store/dark-store.model';
 import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
+import { getBrand } from '../../config/brand';
 import { logger } from '../../utils/logger';
+
+/** Selorg's live Adyar key. Sodakku Adyar is the dark-store code DS-01. */
+export const LEGACY_ADYAR_HUB_KEY = 'DS-Adyar-01';
 
 /** Chennai Adyar — the live order spine hub key used by customer/HHD fulfillment. */
 export const ADYAR_HUB = {
@@ -51,6 +55,12 @@ type HubCodeDoc = { _id: mongoose.Types.ObjectId; code?: string | null };
  *
  * Live Chennai hubs live in `dark_stores` (DarkStore). Admin `stores` is checked too.
  */
+async function canonicalLegacyAdyarHub(value: string): Promise<string | null> {
+  if (value !== LEGACY_ADYAR_HUB_KEY) return null;
+  if (DEFAULT_HUB_KEY === LEGACY_ADYAR_HUB_KEY) return LEGACY_ADYAR_HUB_KEY;
+  return (await canonicalDarkStoreHub(DEFAULT_HUB_KEY)) || DEFAULT_HUB_KEY;
+}
+
 async function canonicalDarkStoreHub(value: string): Promise<string | null> {
   if (mongoose.isValidObjectId(value)) {
     const darkById = (await DarkStore.findById(value)
@@ -126,6 +136,9 @@ export async function hubKeyAliases(raw?: string | null): Promise<string[]> {
   if (canonical && canonical !== value) {
     for (const alias of await collectStoreAliases(canonical)) keys.add(alias);
   }
+  if (canonical === DEFAULT_HUB_KEY && DEFAULT_HUB_KEY !== LEGACY_ADYAR_HUB_KEY) {
+    keys.add(LEGACY_ADYAR_HUB_KEY);
+  }
 
   return [...keys];
 }
@@ -179,11 +192,15 @@ export async function resolveWarehouseKey(
     return opts.fallbackToDefault === false ? null : DEFAULT_HUB_KEY;
   }
 
-  // Canonical Adyar hub — no Mongo round-trip (offerHubKey / currentLocationId already normalized).
+  // Canonical default hub — no Mongo round-trip (offerHubKey / currentLocationId already normalized).
   if (value === DEFAULT_HUB_KEY) return DEFAULT_HUB_KEY;
 
   const cached = warehouseKeyMemo.get(value);
   if (cached && cached.untilMs > Date.now()) return cached.key;
+
+  // Sodakku still has leftover Selorg hub rows keyed DS-Adyar-01. That key is Adyar DS-01.
+  const fromLegacy = await canonicalLegacyAdyarHub(value);
+  if (fromLegacy) return rememberWarehouseKey(value, fromLegacy);
 
   // Store code / ObjectId first so HHD `DS-09` and rider ObjectId location collapse together.
   const fromStore = await canonicalDarkStoreHub(value);
@@ -244,11 +261,19 @@ export async function ensureOperationalHubs(): Promise<void> {
 
   operationalHubsInFlight = (async () => {
     try {
-      await PickerWorkLocation.updateOne(
-        { warehouseKey: ADYAR_HUB.warehouseKey },
-        { $setOnInsert: ADYAR_HUB },
-        { upsert: true },
-      );
+      if (getBrand().id === 'sodakku') {
+        // Admin dark stores are the source of truth. The Selorg Adyar seed is not a Sodakku hub.
+        await PickerWorkLocation.updateMany(
+          { warehouseKey: LEGACY_ADYAR_HUB_KEY, isActive: { $ne: false } },
+          { $set: { isActive: false } },
+        );
+      } else {
+        await PickerWorkLocation.updateOne(
+          { warehouseKey: ADYAR_HUB.warehouseKey },
+          { $setOnInsert: ADYAR_HUB },
+          { upsert: true },
+        );
+      }
       operationalHubsOkUntilMs = Date.now() + OPERATIONAL_HUBS_ENSURE_TTL_MS;
     } catch (err) {
       operationalHubsOkUntilMs = 0;

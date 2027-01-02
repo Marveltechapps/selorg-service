@@ -97,9 +97,11 @@ function storeRackCode(storeCode: string, rackIdentifier: string, slotNumber: nu
 async function storeCodeForHub(hub: string): Promise<string> {
   const raw = hub.trim();
   if (!raw) return '';
-  const clauses: Record<string, unknown>[] = [{ code: raw }, { code: raw.toUpperCase() }];
-  if (mongoose.isValidObjectId(raw)) {
-    clauses.push({ _id: raw }, { warehouseId: new mongoose.Types.ObjectId(raw) });
+  const { resolveWarehouseKey } = await import('../picker/picker.hub');
+  const canonical = (await resolveWarehouseKey(raw, { fallbackToDefault: false })) || raw;
+  const clauses: Record<string, unknown>[] = [{ code: canonical }, { code: canonical.toUpperCase() }];
+  if (mongoose.isValidObjectId(canonical)) {
+    clauses.push({ _id: canonical }, { warehouseId: new mongoose.Types.ObjectId(canonical) });
   }
   const store = await DarkStore.findOne({ $or: clauses }).select('code').lean();
   return store ? String(store.code || '').toUpperCase() : '';

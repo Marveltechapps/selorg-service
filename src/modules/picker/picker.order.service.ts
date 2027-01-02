@@ -180,13 +180,14 @@ async function resolveHubForOrder(order: { offerHubKey?: string | null; storeId?
   if (key) {
     const hub = await findWorkLocationByHubRef(key);
     const coords = pointFromRecord(hub);
+    const hubKey = (await resolveWarehouseKey(hub?.warehouseKey || key, { fallbackToDefault: false })) || hub?.warehouseKey || key;
     if (hub && coords) {
-      return { key: hub.warehouseKey, name: hub.name || hub.warehouseKey, address: hub.address || null, ...coords };
+      return { key: hubKey, name: hub.name || hubKey, address: hub.address || null, ...coords };
     }
     if (hub) {
       const pin = await ensureLatLng([hub.name, hub.address].filter(Boolean).join(', '), null);
       if (pin) {
-        return { key: hub.warehouseKey, name: hub.name || hub.warehouseKey, address: hub.address || null, ...pin };
+        return { key: hubKey, name: hub.name || hubKey, address: hub.address || null, ...pin };
       }
     }
   }

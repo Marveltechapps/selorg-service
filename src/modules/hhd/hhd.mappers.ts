@@ -252,6 +252,24 @@ export function mapUserView(user: IHHDUser | Record<string, unknown>): Record<st
   };
 }
 
+/** Linked picker's current hub wins over a stale handheld darkstore string. */
+export async function mapUserViewWithHub(user: IHHDUser | Record<string, unknown>): Promise<Record<string, unknown>> {
+  const view = mapUserView(user);
+  const id = String(view.id || '');
+  if (!id) return view;
+  try {
+    const { resolveOperatorHub } = await import('./hhd.claim');
+    const hub = String((await resolveOperatorHub(id)) || '').trim();
+    if (hub) {
+      view.darkstore = hub;
+      view.warehouse = hub;
+    }
+  } catch {
+    // Profile still returns the stored handheld store if hub lookup fails.
+  }
+  return view;
+}
+
 export function isActivePickStatus(status: string): boolean {
   return (
     status === ORDER_STATUS.PENDING ||

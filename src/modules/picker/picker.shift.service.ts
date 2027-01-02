@@ -14,6 +14,7 @@ import { getCashInHand } from './picker.cash.service';
 import { emitOpsUpdate, emitToPicker } from '../../services/realtime.service';
 import { safeNotify } from '../admin-inbox/admin-inbox.service';
 import { logger } from '../../utils/logger';
+import { hubKeyAliases, LEGACY_ADYAR_HUB_KEY, resolveWarehouseKey } from './picker.hub';
 
 /**
  * Shift booking and online presence (APIs 18–23).
@@ -434,7 +435,10 @@ export async function announceNewShift(shift: ShiftLike): Promise<void> {
     status: { $in: ['ACTIVE', 'active'] },
     ...(role === 'rider' ? { workforceRole: 'rider' } : { workforceRole: { $ne: 'rider' } }),
   };
-  if (shift.warehouseKey) filter.currentLocationId = shift.warehouseKey;
+  if (shift.warehouseKey) {
+    const aliases = await hubKeyAliases(shift.warehouseKey);
+    filter.currentLocationId = { $in: aliases };
+  }
   const users = (await PickerUser.find(filter).select('_id').limit(1000).lean()) as Array<{ _id: mongoose.Types.ObjectId }>;
   await notifyPickersOfShiftChange(users.map((u) => u._id), shift, 'created');
 }
@@ -558,6 +562,32 @@ function toShiftSlotDto(
   };
 }
 
+/** One bookable slot per template/day when the same hub was stored under several keys. */
+export function dedupeHubShiftSlots(
+  shifts: any[],
+  canonicalHub: string | null,
+  preferredIds: Set<string> = new Set(),
+): any[] {
+  const rank = (shift: { _id?: unknown; warehouseKey?: string }) => {
+    if (preferredIds.has(String(shift._id))) return -1;
+    const key = String(shift.warehouseKey || '');
+    if (canonicalHub && key === canonicalHub) return 0;
+    if (key === LEGACY_ADYAR_HUB_KEY) return 2;
+    return 1;
+  };
+  const best = new Map<string, any>();
+  for (const shift of shifts) {
+    const day = shift.date ? new Date(shift.date).getTime() : 0;
+    const id = `${shift.templateId || shift._id}|${day}|${shift.startTime || ''}|${shift.endTime || ''}`;
+    const current = best.get(id);
+    if (!current || rank(shift) < rank(current)) best.set(id, shift);
+  }
+  return [...best.values()].sort((a, b) => {
+    const day = new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime();
+    return day || String(a.startTime || '').localeCompare(String(b.startTime || ''));
+  });
+}
+
 /** Live booking counts for a set of shifts, excluding cancellations and no-shows. */
 async function countBookings(shiftIds: mongoose.Types.ObjectId[]): Promise<Map<string, number>> {
   if (shiftIds.length === 0) return new Map();
@@ -613,7 +643,11 @@ export async function listAvailableShifts(
   // COMPLETED rows stay in the query: a slot that ended is still the picker's own
   // started / completed / expired card. Unbooked ended slots are filtered below.
   const query: Record<string, unknown> = { status: { $in: ['SCHEDULED', 'ACTIVE', 'COMPLETED'] } };
-  if (warehouseKey) query.warehouseKey = warehouseKey;
+  if (warehouseKey) {
+    // Dashboard slots are stored under the work-location ObjectId; pickers keep the store code.
+    const aliases = await hubKeyAliases(warehouseKey);
+    query.warehouseKey = { $in: aliases };
+  }
 
   // With no explicit day the app is asking for its upcoming list. Yesterday is
   // included so an overnight shift that is still running stays visible.
@@ -628,7 +662,21 @@ export async function listAvailableShifts(
       : hubDayEnd(new Date(today.getTime() + (UPCOMING_DAYS - 1) * 86400000));
   query.$or = [{ date: { $gte: from, $lte: to } }, { date: null }, { date: { $exists: false } }];
 
-  const shifts = (await PickerShift.find(query).sort({ date: 1, startTime: 1 }).lean()) as any[];
+  const rawShifts = (await PickerShift.find(query).sort({ date: 1, startTime: 1 }).lean()) as any[];
+  if (rawShifts.length === 0) return [];
+
+  const myAssignments = (await PickerShiftAssignment.find({
+    userId: new mongoose.Types.ObjectId(pickerId),
+    shiftId: { $in: rawShifts.map((s) => s._id) },
+    status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED'] },
+  })
+    .select('shiftId status startedAt')
+    .lean()) as Array<MyAssignment & { shiftId: mongoose.Types.ObjectId }>;
+  const shifts = dedupeHubShiftSlots(
+    rawShifts,
+    warehouseKey ? await resolveWarehouseKey(warehouseKey, { fallbackToDefault: false }) : null,
+    new Set(myAssignments.map((row) => String(row.shiftId))),
+  );
   if (shifts.length === 0) return [];
 
   const now = new Date();
@@ -636,17 +684,13 @@ export async function listAvailableShifts(
     logger.error('[pickerShiftLifecycle] reconcile on read failed', { error: (err as Error)?.message });
   });
 
-  const [counts, names, myAssignments] = await Promise.all([
+  const keptIds = new Set(shifts.map((s) => String(s._id)));
+  const [counts, names] = await Promise.all([
     countBookings(shifts.map((s) => s._id)),
     hubNames(shifts.map((s) => s.warehouseKey)),
-    PickerShiftAssignment.find({
-      userId: new mongoose.Types.ObjectId(pickerId),
-      shiftId: { $in: shifts.map((s) => s._id) },
-      status: { $in: ['ASSIGNED', 'STARTED', 'COMPLETED'] },
-    })
-      .select('shiftId status startedAt')
-      .lean() as Promise<Array<MyAssignment & { shiftId: mongoose.Types.ObjectId }>>,
   ]);
+  const keptAssignments = myAssignments.filter((row) => keptIds.has(String(row.shiftId)));
+  myAssignments.splice(0, myAssignments.length, ...keptAssignments);
 
   const mine = new Map(myAssignments.map((a) => [String(a.shiftId), a]));
   return shifts

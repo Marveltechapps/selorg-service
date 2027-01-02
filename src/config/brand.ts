@@ -126,6 +126,8 @@ export interface BrandProfile {
   readonly operations: {
     readonly darkstoreName: string;
     readonly warehouseName: string;
+    /** Canonical hub key used when an order or worker has no store assigned. */
+    readonly defaultHubKey: string;
   };
 
   readonly messaging: {
@@ -211,6 +213,7 @@ const SELORG: BrandProfile = {
   operations: {
     darkstoreName: 'Selorg Darkstore',
     warehouseName: 'Selorg Warehouse',
+    defaultHubKey: 'DS-Adyar-01',
   },
   messaging: {
     smsOtpTemplate: 'Your Selorg verification code is {otp}. Valid for 5 minutes. Do not share.',
@@ -282,6 +285,7 @@ const SODAKKU: BrandProfile = {
   operations: {
     darkstoreName: 'Sodakku Darkstore',
     warehouseName: 'Sodakku Warehouse',
+    defaultHubKey: 'DS-01',
   },
   messaging: {
     smsOtpTemplate: 'Your Sodakku verification code is {otp}. Valid for 5 minutes. Do not share.',

@@ -590,7 +590,8 @@ export async function getMe(req: Request, res: Response, next: NextFunction): Pr
     if (!user) {
       return next(new AppError('Session expired. Please sign in again.', 401, 'SESSION_EXPIRED'));
     }
-    res.status(200).json(ResponseFormatter.success(mapUserView(user as never)));
+    const { mapUserViewWithHub } = await import('./hhd.mappers');
+    res.status(200).json(ResponseFormatter.success(await mapUserViewWithHub(user as never)));
   } catch (error) {
     next(error);
   }

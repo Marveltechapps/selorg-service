@@ -10,9 +10,11 @@ import { ensureOperationalHubs, findWorkLocationByHubRef, resolveWarehouseKey } 
 import {
   PickerActionLog,
   PickerNotification,
+  PickerShiftAssignment,
   PickerUser,
   PickerWorkLocation,
 } from './picker.models';
+import { HHDUser } from '../hhd/hhd.models';
 import { PickerBulkBatch } from './picker.rider.models';
 import {
   collectHubKeys,
@@ -312,6 +314,17 @@ async function applyHub(
   const updated = await PickerUser.findByIdAndUpdate(user._id, { $set }, { new: true })
     .select('hhdUserId workforceRole currentLocationId hubChangeRequest hubChangeNotice name')
     .lean() as (HubChangeCarrier & { hhdUserId?: unknown; name?: string }) | null;
+
+  await PickerShiftAssignment.updateMany(
+    { userId: user._id, status: 'STARTED' },
+    { $set: { warehouseKey: hub.key } },
+  );
+  if (updated?.hhdUserId) {
+    await HHDUser.updateOne(
+      { _id: updated.hhdUserId },
+      { $set: { darkstore: hub.key, warehouse: hub.key } },
+    );
+  }
 
   const fromName = fromKey ? (await hubNameMap([fromKey])).get(fromKey) || fromKey : 'no hub';
   const body = source === 'request'

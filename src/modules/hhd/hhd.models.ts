@@ -471,11 +471,44 @@ HHDRackSchema.index(
   { unique: true, partialFilterExpression: { storeCode: { $type: 'string' } } },
 );
 
+/** Mongo throws this when `collection.indexes()` runs before the collection exists. */
+export function isMissingCollectionError(err: unknown): boolean {
+  const error = err as { code?: number; codeName?: string; message?: string };
+  return (
+    error?.code === 26 ||
+    error?.codeName === 'NamespaceNotFound' ||
+    /ns does not exist/i.test(String(error?.message ?? ''))
+  );
+}
+
+/** Fresh brand databases have no `hhd_racks` collection until the first rack scan. */
+async function ensureHhdRackCollection(): Promise<void> {
+  const db = mongoose.connection.db;
+  if (!db) return;
+  const existing = await db.listCollections({ name: 'hhd_racks' }, { nameOnly: true }).toArray();
+  if (existing.length > 0) return;
+  try {
+    await HHDRack.createCollection();
+  } catch (err) {
+    const code = (err as { code?: number }).code;
+    if (code !== 48) throw err;
+  }
+  await HHDRack.createIndexes();
+}
+
 /** Drop the old global rack+slot unique index so each dark store can use rack 001. */
 let perStoreRackIndexReady = false;
 export async function ensurePerStoreRackSlots(): Promise<void> {
   if (perStoreRackIndexReady) return;
-  const indexes = await HHDRack.collection.indexes();
+  await ensureHhdRackCollection();
+  let indexes: Array<{ key?: unknown; unique?: boolean; name?: string }>;
+  try {
+    indexes = await HHDRack.collection.indexes();
+  } catch (err) {
+    if (!isMissingCollectionError(err)) throw err;
+    await ensureHhdRackCollection();
+    indexes = await HHDRack.collection.indexes();
+  }
   for (const index of indexes) {
     const key = (index.key ?? {}) as Record<string, number>;
     const legacy =

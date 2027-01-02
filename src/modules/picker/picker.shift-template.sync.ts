@@ -98,14 +98,28 @@ export async function hubsForScope(scope?: string): Promise<Array<{ warehouseKey
   const hubs = (await PickerWorkLocation.find({ isActive: true }).select('warehouseKey name type').lean()) as Array<{
     warehouseKey: string; name: string; type: string;
   }>;
+  const { hubKeyAliases } = await import('./picker.hub');
+  const resolved = await Promise.all(hubs.map(async (hub) => ({
+    ...hub,
+    aliases: (await hubKeyAliases(hub.warehouseKey)).map((alias) => alias.toLowerCase()),
+  })));
   const text = String(scope || 'All dark stores').trim().toLowerCase();
   if (/^all\b/.test(text)) {
-    if (/dark/.test(text)) return hubs.filter((h) => h.type === 'darkstore');
-    if (/warehouse/.test(text)) return hubs.filter((h) => h.type === 'warehouse');
-    return hubs;
+    if (/dark/.test(text)) return resolved.filter((h) => h.type === 'darkstore');
+    if (/warehouse/.test(text)) return resolved.filter((h) => h.type === 'warehouse');
+    return resolved;
   }
   const wanted = new Set(text.split(',').map((s) => s.trim()).filter(Boolean));
-  return hubs.filter((h) => wanted.has(h.warehouseKey.toLowerCase()) || wanted.has(String(h.name).trim().toLowerCase()));
+  const wantedAliases = new Set<string>();
+  for (const token of wanted) {
+    wantedAliases.add(token);
+    for (const alias of await hubKeyAliases(token)) wantedAliases.add(alias.toLowerCase());
+  }
+  return resolved.filter((h) =>
+    wantedAliases.has(h.warehouseKey.toLowerCase())
+    || wanted.has(String(h.name).trim().toLowerCase())
+    || h.aliases.some((alias) => wantedAliases.has(alias)),
+  );
 }
 
 async function bookedShiftIds(shiftIds: mongoose.Types.ObjectId[]): Promise<Set<string>> {
@@ -244,17 +258,19 @@ export async function syncTemplateSlotsById(templateId: string): Promise<void> {
 }
 
 /**
- * Rolling sweep: extends the horizon for templates that have been published
- * (already own slots) and withdraws slots whose template was deleted or
- * deactivated. Seeded templates that were never published are left alone.
+ * Rolling sweep: publishes every Active picker template, extends the horizon
+ * for templates that already own slots, and withdraws slots whose template
+ * was deleted or deactivated.
  */
 export async function syncPublishedTemplates(): Promise<void> {
   const yesterday = new Date(hubDayStart().getTime() - 86400000);
   await withdrawShiftSlots({ status: 'CANCELLED', date: { $gte: yesterday } });
 
   const publishedIds = (await PickerShift.distinct('templateId', { templateId: { $ne: null } })) as mongoose.Types.ObjectId[];
-  if (publishedIds.length === 0) return;
-  const templates = (await ShiftTemplate.find({ _id: { $in: publishedIds } }).lean()) as TemplateLike[];
+  const templates = (await ShiftTemplate.find({
+    appliesTo: 'Picker',
+    $or: [{ _id: { $in: publishedIds } }, { statusLabel: 'Active' }],
+  }).lean()) as TemplateLike[];
   const known = new Set(templates.map((t) => String(t._id)));
 
   for (const id of publishedIds) {

@@ -25,8 +25,9 @@ import { NotificationHistory } from '../admin/notification-campaign.model';
 import { emitOpsUpdate } from '../../services/realtime.service';
 import { CATEGORIES } from '../notifications/notifications.constants';
 import { orderRealtime } from '../../realtime/orderRealtime';
+import { getBrand } from '../../config/brand';
 
-export const DEFAULT_HUB_KEY = 'DS-Adyar-01';
+export const DEFAULT_HUB_KEY = getBrand().operations.defaultHubKey;
 
 /** Prefer the order's own hub, then the dark store it was assigned to. Adyar is only a last resort. */
 export async function resolveFulfillmentHub(order: { offerHubKey?: string | null; storeId?: unknown }): Promise<string> {

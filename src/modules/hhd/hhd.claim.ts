@@ -15,6 +15,7 @@ import { DEFAULT_HUB_KEY } from '../orders/fulfillment.service';
 import * as fulfillment from '../orders/fulfillment.service';
 import { Order } from '../orders/order.model';
 import { PickerShiftAssignment, PickerUser } from '../picker/picker.models';
+import { resolveWarehouseKey } from '../picker/picker.hub';
 import { hsdBusinessDayClause, isHhdUserOnShift, isHsdBusinessDayTicket } from './hhd.shift-assign';
 import { emitHhdAssignmentEvent } from './hhd.notification.service';
 import { isAppReviewHhdUser } from './hhd.review-access';
@@ -28,27 +29,50 @@ export function hubsMatch(a?: string | null, b?: string | null): boolean {
   return effectiveHubKey(a).toLowerCase() === effectiveHubKey(b).toLowerCase();
 }
 
+async function canonicalHub(raw?: string | null): Promise<string> {
+  const value = effectiveHubKey(raw);
+  if (mongoose.connection.readyState !== 1) return value;
+  try {
+    return (await resolveWarehouseKey(value, { fallbackToDefault: false })) || value;
+  } catch {
+    return value;
+  }
+}
+
+export async function hubsMatchCanonical(a?: string | null, b?: string | null): Promise<boolean> {
+  const left = await canonicalHub(a);
+  const right = await canonicalHub(b);
+  return left.toLowerCase() === right.toLowerCase();
+}
+
 export async function resolveOperatorHub(userId: string): Promise<string> {
   const picker = (await PickerUser.findOne({ hhdUserId: userId }).select('currentLocationId').lean()) as {
     _id: mongoose.Types.ObjectId;
     currentLocationId?: string | null;
   } | null;
   if (picker) {
+    // Hub change updates currentLocationId immediately. A STARTED shift can still
+    // carry the hub that was booked earlier, including the leftover DS-Adyar-01 key.
+    const fromLocation = String(picker.currentLocationId || '').trim();
+    if (fromLocation) return canonicalHub(fromLocation);
     const assignment = (await PickerShiftAssignment.findOne({ userId: picker._id, status: 'STARTED' })
       .select('warehouseKey')
       .lean()) as { warehouseKey?: string | null } | null;
     const fromShift = String(assignment?.warehouseKey || '').trim();
-    if (fromShift) return effectiveHubKey(fromShift);
-    const fromLocation = String((picker as { currentLocationId?: string }).currentLocationId || '').trim();
-    if (fromLocation) return effectiveHubKey(fromLocation);
+    if (fromShift) return canonicalHub(fromShift);
   }
   const user = await HHDUser.findById(userId).select('warehouse darkstore').lean();
-  return effectiveHubKey((user?.warehouse || user?.darkstore || null) as string | null);
+  return canonicalHub((user?.warehouse || user?.darkstore || null) as string | null);
 }
 
-function unassignedPendingFilter(hubKey: string): Record<string, unknown> {
-  const hubClause: Record<string, unknown>[] = [{ hubKey }];
-  if (hubKey === DEFAULT_HUB_KEY) {
+async function unassignedPendingFilter(hubKey: string): Promise<Record<string, unknown>> {
+  let aliases = [hubKey];
+  if (mongoose.connection.readyState === 1) {
+    const { hubKeyAliases } = await import('../picker/picker.hub');
+    aliases = await hubKeyAliases(hubKey);
+  }
+  const hubClause: Record<string, unknown>[] = aliases.map((key) => ({ hubKey: key }));
+  if (aliases.includes(DEFAULT_HUB_KEY) || hubKey === DEFAULT_HUB_KEY) {
     hubClause.push({ hubKey: null }, { hubKey: { $exists: false } }, { hubKey: '' });
   }
   return {
@@ -62,18 +86,18 @@ function unassignedPendingFilter(hubKey: string): Record<string, unknown> {
   };
 }
 
-function hubEligible(orderHub: string | null | undefined, operatorHub: string): boolean {
+async function hubEligible(orderHub: string | null | undefined, operatorHub: string): Promise<boolean> {
   if (!orderHub) {
-    return operatorHub === DEFAULT_HUB_KEY || hubsMatch(orderHub, operatorHub);
+    return (await canonicalHub(operatorHub)) === DEFAULT_HUB_KEY || hubsMatchCanonical(orderHub, operatorHub);
   }
-  return hubsMatch(orderHub, operatorHub);
+  return hubsMatchCanonical(orderHub, operatorHub);
 }
 
 export async function listAvailableHhdOrders(userId: string, limit = 50): Promise<IHHDOrder[]> {
   const demoViewer = await isAppReviewHhdUser(userId);
   if (!demoViewer && !(await isHhdUserOnShift(userId))) return [];
   const operatorHub = await resolveOperatorHub(userId);
-  const pool = unassignedPendingFilter(operatorHub);
+  const pool = await unassignedPendingFilter(operatorHub);
   if (demoViewer) {
     delete (pool as { createdAt?: unknown }).createdAt;
     pool.isAppReviewDemo = true;
@@ -95,10 +119,12 @@ export async function listAvailableHhdOrders(userId: string, limit = 50): Promis
     .lean();
   const blockedSet = new Set(blocked.map((o) => String(o.orderNumber)));
 
-  return rows.filter((row) => {
-    if (blockedSet.has(row.orderId)) return false;
-    return hubEligible(row.hubKey, operatorHub);
-  });
+  const eligible: IHHDOrder[] = [];
+  for (const row of rows) {
+    if (blockedSet.has(row.orderId)) continue;
+    if (await hubEligible(row.hubKey, operatorHub)) eligible.push(row);
+  }
+  return eligible;
 }
 
 /**
@@ -188,7 +214,7 @@ export async function claimHhdOrder(userId: string, orderId: string): Promise<IH
     throw new AppError('This order is from a previous business day and cannot be picked up here.', 409, 'ORDER_NOT_ELIGIBLE');
   }
 
-  if (!hubEligible(existing.hubKey, operatorHub)) {
+  if (!(await hubEligible(existing.hubKey, operatorHub))) {
     throw new AppError('This order does not belong to this hub', 403, 'WRONG_HUB');
   }
 
